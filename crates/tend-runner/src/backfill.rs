@@ -94,6 +94,7 @@ use crate::usage::{ChildRollouts, Rollouts, native_snapshot_legacy, rollout_inde
 struct Snapshot {
     item: i64,
     digest: String,
+    occurrence_digest: String,
     records: Vec<NativeTokenRecord>,
     active: bool,
     child_gap: Option<TokenSourceGap>,
@@ -125,9 +126,11 @@ impl Scanner {
             self.cached = None;
             match self.snapshot(work) {
                 Ok((mut records, active, child_gap)) => {
-                    // The deployed page digest predates occurrence metadata.
-                    // Preserve it across Reader swaps in either direction.
+                    // The existing digest binds keys, order and usage. The
+                    // second binds the corresponding times, including None.
                     let times: Vec<_> = records.iter_mut().map(|r| r.occurrence.take()).collect();
+                    let occurrence_bytes =
+                        serde_json::to_vec(&times).expect("serializable occurrence evidence");
                     let bytes = if work.include_children {
                         serde_json::to_vec(&(&records, active, child_gap))
                     } else {
@@ -140,6 +143,7 @@ impl Scanner {
                     self.cached = Some(Snapshot {
                         item: work.item,
                         digest: format!("{:x}", Sha256::digest(bytes)),
+                        occurrence_digest: format!("{:x}", Sha256::digest(occurrence_bytes)),
                         records,
                         active,
                         child_gap,
@@ -160,9 +164,18 @@ impl Scanner {
                 reason: SourceChanged,
             };
         };
+        let mut records = rest[..rest.len().min(RUNNER_SYNC_BATCH)].to_vec();
+        if !work.freeze_occurrence {
+            for record in &mut records {
+                record.occurrence = None;
+            }
+        }
         TokenBackfillContent::Records {
             snapshot: scan.digest.clone(),
-            records: rest[..rest.len().min(RUNNER_SYNC_BATCH)].to_vec(),
+            occurrence_snapshot: work
+                .freeze_occurrence
+                .then(|| scan.occurrence_digest.clone()),
+            records,
             done: rest.len() <= RUNNER_SYNC_BATCH,
             prefix: scan.active,
             child_gap: scan.child_gap,

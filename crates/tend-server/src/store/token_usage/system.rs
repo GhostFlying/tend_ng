@@ -480,6 +480,7 @@ fn persist(
     let meter = if let Some((old_raw, old_conflict, old_shadowed)) = previous {
         use protocol::TokenConflictPolicy::{PreferNative, PreferServer};
         let old: RequestMeter = serde_json::from_str(&old_raw)?;
+        let occurrence = protocol::RequestOccurrence::merge(old.occurrence, meter.occurrence);
         let merged = old.clone().normalized().merge(&meter);
         let (mut next, disagreement) = match (merged, old_conflict, native_policy) {
             (_, Some(_), Some(PreferNative)) => (meter, None),
@@ -490,7 +491,7 @@ fn persist(
             (None, _, Some(PreferServer)) => (old.clone(), None),
             (None, _, _) => (old.clone(), Some(serde_json::to_string(&meter)?)),
         };
-        next.occurrence = next.occurrence.or(old.occurrence);
+        next.occurrence = occurrence;
         let old_had_conflict = db.prepare_cached(
             "SELECT conflict IS NOT NULL FROM token_agent_requests WHERE thread=?1 AND turn=?2 AND response=?3"
         )?.query_row(params![thread, turn, response], |r| r.get::<_, bool>(0))?;
@@ -618,13 +619,23 @@ pub(super) struct SourceUsage {
     conflicts: i64,
 }
 
-fn read_slice(db: &Connection, slice: &super::range::Slice) -> Result<BTreeMap<String, Stats>> {
+fn read_slice(
+    db: &Connection,
+    slice: &super::range::Slice,
+    shared: BTreeMap<String, i64>,
+) -> Result<BTreeMap<String, Stats>> {
     let mut sources = BTreeMap::<String, Stats>::new();
+    for (source, count) in shared {
+        sources.entry(source).or_default().shared_issue_responses = count;
+    }
     let mut query = db.prepare_cached(
-        "SELECT t.source, q.meter, q.conflict IS NOT NULL, q.shadowed, f.selected_model
+        "SELECT t.source, q.meter, q.conflict IS NOT NULL, q.shadowed, f.selected_model, i.last
          FROM token_agent_requests q INDEXED BY token_agent_requests_occurrence
          CROSS JOIN token_agent_turns t USING(thread,turn)
          LEFT JOIN token_feishu_attempt_launch f ON f.attempt=t.attempt
+         LEFT JOIN token_requests i ON (i.thread_id, i.turn_id, i.response_id) =
+             (q.thread, q.turn, q.response) AND q.shadowed = 1
+             AND q.conflict IS NULL AND i.conflict IS NULL
          WHERE json_extract(q.meter, '$.occurrence.millis') >= ?1
            AND json_extract(q.meter, '$.occurrence.millis') < ?2",
     )?;
@@ -632,6 +643,13 @@ fn read_slice(db: &Connection, slice: &super::range::Slice) -> Result<BTreeMap<S
     while let Some(row) = rows.next()? {
         let source: String = row.get(0)?;
         let meter = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        // Compatible shared keys already use the Issue's effective time.
+        // Other shadowed keys remain a diagnostic at the system's own time.
+        if let Some(issue) = row.get_ref(5)?.as_str_or_null()?
+            && super::compatible_agent(&serde_json::from_str(issue)?, &meter)
+        {
+            continue;
+        }
         let selected = row.get_ref(4)?.as_str_or_null()?;
         count(
             sources.entry(source).or_default(),
@@ -649,6 +667,7 @@ pub(super) fn read_overview(
     db: &Connection,
     issue: Summary,
     slice: &super::range::Slice,
+    shared: BTreeMap<String, i64>,
 ) -> Result<(Breakdown, Vec<SourceUsage>)> {
     let mut tally: Tally = issue.tally.clone();
     let mut rows = vec![SourceUsage {
@@ -660,7 +679,7 @@ pub(super) fn read_overview(
         responses_without_usage: None,
         conflicts: 0,
     }];
-    let mut selected = read_slice(db, slice)?;
+    let mut selected = read_slice(db, slice, shared)?;
     for source in Source::ALL {
         let mut stats = if slice.sign < 0 {
             read(db, source.key())?

@@ -653,6 +653,7 @@ fn page(item: i64, offset: i64, counts: &[(i64, i64)], done: bool) -> protocol::
         offset,
         content: protocol::TokenBackfillContent::Records {
             snapshot: "0".repeat(64),
+            occurrence_snapshot: None,
             done,
             prefix: false,
             child_gap: None,
@@ -681,6 +682,168 @@ fn deliver(store: &mut Store, reader: &str, page: &protocol::TokenBackfillPage) 
     let tx = store.db.transaction()?;
     backfill::receive(&tx, reader, page)?;
     tx.commit()?;
+    Ok(())
+}
+
+#[test]
+fn backfill_count_policy_preserves_the_verified_time_and_owner() -> Result<()> {
+    use protocol::{
+        RequestOccurrence, TokenBackfillContent::Records, TokenConflictPolicy::*,
+        TokenUsageScope::All,
+    };
+    let time = RequestOccurrence {
+        millis: 1_767_323_045_000,
+        native: true,
+    };
+    for live_first in [true, false] {
+        let fixture = Fixture::new()?;
+        let mut store = Store::initialize(&fixture.file())?;
+        base(&store.db)?;
+        issue(&store.db, "root", None)?;
+        assignment(&store.db, "job", "root", "runner")?;
+        let run = native_run("run", "job");
+        let mut live = observation(&run, 1, Some(5));
+        live.occurrence = Some(if live_first {
+            time
+        } else {
+            RequestOccurrence {
+                millis: time.millis + 86_400_000,
+                native: false,
+            }
+        });
+        sync(
+            &mut store,
+            "runner",
+            &[run],
+            if live_first {
+                std::slice::from_ref(&live)
+            } else {
+                &[]
+            },
+        )?;
+        let (policy, decision, selected) = if live_first {
+            (PreferNative, "chose_native", "9")
+        } else {
+            (PreferServer, "chose_server", "5")
+        };
+        for (job, count) in [("initial", 9), ("different-untimed-history", 10)] {
+            backfill_job(&mut store, job, All, policy)?;
+            let work = backfill::pending(&store.db, "runner")?.unwrap();
+            let mut reply = page(work.item, 0, &[(1, count)], true);
+            let Records {
+                occurrence_snapshot,
+                records,
+                ..
+            } = &mut reply.content
+            else {
+                unreachable!()
+            };
+            if !live_first && job == "initial" {
+                *occurrence_snapshot = Some("1".repeat(64));
+                records[0].occurrence = Some(time);
+            }
+            deliver(&mut store, "runner", &reply)?;
+            if !live_first && job == "initial" {
+                sync(&mut store, "runner", &[], std::slice::from_ref(&live))?;
+            }
+            let current = if live_first && job != "initial" {
+                "10"
+            } else {
+                selected
+            };
+            let (owner, last): (String, String) = store.db.query_row(
+                "SELECT run_id, last FROM token_requests WHERE conflict IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(owner, "run");
+            assert_eq!(
+                serde_json::from_str::<RequestMeter>(&last)?.occurrence,
+                Some(time)
+            );
+            let window =
+                range::Window::new(protocol::TokenRange::Today, chrono_tz::UTC, time.millis + 1)
+                    .unwrap();
+            let overview = to_value(store.token_overview_at(None, None, window)?.unwrap())?;
+            assert_eq!(overview["total"]["reported_requests"], 1);
+            assert_eq!(overview["total"]["total_tokens"]["tokens"], current);
+            let audit = store.token_backfill_audit(job, 0)?.unwrap();
+            assert!(
+                audit["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| { entry["evidence"]["decision"] == decision }),
+                "{audit}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn backfill_legacy_and_time_bound_pages_cannot_change_modes_mid_scan() -> Result<()> {
+    use protocol::{RequestOccurrence, TokenBackfillContent::Records, TokenUsageScope::All};
+    for initial_digest in [None, Some("1".repeat(64))] {
+        let fixture = Fixture::new()?;
+        let mut store = Store::initialize(&fixture.file())?;
+        base(&store.db)?;
+        issue(&store.db, "root", None)?;
+        assignment(&store.db, "job", "root", "runner")?;
+        let run = native_run("run", "job");
+        sync(&mut store, "runner", &[run], &[])?;
+        backfill_job(&mut store, "mixed", All, Default::default())?;
+        let work = backfill::pending(&store.db, "runner")?.unwrap();
+        assert!(work.freeze_occurrence);
+        let batch: Vec<_> = (10..42).map(|cursor| (cursor, 5)).collect();
+        let mut first = page(work.item, 0, &batch, false);
+        let Records {
+            occurrence_snapshot,
+            ..
+        } = &mut first.content
+        else {
+            unreachable!()
+        };
+        *occurrence_snapshot = initial_digest.clone();
+        deliver(&mut store, "runner", &first)?;
+        drop(store);
+        let mut store = Store::initialize(&fixture.file())?;
+        let work = backfill::pending(&store.db, "runner")?.unwrap();
+        assert_eq!(work.offset, 32);
+        assert_eq!(work.freeze_occurrence, initial_digest.is_some());
+        let mut last = page(work.item, work.offset, &[(42, 5)], true);
+        if initial_digest.is_none() {
+            let Records {
+                occurrence_snapshot,
+                records,
+                ..
+            } = &mut last.content
+            else {
+                unreachable!()
+            };
+            *occurrence_snapshot = Some("2".repeat(64));
+            records[0].occurrence = Some(RequestOccurrence {
+                millis: 1,
+                native: true,
+            });
+        }
+        deliver(&mut store, "runner", &last)?;
+        let status = store.token_backfill_status("mixed", 0)?.unwrap();
+        let row = &status["runs"][0];
+        if initial_digest.is_some() {
+            assert_eq!(row["gap"], "source_changed");
+            assert_eq!(row["native_keys"], 32);
+        } else {
+            assert_eq!(row["state"], "scanned");
+            assert_eq!(row["native_keys"], 33);
+            let dated: i64 = store.db.query_row(
+                "SELECT count(*) FROM token_requests WHERE json_extract(last, '$.occurrence') IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(dated, 0);
+        }
+    }
     Ok(())
 }
 

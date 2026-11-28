@@ -50,6 +50,8 @@ fn request(
 struct Evidence {
     native: NativeTokenRecord,
     prior_native: Option<NativeTokenRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_native_occurrence: Option<RequestOccurrence>,
     server: Option<TokenCounts>,
     server_conflict: Option<TokenCounts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,13 +109,17 @@ impl Evidence {
             .filter(|counts| (counts.valid() || counts.missing()) && self.server_conflict.is_none())
     }
 
-    fn decision(&self) -> (&'static str, Option<TokenCounts>) {
-        use TokenConflictPolicy::*;
-        let native = self.native.counts.filter(|counts| {
+    fn verified_native(&self) -> Option<TokenCounts> {
+        self.native.counts.filter(|counts| {
             (counts.valid() || counts.missing())
                 && !self.native.invalid
                 && self.native.variant.is_none()
-        });
+        })
+    }
+
+    fn decision(&self) -> (&'static str, Option<TokenCounts>) {
+        use TokenConflictPolicy::*;
+        let native = self.verified_native();
         let server = self.verified_server();
         match (native, self.server, server, self.policy) {
             (Some(native), None, _, _) if self.prior_native.is_none() => {
@@ -168,11 +174,9 @@ impl Evidence {
             TokenModel::merge(self.native.model.clone(), live)
         };
         RequestMeter {
-            occurrence: match decision {
-                "chose_server" => self.server_occurrence,
-                "chose_native" | "native_only" => self.native.occurrence,
-                _ => RequestOccurrence::merge(self.native.occurrence, self.server_occurrence),
-            },
+            // Counts, including a policy decision between conflicting
+            // readings, do not decide when this same response occurred.
+            occurrence: RequestOccurrence::merge(self.native_occurrence(), self.server_occurrence),
             counts,
             model,
             provider_counts: decision != "chose_native"
@@ -183,12 +187,21 @@ impl Evidence {
         }
     }
 
+    fn native_occurrence(&self) -> Option<RequestOccurrence> {
+        let current = self
+            .verified_native()
+            .and(self.native.occurrence)
+            .filter(|time| time.millis > 0);
+        RequestOccurrence::merge(current, self.prior_native_occurrence)
+    }
+
     fn audit(&self, decision: &str) -> Value {
         json!({"server":self.server,"server_conflict":self.server_conflict,
             "native":self.native.counts,"native_variant":self.native.variant,
             "native_invalid":self.native.invalid,"prior_native":self.prior_native,
             "native_model":self.native.model,"server_model":self.server_model,
             "native_occurrence":self.native.occurrence,"server_occurrence":self.server_occurrence,
+            "prior_native_occurrence":self.prior_native_occurrence,
             "server_provider_counts":self.server_provider_counts,
             "policy":self.policy,"decision":decision})
     }
@@ -450,6 +463,7 @@ fn historical(
     let mut evidence = match old {
         Some(old) => Evidence {
             native: native.clone(),
+            prior_native_occurrence: old.native_occurrence(),
             prior_native: if same {
                 old.prior_native.clone()
             } else {
@@ -469,6 +483,7 @@ fn historical(
         None => Evidence {
             native: native.clone(),
             prior_native: None,
+            prior_native_occurrence: None,
             server: original.as_ref().map(|row| row.1.counts),
             server_model: original.as_ref().and_then(|row| row.1.model.clone()),
             server_provider_counts: original.as_ref().is_some_and(|row| row.1.provider_counts),
@@ -485,8 +500,6 @@ fn historical(
         && same
     {
         evidence.native.model = TokenModel::merge(old.native.model.clone(), native.model.clone());
-        evidence.native.occurrence =
-            RequestOccurrence::merge(old.native.occurrence, native.occurrence);
         // A compatible older reader omits explicit miss. It cannot erase
         // direct miss evidence from a newer reader of the same request.
         let keep_miss = |current: Option<TokenCounts>, previous: Option<TokenCounts>| {
@@ -650,13 +663,39 @@ pub(super) fn note_turn_ambiguity(db: &Connection, thread: &str, turn: &str) -> 
     Ok(true)
 }
 
+pub(in crate::store) fn migrate_occurrence_snapshot(
+    db: &Connection,
+    root_only: bool,
+) -> Result<()> {
+    // Migration fixtures may reset user_version on an otherwise current DB.
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('token_backfill_items')
+         WHERE name = 'occurrence_snapshot')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        db.execute_batch("ALTER TABLE token_backfill_items ADD COLUMN occurrence_snapshot TEXT")?;
+        if root_only {
+            // Before schema 48 an in-flight snapshot could only have root keys.
+            db.execute_batch(
+                "UPDATE token_backfill_items SET gap = 'child_reader_unsupported'
+                 WHERE state = 'pending' AND offset > 0",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::store) fn pending(
     db: &Connection,
     reader: &str,
 ) -> Result<Option<TokenBackfillWork>> {
     Ok(db
         .prepare_cached(
-            "SELECT i.id, i.job_id, a.runner_id, r.run_id, r.thread_id, r.turn_id, i.offset
+            "SELECT i.id, i.job_id, a.runner_id, r.run_id, r.thread_id, r.turn_id, i.offset,
+                    i.gap IS NOT 'child_reader_unsupported',
+                    i.offset = 0 OR i.occurrence_snapshot IS NOT NULL
          FROM token_backfill_items i JOIN token_runs r ON r.run_id = i.run_id
          JOIN runner_assignments a ON a.id = r.assignment_id
          WHERE i.reader_id = ?1 AND i.state = 'pending' ORDER BY i.id LIMIT 1",
@@ -670,7 +709,8 @@ pub(in crate::store) fn pending(
                 thread_id: row.get(4)?,
                 turn_id: row.get(5)?,
                 offset: row.get(6)?,
-                include_children: true,
+                include_children: row.get(7)?,
+                freeze_occurrence: row.get(8)?,
             })
         })
         .optional()?)
@@ -706,6 +746,7 @@ pub(in crate::store) fn receive(
     }
     let TokenBackfillContent::Records {
         snapshot,
+        occurrence_snapshot,
         records,
         done,
         prefix,
@@ -715,19 +756,23 @@ pub(in crate::store) fn receive(
     else {
         unreachable!();
     };
-    let (previous, last, raw) = db.query_row(
-        "SELECT i.snapshot, i.last_response, j.request FROM token_backfill_items i
+    let (previous, previous_occurrence, last, raw) = db.query_row(
+        "SELECT i.snapshot, i.occurrence_snapshot, i.last_response, j.request FROM token_backfill_items i
          JOIN token_backfill_jobs j ON j.id = i.job_id WHERE i.id = ?1",
         [work.item],
         |row| {
             Ok((
                 row.get::<_, Option<String>>(0)?,
                 row.get::<_, Option<String>>(1)?,
-                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
             ))
         },
     )?;
     if previous.as_ref().is_some_and(|old| old != snapshot)
+        || previous_occurrence
+            .as_ref()
+            .is_some_and(|old| occurrence_snapshot.as_ref() != Some(old))
         || last
             .as_ref()
             .is_some_and(|old| records.first().is_some_and(|first| *old >= first.cursor()))
@@ -738,9 +783,20 @@ pub(in crate::store) fn receive(
         )?;
         return Ok(());
     }
+    let occurrence_snapshot = occurrence_snapshot
+        .as_ref()
+        .filter(|_| work.freeze_occurrence);
     let job: StartTokenBackfill = serde_json::from_str(&raw)?;
     let mut tally = run.tally.clone();
     for native in records {
+        let mut legacy;
+        let native = if occurrence_snapshot.is_some() || native.occurrence.is_none() {
+            native
+        } else {
+            legacy = native.clone();
+            legacy.occurrence = None;
+            &legacy
+        };
         let decision = historical(db, &run, &work.run_id, &job, reader, native, &mut tally)?;
         db.prepare_cached(
             "INSERT INTO token_backfill_seen (item, response_id, result) VALUES (?1, ?2, ?3)",
@@ -773,6 +829,7 @@ pub(in crate::store) fn receive(
     };
     db.execute(
         "UPDATE token_backfill_items SET snapshot = ?2, offset = offset + ?3, last_response = ?4,
+         occurrence_snapshot = ?8,
          state = CASE WHEN NOT ?5 THEN 'pending' WHEN ?6 THEN 'active_prefix'
                       WHEN ?7 IS NOT NULL THEN 'gap' ELSE 'scanned' END, gap=?7 WHERE id = ?1",
         params![
@@ -782,7 +839,8 @@ pub(in crate::store) fn receive(
             records.last().map(NativeTokenRecord::cursor),
             done,
             prefix,
-            gap
+            gap,
+            occurrence_snapshot
         ],
     )?;
     Ok(())

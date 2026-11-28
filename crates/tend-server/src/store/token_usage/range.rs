@@ -1,11 +1,11 @@
 //! Read time slices of the durable, identity-fenced per-request cache.
 //! The all-time path keeps the existing rollups. Only requests after a
 //! pinned cutoff need to be subtracted from those rollups.
-use super::{RequestMeter, Tally, model_with_agent};
+use super::{RequestMeter, Tally, compatible_agent, model_with_agent};
 use anyhow::Result;
 use chrono::{DateTime, Datelike};
 use chrono_tz::{GapInfo, Tz};
-use protocol::TokenRange;
+use protocol::{RequestOccurrence, TokenRange};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -23,6 +23,12 @@ pub(super) struct Slice {
     pub start: i64,
     pub end: i64,
     pub sign: i64,
+}
+
+impl Slice {
+    fn contains(&self, time: Option<RequestOccurrence>) -> bool {
+        time.is_some_and(|time| (self.start..self.end).contains(&time.millis))
+    }
 }
 
 impl Window {
@@ -93,18 +99,37 @@ pub(in crate::store) fn migrate(db: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS token_runs_by_issue ON token_runs(issue_id, run_id);
          CREATE INDEX IF NOT EXISTS token_agent_requests_occurrence
          ON token_agent_requests(json_extract(meter, '$.occurrence.millis'))
-         WHERE json_extract(meter, '$.occurrence.millis') IS NOT NULL;",
+         WHERE json_extract(meter, '$.occurrence.millis') IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS token_agent_shared_occurrence
+         ON token_agent_requests(json_extract(meter, '$.occurrence.millis'))
+         WHERE shadowed = 1 AND conflict IS NULL
+           AND json_extract(meter, '$.occurrence.millis') IS NOT NULL;",
     )?;
     Ok(())
 }
 
-const ROOT_REQUESTS: &str = "SELECT r.issue_id, q.last, a.meter
+// The effective time must be one of the two input times. Seek both indexes
+// and exclude a key from the second arm when its Issue timestamp is already
+// in the first. The Rust projection then tests the winning time.
+const ROOT_REQUESTS: &str = "SELECT r.issue_id, q.last, a.meter, t.source
      FROM token_requests q INDEXED BY token_requests_occurrence
      CROSS JOIN token_runs r ON r.run_id = q.run_id
      LEFT JOIN token_agent_requests a ON (a.thread, a.turn, a.response) =
          (q.thread_id, q.turn_id, q.response_id) AND a.conflict IS NULL
+     LEFT JOIN token_agent_turns t ON (t.thread, t.turn) = (a.thread, a.turn) AND a.shadowed = 1
      WHERE q.conflict IS NULL AND json_extract(q.last, '$.occurrence.millis') >= ?1
-         AND json_extract(q.last, '$.occurrence.millis') < ?2";
+         AND json_extract(q.last, '$.occurrence.millis') < ?2
+     UNION ALL
+     SELECT r.issue_id, q.last, a.meter, t.source
+     FROM token_agent_requests a INDEXED BY token_agent_shared_occurrence
+     CROSS JOIN token_requests q ON (q.thread_id, q.turn_id, q.response_id) = (a.thread, a.turn, a.response)
+     CROSS JOIN token_runs r ON r.run_id = q.run_id
+     CROSS JOIN token_agent_turns t ON (t.thread, t.turn) = (a.thread, a.turn)
+     WHERE a.shadowed = 1 AND a.conflict IS NULL AND q.conflict IS NULL
+         AND json_extract(a.meter, '$.occurrence.millis') >= ?1
+         AND json_extract(a.meter, '$.occurrence.millis') < ?2
+         AND (json_extract(q.last, '$.occurrence.millis') >= ?1
+              AND json_extract(q.last, '$.occurrence.millis') < ?2) IS NOT TRUE";
 
 const PAGE_REQUESTS: &str = "SELECT tree.ancestor, tree.descendant, q.last, a.meter
      FROM json_each(?3) ids
@@ -114,7 +139,19 @@ const PAGE_REQUESTS: &str = "SELECT tree.ancestor, tree.descendant, q.last, a.me
      LEFT JOIN token_agent_requests a ON (a.thread, a.turn, a.response) =
          (q.thread_id, q.turn_id, q.response_id) AND a.conflict IS NULL
      WHERE q.conflict IS NULL AND json_extract(q.last, '$.occurrence.millis') >= ?1
-         AND json_extract(q.last, '$.occurrence.millis') < ?2";
+         AND json_extract(q.last, '$.occurrence.millis') < ?2
+     UNION ALL
+     SELECT tree.ancestor, tree.descendant, q.last, a.meter
+     FROM token_agent_requests a INDEXED BY token_agent_shared_occurrence
+     CROSS JOIN token_requests q ON (q.thread_id, q.turn_id, q.response_id) = (a.thread, a.turn, a.response)
+     CROSS JOIN token_runs r ON r.run_id = q.run_id
+     CROSS JOIN token_issue_tree tree ON tree.descendant = r.issue_id
+     CROSS JOIN json_each(?3) ids ON ids.value = tree.ancestor
+     WHERE a.shadowed = 1 AND a.conflict IS NULL AND q.conflict IS NULL
+         AND json_extract(a.meter, '$.occurrence.millis') >= ?1
+         AND json_extract(a.meter, '$.occurrence.millis') < ?2
+         AND (json_extract(q.last, '$.occurrence.millis') >= ?1
+              AND json_extract(q.last, '$.occurrence.millis') < ?2) IS NOT TRUE";
 
 #[derive(Default)]
 pub(super) struct IssueTallies {
@@ -122,21 +159,33 @@ pub(super) struct IssueTallies {
     pub subtree: Tally,
 }
 
+#[derive(Default)]
+pub(super) struct IssueSlice {
+    pub page: BTreeMap<String, IssueTallies>,
+    pub total: Tally,
+    pub shared: BTreeMap<String, i64>,
+}
+
 pub(super) fn issues(
     db: &Connection,
     roots: bool,
     page: &[&str],
     slice: &Slice,
-) -> Result<(BTreeMap<String, IssueTallies>, Tally)> {
-    let mut page_tallies = BTreeMap::<String, IssueTallies>::new();
-    let mut total = Tally::default();
+) -> Result<IssueSlice> {
+    let mut result = IssueSlice::default();
     if roots {
         let mut direct = HashMap::<String, Tally>::new();
         let mut query = db.prepare_cached(ROOT_REQUESTS)?;
         let mut rows = query.query([slice.start, slice.end])?;
         while let Some(row) = rows.next()? {
             let issue = row.get_ref(0)?.as_str()?;
-            let meter = projected_meter(row, 1)?;
+            let (meter, corroborated) = projected_meter(row, 1)?;
+            if !slice.contains(meter.occurrence) {
+                continue;
+            }
+            if corroborated && let Some(source) = row.get_ref(3)?.as_str_or_null()? {
+                *result.shared.entry(source.to_owned()).or_default() += 1;
+            }
             if let Some(tally) = direct.get_mut(issue) {
                 tally.count(&meter, 1);
             } else {
@@ -146,7 +195,7 @@ pub(super) fn issues(
             }
         }
         for tally in direct.values() {
-            total.merge(tally, 1);
+            result.total.merge(tally, 1);
         }
         if !direct.is_empty() && !page.is_empty() {
             let mut query = db.prepare_cached(
@@ -160,7 +209,7 @@ pub(super) fn issues(
                 if let Some(tally) = direct.get(descendant) {
                     let ancestor: String = row.get(0)?;
                     let is_direct = ancestor == descendant;
-                    let totals = page_tallies.entry(ancestor).or_default();
+                    let totals = result.page.entry(ancestor).or_default();
                     if is_direct {
                         totals.direct.merge(tally, 1);
                     }
@@ -178,15 +227,18 @@ pub(super) fn issues(
         while let Some(row) = rows.next()? {
             let ancestor: String = row.get(0)?;
             let is_direct = ancestor == row.get_ref(1)?.as_str()?;
-            let totals = page_tallies.entry(ancestor).or_default();
-            let meter = projected_meter(row, 2)?;
+            let (meter, _) = projected_meter(row, 2)?;
+            if !slice.contains(meter.occurrence) {
+                continue;
+            }
+            let totals = result.page.entry(ancestor).or_default();
             if is_direct {
                 totals.direct.count(&meter, 1);
             }
             totals.subtree.count(&meter, 1);
         }
     }
-    Ok((page_tallies, total))
+    Ok(result)
 }
 
 // On the all-time path, normally there is nothing to subtract. Avoid
@@ -195,19 +247,26 @@ fn has_requests_after(db: &Connection, cutoff: i64) -> Result<bool> {
     Ok(db
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM token_requests
-         WHERE conflict IS NULL AND json_extract(last, '$.occurrence.millis') >= ?1)",
+         WHERE conflict IS NULL AND json_extract(last, '$.occurrence.millis') >= ?1)
+          OR EXISTS(SELECT 1 FROM token_agent_requests
+         WHERE shadowed = 1 AND conflict IS NULL AND json_extract(meter, '$.occurrence.millis') >= ?1)",
         )?
         .query_row([cutoff], |row| row.get(0))?)
 }
 
-fn projected_meter(row: &rusqlite::Row<'_>, index: usize) -> Result<RequestMeter> {
+fn projected_meter(row: &rusqlite::Row<'_>, index: usize) -> Result<(RequestMeter, bool)> {
     let issue = serde_json::from_str(row.get_ref(index)?.as_str()?)?;
     let agent = row
         .get_ref(index + 1)?
         .as_str_or_null()?
         .map(serde_json::from_str::<RequestMeter>)
         .transpose()?;
-    Ok(model_with_agent(&issue, agent.as_ref()))
+    let mut meter = model_with_agent(&issue, agent.as_ref());
+    let corroborating = agent.filter(|agent| compatible_agent(&issue, agent));
+    if let Some(agent) = &corroborating {
+        meter.occurrence = RequestOccurrence::merge(issue.occurrence, agent.occurrence);
+    }
+    Ok((meter, corroborating.is_some()))
 }
 
 #[cfg(test)]

@@ -899,6 +899,10 @@ pub struct TokenBackfillWork {
     /// A new Server explicitly opts in before a Runner may send child keys.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_children: bool,
+    /// Freeze time evidence from the first page. Older Servers and legacy
+    /// continuations cannot accept time evidence from a Runner page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub freeze_occurrence: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -956,6 +960,8 @@ pub enum TokenBackfillContent {
     },
     Records {
         snapshot: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        occurrence_snapshot: Option<String>,
         records: Vec<NativeTokenRecord>,
         done: bool,
         prefix: bool,
@@ -984,12 +990,16 @@ impl TokenBackfillPage {
             TokenBackfillContent::Gap { .. } => true,
             TokenBackfillContent::Records {
                 snapshot,
+                occurrence_snapshot,
                 records,
                 done,
                 ..
             } => {
-                snapshot.len() == 64
-                    && snapshot.bytes().all(|byte| byte.is_ascii_hexdigit())
+                let digest = |value: &str| {
+                    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                };
+                digest(snapshot)
+                    && occurrence_snapshot.as_deref().is_none_or(digest)
                     && !records.is_empty()
                     && records.len() <= crate::RUNNER_SYNC_BATCH
                     && (*done || records.len() == crate::RUNNER_SYNC_BATCH)

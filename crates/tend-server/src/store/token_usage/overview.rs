@@ -146,7 +146,11 @@ impl Store {
         }
         let slice = window.slice();
         let ids: Vec<&str> = issue_rows.iter().map(|row| row.0.as_str()).collect();
-        let (mut tallies, total) = super::range::issues(&tx, parent.is_none(), &ids, &slice)?;
+        let super::range::IssueSlice {
+            page: mut tallies,
+            total,
+            shared,
+        } = super::range::issues(&tx, parent.is_none(), &ids, &slice)?;
         let (total, sources) = if parent.is_none() {
             let mut issue = if window.all() {
                 read_global(&tx)?
@@ -154,7 +158,7 @@ impl Store {
                 Summary::default()
             };
             issue.tally.merge(&total, slice.sign);
-            let (total, sources) = super::system::read_overview(&tx, issue, &slice)?;
+            let (total, sources) = super::system::read_overview(&tx, issue, &slice, shared)?;
             (Some(total), Some(sources))
         } else {
             (None, None)

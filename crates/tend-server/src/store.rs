@@ -418,6 +418,7 @@ impl Store {
         }
         if version < TOKEN_TIME_RANGES_SCHEMA {
             token_usage::range::migrate(&tx)?;
+            token_usage::backfill::migrate_occurrence_snapshot(&tx, version < 48)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

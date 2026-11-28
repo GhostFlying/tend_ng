@@ -234,6 +234,142 @@ fn date_range_reports_request_totals_sources_prices_tree_and_legacy_gaps() -> Re
 }
 
 #[test]
+fn overlapping_keys_keep_issue_ownership_and_one_effective_time() -> Result<()> {
+    let boundary = ms("2026-01-03T00:00:00Z");
+    let time = |after: bool, native| {
+        Some(RequestOccurrence {
+            millis: boundary + if after { 1 } else { -1 },
+            native,
+        })
+    };
+    for agent_first in [true, false] {
+        for (issue_time, agent_time, compatible, day) in [
+            (None, time(false, false), true, Some(0)),
+            (time(true, false), time(false, true), true, Some(0)),
+            (time(true, true), time(false, false), true, Some(1)),
+            (time(true, true), time(false, true), true, Some(0)),
+            (time(true, true), time(true, false), true, Some(1)),
+            (time(true, true), None, true, Some(1)),
+            (None, time(false, true), false, None),
+        ] {
+            let fixture = Fixture::new()?;
+            let mut store = Store::initialize(&fixture.file())?;
+            base(&store.db)?;
+            issue(&store.db, "root", None)?;
+            issue(&store.db, "child", Some("root"))?;
+            assignment(&store.db, "job", "child", "runner")?;
+            let run = native_run("run", "job");
+            let thread = run.thread_id.as_deref().unwrap();
+            let turn = run.turn_id.as_deref().unwrap();
+            let mut copy = observation(&run, 1, Some(11));
+            copy.occurrence = issue_time;
+            copy.last = TokenCounts::from_fields([Some(11), Some(9), Some(0), None, Some(2), None]);
+            copy.provider_counts = true;
+            copy.model = Some(TokenModel::Response("gpt-6.2-sol".into()));
+            system::launch(
+                &store.db,
+                "attempt",
+                Source::Router,
+                thread,
+                None,
+                &codex_app::ProcessIdentity {
+                    pid: 1,
+                    started_at: "fixture".into(),
+                },
+            )?;
+            system::bind(&store.db, "attempt", turn)?;
+            let agent = |store: &Store| {
+                store.record_agent_response(
+                    "attempt",
+                    thread,
+                    turn,
+                    Response {
+                        id: copy.response_id.clone(),
+                        meter: RequestMeter {
+                            occurrence: agent_time,
+                            counts: TokenCounts {
+                                total_tokens: Some(if compatible { 11 } else { 22 }),
+                                ..copy.last
+                            },
+                            provider_counts: true,
+                            model: copy.model.clone(),
+                        },
+                    },
+                )
+            };
+            if agent_first {
+                agent(&store);
+            }
+            sync(
+                &mut store,
+                "runner",
+                std::slice::from_ref(&run),
+                std::slice::from_ref(&copy),
+            )?;
+            if !agent_first {
+                agent(&store);
+            }
+            let page = |store: &Store, range, end, parent| {
+                let window = Window::new(range, chrono_tz::UTC, end).unwrap();
+                to_value(
+                    store
+                        .token_overview_at(parent, None, window)
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap()
+            };
+            let ends = [boundary, boundary + 1_000];
+            for (index, end) in ends.into_iter().enumerate() {
+                // At midnight "today" is already the new day, so use the
+                // half-open rolling date for the first day instead.
+                let range = if index == 0 {
+                    TokenRange::Last24Hours
+                } else {
+                    TokenRange::Today
+                };
+                let overview = page(&store, range, end, None);
+                let selected = day == Some(index);
+                let total = &overview["total"];
+                assert_eq!(
+                    total["reported_requests"],
+                    i64::from(selected),
+                    "{overview}"
+                );
+                assert_eq!(total["estimate"]["usd"].is_string(), selected, "{overview}");
+                assert_eq!(total["estimate"]["unpriced_requests"], 0);
+                if selected {
+                    assert_eq!(total["total_tokens"]["tokens"], "11");
+                    assert_eq!(total["models"][0]["model"], "gpt-6.2-sol");
+                }
+                let runner = row(&overview, "sources", "source", "runner");
+                let router = row(&overview, "sources", "source", "router");
+                assert_eq!(&runner["usage"], total);
+                assert_eq!(router["usage"]["reported_requests"], 0);
+                let shared = selected || (!compatible && index == 0);
+                assert_eq!(router["shared_issue_responses"], i64::from(shared));
+                let root = row(&overview, "issues", "issue_id", "root");
+                assert_eq!(root["direct"]["reported_requests"], 0);
+                assert_eq!(&root["subtree"], total);
+                let branch = page(&store, range, end, Some("root"));
+                assert_eq!(&branch["issues"][0]["direct"], total);
+                assert_eq!(&branch["issues"][0]["subtree"], total);
+            }
+            let pinned = page(&store, TokenRange::All, boundary, Some("root"));
+            assert_eq!(
+                pinned["issues"][0]["direct"]["reported_requests"],
+                i64::from(day != Some(1))
+            );
+            let all = page(&store, TokenRange::All, boundary + 1_000, None);
+            assert_eq!(all["total"]["total_tokens"]["tokens"], "11");
+            store.rebuild_token_usage(&TokenUsageScope::All)?;
+            assert_eq!(page(&store, TokenRange::All, boundary + 1_000, None), all);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn sql_plans_seek_on_the_time_and_issue_indexes() -> Result<()> {
     let fixture = Fixture::new()?;
     let store = Store::initialize(&fixture.file())?;
@@ -255,6 +391,12 @@ fn sql_plans_seek_on_the_time_and_issue_indexes() -> Result<()> {
         page.contains("token_requests_run_occurrence (run_id=? AND <expr>>? AND <expr><?)"),
         "{page}"
     );
+    for plan in [root, page] {
+        assert!(
+            plan.contains("token_agent_shared_occurrence (<expr>>? AND <expr><?)"),
+            "{plan}"
+        );
+    }
     Ok(())
 }
 

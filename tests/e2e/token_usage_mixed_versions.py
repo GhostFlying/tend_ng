@@ -1,6 +1,7 @@
-"""Same-key live ingestion with an old Runner, and exact paging across its replacement."""
+"""Mixed-version live ingestion and frozen native paging across process restarts."""
 import argparse
 from contextlib import contextmanager
+from datetime import datetime
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,7 +56,7 @@ def first_page_only(address):
             worker.join()
 
 
-def run(args, root, old_server):
+def run(args, root, mode):
     prepare(root, free_port())
     address = free_port()
     home = root / "codex"
@@ -91,7 +92,87 @@ def run(args, root, old_server):
         [(run, task)] = sql("SELECT r.run_id,a.task_id FROM token_runs r JOIN runner_assignments a ON a.id=r.assignment_id")
         return issue, run, task, summary
 
-    if not old_server:
+    first_date = "2026-01-02T03:04:05.000Z"
+    second_date = "2026-01-03T03:04:05.000Z"
+
+    def dated_rollout(timestamp):
+        [original] = list(home.rglob("rollout-*.jsonl"))
+        lines = [json.loads(line) for line in original.read_text().splitlines()]
+        records = [line for line in lines if line["type"] == "token_usage_record"]
+        assert len(records) == 70
+        for record in records:
+            record["timestamp"] = timestamp
+        original.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        return original
+
+    def counted_in_day(end):
+        millis = str(int(datetime.fromisoformat(end).timestamp() * 1000))
+        return cli("token-usage", "overview", "--range", "today", "--time-zone", "UTC",
+                   "--as-of", millis)["total"]["reported_requests"]
+
+    def wait_page(job):
+        progress = wait_for(lambda: cli("token-usage", "status", job),
+                            lambda result: result["runs"][0]["native_keys"] == 32)
+        assert progress["runs"][0]["state"] == "pending", progress
+
+    def wait_done(job):
+        return wait_for(lambda: cli("token-usage", "status", job),
+                        lambda result: result["state"].startswith("finished"))["runs"][0]
+
+    if mode == "current-restart":
+        with server(args.server, root, env, listen=address):
+            for change in (True, False):
+                job = "changed-time" if change else "same-time"
+                with first_page_only(address) as proxy:
+                    with runner_process([args.runner, *flags, *launcher], {**env, "TEND_URL": proxy}, root):
+                        if change:
+                            issue, run, _, _ = start()
+                        original = dated_rollout(first_date)
+                        original_hash = hashlib.sha256(original.read_bytes()).hexdigest()
+                        cli("token-usage", "backfill", "--run", run, "--job", job)
+                        wait_page(job)
+                [(usage_digest, time_digest)] = sql(
+                    "SELECT snapshot, occurrence_snapshot FROM token_backfill_items WHERE job_id=?", job)
+                assert len(usage_digest) == len(time_digest) == 64
+                if change:
+                    dated_rollout(second_date)
+                with runner_process([args.runner, *flags, *launcher], env, root):
+                    done = wait_done(job)
+                assert sql("SELECT snapshot, occurrence_snapshot FROM token_backfill_items WHERE job_id=?", job) == [
+                    (usage_digest, time_digest)]
+                if change:
+                    assert hashlib.sha256(original.read_bytes()).hexdigest() != original_hash
+                    assert done["gap"] == "source_changed" and done["native_keys"] == 32, done
+                else:
+                    assert hashlib.sha256(original.read_bytes()).hexdigest() == original_hash
+                    assert done["state"] == "scanned" and done["native_keys"] == 70, done
+                    assert usage(issue)["total_tokens"]["tokens"] == "350"
+                assert counted_in_day("2026-01-02T23:59:59Z") == (32 if change else 70)
+                assert counted_in_day("2026-01-03T23:59:59Z") == 0
+        print("PASS time-only changes stop a frozen scan; unchanged restart resumes the same 32→70-key scan")
+        return
+
+    if mode == "server-upgrade":
+        job = "old-server-inflight"
+        with server(args.legacy_server, root, env, listen=address), first_page_only(address) as proxy:
+            with runner_process([args.legacy_runner, *flags, *launcher], {**env, "TEND_URL": proxy}, root):
+                issue, run, _, _ = start()
+                dated_rollout(first_date)
+                cli("token-usage", "backfill", "--run", run, "--job", job)
+                wait_page(job)
+                [(digest,)] = sql("SELECT snapshot FROM token_backfill_items WHERE job_id=?", job)
+        with server(args.server, root, env, listen=address):
+            with runner_process([args.runner, *flags, *launcher], env, root):
+                done = wait_done(job)
+                assert done["gap"] == "child_reader_unsupported" and done["native_keys"] == 70, done
+                assert sql("SELECT snapshot, occurrence_snapshot FROM token_backfill_items WHERE job_id=?", job) == [
+                    (digest, None)]
+                assert counted_in_day("2026-01-02T23:59:59Z") == 0
+                assert usage(issue)["total_tokens"]["tokens"] == "350"
+        print("PASS in-flight legacy snapshot survives Server and Runner upgrade without importing unbound times")
+        return
+
+    if mode == "old-runner":
         with server(args.server, root, env, listen=address):
             with runner_process([args.legacy_runner, *flags, *launcher], env, root):
                 issue, run, task, first = start()
@@ -138,9 +219,9 @@ def main():
     for name in ("server", "legacy_server", "cli", "runner", "legacy_runner"):
         parser.add_argument(name, type=lambda path: Path(path).resolve())
     args = parser.parse_args()
-    for old_server in (False, True):
+    for mode in ("old-runner", "old-server", "current-restart", "server-upgrade"):
         with tempfile.TemporaryDirectory(prefix="tend-meter-mixed-") as path:
-            run(args, Path(path), old_server)
+            run(args, Path(path), mode)
 
 
 if __name__ == "__main__":

@@ -158,10 +158,7 @@ impl Tally {
     }
 }
 
-// An Issue owns the metering and its exact counts. Corroborating Server
-// evidence can change only its model projection, never the underlying meter.
-fn model_with_agent(issue: &RequestMeter, agent: Option<&RequestMeter>) -> RequestMeter {
-    let mut projected = issue.clone();
+fn compatible_agent(issue: &RequestMeter, agent: &RequestMeter) -> bool {
     let comparable = |meter: &RequestMeter| {
         if meter.provider_counts {
             meter.counts
@@ -169,10 +166,16 @@ fn model_with_agent(issue: &RequestMeter, agent: Option<&RequestMeter>) -> Reque
             meter.counts.without_unproven_optional_zeros()
         }
     };
-    if let Some(agent) = agent
+    comparable(issue).merge_known(comparable(agent)).is_some()
+}
+
+// The Issue owns the meter and its exact counts. Corroborating Server
+// evidence can improve the projection without changing the underlying meter.
+fn model_with_agent(issue: &RequestMeter, agent: Option<&RequestMeter>) -> RequestMeter {
+    let mut projected = issue.clone();
+    if let Some(agent) = agent.filter(|agent| compatible_agent(issue, agent))
         && let Some(agent_model) = agent.model.as_ref()
         && !matches!(agent_model, protocol::TokenModel::Unresolved)
-        && comparable(issue).merge_known(comparable(agent)).is_some()
     {
         projected.model = protocol::TokenModel::merge(issue.model.clone(), agent.model.clone());
     }
