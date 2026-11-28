@@ -782,6 +782,89 @@ fn backfill_count_policy_preserves_the_verified_time_and_owner() -> Result<()> {
 }
 
 #[test]
+fn conflicting_live_counts_keep_the_same_date_in_both_orders() -> Result<()> {
+    use protocol::{RequestOccurrence, TokenConflictPolicy::PreferNative, TokenUsageScope::All};
+    let time = RequestOccurrence {
+        millis: 1_767_323_045_000,
+        native: true,
+    };
+    for history_first in [true, false] {
+        for dated_first in [false, true] {
+            let fixture = Fixture::new()?;
+            let mut store = Store::initialize(&fixture.file())?;
+            base(&store.db)?;
+            issue(&store.db, "root", None)?;
+            assignment(&store.db, "job", "root", "runner")?;
+            let run = native_run("run", "job");
+            let untimed = observation(&run, 1, Some(5));
+            let mut dated = untimed.clone();
+            dated.event_id = "dated-live-copy".into();
+            dated.last.total_tokens = Some(6);
+            dated.occurrence = Some(time);
+            sync(&mut store, "runner", &[run], &[])?;
+            let history = |store: &mut Store| -> Result<()> {
+                backfill_job(store, "history", All, PreferNative)?;
+                let work = backfill::pending(&store.db, "runner")?.unwrap();
+                deliver(store, "runner", &page(work.item, 0, &[(1, 9)], true))
+            };
+            if history_first {
+                history(&mut store)?;
+            }
+            let copies = if dated_first {
+                [dated, untimed]
+            } else {
+                [untimed, dated]
+            };
+            for copy in &copies {
+                sync(&mut store, "runner", &[], std::slice::from_ref(copy))?;
+            }
+            if !history_first {
+                assert_eq!(view(&store, "root")?["direct"]["reported_requests"], 0);
+                history(&mut store)?;
+            }
+            let window =
+                range::Window::new(protocol::TokenRange::Today, chrono_tz::UTC, time.millis + 1)
+                    .unwrap();
+            let report = |store: &Store| -> Result<Value> {
+                Ok(to_value(
+                    store.token_overview_at(None, None, window)?.unwrap(),
+                )?)
+            };
+            let (owner, raw): (String, String) = store.db.query_row(
+                "SELECT run_id, last FROM token_requests WHERE conflict IS NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(owner, "run");
+            assert_eq!(
+                serde_json::from_str::<RequestMeter>(&raw)?.occurrence,
+                Some(time),
+                "history_first={history_first} dated_first={dated_first}",
+            );
+            let first = report(&store)?;
+            assert_eq!(first["total"]["reported_requests"], 1);
+            assert_eq!(first["total"]["total_tokens"]["tokens"], "9");
+            assert_eq!(first["issues"][0]["direct"], first["total"]);
+            let audit = store.token_backfill_audit("history", 0)?.unwrap();
+            let evidence = audit["entries"].as_array().unwrap().last().unwrap()["evidence"].clone();
+            assert_eq!(evidence["decision"], "chose_native");
+            assert_eq!(
+                evidence["server"]["total_tokens"],
+                if dated_first { 6 } else { 5 }
+            );
+            assert_eq!(
+                evidence["server_conflict"]["total_tokens"],
+                if dated_first { 5 } else { 6 }
+            );
+            assert_eq!(evidence["server_occurrence"]["millis"], time.millis);
+            store.rebuild_token_usage(&All)?;
+            assert_eq!(report(&store)?, first);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn backfill_legacy_and_time_bound_pages_cannot_change_modes_mid_scan() -> Result<()> {
     use protocol::{RequestOccurrence, TokenBackfillContent::Records, TokenUsageScope::All};
     for initial_digest in [None, Some("1".repeat(64))] {

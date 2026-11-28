@@ -391,12 +391,196 @@ fn sql_plans_seek_on_the_time_and_issue_indexes() -> Result<()> {
         page.contains("token_requests_run_occurrence (run_id=? AND <expr>>? AND <expr><?)"),
         "{page}"
     );
-    for plan in [root, page] {
-        assert!(
-            plan.contains("token_agent_shared_occurrence (<expr>>? AND <expr><?)"),
-            "{plan}"
+    assert!(
+        root.contains("token_agent_shared_occurrence (<expr>>? AND <expr><?)"),
+        "{root}"
+    );
+    assert!(
+        page.contains("token_requests_run_agent_occurrence (run_id=? AND agent_occurrence_ms>? AND agent_occurrence_ms<?)"),
+        "{page}"
+    );
+    assert!(!page.contains("token_agent_shared_occurrence"), "{page}");
+    Ok(())
+}
+
+#[test]
+fn branch_agent_time_cache_migrates_and_tracks_both_ledgers() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut store = Store::initialize(&fixture.file())?;
+    base(&store.db)?;
+    issue(&store.db, "root", None)?;
+    issue(&store.db, "child", Some("root"))?;
+    assignment(&store.db, "job", "child", "runner")?;
+    let run = native_run("run", "job");
+    let thread = run.thread_id.as_deref().unwrap();
+    let turn = run.turn_id.as_deref().unwrap();
+    let milli = ms("2026-01-02T03:04:05Z");
+    let borrowed = |store: &Store| -> Result<Option<i64>> {
+        Ok(store.db.query_row(
+            "SELECT agent_occurrence_ms FROM token_requests WHERE response_id='resp-1'",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    let branch_count = |store: &Store| -> Result<Value> {
+        let window = Window::new(TokenRange::Today, chrono_tz::UTC, milli + 1).unwrap();
+        let page = to_value(
+            store
+                .token_overview_at(Some("root"), None, window)?
+                .unwrap(),
+        )?;
+        Ok(page["issues"][0]["direct"]["reported_requests"].clone())
+    };
+    let mut copy = observation(&run, 1, Some(11));
+    system::launch(
+        &store.db,
+        "attempt",
+        Source::Router,
+        thread,
+        None,
+        &codex_app::ProcessIdentity {
+            pid: 1,
+            started_at: "fixture".into(),
+        },
+    )?;
+    system::bind(&store.db, "attempt", turn)?;
+    let agent = |store: &Store, total, ms, native| {
+        store.record_agent_response(
+            "attempt",
+            thread,
+            turn,
+            Response {
+                id: "resp-1".into(),
+                meter: RequestMeter {
+                    occurrence: Some(RequestOccurrence { millis: ms, native }),
+                    counts: TokenCounts {
+                        total_tokens: Some(total),
+                        ..TokenCounts::default()
+                    },
+                    model: None,
+                    provider_counts: true,
+                },
+            },
         );
+    };
+    agent(&store, 11, milli, false);
+    sync(
+        &mut store,
+        "runner",
+        std::slice::from_ref(&run),
+        std::slice::from_ref(&copy),
+    )?;
+    assert_eq!(borrowed(&store)?, Some(milli));
+    assert_eq!(branch_count(&store)?, 1);
+
+    // Preserve the original schema-61 ledger and amputate only the new
+    // cache schema, as a preexisting candidate DB would appear to migration.
+    store.db.execute_batch(
+        "DROP TRIGGER token_request_bind_agent_occurrence;
+         DROP TRIGGER token_agent_occurrence_insert;
+         DROP TRIGGER token_agent_occurrence_update;
+         DROP TRIGGER token_agent_occurrence_delete;
+         DROP INDEX token_requests_run_agent_occurrence;
+         ALTER TABLE token_requests DROP COLUMN agent_occurrence_ms;
+         PRAGMA user_version = 61;",
+    )?;
+    drop(store);
+    let mut store = Store::initialize(&fixture.file())?;
+    assert_eq!(borrowed(&store)?, Some(milli));
+    assert_eq!(branch_count(&store)?, 1);
+    agent(&store, 11, milli + 86_400_000, true);
+    assert_eq!(borrowed(&store)?, Some(milli + 86_400_000));
+    assert_eq!(branch_count(&store)?, 0);
+    agent(&store, 12, milli, true);
+    assert_eq!(borrowed(&store)?, None);
+    assert_eq!(branch_count(&store)?, 0);
+
+    store
+        .db
+        .execute("UPDATE token_agent_requests SET conflict=NULL", [])?;
+    assert_eq!(borrowed(&store)?, Some(milli));
+    assert_eq!(branch_count(&store)?, 1);
+    store.db.execute("DELETE FROM token_requests", [])?;
+    copy.event_id = "replacement-copy".into();
+    sync(&mut store, "runner", &[], &[copy])?;
+    assert_eq!(borrowed(&store)?, Some(milli));
+    assert_eq!(branch_count(&store)?, 1);
+    store.db.execute("DELETE FROM token_agent_requests", [])?;
+    assert_eq!(borrowed(&store)?, None);
+    assert_eq!(branch_count(&store)?, 0);
+    Ok(())
+}
+
+#[test]
+fn branch_lookup_steps_do_not_grow_with_unrelated_or_out_of_window_overlaps() -> Result<()> {
+    use rusqlite::StatementStatus::VmStep;
+
+    let fixture = Fixture::new()?;
+    let mut store = Store::initialize(&fixture.file())?;
+    base(&store.db)?;
+    issue(&store.db, "root", None)?;
+    for issue_id in ["target", "unrelated"] {
+        issue(&store.db, issue_id, Some("root"))?;
+        assignment(&store.db, issue_id, issue_id, "runner")?;
+        let run = native_run(issue_id, issue_id);
+        system::launch(
+            &store.db,
+            issue_id,
+            Source::Router,
+            run.thread_id.as_deref().unwrap(),
+            None,
+            &codex_app::ProcessIdentity {
+                pid: 1,
+                started_at: "fixture".into(),
+            },
+        )?;
+        system::bind(&store.db, issue_id, run.turn_id.as_deref().unwrap())?;
+        sync(&mut store, "runner", &[run], &[])?;
     }
+    let seed = |run, offset, n, time| -> Result<()> {
+        let tx = store.db.unchecked_transaction()?;
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?3)
+             INSERT INTO token_requests (thread_id, turn_id, response_id, run_id, last, observed_at)
+             SELECT 'thread-'||?1, 'turn-'||?1, format('%08d',?2+i), ?1, '{\"total_tokens\":11}', 0 FROM n",
+            params![run, offset, n],
+        )?;
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?3)
+             INSERT INTO token_agent_requests (thread, turn, response, meter, shadowed)
+             SELECT 'thread-'||?1, 'turn-'||?1, format('%08d',?2+i),
+                 json_object('total_tokens', 11, 'occurrence', json_object('millis', ?4, 'native', json('true'))), 1
+             FROM n",
+            params![run, offset, n, time],
+        )?;
+        tx.commit()?;
+        Ok(())
+    };
+    seed("target", 0, 1, 15)?;
+    let read = || -> Result<i32> {
+        let mut stmt = store.db.prepare(PAGE_REQUESTS)?;
+        {
+            let mut rows = stmt.query(params![10, 20, "[\"target\"]"])?;
+            let row = rows.next()?.expect("one same-window target");
+            assert_eq!(row.get_ref(0)?.as_str()?, "target");
+            assert_eq!(projected_meter(row, 2)?.0.occurrence.unwrap().millis, 15);
+            assert!(rows.next()?.is_none());
+        }
+        Ok(stmt.get_status(VmStep))
+    };
+    let base_steps = read()?;
+    seed("unrelated", 0, 10_000, 15)?;
+    let other_10k = read()?;
+    seed("unrelated", 10_000, 90_000, 15)?;
+    let other_100k = read()?;
+    seed("target", 1, 100_000, 9)?;
+    let other_and_old_100k = read()?;
+    println!(
+        "branch VM steps: baseline={base_steps}, other_10k={other_10k}, other_100k={other_100k}, other_and_old_100k={other_and_old_100k}"
+    );
+    // A seek may end on another Run's key instead of at the end of the index.
+    assert!(other_10k <= base_steps + 2);
+    assert_eq!([other_100k, other_and_old_100k], [other_10k; 2]);
     Ok(())
 }
 

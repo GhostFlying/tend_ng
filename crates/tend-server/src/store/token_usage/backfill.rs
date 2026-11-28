@@ -342,12 +342,15 @@ pub(super) fn live(
         evidence.server_provider_counts,
         evidence.server_occurrence,
     );
+    // Assignment, Run and native key have already been verified. A count
+    // disagreement does not invalidate time evidence for that response.
+    evidence.server_occurrence =
+        RequestOccurrence::merge(evidence.server_occurrence, meter.occurrence);
     match evidence.server {
         None => {
             evidence.server = Some(meter.counts);
             evidence.server_model = meter.model.clone();
             evidence.server_provider_counts = meter.provider_counts;
-            evidence.server_occurrence = meter.occurrence;
         }
         Some(first) => {
             let first = RequestMeter {
@@ -363,7 +366,6 @@ pub(super) fn live(
                 evidence.server = Some(merged.counts);
                 evidence.server_provider_counts = merged.provider_counts;
                 evidence.server_model = merged.model;
-                evidence.server_occurrence = merged.occurrence;
             } else {
                 evidence.server_conflict.get_or_insert(meter.counts);
             }
@@ -384,6 +386,7 @@ pub(super) fn live(
     if decision != "compatible" {
         let mut detail = evidence.audit(decision);
         detail["incoming"] = json!(usage.last);
+        detail["incoming_occurrence"] = json!(meter.occurrence);
         audit(db, &job, &run, key, root, "live", detail)?;
     }
     let chosen = chosen.map(|counts| evidence.meter(decision, counts));

@@ -371,9 +371,12 @@ fn persist_verified_request(
     )?.query_row(key, |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)))?;
     // A record asserting a different Run cannot invalidate the original Run's
     // evidence. For an identity conflict within the same Run, neither counts.
-    if previous.0 == usage.run_id && previous.1 != last && previous.2.is_none() {
+    if previous.0 == usage.run_id && previous.1 != last {
+        use protocol::RequestOccurrence;
         let old: RequestMeter = serde_json::from_str(&previous.1)?;
-        if let Some(merged) = old.clone().normalized().merge(&meter) {
+        if previous.2.is_none()
+            && let Some(merged) = old.clone().normalized().merge(&meter)
+        {
             if old != merged {
                 db.prepare_cached(
                     "UPDATE token_requests SET last = ?4 WHERE thread_id = ?1 AND turn_id = ?2 AND response_id = ?3",
@@ -382,10 +385,29 @@ fn persist_verified_request(
                 tally.count_issue(db, key, &merged, 1)?;
             }
         } else {
-            db.prepare_cached(
-                "UPDATE token_requests SET conflict = ?4 WHERE thread_id = ?1 AND turn_id = ?2 AND response_id = ?3",
-            )?.execute(params![usage.thread_id, usage.turn_id, usage.response_id, last])?;
-            tally.count_issue(db, key, &old, -1)?;
+            // Preserve the original count evidence and first conflict,
+            // but keep verified time available if backfill resolves counts.
+            let occurrence = RequestOccurrence::merge(old.occurrence, meter.occurrence);
+            if previous.2.is_none() || old.occurrence != occurrence {
+                let with_time = RequestMeter {
+                    occurrence,
+                    ..old.clone()
+                };
+                db.prepare_cached(
+                    "UPDATE token_requests SET last = ?4, conflict = coalesce(conflict, ?5)
+                     WHERE thread_id = ?1 AND turn_id = ?2 AND response_id = ?3",
+                )?
+                .execute(params![
+                    usage.thread_id,
+                    usage.turn_id,
+                    usage.response_id,
+                    serde_json::to_string(&with_time)?,
+                    last
+                ])?;
+            }
+            if previous.2.is_none() {
+                tally.count_issue(db, key, &old, -1)?;
+            }
         }
     }
     Ok(())

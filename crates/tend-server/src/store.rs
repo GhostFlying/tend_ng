@@ -40,7 +40,8 @@ pub(crate) use work::DispatchRequest;
 #[cfg(test)]
 pub(crate) fn remove_agent_usage_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "DROP TABLE IF EXISTS token_feishu_attempt_launch;
+        "DROP TRIGGER IF EXISTS token_request_bind_agent_occurrence;
+         DROP TABLE IF EXISTS token_feishu_attempt_launch;
          DROP TABLE IF EXISTS token_agent_backfill;
          DROP TABLE IF EXISTS token_agent_requests;
          DROP TABLE IF EXISTS token_agent_turns;
@@ -104,7 +105,8 @@ const AGENT_CATEGORIES_SCHEMA: i64 = 58;
 const ISSUE_NATIVE_REPLIES_SCHEMA: i64 = 59;
 const FEISHU_CHAT_RULES_SCHEMA: i64 = 60;
 const TOKEN_TIME_RANGES_SCHEMA: i64 = 61;
-pub(crate) const SCHEMA_VERSION: i64 = TOKEN_TIME_RANGES_SCHEMA;
+const TOKEN_BRANCH_OCCURRENCE_SCHEMA: i64 = 62;
+pub(crate) const SCHEMA_VERSION: i64 = TOKEN_BRANCH_OCCURRENCE_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -419,6 +421,9 @@ impl Store {
         if version < TOKEN_TIME_RANGES_SCHEMA {
             token_usage::range::migrate(&tx)?;
             token_usage::backfill::migrate_occurrence_snapshot(&tx, version < 48)?;
+        }
+        if version < TOKEN_BRANCH_OCCURRENCE_SCHEMA {
+            token_usage::range::migrate_branch_occurrence(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

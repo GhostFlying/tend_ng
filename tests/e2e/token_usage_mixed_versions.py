@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.request
 
 from chat import server, wait_for
 from issue_chat import TESTS, free_port, prepare
@@ -119,6 +120,55 @@ def run(args, root, mode):
         return wait_for(lambda: cli("token-usage", "status", job),
                         lambda result: result["state"].startswith("finished"))["runs"][0]
 
+    if mode == "conflicting-live-time":
+        keys = ["response-01", "response-02"]
+        time = int(datetime.fromisoformat(first_date).timestamp() * 1000)
+        with server(args.server, root, env, listen=address):
+            with runner_process([args.runner, *flags, *launcher], env, root):
+                issue, run, task, _ = start()
+                profile = next(row["profile"] for row in cli("runner", "list")
+                               if row["profile"]["runner_id"] == "demo-runner")
+                [(assignment, thread, turn)] = sql(
+                    "SELECT assignment_id, thread_id, turn_id FROM token_runs WHERE run_id=?", run)
+                [original] = list(home.rglob("rollout-*.jsonl"))
+                lines = [json.loads(line) for line in original.read_text().splitlines()]
+                for line in lines:
+                    if line["payload"].get("response_id") in keys:
+                        line["payload"]["usage"].update(total_tokens=9, input_tokens=8)
+                original.write_text("".join(json.dumps(line) + "\n" for line in lines))
+                cli("token-usage", "backfill", "--run", run, "--job", "mixed-counts",
+                    "--policy", "prefer-native")
+                assert wait_done("mixed-counts")["native_keys"] == 70
+            for key, values in zip(keys, [(5, 6), (6, 5)]):
+                for tokens in values:
+                    event = f"fixture-{key}-{tokens}"
+                    meter = {
+                        "event_id": event, "assignment_id": assignment, "task_id": task,
+                        "run_id": run, "thread_id": thread, "turn_id": turn, "response_id": key,
+                        "last": {"total_tokens": tokens}, "observed_at": 1,
+                    }
+                    if tokens == 6:
+                        meter["occurrence"] = {"millis": time, "native": True}
+                    request = urllib.request.Request(
+                        env["TEND_URL"] + "/api/v1/runners/demo-runner/sync",
+                        data=json.dumps({"protocol": 2, "profile": profile, "receipts": [],
+                                         "token_usage": [meter]}).encode(),
+                        headers={"Authorization": f"Bearer {env['TEND_TOKEN']}",
+                                 "Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(request, timeout=5) as response:
+                        assert json.load(response)["confirmed_token_usage"] == [event]
+            assert sql(
+                "SELECT run_id, conflict, json_extract(last,'$.total_tokens'),"
+                "       json_extract(last,'$.occurrence.millis') FROM token_requests"
+                " WHERE response_id IN (?,?) ORDER BY response_id", *keys,
+            ) == [(run, None, 9, time)] * 2
+            assert counted_in_day("2026-01-02T23:59:59Z") == 2
+            assert counted_in_day("2026-01-03T23:59:59Z") == 0
+            assert usage(issue)["total_tokens"]["tokens"] == "358"
+        print("PASS opposite-order conflicting live receipts retain date, native counts and original Run")
+        return
+
     if mode == "current-restart":
         with server(args.server, root, env, listen=address):
             for change in (True, False):
@@ -219,7 +269,7 @@ def main():
     for name in ("server", "legacy_server", "cli", "runner", "legacy_runner"):
         parser.add_argument(name, type=lambda path: Path(path).resolve())
     args = parser.parse_args()
-    for mode in ("old-runner", "old-server", "current-restart", "server-upgrade"):
+    for mode in ("old-runner", "old-server", "current-restart", "server-upgrade", "conflicting-live-time"):
         with tempfile.TemporaryDirectory(prefix="tend-meter-mixed-") as path:
             run(args, Path(path), mode)
 
