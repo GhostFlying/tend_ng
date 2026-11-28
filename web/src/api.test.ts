@@ -24,6 +24,62 @@ describe("chat pages", () => {
     ]);
   });
 
+  it("preserves an explicit answer and other comments when a late receipt groups the final", () => {
+    const base = {
+      issue_id: "issue",
+      issue_title: "Guide",
+      kind: "agent" as const,
+      author: "Laurel",
+      text: "",
+      reply_to: null,
+      run_id: "run",
+      source_message_id: null,
+    };
+    const comment = {
+      ...message("progress"),
+      issue: { ...base, id: "progress" },
+    };
+    const standalone = {
+      ...message("final"),
+      issue: {
+        ...base,
+        id: "final",
+        native_reply: {
+          primary: "native" as const,
+          user_message_ids: ["question"],
+        },
+      },
+    };
+    const answer = {
+      ...message("answer"),
+      issue: {
+        ...base,
+        id: "answer",
+        reply_to: "question",
+        native_reply: {
+          primary: "message" as const,
+          user_message_ids: ["question"],
+          original_text: "final",
+        },
+      },
+    };
+    expect(mergeMessages([comment, standalone], [answer])).toEqual([
+      comment,
+      answer,
+    ]);
+    expect(mergeMessages([answer], [comment, standalone], true)).toEqual([
+      comment,
+      answer,
+    ]);
+    const pending = {
+      ...answer,
+      issue: { ...answer.issue, native_reply: undefined },
+    };
+    expect(mergeMessages([pending, standalone], [answer], true)).toEqual([
+      answer,
+    ]);
+  });
+
   it("inserts an older page in order and retains the later observation of duplicates", () => {
     const latest = { ...message("second"), text: "updated" };
     expect(

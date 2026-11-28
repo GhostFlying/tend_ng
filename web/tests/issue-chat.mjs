@@ -61,6 +61,11 @@ try {
   const answerRow = desktop
     .locator(".message")
     .filter({ has: desktop.getByText(answer, { exact: true }) });
+  const originalReply = answerRow.locator(".original-agent-reply");
+  await originalReply.locator("summary").click();
+  await originalReply.getByText("本轮答复已给出。", { exact: true }).waitFor();
+  assert.deepEqual(reads, []);
+  await originalReply.locator("summary").click();
   await answerRow.getByRole("button", { name: "回复", exact: true }).click();
   const input = desktop.getByLabel("发消息给 Issue Owner");
   const followup = "谢谢，命令适用于 macOS 吗？";
@@ -105,9 +110,17 @@ try {
   ]);
   assert(retried.ok());
   assert.deepEqual(await retried.json(), await original.json());
-  await desktop
-    .getByText("适用于 macOS，使用终端执行即可。", { exact: true })
-    .waitFor();
+  const nativeAnswer = "适用于 macOS，使用终端执行即可。";
+  const summary = desktop
+    .locator(".child-agent-reply > summary")
+    .filter({ hasText: nativeAnswer });
+  await summary.click();
+  const childReply = desktop.locator(".child-agent-body").filter({
+    has: desktop.getByText(nativeAnswer, { exact: true }),
+  });
+  await childReply.getByRole("link", { name: followup, exact: true }).waitFor();
+  assert.deepEqual(reads, []);
+  await summary.click();
   assert.equal(
     await desktop.getByRole("paragraph").filter({ hasText: followup }).count(),
     1,

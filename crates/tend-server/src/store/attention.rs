@@ -599,6 +599,7 @@ mod tests {
             input_ids: vec![],
             branches: vec![],
             started_at: None,
+            final_reply: None,
             phase: RunPhase::Started,
         };
         assert!(super::super::run::apply(&tx, "runner", &run)?);

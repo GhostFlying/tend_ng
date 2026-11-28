@@ -91,7 +91,7 @@ Agent 在 Skill 指引下使用本机注入的 Tend 工具。Router 直接在 Se
 
 看板卡片打开 Issue 详情，标题、阶段、工作目标、可追溯的评审报告和原 Issue 对话在同一页。用户可直接回复或回到原 Chat 消息。父 Issue Chat 将自身和下属各级子 Issue 的留言按时间合并展示，保留原作者和所属 Issue。派发和新输入保存在各自的目标 Issue，回复沿原留言归属送达。 [Issue 详情与原讨论同页](plans/issue-detail.md) · [Issue Chat 合并展示](chat-routing.md#issue-chat-合并展示)
 
-Agent 通过显式留言工具把正文写入 Issue Chat。执行过程在同一时间线默认收起，用户点击后按原 Run 从实际执行实例加载。 [Issue Chat 的留言与执行过程](chat-routing.md#issue-chat-的留言与执行过程)
+Issue Chat 默认显示该 Issue 具名 Agent 正常回合的最终答复。Agent 可显式发布中途留言、通知上级或答复指定消息。执行过程在同一时间线默认收起，用户点击后按原 Run 从实际执行实例加载。 [Issue Chat 的留言与执行过程](chat-routing.md#issue-chat-的留言与执行过程)
 
 | 投递方式 | 行为 |
 | --- | --- |
@@ -178,7 +178,7 @@ Server 兼容当前与上一代 Runner 通信协议。Server 升代前核对未�
 | 场景 | 验收结果 |
 | --- | --- |
 | **一个 Chat 并行推进两项工作** | 用户交代 A 和 B 后继续写 C。Router 分发给各自的 Issue Agent，分别委派 Work Agent 推进。两项分别上报给 Router。用户在原话题从同一个助手收到一次 A 的结果，并收到 B 的问题，可以直接追问或作答。CLI 读取同一状态。Issue 流转可在通知查看，C 的草稿、焦点和阅读位置保留。 |
-| **Issue 讨论和回合控制** | Issue 中能读到 Router 的派发和 Agent 通过工具明确提交的留言。执行过程默认收起，点开才读取对应 Run。Queue 在下一轮消费，Steer 进入指定的当前回合。模拟回合更换及回执丢失，验证原输入的去向能够查证。 [Issue Chat 验收](plans/first-product-slice.md#一期-issue-chat-验收) |
+| **Issue 讨论和回合控制** | Issue 中能读到 Router 的派发、Agent 的最终答复和显式留言。执行过程默认收起，点开才读取对应 Run。Queue 在下一轮消费，Steer 进入指定的当前回合。模拟回合更换及回执丢失，验证原输入的去向能够查证。 [Issue Chat 验收](plans/first-product-slice.md#一期-issue-chat-验收) |
 | **外部事实批次与等待** | 用 URL 或工作分支关联 PR，核对看板上的唯一关联、链接和 Server 已采集的状态。复用同一输入验证漏登记时只在工作 Task 终态且停妥后安排一次自动补查，重放沿原操作。再为不同层的 Agent 登记 `waitfor`，核对匹配事实直接到各原等待者。默认投递经 Runner 到 Issue Agent 或 Router。加入重复事件和旧候选结果，核对同一目标每批只唤醒一次、原事实均可查。等待期间 slot 可供其他工作使用，原 Task 保留目录占用并在原目录续跑。 |
 | **离线执行与同步恢复** | Runner 在断联时推进已领任务到约定终点，工具提交能取得本地回执。重连后仅用全量对账补齐完整留言、交付文件、结果和回执。重复同步产生一份可见结果。Runner 再次离线时，Server 仍可提供已同步的留言和文件，rollout 详情显示原 Runner 的读取状态。替换 session 后从原 Issue、输入和回执继续，资源释放依据实际停妥证据。 |
 

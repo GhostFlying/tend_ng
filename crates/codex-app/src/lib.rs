@@ -230,29 +230,50 @@ pub fn rejected_turn_start(error: &anyhow::Error) -> bool {
 }
 
 impl Turn {
-    pub fn answers(&self) -> Result<Vec<Answer<'_>>> {
-        let mut final_answers = Vec::new();
-        let mut unclassified_answer = None;
+    fn answer_items(&self) -> Vec<&Value> {
+        let mut finals = Vec::new();
+        let mut legacy = None;
         for item in &self.items {
-            if item["type"] != "agentMessage" || item["phase"] == "commentary" {
-                continue;
-            }
-            let answer = Answer {
-                item_id: item["id"].as_str().context("agent message without an ID")?,
-                text: item["text"]
-                    .as_str()
-                    .context("agent message without text")?,
-            };
-            if item["phase"] == "final_answer" {
-                final_answers.push(answer);
-            } else if item["phase"].is_null() {
-                unclassified_answer = Some(answer);
+            if item["type"] == "agentMessage" {
+                match item["phase"].as_str() {
+                    Some("final_answer") => finals.push(item),
+                    None if item["phase"].is_null() => legacy = Some(item),
+                    _ => {}
+                }
             }
         }
-        if final_answers.is_empty() {
-            final_answers.extend(unclassified_answer);
+        if finals.is_empty() {
+            finals.extend(legacy);
         }
-        Ok(final_answers)
+        finals
+    }
+
+    pub fn answers(&self) -> Result<Vec<Answer<'_>>> {
+        self.answer_items()
+            .into_iter()
+            .map(|item| {
+                Ok(Answer {
+                    item_id: item["id"].as_str().context("agent message without an ID")?,
+                    text: item["text"]
+                        .as_str()
+                        .context("agent message without text")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Issue replies use the Run identity and keep multiple final blocks in native order.
+    pub fn final_reply(&self) -> Option<String> {
+        if self.status != TurnStatus::Completed {
+            return None;
+        }
+        let blocks: Vec<_> = self
+            .answer_items()
+            .into_iter()
+            .filter_map(|item| item["text"].as_str())
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        (!blocks.is_empty()).then(|| blocks.join("\n\n"))
     }
 }
 
@@ -1244,6 +1265,44 @@ impl Client {
         self.child.kill()?;
         self.child.wait()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+
+    #[test]
+    fn issue_reply_keeps_only_completed_final_text_in_order() {
+        let mut turn = Turn {
+            id: "turn".into(),
+            status: TurnStatus::Completed,
+            items: vec![
+                json!({"type":"userMessage", "text":"user input"}),
+                json!({"type":"agentMessage", "phase":"commentary", "text":"progress"}),
+                json!({"type":"commandExecution", "text":"tool output"}),
+            ],
+            error: None,
+        };
+        assert_eq!(turn.final_reply(), None);
+        turn.items
+            .push(json!({"type":"agentMessage", "text":"earlier legacy message"}));
+        turn.items
+            .push(json!({"type":"agentMessage", "text":"last legacy message"}));
+        assert_eq!(turn.final_reply().as_deref(), Some("last legacy message"));
+        for text in ["first", "  ", "second"] {
+            turn.items
+                .push(json!({"type":"agentMessage", "phase":"final_answer", "text":text}));
+        }
+        assert_eq!(turn.final_reply().as_deref(), Some("first\n\nsecond"));
+        for status in [
+            TurnStatus::Failed,
+            TurnStatus::Interrupted,
+            TurnStatus::InProgress,
+        ] {
+            turn.status = status;
+            assert_eq!(turn.final_reply(), None);
+        }
     }
 }
 

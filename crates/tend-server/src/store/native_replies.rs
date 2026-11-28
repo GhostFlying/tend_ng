@@ -1,0 +1,390 @@
+use anyhow::Result;
+use protocol::{
+    IssueMessage, IssueMessageKind, IssueNativeReply, IssueReplyPrimary, RunObservation,
+    RunOutcome, RunPhase,
+};
+use rusqlite::{Connection, params};
+use std::collections::HashMap;
+
+pub(super) fn migrate(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS issue_native_replies (
+            run_id TEXT PRIMARY KEY REFERENCES task_runs(id),
+            message_id TEXT NOT NULL UNIQUE REFERENCES issue_messages(id),
+            user_message_ids TEXT NOT NULL,
+            explicit_message_id TEXT UNIQUE REFERENCES issue_messages(id),
+            result_id TEXT REFERENCES runner_operations(id)
+         );
+         CREATE INDEX IF NOT EXISTS issue_explicit_replies_by_run ON issue_messages(run_id, reply_to)
+            WHERE kind = 'agent' AND reply_to IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+fn completed(run: &RunObservation) -> bool {
+    matches!(
+        run.phase,
+        RunPhase::Stopped {
+            outcome: RunOutcome::Completed,
+            ..
+        }
+    ) && run.turn_id.is_some()
+}
+
+/// Older Servers decoded the receipt without the optional final text. A replay
+/// may add this one field to identical completed evidence, even after handoff.
+pub(super) fn reconcile_stop(
+    db: &Connection,
+    prior: &str,
+    supplied: &RunObservation,
+    serialized: &str,
+) -> Result<bool> {
+    let mut old: RunObservation = serde_json::from_str(prior)?;
+    if !completed(&old) || old.final_reply.is_some() == supplied.final_reply.is_some() {
+        return Ok(false);
+    }
+    if old.final_reply.is_some() {
+        old.final_reply = None;
+        return Ok(old == *supplied);
+    }
+    old.final_reply.clone_from(&supplied.final_reply);
+    if old != *supplied {
+        return Ok(false);
+    }
+    db.execute(
+        "UPDATE runner_run_events SET observation = ?2 WHERE id = ?1",
+        params![supplied.event_id, serialized],
+    )?;
+    record(db, supplied)?;
+    Ok(true)
+}
+
+pub(super) fn record(db: &Connection, run: &RunObservation) -> Result<()> {
+    let Some(text) = run.final_reply.as_ref().filter(|s| !s.trim().is_empty()) else {
+        return Ok(());
+    };
+    if !completed(run) {
+        return Ok(());
+    }
+    // Use the exact consumed inputs; several questions may be batched in a turn.
+    let user_messages: String = db.query_row(
+        "SELECT json_group_array(m.id ORDER BY ids.key) FROM json_each(?1) ids
+         JOIN issue_inputs input ON input.id = ids.value
+         JOIN issue_messages m ON m.id = json_extract(input.payload, '$.message.id')
+         JOIN tasks t ON t.id = input.task_id AND t.issue_id = m.issue_id
+         WHERE input.run_id = ?2 AND json_extract(input.payload, '$.kind') = 'issue_message'
+           AND m.kind = 'user'",
+        params![serde_json::to_string(&run.input_ids)?, run.run_id],
+        |row| row.get(0),
+    )?;
+    db.execute(
+        "INSERT INTO issue_messages(id, issue_id, kind, author, text, reply_to, run_id)
+         SELECT ?1, t.issue_id, 'agent', json_extract(a.contract, '$.placement.agent.id'), ?3,
+                CASE WHEN json_array_length(?4) = 1 THEN json_extract(?4,'$[0]') END, r.id
+         FROM task_runs r JOIN runner_assignments a ON a.id = r.assignment_id
+         JOIN tasks t ON t.id = r.task_id WHERE r.id = ?2",
+        params![run.event_id, run.run_id, text, user_messages],
+    )?;
+    db.execute(
+        "INSERT INTO issue_native_replies(run_id,message_id,user_message_ids) VALUES(?1,?2,?3)",
+        params![run.run_id, run.event_id, user_messages],
+    )?;
+    refresh_primary(db, &run.run_id)
+}
+
+// The stop receipt and publishing operations can arrive in either order.
+// Only accepted reports/reviews and answers to the same question qualify.
+pub(super) fn refresh_primary(db: &Connection, run: &str) -> Result<()> {
+    db.execute(
+        "UPDATE issue_native_replies AS f SET
+          explicit_message_id = (SELECT m.id FROM issue_messages m
+            WHERE m.run_id = f.run_id AND m.kind = 'agent' AND m.id <> f.message_id
+              AND m.reply_to IN (SELECT value FROM json_each(f.user_message_ids))
+              AND NOT EXISTS (
+                  SELECT 1 FROM json_each(f.user_message_ids) question WHERE NOT EXISTS (
+                      SELECT 1 FROM issue_messages answer
+                      WHERE answer.run_id = f.run_id AND answer.kind = 'agent'
+                        AND answer.id <> f.message_id AND answer.reply_to = question.value))
+            ORDER BY m.seq DESC LIMIT 1),
+          result_id = CASE WHEN json_array_length(f.user_message_ids) = 0 THEN coalesce(
+            (SELECT report.id FROM task_runs r JOIN tasks t ON t.id = r.task_id
+             JOIN issue_reports report ON report.issue_id = t.issue_id JOIN runner_operations op ON op.id = report.id
+             WHERE r.id = f.run_id AND json_extract(op.operation, '$.run_id') = f.run_id
+             ORDER BY report.rowid DESC LIMIT 1),
+            (SELECT json_extract(input.payload, '$.source_id') FROM task_runs r
+             JOIN tend_reviews v ON v.review_task_id = r.task_id JOIN issue_inputs input ON input.id = v.result_input_id
+             WHERE r.id = f.run_id AND json_extract(input.payload, '$.run_id') = f.run_id
+               AND json_type(input.payload, '$.result') = 'object'
+             ORDER BY v.rowid DESC LIMIT 1)
+          ) END WHERE f.run_id = ?1",
+        [run],
+    )?;
+    Ok(())
+}
+
+pub(super) fn enrich_page(db: &Connection, page: &mut [(i64, IssueMessage)]) -> Result<()> {
+    let mut by_id: HashMap<_, _> = page
+        .iter_mut()
+        .map(|(_, message)| message)
+        .filter(|m| m.kind == IssueMessageKind::Agent)
+        .map(|m| (m.id.clone(), m))
+        .collect();
+    if by_id.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = by_id.keys().collect();
+    let mut stmt = db.prepare(
+        "SELECT m.id, f.user_message_ids, f.explicit_message_id, f.result_id, native.text,
+                json_extract(op.operation,'$.action.summary'),
+                json_extract(op.operation,'$.action.result.conclusion'),
+                json_extract(op.operation,'$.action.result.evidence')
+         FROM json_each(?1) ids JOIN issue_messages m ON m.id = ids.value
+         JOIN issue_native_replies f ON f.run_id = m.run_id AND m.id = coalesce(f.explicit_message_id, f.message_id)
+         JOIN issue_messages native ON native.id = f.message_id LEFT JOIN runner_operations op ON op.id = f.result_id",
+    )?;
+    let mut rows = stmt.query([serde_json::to_string(&ids)?])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let msg = by_id.get_mut(&id).expect("selected page message");
+        let explicit: Option<String> = row.get(2)?;
+        let result: Option<String> = row.get(3)?;
+        let (primary, source_id) = if explicit.is_some() {
+            (IssueReplyPrimary::Message, explicit)
+        } else if let Some(summary) = row.get::<_, Option<String>>(5)? {
+            msg.text = summary;
+            (IssueReplyPrimary::Report, result)
+        } else if let Some(conclusion) = row.get::<_, Option<String>>(6)? {
+            let evidence: String = row.get(7)?;
+            msg.text = format!("{conclusion}\n\n{evidence}");
+            (IssueReplyPrimary::Review, result)
+        } else {
+            (IssueReplyPrimary::Native, None)
+        };
+        msg.native_reply = Some(IssueNativeReply {
+            primary,
+            original_text: if primary == IssueReplyPrimary::Native {
+                None
+            } else {
+                Some(row.get(4)?)
+            },
+            source_id,
+            user_message_ids: serde_json::from_str(&row.get::<_, String>(1)?)?,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Store, run};
+    use std::path::Path;
+
+    fn fixture() -> Result<Store> {
+        let store = Store::initialize(Path::new(":memory:"))?;
+        let db = &store.db;
+        db.execute_batch(r#"
+            INSERT INTO chat_messages(id, chat_id, text) VALUES('source','main','Synthetic request');
+            INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','local','{}',0);
+            INSERT INTO issues(id,source_seq,title,objective) VALUES('root',1,'Root','');
+            INSERT INTO issues(id,source_seq,title,objective,parent_issue_id,state)
+                VALUES('child',1,'Child','','root','closed');
+            INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+                VALUES('task','child','implementation','accepted','[]','[]');
+            INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+                VALUES('assign','task','runner','{"placement":{"agent":{"id":"Laurel"}}}','accepted',0);
+            UPDATE tasks SET current_assignment='assign' WHERE id='task';
+        "#)?;
+        Ok(store)
+    }
+
+    fn run_to_stop(db: &Connection, input_ids: Vec<String>) -> Result<RunObservation> {
+        let mut observation = RunObservation {
+            event_id: "start".into(),
+            assignment_id: "assign".into(),
+            task_id: "task".into(),
+            run_id: "run".into(),
+            thread_id: Some("thread".into()),
+            turn_id: Some("turn".into()),
+            input_ids,
+            branches: vec![],
+            started_at: None,
+            final_reply: None,
+            phase: RunPhase::Started,
+        };
+        assert!(run::apply(db, "runner", &observation)?);
+        observation.event_id = "stop".into();
+        observation.phase = RunPhase::Stopped {
+            outcome: RunOutcome::Completed,
+            error: None,
+            waiting_for_children: false,
+            waiting_for_attention: false,
+            queued_input: false,
+            waiting_for_external: false,
+        };
+        Ok(observation)
+    }
+
+    #[test]
+    fn reconciled_final_survives_old_receipt_and_groups_only_with_its_answer() -> Result<()> {
+        let store = fixture()?;
+        let db = &store.db;
+        db.execute_batch(r#"INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES
+                ('question','child','user','user','First?'), ('other','child','user','user','Second?');
+            INSERT INTO issue_inputs(id,task_id,payload) VALUES
+                ('input','task','{"kind":"issue_message","message":{"id":"question"}}');"#)?;
+        let mut observation = run_to_stop(db, vec!["input".into()])?;
+        assert!(run::apply(db, "runner", &observation)?);
+        let old = serde_json::to_string(&observation)?;
+        observation.final_reply = Some("Native final".into());
+        assert!(run::apply(db, "runner", &observation)?);
+        assert!(run::apply(db, "runner", &observation)?);
+        assert!(run::apply(db, "runner", &serde_json::from_str(&old)?)?);
+        observation.final_reply = Some("Conflict".into());
+        assert!(!run::apply(db, "runner", &observation)?);
+
+        let agent_messages = || -> Result<Vec<IssueMessage>> {
+            Ok(store
+                .issue_messages("root", i64::MAX)?
+                .unwrap()
+                .messages
+                .into_iter()
+                .filter(|m| m.kind == IssueMessageKind::Agent)
+                .collect())
+        };
+        let messages = agent_messages()?;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].reply_to.as_deref(), Some("question"));
+        assert_eq!(
+            messages[0].native_reply.as_ref().unwrap().user_message_ids,
+            ["question"]
+        );
+        assert_eq!(messages[0].author, "Laurel");
+        assert_eq!(messages[0].text, "Native final");
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM issue_inputs", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+
+        db.execute(
+            "INSERT INTO issue_messages(id,issue_id,kind,author,text,reply_to,run_id)
+            VALUES ('wrong','child','agent','Laurel','Separate discussion','other','run')",
+            [],
+        )?;
+        refresh_primary(db, "run")?;
+        assert_eq!(agent_messages()?.len(), 2);
+        db.execute(
+            "INSERT INTO issue_messages(id,issue_id,kind,author,text,reply_to,run_id)
+            VALUES ('reply','child','agent','Laurel','Explicit answer','question','run')",
+            [],
+        )?;
+        refresh_primary(db, "run")?;
+        let messages = agent_messages()?;
+        assert_eq!(messages.len(), 2);
+        let answer = messages.iter().find(|m| m.id == "reply").unwrap();
+        assert_eq!(answer.text, "Explicit answer");
+        let native = answer.native_reply.as_ref().unwrap();
+        assert_eq!(native.primary, IssueReplyPrimary::Message);
+        assert_eq!(native.original_text.as_deref(), Some("Native final"));
+        Ok(())
+    }
+
+    #[test]
+    fn all_consumed_questions_need_explicit_replies_before_grouping() -> Result<()> {
+        let store = fixture()?;
+        let db = &store.db;
+        db.execute_batch(r#"INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES
+                ('first','child','user','user','First?'), ('second','child','user','user','Second?');
+            INSERT INTO issue_inputs(id,task_id,payload) VALUES
+                ('a','task','{"kind":"issue_message","message":{"id":"first"}}'),
+                ('b','task','{"kind":"issue_message","message":{"id":"second"}}');"#)?;
+        let mut stopped = run_to_stop(db, vec!["a".into(), "b".into()])?;
+        stopped.final_reply = Some("Both answers".into());
+        assert!(run::apply(db, "runner", &stopped)?);
+        let projection = || -> Result<IssueMessage> {
+            Ok(store
+                .issue_messages("child", i64::MAX)?
+                .unwrap()
+                .messages
+                .into_iter()
+                .find(|m| m.native_reply.is_some())
+                .unwrap())
+        };
+        db.execute(
+            "INSERT INTO issue_messages(id,issue_id,kind,author,text,reply_to,run_id)
+            VALUES('reply1','child','agent','Laurel','One','first','run')",
+            [],
+        )?;
+        refresh_primary(db, "run")?;
+        let partial = projection()?;
+        assert_eq!(partial.text, "Both answers");
+        assert_eq!(
+            partial.native_reply.unwrap().primary,
+            IssueReplyPrimary::Native
+        );
+        db.execute(
+            "INSERT INTO issue_messages(id,issue_id,kind,author,text,reply_to,run_id)
+            VALUES('reply2','child','agent','Laurel','Two','second','run')",
+            [],
+        )?;
+        refresh_primary(db, "run")?;
+        let complete = projection()?;
+        assert_eq!(complete.id, "reply2");
+        assert_eq!(
+            complete.native_reply.unwrap().user_message_ids,
+            ["first", "second"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_published_results_replace_native_primary() -> Result<()> {
+        let store = fixture()?;
+        let db = &store.db;
+        let mut observation = run_to_stop(db, vec![])?;
+        observation.final_reply = Some("Full final".into());
+        assert!(run::apply(db, "runner", &observation)?);
+        let projected = || -> Result<IssueMessage> {
+            Ok(store
+                .issue_messages("child", i64::MAX)?
+                .unwrap()
+                .messages
+                .into_iter()
+                .find(|m| m.native_reply.is_some())
+                .unwrap())
+        };
+        db.execute_batch(r#"
+            INSERT INTO runner_operations(id,runner_id,operation) VALUES
+                ('request','runner','{"run_id":"run","action":{"kind":"request_review"}}'),
+                ('review','runner','{"run_id":"run","action":{"kind":"deliver_review","result":{"conclusion":"Findings","evidence":"Check"}}}'),
+                ('report','runner','{"run_id":"run","action":{"kind":"report_issue","summary":"Published result"}}');
+        "#)?;
+        refresh_primary(db, "run")?;
+        assert_eq!(
+            projected()?.native_reply.unwrap().primary,
+            IssueReplyPrimary::Native
+        );
+        db.execute_batch(r#"
+            INSERT INTO issue_inputs(id,task_id,payload) VALUES
+                ('result','task','{"kind":"review_finished","run_id":"run","result":{},"source_id":"review"}');
+            INSERT INTO tend_reviews(request_id, author_issue_id, author_task_id, review_issue_id, review_task_id, candidate, scope, result_input_id)
+               VALUES('request','root','task','child','task','commit','scope','result');
+        "#)?;
+        refresh_primary(db, "run")?;
+        let review = projected()?;
+        assert_eq!(review.text, "Findings\n\nCheck");
+        assert_eq!(
+            review.native_reply.unwrap().primary,
+            IssueReplyPrimary::Review
+        );
+        db.execute("INSERT INTO issue_reports(id,issue_id,summary) VALUES('report','child','Published result')",[])?;
+        refresh_primary(db, "run")?;
+        let report = projected()?;
+        assert_eq!(report.text, "Published result");
+        let native = report.native_reply.unwrap();
+        assert_eq!(native.primary, IssueReplyPrimary::Report);
+        assert_eq!(native.original_text.as_deref(), Some("Full final"));
+        Ok(())
+    }
+}

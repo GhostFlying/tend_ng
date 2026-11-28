@@ -471,6 +471,9 @@ pub struct RunObservation {
     /// Runner wall clock when it received confirmation of this native start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<i64>,
+    /// Final assistant text from the completed native turn, carried by its stop receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_reply: Option<String>,
     pub phase: RunPhase,
 }
 

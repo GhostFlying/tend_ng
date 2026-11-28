@@ -165,7 +165,7 @@ Server 与 Runner 一期通过普通请求完成全量对账与批量增量同�
 | **全量对账** | 日常通信、离线重连、重启恢复及故障对账 | 按 Task 及关联 Run 枚举领取、控制、进展、终态和停妥证据、业务操作及回执、完整留言和交付文件。按原身份比对并补齐缺项，在增量游标或传输队列缺失时仍可执行。 |
 | **API 增量同步** | 正常通信，双方持有已确认进度 | 从接收方已持久确认的位置批量传输新增的完整记录。重试沿原身份去重，确认位置按实际收齐范围推进。 |
 
-Chat 同步以已持久保存的完整对话消息为单位。单次请求可携带多条完整消息以及其他持久事实，任务进行中即可同步。App Server 的 `item/completed` 可以携带完整的原生 `AgentMessage`，`item/agentMessage/delta` 则提供生成中的文本片段。Issue Chat 正文沿显式留言的记录同步，原生过程按需读取。 [Codex 通知名称](https://github.com/openai/codex/blob/cc7ba33601286a751477832b01de7b6f8de0dd9c/codex-rs/app-server-protocol/src/protocol/common.rs#L1991-L1996) · [完成与增量通知结构](https://github.com/openai/codex/blob/cc7ba33601286a751477832b01de7b6f8de0dd9c/codex-rs/app-server-protocol/src/protocol/v2/item.rs#L1418-L1448) · [Issue Chat 的留言与执行过程](chat-routing.md#issue-chat-的留言与执行过程)
+Chat 同步以已持久保存的完整对话消息为单位。单次请求可携带多条完整消息以及其他持久事实，任务进行中即可同步。App Server 的 `item/completed` 可以携带完整的原生 `AgentMessage`，`item/agentMessage/delta` 则提供生成中的文本片段。Runner 将成功回合的最终答复与 Agent 主动提交的留言分别按持久记录同步，用户按需读取原生执行过程。 [Codex 通知名称](https://github.com/openai/codex/blob/cc7ba33601286a751477832b01de7b6f8de0dd9c/codex-rs/app-server-protocol/src/protocol/common.rs#L1991-L1996) · [完成与增量通知结构](https://github.com/openai/codex/blob/cc7ba33601286a751477832b01de7b6f8de0dd9c/codex-rs/app-server-protocol/src/protocol/v2/item.rs#L1418-L1448) · [Issue Chat 的留言与执行过程](chat-routing.md#issue-chat-的留言与执行过程)
 
 **已确认。** Server 可以先持久接收 Agent 的完整留言、Task 结算、停妥证据及交付文件引用。原件独立上传，文件引用按实际状态显示为同步中或可下载。需要读取文件的后续工作等该文件可用，同一 Task 的其他独立操作和同一 Runner 的其他 Task 继续同步。 [数据归属](storage.md#建议保存范围)
 

@@ -1,0 +1,111 @@
+import { useState } from "react";
+import { issueLink, issueTitle, type IssueMessage, type Message } from "./api";
+import { Markdown } from "./Markdown";
+
+type NativeReply = NonNullable<IssueMessage["native_reply"]>;
+
+const primaryLabels: Record<NativeReply["primary"], string> = {
+  native: "",
+  message: "",
+  report: "交付报告",
+  review: "评审结论",
+};
+
+function OriginalReply({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      className="original-agent-reply"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary>Agent 原答复</summary>
+      {open && <Markdown text={text} variant="chat" />}
+    </details>
+  );
+}
+
+export function IssueAgentReply({
+  message,
+  nativeReply,
+  descendant,
+  messagesById,
+  onReply,
+}: {
+  message: IssueMessage;
+  nativeReply: NativeReply;
+  descendant: boolean;
+  messagesById: ReadonlyMap<string, Message>;
+  onReply?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const label = primaryLabels[nativeReply.primary];
+  const questionIds = new Set(nativeReply.user_message_ids);
+  if (message.reply_to) questionIds.add(message.reply_to);
+  const issue = issueTitle(message.issue_title, message.short_number);
+  const source = (
+    <a
+      className="issue-link"
+      href={issueLink(message.issue_id, message.short_number)}
+    >
+      {issue}
+    </a>
+  );
+  const body = (
+    <>
+      {Array.from(questionIds, (id, i) => (
+        <a key={id} className="reference" href={`#message-${id}`}>
+          {messagesById.get(id)?.text ||
+            (questionIds.size > 1 ? `查看原问题 ${i + 1}` : "查看原问题")}
+        </a>
+      ))}
+      <Markdown text={message.text} variant="chat" />
+      {nativeReply.original_text && (
+        <OriginalReply text={nativeReply.original_text} />
+      )}
+      {onReply && (
+        <button type="button" className="text-button" onClick={onReply}>
+          回复
+        </button>
+      )}
+    </>
+  );
+
+  if (descendant && nativeReply.primary !== "message") {
+    const firstLine = message.text.trimStart().split("\n", 1)[0];
+    return (
+      <li className="message" id={`message-${message.id}`}>
+        <details
+          className="child-agent-reply"
+          onToggle={(event) => setOpen(event.currentTarget.open)}
+        >
+          <summary>
+            <span className="child-agent-source" title={issue}>
+              {message.short_number
+                ? `#${message.short_number}`
+                : message.issue_title}
+            </span>
+            <strong>{message.author}</strong>
+            <span className="child-agent-preview">{firstLine}</span>
+          </summary>
+          {open && (
+            <div className="child-agent-body">
+              {source}
+              {body}
+            </div>
+          )}
+        </details>
+      </li>
+    );
+  }
+
+  return (
+    <li className="message" id={`message-${message.id}`}>
+      <div className="message-heading">
+        <span className="author">{message.author}</span>
+        {label && <span className="message-state">{label}</span>}
+        {descendant && source}
+      </div>
+      {body}
+    </li>
+  );
+}

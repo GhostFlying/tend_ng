@@ -98,7 +98,7 @@ Router 空闲时按这个顺序选取已到达的输入。一轮可处理多条�
 
 ## 结果怎样回来
 
-Work Agent 将交付、证据和剩余事项保存在来源子 Issue。业务状态改变、Agent 留言及新交付沿委派关系从各级上级的持久队列送达，直到顶层 Issue Agent。普通子项事实立即可读，但父 Task 的调度以首条普通事实后的固定五分钟窗口合并。直接用户输入、Attention、控制和明确阻塞及时处理，并在同一目标先释放此前已受理的窗口，不另行开启 Run。绑定的 Tend 审阅结论按本轮请求直接进入原作者 Task。作者显式请求复审时，候选和结果留在原 Review Issue、Task，不另开对话或改责任链。审阅不能代替原 Chat 的用户确认。各顶层 Owner 对照原承诺，将结果和自己的或子项的交付引用分别上报给 Router。直接 Owner 提交的文件可以和报告在同一回合受理，Router 等原件首次可用后才发布该报告。Server 持久入队并保留来源 Issue 和原话题。 [父子 Issue 的等待与唤醒](task-lifecycle.md#父子-issue-的等待与唤醒)
+Work Agent 将交付、证据和剩余事项保存在来源子 Issue。业务状态改变、Agent 的显式留言及新交付沿委派关系从各级上级的持久队列送达，直到顶层 Issue Agent。普通子项事实立即可读，但父 Task 的调度以首条普通事实后的固定五分钟窗口合并。直接用户输入、Attention、控制和明确阻塞及时处理，并在同一目标先释放此前已受理的窗口，不另行开启 Run。绑定的 Tend 审阅结论按本轮请求直接进入原作者 Task。作者显式请求复审时，候选和结果留在原 Review Issue、Task，不另开对话或改责任链。审阅不能代替原 Chat 的用户确认。各顶层 Owner 对照原承诺，将结果和自己的或子项的交付引用分别上报给 Router。直接 Owner 提交的文件可以和报告在同一回合受理，Router 等原件首次可用后才发布该报告。Server 持久入队并保留来源 Issue 和原话题。 [父子 Issue 的等待与唤醒](task-lifecycle.md#父子-issue-的等待与唤醒)
 
 合入请求的交付以仓库既有合入门禁、定向验证和核对远端 main SHA 为终点。仅当用户明确要求时继续等 CI 绿、出包或部署。需要观察时由一位责任人观察并沿责任链共享对应 SHA 与结果，等待已有子项输入时结束当前回合。
 
@@ -112,11 +112,13 @@ Router 按交付约定和当前对话分别转述各 Issue 的结果，也可以
 
 ## Issue Chat 的留言与执行过程
 
-**已确认。** Issue Chat 里的 Agent 留言由显式调用留言工具产生。用户直接在 Issue 中提问时，Owner 用同一个工具答复并关联原留言。留言按所属 Issue 与原作者持久保存并同步到 Server。派发、交付和 Issue 状态按各自的已提交事实展示。 [Agent 工具与本地受理](agent-tools.md)
+Issue、Work 和 Review Agent 正常结束一轮时，Runner 将该轮最终答复同步到 Server，保留所属 Issue、作者和 Run。用户在 Issue 中直接追问时，Owner 直接作答即可。所属 Issue 默认展示答复正文，上级合并时间线中的子项答复可原地展开。同轮已显式回答同一问题或已正式提交报告、评审结论时，保留对应记录为主要内容，原生答复随该记录展开。发起评审或结案本身不会取代最终答复。
+
+Agent 可以用 `tend_post_issue_message` 在当前回合中途留言、主动通知上级，或用 `reply_to` 精确答复指定消息。子 Issue 的显式留言沿委派关系投递并按已有窗口唤醒。自动展示最终答复只供阅读，不产生上级输入、主 Chat 消息或状态变更。向原 Chat 交付、请求用户决定、提交审阅结论和 Issue 结案各沿原操作处理。 [Agent 工具与本地受理](agent-tools.md)
 
 派发保留原目标和 Chat 或 Issue 链接。Chat 派发沿原消息区分主会话与其他会话，只有来自主会话且保存了名称才显示名称。Issue 委派展示原操作所属 assignment 中的委派者，不要求委派者是目标的树形父级，例如绑定审阅可由同级作者发起。Runner 的接受确认是另一条只读接手事件，不是回复目标或 Owner 输入，不代表已有 Run。 [派发来源与确认接手](plans/issue-timeline-dispatch-provenance.md)
 
-过程说明、工具调用与执行输出保留在原 rollout。Issue Chat 在对应的执行位置显示「查看执行过程」入口，默认收起。打开消息页只从 Server 读取本页需要的消息和执行引用。用户点开入口时，Web 通过共用 API 向原 Run 所属 Runner 读取这段执行过程。已加载内容可收起，展开时也可以按需刷新。原 Runner 暂不可达时，在对应入口显示读取状态，已同步的留言和交付仍可正常阅读。 [按需读取 rollout](server-runner.md#按需读取-rollout)
+中间进展、工具调用和其他执行原件保留在原 rollout。Issue Chat 在对应的执行位置显示「查看执行过程」入口，默认收起。打开消息页只从 Server 读取本页需要的消息和执行引用。用户点开入口时，Web 通过共用 API 向原 Run 所属 Runner 读取这段执行过程。已加载内容可收起，展开时也可以按需刷新。原 Runner 暂不可达时，在对应入口显示读取状态，已同步的留言和交付仍可正常阅读。 [按需读取 rollout](server-runner.md#按需读取-rollout)
 
 查看执行过程是只读操作。上级 Agent 依据持久提交的普通留言、业务状态变化和新交付，在固定窗口到期时收到合并唤醒。普通阶段进展沿原 Issue 保存。旧 Tend 提供默认折叠的执行步骤；一期明确把原件查询放在用户展开时。 [父子 Issue 的等待与唤醒](task-lifecycle.md#父子-issue-的等待与唤醒) · [旧执行步骤界面](https://github.com/GhostFlying/tend/blob/83bc15ae/web/src/rollout/RunRollout.tsx#L96-L102)
 

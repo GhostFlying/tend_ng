@@ -37,7 +37,11 @@ pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Res
         if prior == original {
             return Ok(true);
         }
-        return compatible_start_receipt(&prior, &original);
+        return if observation.phase == RunPhase::Started {
+            compatible_start_receipt(&prior, &original)
+        } else {
+            super::native_replies::reconcile_stop(db, &prior, observation, &original)
+        };
     }
 
     let authorized = db.query_row(
@@ -127,8 +131,11 @@ pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Res
     if updated == 0 {
         return Ok(false);
     }
+    // Keep the hot task status projection small. The exact receipt and Issue
+    // timeline retain the final text independently of board and scheduler reads.
     db.execute(
-        "INSERT INTO task_runs (id, assignment_id, task_id, observation) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO task_runs (id, assignment_id, task_id, observation)
+         VALUES (?1, ?2, ?3, json_remove(?4, '$.final_reply'))
          ON CONFLICT(id) DO UPDATE SET observation = excluded.observation",
         params![
             observation.run_id,
@@ -149,6 +156,8 @@ pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Res
     }
     if observation.phase == RunPhase::Started {
         super::issue_chat::record_run(db, &observation.run_id)?;
+    } else {
+        super::native_replies::record(db, observation)?;
     }
     db.execute(
         "INSERT INTO runner_run_events (id, runner_id, observation) VALUES (?1, ?2, ?3)",
@@ -230,6 +239,7 @@ mod tests {
             input_ids: vec![],
             branches: vec![],
             started_at: None,
+            final_reply: None,
             phase: RunPhase::Started,
         };
         let legacy = serde_json::to_string(&run)?;

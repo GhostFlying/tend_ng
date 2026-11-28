@@ -125,6 +125,7 @@ fn read_message(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Issu
         created_at: row.get(offset + 9)?,
         forwarded_from: row.get(offset + 10)?,
         short_number: row.get(offset + 11)?,
+        native_reply: None,
         dispatch_provenance: if kind == IssueMessageKind::Dispatch {
             let agent_name = row.get(offset + 13)?;
             let source_chat: Option<String> = row.get(offset + 12)?;
@@ -296,7 +297,10 @@ impl Store {
             SELECT m.seq, {MESSAGE_COLUMNS} FROM issue_messages m
             JOIN tree ON tree.id = m.issue_id JOIN issues i ON i.id = m.issue_id
             JOIN issue_short_numbers n ON n.issue_id = i.id
-            WHERE m.seq < ?2 ORDER BY m.seq DESC LIMIT ?3"
+            WHERE m.seq < ?2 AND NOT EXISTS (
+                SELECT 1 FROM issue_native_replies f
+                WHERE f.message_id = m.id AND f.explicit_message_id IS NOT NULL
+            ) ORDER BY m.seq DESC LIMIT ?3"
         ))?;
         let mut page = statement
             .query_map(params![issue, before, PAGE_SIZE + 1], |row| {
@@ -309,6 +313,7 @@ impl Store {
         } else {
             None
         };
+        super::native_replies::enrich_page(&tx, &mut page)?;
         let approvals =
             super::proposals::issue_events(&tx, issue, next_before.unwrap_or(0), before)?
                 .into_iter()

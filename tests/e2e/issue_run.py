@@ -34,6 +34,8 @@ def main():
     parser.add_argument("server", type=lambda value: Path(value).resolve())
     parser.add_argument("cli", type=lambda value: Path(value).resolve())
     parser.add_argument("runner", type=lambda value: Path(value).resolve())
+    parser.add_argument("--lose-native-completion", action="store_true",
+                        help="Recover the native turn after App Server exits before its terminal notification")
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory(prefix="tend-issue-run-") as temporary:
@@ -111,6 +113,11 @@ def main():
             assert final["run"]["phase"]["outcome"] == "completed"
             sync_once(address, True)
             assert cli(address, "issue", "read", issue_id) == final
+            timeline = cli(address, "issue", "messages", issue_id)["messages"]
+            [answer] = [message for message in timeline if message.get("native_reply")]
+            assert (answer["text"], answer["author"], answer["run_id"]) == (
+                "Finished offline.", "coordinator", final["run"]["run_id"])
+            assert "Reading the fixture." not in [message["text"] for message in timeline]
             assert local_sql("SELECT id, state FROM local_runs") == [(active["run"]["run_id"], "stopped")]
             assert local_sql("SELECT count(*) FROM run_outbox WHERE acknowledged = 0") == [(0,)]
             with sqlite3.connect(root / "server.sqlite") as db:

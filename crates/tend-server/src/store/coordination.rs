@@ -591,6 +591,14 @@ pub fn apply(
             )?;
         }
     }
+    if matches!(
+        operation.action,
+        WorkAction::PostIssueMessage { .. }
+            | WorkAction::ReportIssue { .. }
+            | WorkAction::DeliverReview { .. }
+    ) {
+        super::native_replies::refresh_primary(db, &operation.run_id)?;
+    }
     Ok(true)
 }
 
@@ -1254,6 +1262,7 @@ mod tests {
                 source_message_id: None,
                 forwarded_from: None,
                 dispatch_provenance: None,
+                native_reply: None,
                 created_at: None,
             },
         }

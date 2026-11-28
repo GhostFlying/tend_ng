@@ -32,6 +32,7 @@ import { discussionLink } from "./discussionApi";
 import { DiscussionProgress } from "./DiscussionProgress";
 import { DispatchAuthor, IssueTakeoverEvent } from "./IssueTimelineEvent";
 import { Markdown } from "./Markdown";
+import { IssueAgentReply } from "./IssueAgentReply";
 
 function OrdinaryChatAttention({
   chat,
@@ -943,6 +944,24 @@ export function Chat({
     const source = message.reply_to ? byId.get(message.reply_to) : undefined;
     const showReference = Boolean(issue) || message.reply_to !== lastUser;
     if (message.author === "user") lastUser = message.id;
+    const reply = canCompose
+      ? (question: Message) => {
+          setReplyId(question.id);
+          textarea.current?.focus({ preventScroll: true });
+        }
+      : undefined;
+    if (detail?.native_reply) {
+      return (
+        <IssueAgentReply
+          key={message.id}
+          message={detail}
+          nativeReply={detail.native_reply}
+          descendant={descendant}
+          messagesById={byId}
+          onReply={reply && (() => reply(message))}
+        />
+      );
+    }
     return (
       <MessageRow
         key={message.id}
@@ -955,14 +974,7 @@ export function Chat({
         onRefresh={() => setRefresh((value) => value + 1)}
         historical={!latestIds.has(message.id)}
         discussion={!!standalone && !issue}
-        onReply={
-          canCompose
-            ? (question) => {
-                setReplyId(question.id);
-                textarea.current?.focus({ preventScroll: true });
-              }
-            : undefined
-        }
+        onReply={reply}
       />
     );
   });

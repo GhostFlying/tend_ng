@@ -561,7 +561,14 @@ impl Store {
             "cannot start the original Run"
         );
         let started_at = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
-        save_event(&tx, run, RunPhase::Started, branches, Some(started_at))?;
+        save_event(
+            &tx,
+            run,
+            RunPhase::Started,
+            branches,
+            Some(started_at),
+            None,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -573,7 +580,7 @@ impl Store {
         error: Option<String>,
         recovered_turn: Option<&str>,
         branches: &[protocol::WorkBranch],
-        native_items: Option<&[serde_json::Value]>,
+        native_turn: Option<&codex_app::Turn>,
     ) -> Result<()> {
         let tx = self
             .0
@@ -587,13 +594,13 @@ impl Store {
                 )? == 1,
                 "cannot attach the recovered turn"
             );
-            save_event(&tx, run, RunPhase::Started, branches, None)?;
+            save_event(&tx, run, RunPhase::Started, branches, None, None)?;
         }
         ensure!(
             tx.execute(
                 "UPDATE local_runs SET state = 'stopped', native_terminal = ?2
              WHERE id = ?1 AND state IN ('prepared', 'running')",
-                params![run.id, native_items.is_some()],
+                params![run.id, native_turn.is_some()],
             )? == 1,
             "cannot settle the original Run"
         );
@@ -602,7 +609,9 @@ impl Store {
             &tx,
             assignment_id,
             &run.id,
-            native_items.unwrap_or_default(),
+            native_turn
+                .map(|turn| turn.items.as_slice())
+                .unwrap_or_default(),
         )?;
         let outcome = if cancelled {
             RunOutcome::Cancelled
@@ -651,6 +660,11 @@ impl Store {
             },
             branches,
             None,
+            if outcome == RunOutcome::Completed {
+                native_turn.and_then(codex_app::Turn::final_reply)
+            } else {
+                None
+            },
         )?;
         for (command, state) in commands {
             super::control::finish(&tx, &command, state)?;
@@ -716,6 +730,7 @@ fn save_event(
     phase: RunPhase,
     branches: &[protocol::WorkBranch],
     started_at: Option<i64>,
+    final_reply: Option<String>,
 ) -> Result<()> {
     let (thread_id, turn_id) = db.query_row(
         "SELECT thread_id, turn_id FROM local_runs WHERE id = ?1",
@@ -741,6 +756,7 @@ fn save_event(
             .collect(),
         branches: branches.to_vec(),
         started_at,
+        final_reply,
         phase,
     };
     db.execute(

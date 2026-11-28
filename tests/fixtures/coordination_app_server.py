@@ -44,6 +44,7 @@ def gate(name):
 def issue_chat(turn, assignment, items, tools):
     assert "tend_post_issue_message" in tools
     context = json.loads(items[0]["text"].split("\n", 1)[1]) if len(items) > 1 else None
+    final_reply = None
     if not worker:
         if not (root / "delegation.json").exists():
             args = {"title": "整理快速上手指南", "objective": "整理安装和首次运行步骤。",
@@ -92,12 +93,19 @@ def issue_chat(turn, assignment, items, tools):
                 assert assignment["followup"] == {"previous_task_id": first_task, "issue_state": "closed"}
                 assert input["message"]["text"] == "谢谢，命令适用于 macOS 吗？"
                 text = "适用于 macOS，使用终端执行即可。"
-            tool("tend_post_issue_message", {"text": text, "reply_to": input["message"]["id"]}, "reply", "reply")
+            if message["text"] == "谢谢，命令适用于 macOS 吗？":
+                final_reply = {"type": "agentMessage", "id": turn_id + "-final", "text": text}
+            else:
+                tool("tend_post_issue_message", {"text": text, "reply_to": message["id"]}, "reply", "reply")
+                final_reply = {"type": "agentMessage", "id": turn_id + "-final",
+                               "phase": "final_answer", "text": "本轮答复已给出。"}
     history = {"id": turn_id, "status": "completed", "items": [
         {"type": "userMessage", "clientId": turn["params"]["clientUserMessageId"]},
         {"type": "agentMessage", "id": turn_id + "-detail", "phase": "commentary",
          "text": "核对安装步骤和验证命令。" if worker else "协调指南的整理工作。"},
     ]}
+    if final_reply:
+        history["items"].append(final_reply)
     with (history_home / f"{thread_id}.json").open("w") as saved:
         json.dump(history, saved)
     send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": history}})
@@ -156,6 +164,9 @@ if role == "proposal-continue" and (root / "both-decisions.jsonl").exists():
 assert Path(start["params"]["cwd"]) == Path.cwd()
 tools = {spec["name"] for spec in start["params"]["dynamicTools"]}
 instructions = start["params"]["developerInstructions"]
+if scenario == "issue-chat":
+    assert "Your final reply appears in this Issue automatically." in instructions
+    assert "tend_post_issue_message" in tools
 if "tend_delegate_work" in tools:
     assert "Deliver one readable main report" in instructions
     assert "When implementation is directly authorized, carry it through within scope" in instructions

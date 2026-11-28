@@ -25,6 +25,25 @@ pub enum DispatchProvenance {
     },
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueReplyPrimary {
+    Native,
+    Message,
+    Report,
+    Review,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct IssueNativeReply {
+    pub primary: IssueReplyPrimary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    pub user_message_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct IssueMessage {
     pub id: String,
@@ -42,6 +61,8 @@ pub struct IssueMessage {
     pub forwarded_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_provenance: Option<DispatchProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_reply: Option<IssueNativeReply>,
     pub created_at: Option<i64>,
 }
 

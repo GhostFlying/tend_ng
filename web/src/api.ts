@@ -251,6 +251,12 @@ export type IssueMessage = {
   run_id: string | null;
   source_message_id: string | null;
   forwarded_from?: string;
+  native_reply?: {
+    primary: "native" | "message" | "report" | "review";
+    original_text?: string;
+    source_id?: string;
+    user_message_ids: string[];
+  };
   dispatch_provenance?:
     | { origin: "main_chat" | "issue_delegation"; agent_name?: string }
     | { origin: "other_chat" };
@@ -734,8 +740,30 @@ export function mergeMessages(
   earlier = false,
 ) {
   const messagesById = new Map<string, Message>();
+  const attachedRuns = new Set<string>();
   for (const message of earlier ? [...page, ...saved] : [...saved, ...page]) {
+    const issue = message.issue;
+    if (issue?.native_reply?.primary === "message" && issue.run_id) {
+      attachedRuns.add(issue.run_id);
+    } else if (
+      issue &&
+      messagesById.get(message.id)?.issue?.native_reply?.primary === "message"
+    ) {
+      // An overlapping page can still carry the original, unadorned comment.
+      continue;
+    }
     messagesById.set(message.id, message);
   }
-  return Array.from(messagesById.values());
+  const rows = Array.from(messagesById.values());
+  // A delayed tool receipt can attach a previously standalone final to the
+  // original message, even when we merged the two pages at different times.
+  return attachedRuns.size
+    ? rows.filter(
+        ({ issue }) =>
+          !issue?.native_reply ||
+          issue.native_reply.primary === "message" ||
+          !issue.run_id ||
+          !attachedRuns.has(issue.run_id),
+      )
+    : rows;
 }

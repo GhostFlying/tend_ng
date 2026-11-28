@@ -147,6 +147,11 @@ def main():
                     assert answer["run_id"] != first["run_id"]
                     wait_for(lambda: cli("issue", "read", child),
                              lambda issue: issue["status"] == "completed")
+                    [combined] = [row for row in rows(child) if row["id"] == answer["id"]]
+                    assert combined["native_reply"]["primary"] == "message"
+                    assert combined["native_reply"]["original_text"] == "本轮答复已给出。"
+                    assert combined["native_reply"]["user_message_ids"] == [reply]
+                    assert not any(row["text"] == "本轮答复已给出。" for row in rows(child))
                     assert cli("issue", "read", child)["issue_state"] == "closed"
                     assert not (root / "inspection.jsonl").exists()
                     expire_child_window(root, "issue_closed")
@@ -173,7 +178,14 @@ def main():
                         assert rollout["runner_id"] == "demo-runner"
                         assert rollout["turn"]["items"][1]["text"] == DETAIL
                         cli("issue", "message", parent, FOLLOWUP, "--reply-to", answer["id"])
-                    assert wait_message(parent, FOLLOWUP_ANSWER)["issue_id"] == child
+                    native = wait_message(parent, FOLLOWUP_ANSWER)
+                    late_question = wait_message(child, FOLLOWUP)["id"]
+                    assert (native["issue_id"], native["author"], native["reply_to"]) == (child, "worker", late_question)
+                    assert native["native_reply"]["primary"] == "native"
+                    assert native["native_reply"]["user_message_ids"] == [late_question]
+                    assert native == wait_message(child, FOLLOWUP_ANSWER)
+                    assert sql("server", "SELECT COUNT(*) FROM issue_inputs WHERE json_extract(payload, '$.message.id')=?",
+                               native["id"]) == [(0,)]
                     assert cli("issue", "read", child)["issue_state"] == "closed"
                     assert len((root / "inspection.jsonl").read_text().splitlines()) == 1
                     assert not any(row["text"] == DETAIL for row in rows(parent))
@@ -238,6 +250,12 @@ def main():
             ), posted
             assert cli("issue", "read", f"#{child_number}")["issue_id"] == child
             assert sql("server", "SELECT number, issue_id FROM issue_short_numbers ORDER BY number") == mapping
+
+            [(followup_task,)] = sql("server", "SELECT task_id FROM task_runs WHERE id = ?", native["run_id"])
+            subprocess.run([
+                args.runner, "--config", config, "--db", root / "runner.sqlite", "--reconcile", followup_task,
+            ], check=True, timeout=12, env=env)
+            assert [row for row in rows(parent) if row["text"] == FOLLOWUP_ANSWER] == [native]
 
             old_id = settings["runner_id"]
             successor_id = "next-runner"

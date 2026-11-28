@@ -945,3 +945,73 @@ p.issue-objective {
 .issue-title-history dd {
   margin: 0;
 }
+
+.original-agent-reply,
+.child-agent-reply {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.original-agent-reply > summary,
+.child-agent-reply > summary {
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 22px;
+}
+
+.original-agent-reply > summary {
+  width: fit-content;
+}
+
+.original-agent-reply[open] > .markdown {
+  margin-top: 6px;
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--border-soft);
+}
+
+.child-agent-reply {
+  width: 100%;
+}
+
+.child-agent-reply > summary {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.child-agent-reply > summary::-webkit-details-marker {
+  display: none;
+}
+
+.child-agent-reply > summary::before {
+  content: "▸";
+}
+
+.child-agent-reply[open] > summary::before {
+  content: "▾";
+}
+
+.child-agent-source,
+.child-agent-preview {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.child-agent-source {
+  max-width: 30%;
+}
+.child-agent-reply strong {
+  color: var(--label);
+  overflow-wrap: anywhere;
+}
+
+.child-agent-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--border-soft);
+}

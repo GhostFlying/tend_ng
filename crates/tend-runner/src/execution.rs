@@ -680,12 +680,12 @@ fn settle(
                     None,
                     observed,
                     &branches,
-                    Some(&turn.items),
+                    Some(&turn),
                 )
             } else {
-                let reason = turn.error.map_or_else(
+                let reason = turn.error.as_ref().map_or_else(
                     || format!("Codex turn ended with {:?}", turn.status),
-                    |error| error.message,
+                    |error| error.message.clone(),
                 );
                 store.finish(
                     run,
@@ -693,7 +693,7 @@ fn settle(
                     Some(reason),
                     observed,
                     &branches,
-                    Some(&turn.items),
+                    Some(&turn),
                 )
             }
         }

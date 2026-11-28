@@ -31,7 +31,7 @@ pub fn catalogue(
     let role = assignment.role();
     let post = json!({
         "type":"function", "name":POST,
-        "description":"Publish a complete message to the current Issue. When answering a message, use its original ID as reply_to.",
+        "description":"Post a note to the current Issue during a turn. A note on a child Issue also notifies its ancestors. Set reply_to to answer a specific message. Your final reply is shown automatically.",
         "inputSchema":{"type":"object","properties":{
             "text":{"type":"string"},"reply_to":{"type":"string"}
         },"required":["text"],"additionalProperties":false}

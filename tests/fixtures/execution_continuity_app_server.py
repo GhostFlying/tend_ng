@@ -81,6 +81,9 @@ if not reused:
     thread = f"{model}-{uuid.uuid4().hex}"
     tool_names = {spec["name"] for spec in start["params"]["dynamicTools"]}
     assert ("tend_deliver_review" if model == "fixture-reviewer" else "tend_request_review") in tool_names
+    if model == "fixture-reviewer":
+        assert "Your final reply appears in this Issue automatically." in start["params"]["developerInstructions"]
+        assert "tend_post_issue_message" in tool_names
     (root / f"{thread}.json").write_text(json.dumps([model, cwd]))
     respond(start, {"thread": {"id": thread}})
 assert Path(cwd) == Path.cwd()
