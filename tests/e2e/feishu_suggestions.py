@@ -86,8 +86,16 @@ def run(args, root):
     def card(anchor):
         return next((row for row in feed()["suggestions"] if row["evidence"]["anchor"]["id"] == anchor), None)
 
-    def wait_scan(state):
-        return wait_for(feed, lambda r: r["scan"]["phase"] == state)
+    def wait_scan(phase, *, gap=None):
+        deadline = time.monotonic() + 12
+        while True:
+            result = feed()
+            scan = result["scan"]
+            if (scan["phase"], scan["gap"]) == (phase, gap):
+                return result
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"expected Feishu scan phase={phase!r}, gap={gap!r}; last scan={scan!r}")
+            time.sleep(0.05)
 
     def set_checkpoints(statement, *parameters):
         with sqlite3.connect(db, timeout=5) as connection:
@@ -139,23 +147,26 @@ def run(args, root):
     set_state("failure")
     failure_start = len(list_calls())
     with server(args.server, root, env, **options):
-        failed = wait_scan("failed")
+        failed = wait_scan("failed", gap="provider_unavailable")
         assert failed["scan"]["checkpoint_at"] == outage and failed["scan"]["last_success_at"] == outage
-        assert failed["scan"]["gap"] == "provider_unavailable" and not failed["suggestions"]
+        assert not failed["suggestions"]
         assert not assessor_log.exists()
         failed_calls = search_calls(failure_start)
         assert len(failed_calls) == 2 and "page_token" in failed_calls[1][0]
 
         set_state("gap")
         use("sync")
-        gap = wait_for(feed, lambda r: r["scan"].get("gap") == "incomplete_search")
+        gap = wait_scan("failed", gap="incomplete_search")
         assert gap["scan"]["checkpoint_at"] == outage and not gap["suggestions"]
 
+    # The next scenario fails with the same gap. Keep it, but mark the
+    # previous scan interrupted so the persisted outcome cannot satisfy this wait.
+    set_checkpoints("UPDATE feishu_scan SET phase='interrupted'")
     set_state("missing-detail")
     missing_start = len(list_calls())
     with server(args.server, root, env, **options):
-        failed = wait_scan("failed")
-        assert failed["scan"]["gap"] == "incomplete_search" and failed["scan"]["checkpoint_at"] == outage
+        failed = wait_scan("failed", gap="incomplete_search")
+        assert failed["scan"]["checkpoint_at"] == outage
         assert len(search_calls(missing_start)) == 1
         assert any("/open-apis/im/v1/messages/mget" in args for args in list_calls()[missing_start:])
         assert not failed["suggestions"]
@@ -163,7 +174,9 @@ def run(args, root):
     set_state("wrong-user")
     start = len(list_calls())
     with server(args.server, root, env, **options):
-        assert wait_scan("failed")["scan"]["gap"] == "identity"
+        # A restart can expose the prior failed/incomplete_search until
+        # this scan verifies the identity.
+        wait_scan("failed", gap="identity")
         assert list_calls()[start:] == [["whoami"]]
 
     set_state("recover")
@@ -674,7 +687,7 @@ def run(args, root):
                      (json.dumps(evidence), expired, spec_id))
     set_state("wrong-user")
     with server(args.server, root, env, **options):
-        assert wait_scan("failed")["scan"]["gap"] == "identity"
+        wait_scan("failed", gap="identity")
         use("read", id, error="HTTP 404")
         assert sql(db, "SELECT count(*) FROM feishu_suggestions WHERE id=?", id) == [(0,)]
         assert sql(db, "SELECT count(*) FROM feishu_mentions WHERE message_id='om_release_anchor'") == [(0,)]
