@@ -33,7 +33,14 @@ const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--
 const MAX_REQUEST_BYTES: u64 = protocol::MAX_REQUEST_BYTES as u64;
 
 fn main() -> Result<()> {
-    let mut args = env::args_os().skip(1);
+    let mut args = env::args_os().skip(1).peekable();
+    if args
+        .peek()
+        .is_some_and(|arg| arg == feishu::provider_process::MODE)
+    {
+        args.next();
+        return feishu::provider_process::supervise(args).context("supervise Feishu CLI");
+    }
     let mut db = None;
     let mut listen = DEFAULT_LISTEN.to_owned();
     let mut cwd = env::current_dir()?;

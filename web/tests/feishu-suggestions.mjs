@@ -16,6 +16,7 @@ const {
   TEND_FEISHU_ROLES: roles,
   TEND_FEISHU_TOPIC: topic,
   TEND_FEISHU_EXPANDED: expanded,
+  TEND_FEISHU_CHAT_RULE: chatRule,
 } = process.env;
 const errors = [];
 const browser = await chromium.launch({ channel: "chromium" });
@@ -58,6 +59,38 @@ try {
       .waitFor();
     const list = page.getByRole("region", { name: "建议列表" });
     const detail = page.getByRole("region", { name: "建议详情" });
+    if (chatRule) {
+      const link = list.locator(`a[href="/feishu-suggestions?id=${chatRule}"]`);
+      await link.click();
+      await page.waitForURL(`${base}/feishu-suggestions?id=${chatRule}`);
+      await detail.getByRole("button", { name: "忽略此会话" }).click();
+      const confirm = detail.getByRole("button", { name: "确认忽略会话" });
+      await confirm.waitFor();
+      await shot(page, `feishu-ignore-chat-${name}`);
+      await detail.getByRole("button", { name: "取消", exact: true }).click();
+      await confirm.waitFor({ state: "hidden" });
+      await detail.getByRole("button", { name: "忽略此会话" }).click();
+      await confirm.click();
+      await detail.getByText("会话已忽略", { exact: true }).waitFor();
+      await detail.getByRole("link", { name: /查看.*主 Chat 转交/ }).waitFor();
+      if (mobile)
+        await detail.getByRole("link", { name: /返回建议列表/ }).click();
+      else await page.goto(`${base}/feishu-suggestions`);
+      await page.waitForURL(`${base}/feishu-suggestions`);
+      await list.getByRole("link", { name: /请看正式包的新检查项/ }).waitFor();
+      await link.waitFor({ state: "detached" });
+      await page.getByRole("button", { name: "已忽略会话 (1)" }).click();
+      const rules = page.getByRole("region", { name: "已忽略的会话" });
+      await rules.getByText("oc_rule_muted", { exact: true }).waitFor();
+      await shot(page, `feishu-ignored-chats-${name}`);
+      await rules
+        .getByRole("button", { name: /恢复会话.*oc_rule_muted/ })
+        .click();
+      await rules.getByText("没有已忽略的会话。").waitFor();
+      await link.waitFor();
+      await context.close();
+      continue;
+    }
     if (expanded) {
       await list.getByRole("button", { name: "已解决" }).click();
       await list
@@ -287,6 +320,7 @@ try {
         }
       }
     }
+    await page.unrouteAll({ behavior: "wait" });
     await context.close();
   }
 } finally {

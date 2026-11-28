@@ -597,6 +597,7 @@ dependencies = [
  "base64",
  "codex-app",
  "getrandom",
+ "libc",
  "protocol",
  "rusqlite",
  "serde",

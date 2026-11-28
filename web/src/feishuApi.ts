@@ -39,6 +39,8 @@ type FeishuObservation = {
 };
 
 export type FeishuCard = {
+  chat_id: string;
+  chat_ignored: boolean;
   evidence: {
     id: string;
     revision: number;
@@ -93,6 +95,12 @@ export type FeishuCard = {
   }[];
 };
 
+export type FeishuIgnoredChat = {
+  chat_id: string;
+  chat_name: string | null;
+  ignored_at_ms: number;
+};
+
 export type FeishuFeed = {
   scan: {
     phase:
@@ -103,6 +111,7 @@ export type FeishuFeed = {
   };
   assessor: { id: string; category: "feishu-router" } | null;
   suggestions: FeishuCard[];
+  ignored_chats: FeishuIgnoredChat[];
   next_before: string | null;
 };
 
@@ -142,6 +151,10 @@ export const feishuSync = () =>
   request<{ requested: true }>("/sync", { body: {} });
 export const feishuIgnore = (id: string, revision: number, ignored: boolean) =>
   request(`/${id}/ignore`, { body: { revision, ignored } });
+export const feishuIgnoreChat = (chat_id: string, ignored: boolean) =>
+  request<{ chat_id: string; ignored: boolean }>("/ignored-chats", {
+    body: { chat_id, ignored },
+  });
 export const feishuDiscuss = (id: string, revision: number, chat_id?: string) =>
   request<{ chat_id: string }>(`/${id}/discussions`, {
     body: { revision, chat_id },

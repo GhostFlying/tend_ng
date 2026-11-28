@@ -103,7 +103,7 @@ pub(super) fn gap(error: ScanError) -> &'static str {
     match error {
         ScanError::Identity => "identity_unavailable",
         ScanError::Coverage => "page_incomplete",
-        ScanError::Provider => "source_unavailable",
+        ScanError::Provider | ScanError::NotCurrent => "source_unavailable",
         ScanError::Storage => "storage_unavailable",
     }
 }

@@ -11,11 +11,13 @@ import {
   feishuFeed,
   feishuHandoff,
   feishuIgnore,
+  feishuIgnoreChat,
   feishuSync,
 } from "./feishuApi";
 import type {
   FeishuCard,
   FeishuFeed,
+  FeishuIgnoredChat,
   FeishuMessage,
   FeishuRelationship,
 } from "./feishuApi";
@@ -78,6 +80,7 @@ const evidenceGaps: Record<string, string> = {
   identity_unavailable: "当前飞书身份无法核实。",
   version_not_proven_at_cutoff: "部分消息没有可核实的截止时版本。",
   outside_nearby_window: "尚未核实临近窗口以外的群聊。",
+  chat_resume_boundary: "会话已恢复，只补读恢复后发出的消息。",
 };
 
 function evidenceGap(code: string) {
@@ -119,6 +122,52 @@ function matchesId(card: FeishuCard, id: string | null) {
   return id !== null && (card.evidence.id === id || card.aliases.includes(id));
 }
 
+function IgnoredChats({
+  chats,
+  busy,
+  restore,
+}: {
+  chats: FeishuIgnoredChat[];
+  busy: boolean;
+  restore: (id: string) => void;
+}) {
+  return (
+    <section
+      id="ignored-feishu-chats"
+      className="fs-chat-rules"
+      aria-labelledby="ignored-feishu-title"
+    >
+      <header>
+        <h3 id="ignored-feishu-title">已忽略的会话</h3>
+        <p>仅影响 Tend 飞书建议。恢复后只接收新消息，不补扫忽略期间的消息。</p>
+      </header>
+      {chats.length > 0 ? (
+        <ul>
+          {chats.map((chat) => (
+            <li key={chat.chat_id}>
+              <div>
+                <strong>{chat.chat_name || "飞书会话"}</strong>
+                <code>{chat.chat_id}</code>
+              </div>
+              <button
+                className="fs-button"
+                type="button"
+                aria-label={`恢复会话 ${chat.chat_name || ""} ${chat.chat_id}`}
+                onClick={() => restore(chat.chat_id)}
+                disabled={busy}
+              >
+                恢复会话
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p>没有已忽略的会话。</p>
+      )}
+    </section>
+  );
+}
+
 export function FeishuSuggestions({
   selected,
   onReachable,
@@ -142,6 +191,10 @@ export function FeishuSuggestions({
   const [loadingMore, setLoadingMore] = useState(false);
   const [notice, setNotice] = useState("");
   const [reload, setReload] = useState(0);
+  const [showRules, setShowRules] = useState(false);
+  const [changingChat, setChangingChat] = useState(false);
+  const ignoredChats = data?.ignored_chats ?? [];
+  const ignoredIds = new Set(ignoredChats.map((chat) => chat.chat_id));
   const cards = [...(data?.suggestions ?? [])];
   for (const card of extra?.cards ?? []) {
     if (!cards.some((item) => item.evidence.id === card.evidence.id))
@@ -155,7 +208,9 @@ export function FeishuSuggestions({
     ...(freshDetail?.aliases ?? []),
   ]);
   const visible = cards.filter((card) => !superseded.has(card.evidence.id));
-  const filtered = visible.filter((card) => tabOf(card) === tab);
+  const filtered = visible.filter(
+    (card) => !ignoredIds.has(card.chat_id) && tabOf(card) === tab,
+  );
   const selectedCard =
     freshDetail ?? visible.find((card) => matchesId(card, selected)) ?? null;
   const active = selected ? selectedCard : (filtered[0] ?? null);
@@ -253,6 +308,25 @@ export function FeishuSuggestions({
     }
   }
 
+  async function changeChat(chat: string, ignored: boolean) {
+    setChangingChat(true);
+    setNotice("");
+    try {
+      await feishuIgnoreChat(chat, ignored);
+      // Even when the source was opened from a cached page, reload its
+      // authoritative state and discard older pagination after a rule change.
+      setExtra(null);
+      setReload((value) => value + 1);
+      setNotice(
+        ignored
+          ? "已忽略此会话。已有建议和转交仍保留。"
+          : "已恢复会话，只接收恢复后的新消息。",
+      );
+    } finally {
+      setChangingChat(false);
+    }
+  }
+
   return (
     <main className="fs-page">
       <header className="fs-intro">
@@ -268,14 +342,26 @@ export function FeishuSuggestions({
             {data && <ScanStatus scan={data.scan} />}
           </div>
           {data && data.scan.phase !== "disabled" && (
-            <button
-              type="button"
-              className="fs-button"
-              onClick={() => void refresh()}
-              disabled={refreshing}
-            >
-              扫描新消息
-            </button>
+            <div className="fs-scan-actions">
+              <button
+                type="button"
+                className="fs-button"
+                aria-expanded={showRules}
+                aria-controls={showRules ? "ignored-feishu-chats" : undefined}
+                onClick={() => setShowRules((value) => !value)}
+              >
+                已忽略会话
+                {ignoredChats.length ? ` (${ignoredChats.length})` : ""}
+              </button>
+              <button
+                type="button"
+                className="fs-button"
+                onClick={() => void refresh()}
+                disabled={refreshing}
+              >
+                扫描新消息
+              </button>
+            </div>
           )}
         </div>
       </header>
@@ -288,6 +374,17 @@ export function FeishuSuggestions({
         <p role="alert" className="fs-inline fs-gap">
           {error}
         </p>
+      )}
+      {showRules && (
+        <IgnoredChats
+          chats={ignoredChats}
+          busy={changingChat}
+          restore={(id) =>
+            void changeChat(id, false).catch((error) =>
+              setNotice(errorText(error)),
+            )
+          }
+        />
       )}
       <div className="fs-layout" data-detail={!!selected}>
         <section className="fs-feed" aria-label="建议列表">
@@ -383,6 +480,11 @@ export function FeishuSuggestions({
               key={active.evidence.id}
               card={active}
               assessor={!!data?.assessor}
+              chatIgnored={
+                data ? ignoredIds.has(active.chat_id) : active.chat_ignored
+              }
+              changingChat={changingChat}
+              onIgnoreChat={() => changeChat(active.chat_id, true)}
               onChange={() => {
                 setExtra(null);
                 setReload((value) => value + 1);
@@ -463,10 +565,16 @@ function SourceRow({
 function SuggestionDetail({
   card,
   assessor,
+  chatIgnored,
+  changingChat,
+  onIgnoreChat,
   onChange,
 }: {
   card: FeishuCard;
   assessor: boolean;
+  chatIgnored: boolean;
+  changingChat: boolean;
+  onIgnoreChat: () => Promise<void>;
   onChange: () => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -474,6 +582,7 @@ function SuggestionDetail({
   const [choosing, setChoosing] = useState(false);
   const [choices, setChoices] = useState<Discussion[] | null>(null);
   const [target, setTarget] = useState("");
+  const [confirmChatIgnore, setConfirmChatIgnore] = useState(false);
   const ev = card.evidence;
   const { id, revision, anchor, assessment } = ev;
   const copy = assessment?.card;
@@ -577,6 +686,7 @@ function SuggestionDetail({
         <span className="fs-pill">明确 @ 我</span>
         <span>{ev.chat_name || "飞书会话"}</span>
         {card.ignored && <span className="fs-pill neutral">已忽略</span>}
+        {chatIgnored && <span className="fs-pill neutral">会话已忽略</span>}
         {copy ? (
           <span className="fs-pill neutral">
             {relationships[copy.relationship]}
@@ -627,7 +737,9 @@ function SuggestionDetail({
             ? "未配置分析 Agent，可查看飞书原文。"
             : card.assessment_status === "failed"
               ? "分析未成功，仍可查看飞书原文。"
-              : "已收录，等待 Agent 分析。现在可以查看飞书原文。"}
+              : chatIgnored
+                ? "此会话已忽略，尚未开始的研判已暂停。"
+                : "已收录，等待 Agent 分析。现在可以查看飞书原文。"}
         </p>
       )}
       <div className="fs-actions">
@@ -679,7 +791,47 @@ function SuggestionDetail({
         >
           {card.ignored ? "撤销忽略" : "忽略"}
         </button>
+        {!chatIgnored && (
+          <button
+            type="button"
+            className="fs-tertiary"
+            aria-expanded={confirmChatIgnore}
+            disabled={changingChat}
+            onClick={() => setConfirmChatIgnore((open) => !open)}
+          >
+            忽略此会话
+          </button>
+        )}
       </div>
+      {confirmChatIgnore && !chatIgnored && (
+        <div className="fs-picker">
+          <p>
+            将隐藏此会话的建议并停止收录新消息，即使有人 @
+            你。已有建议和转交保留，飞书本身不受影响。
+          </p>
+          <button
+            type="button"
+            className="fs-button"
+            disabled={changingChat}
+            onClick={() => {
+              setError("");
+              void onIgnoreChat()
+                .then(() => setConfirmChatIgnore(false))
+                .catch((error) => setError(errorText(error)));
+            }}
+          >
+            确认忽略会话
+          </button>
+          <button
+            type="button"
+            className="fs-tertiary"
+            disabled={changingChat}
+            onClick={() => setConfirmChatIgnore(false)}
+          >
+            取消
+          </button>
+        </div>
+      )}
       {choosing && (
         <div className="fs-picker">
           <p>

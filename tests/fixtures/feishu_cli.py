@@ -3,9 +3,12 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
+import time
 
-root = Path(__file__).parent
+root = Path(__file__).resolve().parent
 state = json.loads((root / "feishu-scenario.json").read_text())
 args = sys.argv[1:]
 assert os.environ.get("TZ") == "UTC" and not os.environ.get("TEND_TOKEN")
@@ -48,6 +51,16 @@ def msg(key, chat, _name, text, at, *, mentions=None, author="林青", sender="o
 def page(messages, *, more=False, token=""):
     data = {"items": messages, "has_more": more, "page_token": token}
     print(json.dumps({"ok": True, "identity": "user", "data": data}, ensure_ascii=False))
+
+
+def hold(name):
+    wait = root / f"hold-{name}"
+    if wait.exists():
+        (root / f"entered-{name}").touch()
+        deadline = time.monotonic() + 10
+        while wait.exists():
+            assert time.monotonic() < deadline, name
+            time.sleep(0.01)
 
 
 epoch = state["at"]
@@ -143,6 +156,52 @@ expansion_topics = {
 edge_names.update({f"oc_{key}": "同秒验收补读" for key in expansion_topics})
 edge_messages = {}
 edge_replies = {}
+rules = state.get("chat_rules")
+races = state.get("rule_race")
+rule_context = []
+rule_names = {"oc_rule_muted": "发布值班协作", "oc_rule_normal": "发布值班协作"}
+if races:
+    race_chat = f"race_{races}"
+    rule_names.update({f"oc_{race_chat}": "并发验证", "oc_race_normal": "并发验证"})
+    messages = [msg(race_chat, race_chat, "", "@你 核对并发场景。", epoch-40, mentions=mark)]
+    if races == "hydrate":
+        messages.append(msg("race_normal", "race_normal", "", "@你 核对正常会话。", epoch-39, mentions=mark))
+    rule_context = [
+        msg("race_followup", race_chat, "", "此补读材料此前尚未提供。", epoch-35, reply_to=race_chat, position=122),
+    ]
+if rules:
+    def rule_message(key, chat, label, ms, *, direct=True, **kwargs):
+        result = msg(key, chat, "", label, ms // 1000, mentions=mark if direct else None,
+                     author="沈言", sender="ou_shen", **kwargs)
+        result["create_time"] = result["update_time"] = str(ms)
+        return result
+
+    baseline = state["rules_base"] * 1000
+    messages = [
+        rule_message("rule_history", "rule_muted", "@你 请核对 Android 灰度窗口。", baseline - 120_000),
+        rule_message("rule_pending", "rule_muted", "@你 请确认回滚负责人。", baseline - 110_000, position=125),
+        rule_message("rule_peer", "rule_normal", "@你 请确认 iOS 验收范围。", baseline - 100_000),
+    ]
+    if rules != "initial":
+        during = state["during_at_ms"]
+        messages.extend([
+            rule_message("rule_muted_mention", "rule_muted", "@你 忽略期间的直接提及。", during,
+                         reply_to="rule_history", position=135),
+            rule_message("rule_missing_meta", "rule_muted", "@你 搜索结果缺少会话 ID。", during, position=136),
+            rule_message("rule_normal_new", "rule_normal", "@你 请看正式包的新检查项。", baseline - 5000, position=140),
+        ])
+        if rules == "mixed":
+            messages[-2].pop("sender")
+        rule_context.append(rule_message("rule_muted_reply", "rule_muted", "这条回复发在忽略期间。",
+                                         during, direct=False, reply_to="rule_history", position=134))
+    if rules == "restored":
+        resumed = state["resumed_at_ms"]
+        messages.append(rule_message("rule_just_before", "rule_muted", "@你 恢复前同一秒的提及。",
+                                     resumed - 1, position=142))
+        messages.append(rule_message("rule_resumed", "rule_muted", "@你 请核对恢复后的新检查项。",
+                                     resumed + 1, quote="rule_muted_reply", position=145))
+        rule_context.append(rule_message("rule_after_reply", "rule_muted", "恢复后补充了一个验收条件。",
+                                         resumed + 1, direct=False, reply_to="rule_history", position=139))
 if edges:
     for key in transition_ids:
         thread = key if threaded else None
@@ -211,6 +270,8 @@ def seconds(value):
     return int(value) // 1000
 
 if args == ["whoami"]:
+    if races == "identity":
+        hold("race-identity")
     print(json.dumps({"brand": "feishu", "identity": "user", "available": True, "onBehalfOf": {
         "openId": "ou_other" if state["mode"] == "wrong-user" else owner,
         "userName": "林星" if state.get("stage") == "rename" else "小林",
@@ -230,6 +291,10 @@ elif args[:3] == ["api", "POST", "/open-apis/im/v1/messages/search"]:
                                "create_time": m["create_time"],
                                "update_time": m.get("update_time")}}
                  for m in messages]
+        if rules:
+            for item in items:
+                if item["meta_data"]["message_id"] == "om_rule_missing_meta":
+                    item["meta_data"].pop("chat_id")
         print(json.dumps({"ok": True, "identity": "user", "data": {
             "items": items, "has_more": more, "page_token": token}}))
 
@@ -250,7 +315,9 @@ elif args[:3] == ["api", "POST", "/open-apis/im/v1/messages/search"]:
         search_page([])
         sys.exit(0)
     matched = [m for m in messages if start <= seconds(m["create_time"]) <= end and not m["deleted"]]
-    if "page_token" in query:
+    if rules or races:
+        search_page(matched)
+    elif "page_token" in query:
         assert query["page_token"] == "fixture-cursor" and len(matched) > 1
         search_page(matched[1:])
     elif len(matched) > 1:
@@ -267,6 +334,7 @@ elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages/mget"]:
         qa_reply, docs_reply, reference, boundary_target, extra_before, handover, spec_noise, unknown_quote,
     ]}
     all_messages.update(edge_messages)
+    all_messages.update((m["message_id"], m) for m in rule_context)
     for replies in edge_replies.values():
         all_messages.update((m["message_id"], m) for m in replies)
     if (root / "fixture-qa-read-parent").exists():
@@ -288,6 +356,9 @@ elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages/mget"]:
                     epoch-300, author="沈言", thread="qa", position=127)
         all_messages[after["message_id"]] = after
     selected = [dict(all_messages[id]) for id in sorted(ids) if id in all_messages]
+    if races == "hydrate" and {"om_race_hydrate", "om_race_normal"} <= ids:
+        hold("race-hydrate")
+        selected = [row for row in selected if row["message_id"] != "om_race_hydrate"]
     for row in selected:
         key = row["chat_id"].removeprefix("oc_")
         if key not in expansion_topics or row["message_id"] == f"om_{key}_anchor":
@@ -346,7 +417,7 @@ elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages/mget"]:
 elif args[:3] == ["im", "chats", "get"]:
     assert arg("--as") == "user"
     title = {"oc_qa": "移动端发布协作", "oc_docs": "研发体验", "oc_release": "发布支持",
-             "oc_spec": "新版对照表讨论", **edge_names}[arg("--chat-id")]
+             "oc_spec": "新版对照表讨论", **edge_names, **rule_names}[arg("--chat-id")]
     print(json.dumps({"ok": True, "identity": "user", "data": {"name": title}}, ensure_ascii=False))
 elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages"] and json.loads(arg("--params"))["container_id_type"] == "thread":
     query = json.loads(arg("--params"))
@@ -391,7 +462,24 @@ elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages"]:
     query = json.loads(arg("--params"))
     assert arg("--as") == "user" and query["start_time"] and query["container_id_type"] == "chat"
     assert query["only_thread_root_messages"] is True
-    if query["container_id"] in edge_names:
+    if races and query["container_id"] in rule_names:
+        if query["page_size"] == "12":
+            if races == "read":
+                hold("race-read")
+                if state.get("hang_provider"):
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    descendant = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+                    pids = root / "pending-provider-pids"
+                    pids.write_text(json.dumps([os.getpid(), descendant.pid]))
+                    pids.replace(root / "hung-provider-pids")
+                    time.sleep(60)
+            page([m for m in rule_context if m["chat_id"] == query["container_id"]])
+        else:
+            page([])
+    elif rules and query["container_id"] in rule_names:
+        # The provider may return rows older than the request boundary.
+        page([m for m in rule_context if m["chat_id"] == query["container_id"]])
+    elif query["container_id"] in edge_names:
         assert edges
         key = query["container_id"].removeprefix("oc_")
         token = query.get("page_token")

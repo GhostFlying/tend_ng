@@ -7,8 +7,8 @@ use crate::feishu::evidence::{canonical_mentions, in_topic, relationship_ids, so
 use anyhow::{Result, ensure};
 use protocol::{
     DiscussionQuickHandoff, DiscussionQuickRequest, DiscussionReference, DiscussionSource,
-    FeishuAssessment, FeishuEvidence, FeishuObservation, FeishuPerson, FeishuReference,
-    FeishuSuggestionEvidence,
+    FeishuAssessment, FeishuEvidence, FeishuIgnoredChat, FeishuObservation, FeishuPerson,
+    FeishuReference, FeishuSuggestionEvidence,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,50 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub const RETENTION: i64 = 7 * 24 * 60 * 60;
+
+pub fn migrate_chat_rules(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS feishu_chat_rules (
+            owner TEXT NOT NULL, chat_id TEXT NOT NULL, chat_name TEXT,
+            ignored_at_ms INTEGER, resumed_at_ms INTEGER, version INTEGER NOT NULL,
+            PRIMARY KEY (owner, chat_id)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS feishu_chat_rules_ignored
+           ON feishu_chat_rules(owner, ignored_at_ms DESC, chat_id) WHERE ignored_at_ms IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+pub fn source_since(message: &FeishuEvidence, from_ms: Option<i64>) -> bool {
+    from_ms.is_none_or(|from| {
+        message
+            .source
+            .created_millis
+            .unwrap_or(message.created_at.saturating_mul(1000))
+            >= from
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ChatRule {
+    pub ignored: bool,
+    pub resumed_at_ms: Option<i64>,
+}
+
+impl ChatRule {
+    pub fn accepts(self, message: &FeishuEvidence) -> bool {
+        !self.ignored && source_since(message, self.resumed_at_ms)
+    }
+}
+
+fn chat_rule(db: &Connection, owner: &str, chat: &str) -> Result<ChatRule> {
+    Ok(db.prepare_cached(
+        "SELECT ignored_at_ms IS NOT NULL,resumed_at_ms FROM feishu_chat_rules WHERE owner=?1 AND chat_id=?2",
+    )?.query_row(params![owner, chat], |r| Ok(ChatRule {
+        ignored: r.get(0)?,
+        resumed_at_ms: r.get(1)?,
+    })).optional()?.unwrap_or_default())
+}
 
 pub fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -150,6 +194,8 @@ pub struct ContextCursor {
     pub from: i64,
     pub through: i64,
     pub token: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub chat_rule_version: i64,
     #[serde(default)]
     pub thread: Option<String>,
     pub pages: usize,
@@ -159,6 +205,10 @@ pub struct ContextCursor {
     pub read_from: Option<i64>,
     #[serde(default)]
     pub read_to: Option<i64>,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 pub struct ContextResult {
@@ -188,6 +238,8 @@ pub struct ContextJob {
     pub topic: Option<String>,
     pub first_at: i64,
     pub material_revision: i64,
+    pub chat_rule_version: i64,
+    pub resumed_at_ms: Option<i64>,
     pub cursor: Option<ContextCursor>,
     pub evidence: FeishuSuggestionEvidence,
 }
@@ -609,6 +661,63 @@ fn fold_proven_replies(
 }
 
 impl Store {
+    pub fn feishu_chat_rule(&self, owner: &str, chat: &str) -> Result<ChatRule> {
+        chat_rule(&self.db, owner, chat)
+    }
+
+    pub fn feishu_ignored_chats(&self, owner: &str) -> Result<Vec<FeishuIgnoredChat>> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT chat_id,chat_name,ignored_at_ms FROM feishu_chat_rules
+              WHERE owner=?1 AND ignored_at_ms IS NOT NULL ORDER BY ignored_at_ms DESC,chat_id",
+            )?
+            .query_map([owner], |r| {
+                Ok(FeishuIgnoredChat {
+                    chat_id: r.get(0)?,
+                    chat_name: r.get(1)?,
+                    ignored_at_ms: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_feishu_chat_ignored(
+        &mut self,
+        owner: &str,
+        chat: &str,
+        ignored: bool,
+    ) -> Result<()> {
+        let (tx, clock) = timing::begin(&mut self.db, "feishu_chat_rule")?;
+        let at: i64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+            .try_into()?;
+        if ignored {
+            tx.execute(
+                "INSERT INTO feishu_chat_rules(owner,chat_id,chat_name,ignored_at_ms,version)
+                 VALUES(?1,?2,(SELECT json_extract(evidence,'$.chat_name') FROM feishu_suggestions
+                    WHERE owner=?1 AND chat_id=?2 AND json_extract(evidence,'$.chat_name')<>''
+                    ORDER BY updated_at DESC LIMIT 1),?3,1)
+                 ON CONFLICT(owner,chat_id) DO UPDATE SET
+                    ignored_at_ms=excluded.ignored_at_ms,chat_name=COALESCE(excluded.chat_name,feishu_chat_rules.chat_name),
+                    version=feishu_chat_rules.version+1 WHERE feishu_chat_rules.ignored_at_ms IS NULL",
+                params![owner, chat, at],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE feishu_chat_rules SET ignored_at_ms=NULL,resumed_at_ms=?3,version=version+1
+                 WHERE owner=?1 AND chat_id=?2 AND ignored_at_ms IS NOT NULL",
+                params![owner, chat, at],
+            )?;
+        }
+        timing::commit(tx, clock)?;
+        Ok(())
+    }
+
+    pub fn feishu_job_current(&self, owner: &str, job: &ContextJob) -> Result<bool> {
+        current_material(&self.db, owner, job)
+    }
     pub fn feishu_epoch(&self, value: &str) -> Result<Option<i64>> {
         Ok(self
             .db
@@ -754,11 +863,20 @@ impl Store {
     ) -> Result<()> {
         let (tx, clock) = timing::begin(&mut self.db, "feishu_scan_window")?;
         let cutoff = now - RETENTION;
+        let mut rules = HashMap::new();
         messages.sort_by(|a, b| {
             (a.evidence.created_at, &a.evidence.id).cmp(&(b.evidence.created_at, &b.evidence.id))
         });
         for message in messages.iter().filter(|m| m.evidence.created_at >= cutoff) {
-            add_mention(&tx, owner, message, now)?;
+            let rule = match rules.entry(message.chat_id.as_str()) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    *e.insert(chat_rule(&tx, owner, &message.chat_id)?)
+                }
+            };
+            if rule.accepts(&message.evidence) {
+                add_mention(&tx, owner, message, now)?;
+            }
         }
         let previous = tx
             .query_row(
@@ -782,9 +900,11 @@ impl Store {
 
     pub fn feishu_context_jobs(&self, owner: &str, now: i64) -> Result<Vec<ContextJob>> {
         let mut query = self.db.prepare(
-            "SELECT id,chat_id,topic,first_at,evidence,context_cursor,material_revision FROM feishu_suggestions
-             WHERE owner=?1 AND first_at>=?2 AND (context_cursor IS NOT NULL OR checked_at<?3)
-             ORDER BY checked_at,updated_at DESC LIMIT 8",
+            "SELECT s.id,s.chat_id,s.topic,s.first_at,s.evidence,s.context_cursor,s.material_revision,
+                    COALESCE(r.version,0),r.resumed_at_ms
+             FROM feishu_suggestions s LEFT JOIN feishu_chat_rules r ON r.owner=s.owner AND r.chat_id=s.chat_id
+             WHERE s.owner=?1 AND first_at>=?2 AND (context_cursor IS NOT NULL OR checked_at<?3)
+               AND r.ignored_at_ms IS NULL ORDER BY checked_at,updated_at DESC LIMIT 8",
         )?;
         query
             .query_map(params![owner, now - RETENTION, now - 150], context_row)?
@@ -922,6 +1042,9 @@ impl Store {
             saved.observation.after_status = "unavailable".into();
         }
         let coverage_completed = old_observation.through > 0
+            && job
+                .resumed_at_ms
+                .is_none_or(|ms| old_observation.through.saturating_mul(1000) >= ms)
             && matches!(
                 old_observation.after_status.as_str(),
                 "partial" | "unavailable"
@@ -967,8 +1090,10 @@ impl Store {
 
     pub fn feishu_assessment_job(&self, owner: &str, now: i64) -> Result<Option<ContextJob>> {
         self.db.query_row(
-            "SELECT id,chat_id,topic,first_at,evidence,context_cursor,material_revision FROM feishu_suggestions
-             WHERE owner=?1 AND first_at>=?2 AND checked_at>0
+            "SELECT s.id,s.chat_id,s.topic,s.first_at,s.evidence,s.context_cursor,s.material_revision,
+                    COALESCE(r.version,0),r.resumed_at_ms
+             FROM feishu_suggestions s LEFT JOIN feishu_chat_rules r ON r.owner=s.owner AND r.chat_id=s.chat_id
+             WHERE s.owner=?1 AND first_at>=?2 AND checked_at>0 AND r.ignored_at_ms IS NULL
              AND json_extract(evidence,'$.observation.through')>0
              AND COALESCE(json_extract(evidence,'$.anchor.source.edit_time_unknown'),0)=0
              AND (assessment_state='pending' OR (assessment_state='failed' AND assessed_at<=?3))
@@ -1038,8 +1163,9 @@ impl Store {
     pub fn feishu_list(&self, owner: &str, before: Option<(i64, &str)>) -> Result<Value> {
         let (at, id) = before.unwrap_or((i64::MAX, ""));
         let mut stmt = self.db.prepare(
-            "SELECT evidence,updated_at,ignored_material_revision,assessment_state,material_revision,topic FROM feishu_suggestions
-             WHERE owner=?1 AND first_at>=unixepoch()-?2 AND (updated_at,id)<(?3,?4)
+            "SELECT evidence,updated_at,ignored_material_revision,assessment_state,material_revision,topic,s.chat_id,0
+             FROM feishu_suggestions s LEFT JOIN feishu_chat_rules r ON r.owner=s.owner AND r.chat_id=s.chat_id
+             WHERE s.owner=?1 AND first_at>=unixepoch()-?2 AND (updated_at,id)<(?3,?4) AND r.ignored_at_ms IS NULL
              ORDER BY updated_at DESC,id DESC LIMIT 51",
         )?;
         let mut rows = stmt.query(params![owner, RETENTION, at, id])?;
@@ -1066,8 +1192,9 @@ impl Store {
 
     pub fn feishu_detail(&self, owner: &str, id: &str) -> Result<Option<Value>> {
         let mut stmt = self.db.prepare(
-            "SELECT evidence,updated_at,ignored_material_revision,assessment_state,material_revision,topic FROM feishu_suggestions
-             WHERE owner=?1 AND id=COALESCE(
+            "SELECT evidence,updated_at,ignored_material_revision,assessment_state,material_revision,topic,s.chat_id,r.ignored_at_ms IS NOT NULL
+             FROM feishu_suggestions s LEFT JOIN feishu_chat_rules r ON r.owner=s.owner AND r.chat_id=s.chat_id
+             WHERE s.owner=?1 AND id=COALESCE(
                (SELECT suggestion_id FROM feishu_suggestion_aliases WHERE owner=?1 AND former_id=?2),?2)
                AND first_at>=unixepoch()-?3",
         )?;
@@ -1121,6 +1248,7 @@ impl Store {
         }
         Ok(json!({
             "evidence":evidence,"updated_at":row.get::<_,i64>(1)?,"ignored":ignored,
+            "chat_id":row.get::<_,String>(6)?,"chat_ignored":row.get::<_,bool>(7)?,
             "assessment_status":row.get::<_,String>(3)?,"discussions":discussions,"handoffs":handoffs,"aliases":aliases,
         }))
     }
@@ -1280,6 +1408,8 @@ type ContextRow = (
     String,
     Option<String>,
     i64,
+    i64,
+    Option<i64>,
 );
 
 fn context_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ContextRow> {
@@ -1291,25 +1421,49 @@ fn context_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ContextRow> {
         r.get(4)?,
         r.get(5)?,
         r.get(6)?,
+        r.get(7)?,
+        r.get(8)?,
     ))
 }
 
 fn decode_context(row: rusqlite::Result<ContextRow>) -> Result<ContextJob> {
-    let (id, chat_id, topic, first_at, raw, cursor, material_revision) = row?;
+    let (
+        id,
+        chat_id,
+        topic,
+        first_at,
+        raw,
+        cursor,
+        material_revision,
+        chat_rule_version,
+        resumed_at_ms,
+    ) = row?;
     Ok(ContextJob {
         id,
         chat_id,
         topic,
         first_at,
         material_revision,
+        chat_rule_version,
+        resumed_at_ms,
         cursor: cursor.map(|raw| serde_json::from_str(&raw)).transpose()?,
         evidence: serde_json::from_str(&raw)?,
     })
 }
 
-fn current_material(db: &Connection, owner: &str, job: &ContextJob) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM feishu_suggestions WHERE owner=?1 AND id=?2 AND material_revision=?3)",
-        params![owner,job.id,job.material_revision], |r| r.get(0))?)
+pub(in crate::store) fn current_material(
+    db: &Connection,
+    owner: &str,
+    job: &ContextJob,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM feishu_suggestions s
+        LEFT JOIN feishu_chat_rules r ON r.owner=s.owner AND r.chat_id=s.chat_id
+        WHERE s.owner=?1 AND s.id=?2 AND s.material_revision=?3
+          AND r.ignored_at_ms IS NULL AND COALESCE(r.version,0)=?4)",
+        params![owner, job.id, job.material_revision, job.chat_rule_version],
+        |r| r.get(0),
+    )?)
 }
 
 fn current(
@@ -1403,4 +1557,98 @@ fn attach(db: &Connection, chat: &str, e: &FeishuSuggestionEvidence) -> Result<(
         params![chat, reference.id, serde_json::to_string(&reference)?],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod chat_rule_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn message(id: &str, chat: &str, millis: i64) -> FeishuMessage {
+        FeishuMessage {
+            chat_id: chat.into(),
+            chat_name: "same name".into(),
+            thread_id: None,
+            direct_mention: true,
+            evidence: FeishuEvidence {
+                id: id.into(),
+                sender: "fixture".into(),
+                text: "direct @".into(),
+                created_at: millis / 1000,
+                updated_at: millis / 1000,
+                href: String::new(),
+                source: protocol::FeishuSource {
+                    created_millis: Some(millis),
+                    ..Default::default()
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn feishu_window_rechecks_staged_hits_and_rule_changes_invalidate_selected_jobs() -> Result<()>
+    {
+        let mut store = Store::initialize(Path::new(":memory:"))?;
+        let owner = "ou_owner";
+        let muted = "oc_muted";
+        let now = crate::feishu::now();
+        let time = now * 1000;
+        store.record_feishu_window(
+            owner,
+            now,
+            now,
+            true,
+            &mut [message("om_history", muted, time)],
+        )?;
+        let job = store.feishu_context_jobs(owner, now)?.pop().unwrap();
+        assert!(store.feishu_job_current(owner, &job)?);
+
+        // A scanner may already have hydrated this batch when the API
+        // commits the ignore. Recording it must obey the new rule.
+        let mut staged = [
+            message("om_blocked", muted, time),
+            message("om_normal", "oc_normal", time),
+        ];
+        store.set_feishu_chat_ignored(owner, muted, true)?;
+        assert!(!store.feishu_chat_rule("ou_other", muted)?.ignored);
+        store.record_feishu_window(owner, now + 1, now, true, &mut staged)?;
+        assert!(!store.feishu_known_mention(owner, "om_blocked")?);
+        assert!(store.feishu_known_mention(owner, "om_normal")?);
+        assert_eq!(store.feishu_checkpoint(owner)?, Some(now + 1));
+        assert!(!store.feishu_job_current(owner, &job)?);
+
+        store.set_feishu_chat_ignored(owner, muted, false)?;
+        let cut = store.feishu_chat_rule(owner, muted)?.resumed_at_ms.unwrap();
+        assert!(!store.feishu_job_current(owner, &job)?);
+        let result = store.start_feishu_metering(
+            "stale-attempt",
+            "thread",
+            &codex_app::ProcessIdentity {
+                pid: 1,
+                started_at: "fixture".into(),
+            },
+            Path::new("/fixture/feishu"),
+            "model",
+            Some((owner, &job)),
+        );
+        assert!(result.is_err());
+        store.record_feishu_assessment(owner, &job, None, now)?;
+        assert_eq!(
+            store.feishu_detail(owner, &job.id)?.unwrap()["assessment_status"],
+            "pending"
+        );
+        store.record_feishu_window(
+            owner,
+            now + 2,
+            now,
+            true,
+            &mut [
+                message("om_before_resume", muted, cut - 1),
+                message("om_at_resume", muted, cut),
+            ],
+        )?;
+        assert!(!store.feishu_known_mention(owner, "om_before_resume")?);
+        assert!(store.feishu_known_mention(owner, "om_at_resume")?);
+        Ok(())
+    }
 }

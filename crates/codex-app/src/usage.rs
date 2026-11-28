@@ -131,6 +131,13 @@ impl<'a, H: crate::TurnHandler> MeteredTurn<'a, H> {
 }
 
 impl<H: crate::TurnHandler> crate::TurnHandler for MeteredTurn<'_, H> {
+    fn send_turn_frame<T>(
+        &self,
+        send: impl FnOnce(crate::TurnFramePermit) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.inner.send_turn_frame(send)
+    }
+
     fn started(&mut self, turn: &str) -> anyhow::Result<()> {
         self.inner.started(turn)?;
         self.turn = Some(turn.to_owned());

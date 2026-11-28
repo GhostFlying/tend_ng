@@ -101,7 +101,8 @@ const ARCHIVED_CHATS_SCHEMA: i64 = 56;
 const FEISHU_SOURCE_EXPIRY_SCHEMA: i64 = 57;
 const AGENT_CATEGORIES_SCHEMA: i64 = 58;
 const ISSUE_NATIVE_REPLIES_SCHEMA: i64 = 59;
-pub(crate) const SCHEMA_VERSION: i64 = ISSUE_NATIVE_REPLIES_SCHEMA;
+const FEISHU_CHAT_RULES_SCHEMA: i64 = 60;
+pub(crate) const SCHEMA_VERSION: i64 = FEISHU_CHAT_RULES_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -409,6 +410,9 @@ impl Store {
         }
         if version < ISSUE_NATIVE_REPLIES_SCHEMA {
             native_replies::migrate(&tx)?;
+        }
+        if version < FEISHU_CHAT_RULES_SCHEMA {
+            feishu::migrate_chat_rules(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

@@ -2,6 +2,24 @@ use serde::{Deserialize, Serialize};
 
 pub const FEISHU_SUGGESTIONS_PATH: &str = "/api/v1/feishu-suggestions";
 
+pub fn valid_feishu_chat_id(id: &str) -> bool {
+    id.starts_with("oc_") && id.len() > 3 && crate::valid_id(id)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeishuChatIgnoreRequest {
+    pub chat_id: String,
+    pub ignored: bool,
+}
+
+#[derive(Serialize)]
+pub struct FeishuIgnoredChat {
+    pub chat_id: String,
+    pub chat_name: Option<String>,
+    pub ignored_at_ms: i64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct FeishuEvidence {
     pub id: String,

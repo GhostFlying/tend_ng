@@ -149,7 +149,21 @@ pub struct ToolOutput {
     pub body: Value,
 }
 
+/// Admission for the actual outbound turn/start or dynamic tool result.
+/// A guarded caller can hold a local lock through the bounded pipe write.
+pub enum TurnFramePermit {
+    Default,
+    Bounded(Duration),
+    Suppress {
+        timeout: Duration,
+        tool_result: ToolOutput,
+    },
+}
+
 pub trait TurnHandler {
+    fn send_turn_frame<T>(&self, send: impl FnOnce(TurnFramePermit) -> Result<T>) -> Result<T> {
+        send(TurnFramePermit::Default)
+    }
     fn checks_controls(&self) -> bool {
         false
     }
@@ -856,7 +870,21 @@ impl Client {
             params["approvalPolicy"] = json!("never");
             params["runtimeWorkspaceRoots"] = json!([]);
         }
-        let request_id = self.send_request("turn/start", params)?;
+        let request_id = handler.send_turn_frame(|permit| match permit {
+            TurnFramePermit::Default => self.send_request("turn/start", params),
+            TurnFramePermit::Bounded(timeout) => {
+                self.request_id += 1;
+                let id = self.request_id;
+                self.write_bounded(
+                    &json!({"id": id, "method": "turn/start", "params": params}),
+                    timeout,
+                )?;
+                Ok(id)
+            }
+            TurnFramePermit::Suppress { .. } => {
+                anyhow::bail!("App Server turn/start was not admitted")
+            }
+        })?;
         let startup_deadline = Instant::now() + RPC_TIMEOUT;
         let mut turn_id: Option<String> = None;
         let mut before_start = VecDeque::new();
@@ -979,13 +1007,15 @@ impl Client {
                     continue;
                 }
                 let output = handler.tool(call)?;
-                self.write(&json!({
-                    "id": id,
-                    "result": {
-                        "success": output.success,
-                        "contentItems": [{ "type": "inputText", "text": output.body.to_string() }]
-                    }
-                }))?;
+                let frame = tool_result_frame(id, output);
+                handler.send_turn_frame(|permit| match permit {
+                    TurnFramePermit::Default => self.write(&frame),
+                    TurnFramePermit::Bounded(timeout) => self.write_bounded(&frame, timeout),
+                    TurnFramePermit::Suppress {
+                        timeout,
+                        tool_result,
+                    } => self.write_bounded(&tool_result_frame(id, tool_result), timeout),
+                })?;
                 continue;
             }
             let Some(turn_id) = &turn_id else {
@@ -1103,6 +1133,34 @@ impl Client {
         stdin.flush()?;
         Ok(())
     }
+
+    #[cfg(unix)]
+    fn write_bounded(&mut self, frame: &Value, timeout: Duration) -> Result<()> {
+        let mut line = serde_json::to_vec(frame)?;
+        line.push(b'\n');
+        let stdin = self.stdin.as_mut().context("App Server stdin is closed")?;
+        if let Err(error) = process::write_pipe(stdin, &line, timeout) {
+            // A partial JSON-RPC line cannot be followed by another frame.
+            self.stdin.take();
+            return Err(error).context("write bounded App Server frame");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn write_bounded(&mut self, _: &Value, _: Duration) -> Result<()> {
+        anyhow::bail!("bounded App Server pipe writes require Unix")
+    }
+}
+
+fn tool_result_frame(id: &Value, output: ToolOutput) -> Value {
+    json!({
+        "id": id,
+        "result": {
+            "success": output.success,
+            "contentItems": [{ "type": "inputText", "text": output.body.to_string() }]
+        }
+    })
 }
 
 fn observe_response(

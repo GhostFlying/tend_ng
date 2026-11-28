@@ -5,6 +5,8 @@ import errno
 import json
 import os
 from pathlib import Path
+import selectors
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -26,9 +28,15 @@ def main():
         args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="tend-feishu-fixture-") as directory:
         run(args, Path(directory))
+    with tempfile.TemporaryDirectory(prefix="tend-feishu-rule-races-") as directory:
+        run(args, Path(directory), rule_races=True)
+    if sys.platform == "linux":
+        for stop in (signal.SIGTERM, signal.SIGKILL):
+            with tempfile.TemporaryDirectory(prefix="tend-feishu-provider-stop-") as directory:
+                run(args, Path(directory), provider_shutdown=stop)
 
 
-def run(args, root):
+def run(args, root, *, rule_races=False, provider_shutdown=None):
     at = int(time.time())
     address = free_port()
     env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": "test-only-feishu", "TEND_URL": f"http://{address}"}
@@ -45,16 +53,41 @@ def run(args, root):
         path.chmod(0o700)
         return path
 
-    executable("lark-fixture", "feishu_cli.py")
+    lark = executable("lark-fixture", "feishu_cli.py")
     # The test fixture has the real default program name so model/effort defaults are exercised.
     executable("codex-ark", "feishu_app_server.py")
     executable("discussion-fixture", "discussion_app_server.py")
     feishu = root / "feishu.json"
+    cli_config = {"cli": "./lark-fixture"} if rule_races or provider_shutdown else {}
+    env["PATH"] = f"{root}:{env['PATH']}"
+    if not cli_config:
+        # Match the official npm installation with a PATH link to the shim.
+        # A successful scan must launch the installed reader, not the shim.
+        package = root / "node_modules" / "@larksuite" / "cli"
+        (package / "scripts").mkdir(parents=True)
+        (package / "bin").mkdir()
+        shim = package / "scripts" / "run.js"
+        shim.write_text("#!/bin/sh\nexit 91\n")
+        shim.chmod(0o700)
+        (root / "lark-cli").symlink_to(shim)
+        (package / "bin" / "lark-cli").symlink_to(lark)
+        shadow_path = root / "shadow-bin"
+        shadow_path.mkdir()
+        shadow = shadow_path / "lark-cli"
+        shadow.touch()
+        shadow.chmod(0o001)
+        # For an ordinary owner the other-execute bit does not grant access.
+        # Root can execute such a file, so use mode 000 in that CI setup.
+        if os.access(shadow, os.X_OK):
+            shadow.chmod(0)
+        assert not os.access(shadow, os.X_OK)
+        env["PATH"] = f"{shadow_path}:{env['PATH']}"
     feishu.write_text(json.dumps({
-        "owner_open_id": "ou_fixture_owner", "profile": "fixture-user", "cli": "./lark-fixture",
+        "owner_open_id": "ou_fixture_owner", "profile": "fixture-user", **cli_config,
         "agent": {"id": "FeishuFixture", "home": "./assessor-home", "cwd": "./assessor-cwd", "timeout_seconds": 8},
     }))
-    env["PATH"] = f"{root}:{env['PATH']}"
+    if rule_races:
+        executable("timeout", "feishu_timeout.py")
     discussion = root / "discussion.json"
     discussion.write_text(json.dumps({
         "host_id": "fixture-host", "program": "./discussion-fixture",
@@ -116,20 +149,35 @@ def run(args, root):
 
     options = dict(listen=address, feishu_config=feishu, discussion_config=discussion,
                    web_dir=WEB / "dist" if args.screenshots else None)
+    if rule_races:
+        verify_rule_races(args, root, db, env, options, use, card, wait_scan, list_calls, set_state)
+        return
+    if provider_shutdown:
+        set_state("recover", rule_race="read", hang_provider=True)
+        verify_provider_shutdown(args, root, env, options, provider_shutdown)
+        return
+
     with server(args.server, root, env, listen=address):
         [(current_schema,)] = sql(db, "PRAGMA user_version")
-        assert current_schema >= 57
+        assert current_schema >= 60
         assert feed()["scan"]["phase"] == "disabled" and not feed()["suggestions"]
         use("sync", error="HTTP 409")
 
-    # Simulate the preceding released schema: chat archives, maintenance
-    # and Issue title history exist, but auxiliary Feishu evidence expiry does not.
+    set_checkpoints("DROP TABLE feishu_chat_rules")
+    set_checkpoints("PRAGMA user_version=59")
+    with server(args.server, root, env, listen=address):
+        assert sql(db, "PRAGMA user_version") == [(current_schema,)]
+        assert sql(db, "SELECT count(*) FROM feishu_chat_rules") == [(0,)]
+
+    # Simulate schema 56: chat archives, maintenance and Issue title history
+    # exist, but auxiliary Feishu evidence expiry does not.
     set_checkpoints("DROP INDEX feishu_suggestions_aux_expiry")
     set_checkpoints("ALTER TABLE feishu_suggestions DROP COLUMN aux_first_at")
     set_checkpoints("PRAGMA user_version=56")
     set_state("empty")
     with server(args.server, root, env, **options):
         assert sql(db, "PRAGMA user_version") == [(current_schema,)]
+        assert sql(db, "SELECT count(*) FROM feishu_chat_rules") == [(0,)]
         assert sql(db, "SELECT name FROM sqlite_schema WHERE name IN ('archived_chats','maintenance_notes','issue_title_changes','feishu_suggestions_aux_expiry') ORDER BY name") == [
             ("archived_chats",), ("feishu_suggestions_aux_expiry",), ("issue_title_changes",), ("maintenance_notes",),
         ]
@@ -702,6 +750,208 @@ def run(args, root):
           WHERE e.id=? AND s.chat_id=?""", spec_id, original_chat)
         assert not json.loads(clean_raw)["direct"] and original_version == snapshot
         print("PASS provider-independent retention trims active/expired material but preserves explicit old receipts and snapshots", flush=True)
+
+    muted, normal = "oc_rule_muted", "oc_rule_normal"
+    rules_base = int(time.time())
+    set_state("recover", chat_rules="initial", rules_base=rules_base)
+    # Leave one real card pending, with context available but no assessor
+    # configured. It must not start when the assessor is enabled on restart.
+    config = json.loads(feishu.read_text())
+    feishu.write_text(json.dumps({key: value for key, value in config.items() if key != "agent"}))
+    with server(args.server, root, env, **options):
+        history = wait_for(lambda: card("om_rule_history"),
+                           lambda row: row and row["evidence"]["chat_name"] == "发布值班协作")
+        hist = history["evidence"]["id"]
+        rev = history["evidence"]["revision"]
+        pending_rule = wait_for(lambda: card("om_rule_pending"),
+                                lambda row: row and row["evidence"]["context_status"] != "pending")
+        assert pending_rule["assessment_status"] == "pending"
+        use("handoff", hist, rev)
+        receipt = wait_for(lambda: status(hist, rev), lambda r: r and r["request"]["status"] == "sent")
+        use("ignore-chat", "发布值班协作", error="stable Feishu oc_ chat ID")
+        assert use("ignore-chat", "oc_not_seen_yet")["ignored"]
+        [unknown] = use("ignored-chats")["ignored_chats"]
+        assert unknown["chat_id"] == "oc_not_seen_yet" and unknown["chat_name"] is None
+        assert not use("restore-chat", "oc_not_seen_yet")["ignored"]
+        assert use("ignore-chat", muted) == {"chat_id": muted, "ignored": True}
+        [rule] = use("ignored-chats")["ignored_chats"]
+        assert use("ignore-chat", muted)["ignored"] and use("ignored-chats")["ignored_chats"] == [rule]
+        assert rule["chat_name"] == "发布值班协作" and rule["chat_id"] == muted
+        assert card("om_rule_history") is None and card("om_rule_pending") is None
+        assert card("om_rule_peer")["chat_id"] == normal
+        assert use("read", hist)["chat_ignored"] and status(hist, rev) == receipt
+        snapshot = sql(db, "SELECT evidence FROM feishu_discussion_snapshots WHERE suggestion_id=?", hist)
+        during = rule["ignored_at_ms"] + 1
+        previous = wait_scan("idle")["scan"]["checkpoint_at"]
+
+    feishu.write_text(json.dumps(config))
+    set_state("recover", chat_rules="mixed", rules_base=rules_base, during_at_ms=during)
+    wait_for(lambda: int(time.time()), lambda seconds: seconds > max(previous, during // 1000 + 1))
+    calls_before = len(list_calls())
+    with server(args.server, root, env, **options):
+        def assessed(anchor):
+            return wait_for(lambda: card(anchor), lambda row: row and row["assessment_status"] == "assessed")
+
+        fresh = assessed("om_rule_normal_new")
+        assert fresh["evidence"]["chat_name"] == rule["chat_name"] and fresh["chat_id"] == normal
+        assert wait_scan("idle")["scan"]["checkpoint_at"] > previous
+        assert use("ignored-chats")["ignored_chats"] == [rule]
+        hydrations = [json.loads(c[c.index("--params") + 1])["message_ids"] for c in list_calls()[calls_before:]
+                      if c[:3] == ["api", "GET", "/open-apis/im/v1/messages/mget"]]
+        assert any({"om_rule_missing_meta", "om_rule_normal_new"} <= set(ids) for ids in hydrations)
+        assert not any({"om_rule_muted_mention", "om_rule_history", "om_rule_pending"} & set(ids) for ids in hydrations)
+        assert use("read", pending_rule["evidence"]["id"])["assessment_status"] == "pending"
+        assert use("read", hist)["evidence"] == history["evidence"]
+        assert not any("om_rule_history" in line or "om_rule_pending" in line
+                       for line in assessor_log.read_text().splitlines())
+
+        assert use("restore-chat", muted) == {"chat_id": muted, "ignored": False}
+        assert use("ignored-chats")["ignored_chats"] == []
+        [(resumed,)] = sql(db, "SELECT resumed_at_ms FROM feishu_chat_rules WHERE chat_id=?", muted)
+        use("restore-chat", muted)
+        assert sql(db, "SELECT resumed_at_ms FROM feishu_chat_rules WHERE chat_id=?", muted) == [(resumed,)]
+        assert not use("read", hist)["chat_ignored"]
+        set_state("recover", chat_rules="restored", rules_base=rules_base, during_at_ms=during,
+                  resumed_at_ms=resumed)
+        wait_for(lambda: int(time.time()), lambda seconds: seconds > (resumed + 1) // 1000)
+        set_checkpoints("UPDATE feishu_suggestions SET checked_at=0 WHERE id=?", hist)
+        use("sync")
+        after = assessed("om_rule_resumed")["evidence"]
+        assert not after["direct"] and "chat_resume_boundary" in after["observation"]["gaps"]
+        assert not sql(db, """SELECT message_id FROM feishu_mentions WHERE message_id IN
+            ('om_rule_muted_mention','om_rule_missing_meta','om_rule_just_before','om_rule_muted_reply')""")
+        reread = wait_for(lambda: use("read", hist)["evidence"],
+                          lambda ev: any(m["id"] == "om_rule_after_reply" for m in ev["replies"]))
+        assert [m["id"] for m in reread["replies"]] == ["om_rule_after_reply"]
+        assert status(hist, rev) == receipt
+        assert sql(db, "SELECT evidence FROM feishu_discussion_snapshots WHERE suggestion_id=?", hist) == snapshot
+        print("PASS persistent same-name chat rules, mixed single-page discovery, early hydration skip, paused jobs, receipt retention and millisecond restore boundary", flush=True)
+
+        if args.screenshots:
+            subprocess.run(["node", WEB / "tests/feishu-suggestions.mjs"], env={
+                **env, "TEND_SCREENSHOTS": str(args.screenshots),
+                "TEND_FEISHU_CHAT_RULE": hist,
+            }, check=True, timeout=45)
+
+
+def verify_provider_shutdown(args, root, env, options, stop):
+    server_pid = root / "server-pid"
+    entered = root / "hung-provider-pids"
+    with server(args.server, root, env, **options, pid_file=server_pid):
+        wait_for(entered.exists, bool)
+        pids = json.loads(entered.read_text())
+        pids = [os.pidfd_open(pid) for pid in pids]
+        try:
+            with selectors.DefaultSelector() as pending:
+                for pid in pids:
+                    pending.register(pid, selectors.EVENT_READ)
+                os.kill(int(server_pid.read_text()), stop)
+                deadline = time.monotonic() + 10
+                while pending.get_map():
+                    ready = pending.select(max(0, deadline - time.monotonic()))
+                    assert ready, "timed out waiting for the CLI process group after Server exit"
+                    for key, _ in ready:
+                        pending.unregister(key.fd)
+        finally:
+            for pid in pids:
+                try:
+                    signal.pidfd_send_signal(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                finally:
+                    os.close(pid)
+    print(f"PASS TERM-resistant CLI and descendant expire after Server {stop.name}", flush=True)
+
+
+def verify_rule_races(args, root, db, env, options, use, card, wait_scan, list_calls, set_state):
+    home = root / "assessor-home"
+
+    def read_if_present(path):
+        try:
+            return path.read_text()
+        except FileNotFoundError:
+            return ""
+
+    (home / "hold-race-rollout").touch()
+    set_state("recover", rule_race="launch")
+    with server(args.server, root, env, **options):
+        entered = home / "entered-race-rollout"
+        pid_text, path = wait_for(lambda: read_if_present(entered), lambda text: text.endswith("\n")).splitlines()
+        pid = int(pid_text)
+        [(thread,)] = wait_for(
+            lambda: sql(db, "SELECT thread FROM token_agent_attempts WHERE source='feishu' AND process_pid=?", pid),
+            bool,
+        )
+        assert path.endswith(f"-{thread}.jsonl")
+        assert use("ignore-chat", "oc_race_launch")["ignored"]
+
+        def release_rollout():
+            try:
+                writer = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:
+                    return False
+                raise
+            os.close(writer)
+            return True
+
+        def stopped():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+
+        wait_for(release_rollout, bool)
+        wait_for(stopped, bool)
+        assert not (home / "race-starts.jsonl").exists()
+        assert sql(db, "SELECT turn FROM token_agent_attempts WHERE thread=?", thread) == [(None,)]
+        print("PASS ignore after metering but before turn/start never sends the original material", flush=True)
+
+        for mode in ("identity", "read"):
+            chat_id = f"oc_race_{mode}"
+            start = len(list_calls())
+            if mode == "read":
+                (root / "hold-race-read").touch()
+                (root / "hold-race-timeout").touch()
+            set_state("recover", rule_race=mode)
+            use("sync")
+            actual = root / f"entered-race-{mode}"
+            wrapped = root / "entered-race-timeout"
+            wait_for(lambda: actual.exists() or wrapped.exists(), bool)
+            was_wrapped = wrapped.exists()
+            if was_wrapped:
+                # The old wrapper can run and return from spawn without the
+                # CLI itself having started. Release it only after ignore.
+                assert mode == "read" and not actual.exists()
+            assert use("ignore-chat", chat_id)["ignored"]
+            if was_wrapped:
+                (root / "hold-race-timeout").unlink()
+                wait_for(actual.exists, bool)
+            (root / f"hold-race-{mode}").unlink()
+            output = home / f"om_race_{mode}-tool-result.json"
+            assert json.loads(wait_for(lambda: read_if_present(output), lambda text: text.endswith("]"))) == [
+                False, {"gap": "source_unavailable"},
+            ]
+            dynamic_pages = [json.loads(c[c.index("--params") + 1]) for c in list_calls()[start:]
+                             if c[:3] == ["api", "GET", "/open-apis/im/v1/messages"]]
+            started = [q for q in dynamic_pages if q["page_size"] == "12" and q["container_id"] == chat_id]
+            assert len(started) == int(mode == "read" and not was_wrapped), started
+            assert sql(db, "SELECT assessment_state FROM feishu_suggestions WHERE chat_id=?", chat_id) == [("pending",)]
+        print("PASS ignore stops not-yet-launched dynamic provider reads and drops in-flight material before the tool reply", flush=True)
+
+        previous = wait_scan("idle")["scan"]["checkpoint_at"]
+        wait_for(lambda: int(time.time()), lambda now: now > previous)
+        (root / "hold-race-hydrate").touch()
+        set_state("recover", rule_race="hydrate")
+        use("sync")
+        wait_for((root / "entered-race-hydrate").exists, bool)
+        assert use("ignore-chat", "oc_race_hydrate")["ignored"]
+        (root / "hold-race-hydrate").unlink()
+        wait_for(lambda: card("om_race_normal"), bool)
+        assert wait_scan("idle")["scan"]["checkpoint_at"] > previous
+        assert not sql(db, "SELECT message_id FROM feishu_mentions WHERE message_id='om_race_hydrate'")
+        print("PASS a known missing hydration row ignored mid-batch cannot hold other chats or the scan checkpoint", flush=True)
 
 
 if __name__ == "__main__":

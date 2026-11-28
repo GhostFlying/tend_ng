@@ -342,6 +342,7 @@ fn web_route(method: &Method, url: &str) -> bool {
         (Method::Get, ["feishu-suggestions"]) | (Method::Post, ["feishu-suggestions", "sync"]) => {
             true
         }
+        (Method::Get | Method::Post, ["feishu-suggestions", "ignored-chats"]) => true,
         (Method::Get, ["feishu-suggestions", id] | ["feishu-suggestions", id, "handoff"])
         | (
             Method::Post,

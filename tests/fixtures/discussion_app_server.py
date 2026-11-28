@@ -305,6 +305,8 @@ for line in sys.stdin:
                         answer = "飞书文档项已关闭，仅供主 Chat 参考。没有实施授权。"
                     elif "om_release_final" in context:
                         answer = "记录发布负责人消息，尚待确认。没有实施授权。"
+                    elif "om_rule_history" in context:
+                        answer = "记录发布值班群的灰度核对消息。没有实施授权。"
                     else:
                         assert "om_qa_anchor" in context
                     if additions:

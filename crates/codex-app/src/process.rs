@@ -48,6 +48,61 @@ fn exited(state: &str) -> bool {
     state.starts_with(['Z', 'X'])
 }
 
+#[cfg(unix)]
+pub(crate) fn write_pipe(
+    pipe: &mut std::process::ChildStdin,
+    mut bytes: &[u8],
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    use std::os::fd::AsRawFd;
+    use std::time::Instant;
+
+    let fd = pipe.as_raw_fd();
+    // SAFETY: The Client owns this live pipe and is its only writer. The
+    // file status flags are changed only for the duration of this write.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(Error::last_os_error());
+    }
+    let deadline = Instant::now() + timeout;
+    let result = (|| {
+        while !bytes.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match pipe.write(bytes) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(written) => bytes = &bytes[written..],
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    let mut pollfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let wait_ms = wait.as_millis().clamp(1, i32::MAX as u128) as i32;
+                    // SAFETY: pollfd points to one live descriptor record.
+                    if unsafe { libc::poll(&mut pollfd, 1, wait_ms) } == -1 {
+                        let error = Error::last_os_error();
+                        if error.kind() != ErrorKind::Interrupted {
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    })();
+    // SAFETY: fd still belongs to pipe, which is not closed until we return.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } == -1 && result.is_ok() {
+        return Err(Error::last_os_error());
+    }
+    result
+}
+
 /// Bounds the entire lifetime of an isolated App Server, including blocked
 /// pipe writes. The owning Client leaves the child unreaped until this worker
 /// is joined, so the PID cannot be reused while a signal is still possible.

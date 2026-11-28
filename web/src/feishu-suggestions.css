@@ -58,11 +58,53 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.fs-scan > .fs-button {
+.fs-scan-actions {
+  display: flex;
   flex-shrink: 0;
+  gap: 6px;
 }
 .fs-scan span {
   display: block;
+}
+.fs-chat-rules {
+  margin-bottom: 14px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+}
+.fs-chat-rules h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.fs-chat-rules p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.fs-chat-rules ul {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+}
+.fs-chat-rules li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.fs-chat-rules li div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.fs-chat-rules code {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 12px;
 }
 .fs-layout {
   display: grid;

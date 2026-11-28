@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
-use protocol::{DEFAULT_LISTEN, FEISHU_SUGGESTIONS_PATH, TOKEN_ENV, valid_id};
+use protocol::{
+    DEFAULT_LISTEN, FEISHU_SUGGESTIONS_PATH, TOKEN_ENV, valid_feishu_chat_id, valid_id,
+};
 use serde_json::{Value, json};
 use std::{env, time::Duration};
 
@@ -9,6 +11,9 @@ const USAGE: &str = "Usage:
   tend feishu-suggestions read <suggestion>
   tend feishu-suggestions ignore <suggestion> <revision>
   tend feishu-suggestions restore <suggestion> <revision>
+  tend feishu-suggestions ignore-chat <oc_chat_id>
+  tend feishu-suggestions ignored-chats
+  tend feishu-suggestions restore-chat <oc_chat_id>
   tend feishu-suggestions discuss <suggestion> <revision> [existing-chat]
   tend feishu-suggestions handoff <suggestion> <revision>
   tend feishu-suggestions handoff-status <suggestion> <revision>
@@ -43,6 +48,23 @@ pub fn run(args: &[String]) -> Result<()> {
             super::checked(request.call())?
         }
         ["sync"] => super::send(&http, &format!("{root}/sync"), &auth, &json!({}))?,
+        ["ignored-chats"] => super::checked(
+            http.get(&format!("{root}/ignored-chats"))
+                .set("Authorization", &auth)
+                .call(),
+        )?,
+        [command @ ("ignore-chat" | "restore-chat"), chat] => {
+            ensure!(
+                valid_feishu_chat_id(chat),
+                "expected a stable Feishu oc_ chat ID"
+            );
+            super::send(
+                &http,
+                &format!("{root}/ignored-chats"),
+                &auth,
+                &json!({"chat_id":chat,"ignored":*command=="ignore-chat"}),
+            )?
+        }
         ["read", id] if valid_id(id) => super::checked(
             http.get(&format!("{root}/{id}"))
                 .set("Authorization", &auth)

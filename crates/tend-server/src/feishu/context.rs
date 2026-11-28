@@ -1,8 +1,8 @@
 use super::{
-    RETENTION, Reader, ScanError, ScanResult, Store, evidence, locator, now, parse_excerpt,
+    Access, RETENTION, ScanError, ScanResult, Store, evidence, locator, now, parse_excerpt,
     parse_message, provider_id, rows,
 };
-use crate::store::feishu::{ContextCursor, ContextJob, ContextResult};
+use crate::store::feishu::{ContextCursor, ContextJob, ContextResult, source_since};
 use protocol::{FeishuEvidence, FeishuObservation, FeishuReference};
 use serde_json::{Value, json};
 use std::{
@@ -17,10 +17,11 @@ pub(super) const NEARBY: i64 = 2 * 3600;
 
 pub(super) fn exact(
     store: &Store,
-    reader: &Reader,
+    reader: &Access<'_>,
     chat: &str,
     ids: &[String],
     excerpt_limit: usize,
+    resumed_at_ms: Option<i64>,
 ) -> ScanResult<Vec<FeishuEvidence>> {
     let mut messages = Vec::new();
     for chunk in ids.chunks(20) {
@@ -29,6 +30,7 @@ pub(super) fn exact(
         for raw in rows(&data)? {
             if let Some(m) = parse_exact(store, raw, chat, excerpt_limit)
                 && chunk.contains(&m.id)
+                && source_since(&m, resumed_at_ms)
             {
                 messages.push(m);
             }
@@ -46,7 +48,7 @@ fn parse_exact(store: &Store, raw: &Value, chat: &str, limit: usize) -> Option<F
 
 pub(super) fn exact_one(
     store: &Store,
-    reader: &Reader,
+    reader: &Access<'_>,
     chat: &str,
     id: &str,
     limit: usize,
@@ -65,6 +67,7 @@ pub(super) struct PageQuery<'a> {
     pub chat: &'a str,
     pub thread: Option<&'a str>,
     pub from: i64,
+    pub resumed_at_ms: Option<i64>,
     pub through: i64,
     pub end: Option<i64>,
     pub order: &'a str,
@@ -80,7 +83,17 @@ pub(super) struct Page {
     pub read_to: Option<i64>,
 }
 
-pub(super) fn read_page(store: &Store, reader: &Reader, q: PageQuery<'_>) -> ScanResult<Page> {
+pub(super) fn read_page(store: &Store, reader: &Access<'_>, q: PageQuery<'_>) -> ScanResult<Page> {
+    let from = q.resumed_at_ms.map_or(q.from, |ms| q.from.max(ms / 1000));
+    if from > q.end.unwrap_or(q.through) {
+        return Ok(Page {
+            messages: Vec::new(),
+            next: None,
+            gaps: BTreeSet::new(),
+            read_from: None,
+            read_to: None,
+        });
+    }
     let mut params = json!({
         "container_id_type": if q.thread.is_some() { "thread" } else { "chat" },
         "container_id": q.thread.unwrap_or(q.chat), "page_size": q.size,
@@ -88,7 +101,7 @@ pub(super) fn read_page(store: &Store, reader: &Reader, q: PageQuery<'_>) -> Sca
         "with_sender_name": true, "card_msg_content_type": "raw_card_content",
     });
     if q.thread.is_none() {
-        params["start_time"] = json!(q.from.to_string());
+        params["start_time"] = json!(from.to_string());
         params["end_time"] = json!(q.end.unwrap_or(q.through).to_string());
         params["only_thread_root_messages"] = json!(true);
     }
@@ -129,7 +142,7 @@ pub(super) fn read_page(store: &Store, reader: &Reader, q: PageQuery<'_>) -> Sca
                 locator::resolve(raw, q.chat, Some(thread));
         }
         let at = e.created_at;
-        if at < q.from || at > q.end.unwrap_or(q.through) {
+        if at < from || at > q.end.unwrap_or(q.through) || !source_since(&e, q.resumed_at_ms) {
             continue;
         }
         if !evidence::visible(&e, q.through) {
@@ -176,11 +189,14 @@ pub(super) fn thread(job: &ContextJob) -> Option<&str> {
 
 pub(super) fn fetch(
     store: &Store,
-    reader: &Reader,
+    reader: &Access<'_>,
     job: &ContextJob,
     current: i64,
 ) -> ScanResult<ContextResult> {
     let mut gaps = BTreeSet::new();
+    if job.resumed_at_ms.is_some() {
+        gaps.insert("chat_resume_boundary".into());
+    }
     let stored_topic = thread(job);
     let mut ids = Vec::new();
     // Exact rereads cover edits and tombstones that no longer appear in the
@@ -196,14 +212,16 @@ pub(super) fn fetch(
         .chain(&job.evidence.replies)
         .chain(&job.evidence.before)
     {
-        if e.created_at >= current - RETENTION && !ids.contains(&e.id) {
+        if e.created_at >= current - RETENTION
+            && source_since(e, job.resumed_at_ms)
+            && !ids.contains(&e.id)
+        {
             ids.push(e.id.clone());
         }
     }
-    let mut cursor = job
-        .cursor
-        .as_ref()
-        .filter(|c| c.thread.as_deref() == stored_topic);
+    let mut cursor = job.cursor.as_ref().filter(|c| {
+        c.thread.as_deref() == stored_topic && c.chat_rule_version == job.chat_rule_version
+    });
     // Always check the anchor even during a continuation. A root can gain
     // a topic while an old chat listing still has more pages.
     let reread = cursor.is_some()
@@ -211,12 +229,16 @@ pub(super) fn fetch(
         || job.evidence.anchor.source.author_id.is_none();
     let mut anchor = job.evidence.anchor.clone();
     let ids = if cursor.is_some() {
-        std::slice::from_ref(&anchor.id)
+        if source_since(&anchor, job.resumed_at_ms) {
+            std::slice::from_ref(&anchor.id)
+        } else {
+            &[]
+        }
     } else {
         &ids
     };
     let mut verified = if reread {
-        exact(store, reader, &job.chat_id, ids, 1200).unwrap_or_else(|err| {
+        exact(store, reader, &job.chat_id, ids, 1200, job.resumed_at_ms).unwrap_or_else(|err| {
             gaps.insert(evidence::gap(err).into());
             Vec::new()
         })
@@ -240,7 +262,7 @@ pub(super) fn fetch(
     let mut fresh_anchor = anchor.clone();
     if let Some(fresh) = verified.iter().find(|m| m.id == anchor.id) {
         crate::store::feishu::replace_version(&mut fresh_anchor, fresh);
-    } else if reread {
+    } else if reread && source_since(&anchor, job.resumed_at_ms) {
         gaps.insert("anchor_reread_unavailable".into());
     }
     let topic = fresh_anchor
@@ -280,7 +302,21 @@ pub(super) fn fetch(
     let mut targets = if cursor.is_some() {
         job.evidence.direct.clone()
     } else {
-        exact(store, reader, &job.chat_id, &target_ids, 1200).unwrap_or_else(|err| {
+        target_ids.retain(|id| {
+            !job.evidence
+                .direct
+                .iter()
+                .any(|m| &m.id == id && !source_since(m, job.resumed_at_ms))
+        });
+        exact(
+            store,
+            reader,
+            &job.chat_id,
+            &target_ids,
+            1200,
+            job.resumed_at_ms,
+        )
+        .unwrap_or_else(|err| {
             gaps.insert(evidence::gap(err).into());
             Vec::new()
         })
@@ -302,8 +338,12 @@ pub(super) fn fetch(
         let available = known.filter(|m| evidence::visible(m, through)).or_else(|| {
             // A cached version is usable if we only lack the current version
             // at the fixed cutoff. Otherwise report unread, not fresh facts.
-            known.filter(|m| !evidence::visible(m, through))?;
-            cached.filter(|m| evidence::visible(m, through))
+            cached
+                .filter(|m| evidence::visible(m, through))
+                .filter(|m| {
+                    !source_since(m, job.resumed_at_ms)
+                        || known.is_some_and(|m| !evidence::visible(m, through))
+                })
         });
         let status = if let Some(m) = available {
             if direct_ids.insert(id.to_owned()) {
@@ -356,6 +396,7 @@ pub(super) fn fetch(
                 chat: &job.chat_id,
                 thread: topic,
                 from,
+                resumed_at_ms: job.resumed_at_ms,
                 through,
                 end: None,
                 order: "asc",
@@ -429,7 +470,7 @@ pub(super) fn fetch(
         .chain([anchor.id.clone()])
         .collect();
     let foreign = store
-        .feishu_chat_mentions(&reader.owner_open_id, &job.chat_id, &job.id)
+        .feishu_chat_mentions(reader.owner(), &job.chat_id, &job.id)
         .map_err(|_| ScanError::Storage)?;
     let mut known = seeds.clone();
     if let Some(cursor) = cursor {
@@ -590,6 +631,7 @@ pub(super) fn fetch(
             from,
             through,
             token,
+            chat_rule_version: job.chat_rule_version,
             thread: topic.map(str::to_owned),
             pages,
             complete,

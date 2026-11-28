@@ -81,6 +81,8 @@ fn cookie_routes_are_explicit_and_method_specific() {
         ),
         (Method::Post, "/api/v1/discussions/fixture/handoff"),
         (Method::Get, protocol::FEISHU_SUGGESTIONS_PATH),
+        (Method::Get, "/api/v1/feishu-suggestions/ignored-chats"),
+        (Method::Post, "/api/v1/feishu-suggestions/ignored-chats"),
         (Method::Get, "/api/v1/feishu-suggestions/fixture"),
         (
             Method::Get,

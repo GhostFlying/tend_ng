@@ -1,4 +1,4 @@
-use super::{Reader, context, evidence, now, reads};
+use super::{Reader, context, evidence, lock_rules, now, reads};
 use crate::store::{
     Store,
     feishu::{AssessmentResult, ContextJob},
@@ -9,6 +9,7 @@ use protocol::{
     FeishuAssessment, FeishuCardCopy, FeishuDisposition, FeishuEvidence, FeishuRelationship,
 };
 use serde::Deserialize;
+use serde_json::json;
 use std::{
     cmp::Ordering,
     collections::HashSet,
@@ -157,6 +158,10 @@ fn assess(
         .as_ref()
         .context("Feishu observation has no owner")?;
     ensure!(
+        store.feishu_job_current(&reader.owner_open_id, job)?,
+        "Feishu assessment no longer current"
+    );
+    ensure!(
         owner.id == reader.owner_open_id,
         "Feishu observation owner mismatch"
     );
@@ -199,6 +204,14 @@ fn assess(
         client.start_analysis(&config.cwd, INSTRUCTIONS, &config.model, &reads::tools())?;
     let context = packet.input().to_string();
     let attempt = protocol::new_id();
+    let access = reader.scoped(store, job);
+    let mut handler = AnalysisTurn {
+        store,
+        attempt: &attempt,
+        reads: reads::Reads::new(store, &access, job, &packet)?,
+        reader: &reader,
+        job,
+    };
     store
         .start_feishu_metering(
             &attempt,
@@ -206,13 +219,9 @@ fn assess(
             &client.process_identity()?,
             &config.codex_home,
             &selected_model,
+            Some((&reader.owner_open_id, job)),
         )
         .context("register Feishu attempt before requesting a model turn")?;
-    let mut handler = AnalysisTurn {
-        store,
-        attempt: &attempt,
-        reads: reads::Reads::new(store, &reader, job, &packet)?,
-    };
     let turn = client.run_metered_turn(
         TurnInput {
             thread_id: &thread,
@@ -331,9 +340,37 @@ struct AnalysisTurn<'a> {
     store: &'a Store,
     attempt: &'a str,
     reads: reads::Reads<'a>,
+    reader: &'a Reader,
+    job: &'a ContextJob,
 }
 
 impl TurnHandler for AnalysisTurn<'_> {
+    fn send_turn_frame<T>(
+        &self,
+        send: impl FnOnce(codex_app::TurnFramePermit) -> Result<T>,
+    ) -> Result<T> {
+        let timeout = Duration::from_millis(250);
+        let guard = lock_rules(&self.reader.gate)?;
+        let allowed = self
+            .store
+            .feishu_job_current(&self.reader.owner_open_id, self.job)?;
+        if !allowed {
+            // A generic failure has no conversation material. It need not
+            // delay subsequent rule changes if the pipe is stuck.
+            drop(guard);
+            return send(codex_app::TurnFramePermit::Suppress {
+                timeout,
+                tool_result: ToolOutput {
+                    success: false,
+                    body: json!({"gap":"source_unavailable"}),
+                },
+            });
+        }
+        let result = send(codex_app::TurnFramePermit::Bounded(timeout));
+        drop(guard);
+        result
+    }
+
     fn started(&mut self, turn: &str) -> Result<()> {
         if let Err(error) = self.store.bind_feishu_metering(self.attempt, turn) {
             eprintln!("Bind Feishu model turn: {error:#}");

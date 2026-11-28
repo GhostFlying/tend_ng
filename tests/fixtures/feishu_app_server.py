@@ -52,7 +52,13 @@ for line in sys.stdin:
             def retain(kind, body):
                 with rollout.open("a") as file:
                     file.write(json.dumps({"type": kind, "payload": body}, ensure_ascii=False) + "\n")
-            retain("session_meta", {"id": thread})
+            pause_rollout = root / "hold-race-rollout"
+            if pause_rollout.exists():
+                pause_rollout.unlink()
+                os.mkfifo(rollout)
+                (root / "entered-race-rollout").write_text(f"{os.getpid()}\n{rollout}\n")
+            else:
+                retain("session_meta", {"id": thread})
             result(request, {"thread": {"id": thread, "ephemeral": False, "path": str(rollout)},
                              "model": "fixture-confirmed-model", "approvalPolicy": "never", "runtimeWorkspaceRoots": [],
                              "activePermissionProfile": {"id": "tend-router-routing"},
@@ -69,6 +75,9 @@ for line in sys.stdin:
             assert params["permissions"] == "tend-router-routing"
             context = json.loads(params["input"][0]["text"])
             anchor = context["anchor"]["id"]
+            if anchor.startswith("om_race_"):
+                with (root / "race-starts.jsonl").open("a") as log:
+                    log.write(json.dumps(anchor) + "\n")
             assert "不相关的群聊" not in str(context)
             assert context["owner"]["id"] == "ou_fixture_owner" and context["owner"]["name"]
             assert len(context["before"]) <= 2 and len(context["after"]) <= 4
@@ -283,6 +292,23 @@ for line in sys.stdin:
             elif anchor == "om_spec_demo":
                 headline, request_copy = "周二演示时间", "宋青问你能否确认周二的演示时间。"
                 overview, disposition, questions = "现在等你确认时间。", "requested_of_you", []
+            elif anchor.startswith("om_rule_"):
+                assert anchor not in {"om_rule_muted_mention", "om_rule_missing_meta", "om_rule_just_before"}
+                assert all(m["id"] != "om_rule_muted_reply" for m in replies)
+                if anchor == "om_rule_resumed":
+                    ok, old = tool("feishu_read_material", {"id": "om_rule_muted_reply"})
+                    assert not ok and old["gap"] == "direct_reference_outside_observation"
+                    ok, nearby = tool("feishu_read_page", {"direction": "after"})
+                    assert ok and all(m["message"]["id"] != "om_rule_muted_reply" for m in nearby["messages"])
+                request_copy = context["anchor"]["text"].removeprefix("@你 ")
+                headline, overview, questions, disposition = request_copy, "当前等你核对。", [], "requested_of_you"
+            elif anchor in ("om_race_identity", "om_race_read"):
+                if anchor == "om_race_identity":
+                    (root.parent / "hold-race-identity").touch()
+                ok, output = tool("feishu_read_page", {"direction": "after"})
+                (root / f"{anchor}-tool-result.json").write_text(json.dumps([ok, output]))
+                headline, request_copy, overview = "并发验证", "请你核对。", "当前等你核对。"
+                questions, disposition = [], "requested_of_you"
             else:
                 headline, overview, questions, disposition = "补齐另一个发布话题", "原消息没有足够材料支持行动。", [], "unclear"
                 request_copy = "顾宁发来一条需核实的发布消息。"

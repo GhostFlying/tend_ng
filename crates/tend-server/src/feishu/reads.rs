@@ -1,5 +1,5 @@
-use super::{RETENTION, Reader, Store, context, evidence, locator, source_position};
-use crate::store::feishu::ContextJob;
+use super::{Access, RETENTION, Store, context, evidence, locator, source_position};
+use crate::store::feishu::{ContextJob, source_since};
 use codex_app::{ToolCall, ToolOutput};
 use protocol::{FeishuEvidence, FeishuObservation, FeishuReference};
 use serde::Deserialize;
@@ -64,7 +64,7 @@ struct Cursor {
 
 pub(super) struct Reads<'a> {
     store: &'a Store,
-    reader: &'a Reader,
+    reader: &'a Access<'a>,
     job: &'a ContextJob,
     pub delivered: HashMap<String, FeishuEvidence>,
     // Whether the model needs to establish a semantic connection itself.
@@ -83,7 +83,7 @@ pub(super) struct Reads<'a> {
 impl<'a> Reads<'a> {
     pub fn new(
         store: &'a Store,
-        reader: &'a Reader,
+        reader: &'a Access<'a>,
         job: &'a ContextJob,
         packet: &evidence::Packet<'_>,
     ) -> anyhow::Result<Self> {
@@ -131,7 +131,7 @@ impl<'a> Reads<'a> {
             missing_reads: HashSet::new(),
             observation: packet.observation.clone(),
             targets,
-            foreign: store.feishu_chat_mentions(&reader.owner_open_id, &job.chat_id, &job.id)?,
+            foreign: store.feishu_chat_mentions(reader.owner(), &job.chat_id, &job.id)?,
             cursors: HashMap::new(),
             read_budget: 24,
         })
@@ -215,7 +215,7 @@ impl<'a> Reads<'a> {
     }
 
     fn model(&self, message: &FeishuEvidence) -> FeishuEvidence {
-        evidence::for_model(message, &self.reader.owner_open_id)
+        evidence::for_model(message, self.reader.owner())
     }
 
     fn check_read(&mut self) -> Result<(), &'static str> {
@@ -241,7 +241,10 @@ impl<'a> Reads<'a> {
         } else {
             "related"
         };
-        if let Some(m) = cached.as_ref().filter(|m| !m.source.truncated) {
+        if let Some(m) = cached
+            .as_ref()
+            .filter(|m| !m.source.truncated || !source_since(m, self.job.resumed_at_ms))
+        {
             self.set_reference_status(&m.id, "available");
             return Ok(json!({"message":self.model(m),"through":self.through(),"scope":scope}));
         }
@@ -263,6 +266,10 @@ impl<'a> Reads<'a> {
             self.reconcile_reference_gaps();
             return Err("direct_reference_unavailable");
         };
+        if !source_since(&fresh, self.job.resumed_at_ms) {
+            self.set_reference_status(&fresh.id, "out_of_window");
+            return Err("direct_reference_outside_observation");
+        }
         if !evidence::visible(&fresh, self.through())
             || (fresh.source.withdrawn && fresh.updated_at <= fresh.created_at)
         {
@@ -335,6 +342,7 @@ impl<'a> Reads<'a> {
                 chat: &self.job.chat_id,
                 thread,
                 from,
+                resumed_at_ms: self.job.resumed_at_ms,
                 through,
                 end: Some(end),
                 order: if args.direction == Direction::Before {

@@ -1,11 +1,12 @@
+use super::{RuleGate, lock_rules};
 use crate::{
     api_error, json_response, request_bytes,
     store::{Store, discussion::Change},
 };
 use anyhow::Result;
 use protocol::{
-    FEISHU_SUGGESTIONS_PATH, FeishuDiscussionRequest, FeishuHandoffRequest, FeishuIgnoreRequest,
-    valid_id,
+    FEISHU_SUGGESTIONS_PATH, FeishuChatIgnoreRequest, FeishuDiscussionRequest,
+    FeishuHandoffRequest, FeishuIgnoreRequest, valid_feishu_chat_id, valid_id,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ pub fn serve(
     owner: Option<String>,
     assessor: Option<String>,
     scan: Option<SyncSender<()>>,
+    gate: RuleGate,
 ) -> Result<SyncSender<Request>> {
     let (tx, rx) = mpsc::sync_channel::<Request>(16);
     let mut store = Store::open(db)?;
@@ -34,6 +36,7 @@ pub fn serve(
                 owner.as_deref(),
                 assessor.as_deref(),
                 scan.as_ref(),
+                &gate,
                 &mut request,
             )
             .unwrap_or_else(|_| {
@@ -53,6 +56,7 @@ fn handle(
     owner: Option<&str>,
     agent: Option<&str>,
     scan: Option<&SyncSender<()>>,
+    gate: &RuleGate,
     request: &mut Request,
 ) -> Result<Reply> {
     let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
@@ -82,6 +86,10 @@ fn handle(
             None => json!({"suggestions":[],"next_before":null}),
         };
         body["scan"] = store.feishu_status(owner)?;
+        body["ignored_chats"] = match owner {
+            Some(owner) => json!(store.feishu_ignored_chats(owner)?),
+            None => json!([]),
+        };
         body["assessor"] = agent.map_or(
             Value::Null,
             |id| json!({"id":id,"category":super::agent::category()}),
@@ -100,6 +108,32 @@ fn handle(
     let Some(owner) = owner else {
         return Ok(api_error(404, "Feishu suggestions are not configured"));
     };
+    if rest == "/ignored-chats" {
+        return match method {
+            Method::Get => Ok((
+                200,
+                json!({"ignored_chats":store.feishu_ignored_chats(owner)?}),
+            )),
+            Method::Post => {
+                let input = match input::<FeishuChatIgnoreRequest>(request)? {
+                    Ok(input) => input,
+                    Err(reply) => return Ok(reply),
+                };
+                if !valid_feishu_chat_id(&input.chat_id) {
+                    return Ok(api_error(400, "A stable Feishu oc_ chat ID is required"));
+                }
+                {
+                    let _guard = lock_rules(gate)?;
+                    store.set_feishu_chat_ignored(owner, &input.chat_id, input.ignored)?;
+                }
+                Ok((
+                    200,
+                    json!({"chat_id":input.chat_id,"ignored":input.ignored}),
+                ))
+            }
+            _ => Ok(api_error(405, "Method not allowed")),
+        };
+    }
     let Some((id, action)) = rest
         .strip_prefix('/')
         .map(|rest| rest.split_once('/').unwrap_or((rest, "")))
