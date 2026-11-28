@@ -1,5 +1,7 @@
 """Emit native Codex usage notifications for isolated Issue tree Runs."""
+from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -22,8 +24,13 @@ def respond(call, result):
 
 
 def native_line(kind, payload):
+    timestamp = (os.environ.get("TEND_FIXTURE_BEFORE_RANGE")
+                 if payload.get("response_id") == "parent-first" else None)
     with rollout.open("a") as ledger:
-        print(json.dumps({"type": kind, "payload": payload}), file=ledger)
+        print(json.dumps({
+            "timestamp": timestamp or datetime.now(timezone.utc).isoformat(),
+            "type": kind, "payload": payload,
+        }), file=ledger)
 
 
 def evidence(cumulative, last, response, thread_id=None, turn_id=None, response_model=None):

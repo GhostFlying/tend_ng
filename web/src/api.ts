@@ -578,7 +578,17 @@ export type TokenUsageSource = {
   conflicts: number;
 };
 
+export type TokenRange =
+  "all" | "24h" | "today" | "7d" | "this_week" | "30d" | "this_month";
+
+export type TokenWindow = {
+  range: TokenRange;
+  time_zone: string;
+  as_of?: number;
+};
+
 export type TokenOverviewPage = {
+  window?: TokenWindow & { as_of: number; starts_at: number | null };
   total?: TokenBreakdown;
   sources?: TokenUsageSource[];
   issues: TokenOverviewIssue[];
@@ -588,9 +598,13 @@ export type TokenOverviewPage = {
 export async function readTokenOverview(
   parent: string | undefined,
   before: string | null,
+  window: TokenWindow,
   signal: AbortSignal,
 ) {
   const query = new URLSearchParams();
+  query.set("range", window.range);
+  query.set("time_zone", window.time_zone);
+  if (window.as_of !== undefined) query.set("as_of", String(window.as_of));
   if (parent) query.set("parent", parent);
   if (before) query.set("before", before);
   const url = `/api/v1/token-usage${query.size ? `?${query}` : ""}`;

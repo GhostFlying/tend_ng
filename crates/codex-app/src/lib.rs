@@ -326,9 +326,15 @@ impl Client {
         let (sender, events) = mpsc::sync_channel(32);
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
-                let message = line
-                    .context("read App Server JSON-RPC")
-                    .and_then(|line| Ok(serde_json::from_str(&line)?));
+                let message = line.context("read App Server JSON-RPC").and_then(|line| {
+                    let mut event: Value = serde_json::from_str(&line)?;
+                    if event["method"] == RESPONSE_COMPLETED {
+                        // Capture at pipe receipt, before turn startup, a
+                        // synchronous tool or control RPC can delay handling.
+                        event["_tend_received_at"] = json!(protocol::unix_millis());
+                    }
+                    Ok(event)
+                });
                 let failed = message.is_err();
                 if sender.send(message).is_err() || failed {
                     break;
@@ -1195,9 +1201,16 @@ fn observe_response(
     let Some(event_turn) = p["turnId"].as_str().filter(|id| usage::valid_native_id(id)) else {
         return;
     };
-    let Some(response) = usage::Response::from_event(p) else {
+    let Some(mut response) = usage::Response::from_event(p) else {
         return;
     };
+    response.meter.occurrence = event["_tend_received_at"]
+        .as_i64()
+        .filter(|&millis| millis > 0)
+        .map(|millis| protocol::RequestOccurrence {
+            millis,
+            native: false,
+        });
     if event_thread == thread && event_turn == turn {
         handler.request_usage(thread, turn, response);
     } else if event_thread != thread

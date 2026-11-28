@@ -31,6 +31,7 @@ mod short_numbers;
 mod tend_review;
 mod timing;
 mod token_usage;
+pub(crate) use token_usage::range::Window as TokenUsageWindow;
 pub(crate) use token_usage::system as agent_metering;
 pub(crate) mod web_sessions;
 mod work;
@@ -102,7 +103,8 @@ const FEISHU_SOURCE_EXPIRY_SCHEMA: i64 = 57;
 const AGENT_CATEGORIES_SCHEMA: i64 = 58;
 const ISSUE_NATIVE_REPLIES_SCHEMA: i64 = 59;
 const FEISHU_CHAT_RULES_SCHEMA: i64 = 60;
-pub(crate) const SCHEMA_VERSION: i64 = FEISHU_CHAT_RULES_SCHEMA;
+const TOKEN_TIME_RANGES_SCHEMA: i64 = 61;
+pub(crate) const SCHEMA_VERSION: i64 = TOKEN_TIME_RANGES_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -413,6 +415,9 @@ impl Store {
         }
         if version < FEISHU_CHAT_RULES_SCHEMA {
             feishu::migrate_chat_rules(&tx)?;
+        }
+        if version < TOKEN_TIME_RANGES_SCHEMA {
+            token_usage::range::migrate(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

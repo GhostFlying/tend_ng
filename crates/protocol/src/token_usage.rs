@@ -638,10 +638,42 @@ mod model_tests {
     }
 }
 
+/// Time of the individual response, independent of ledger ingestion. Prefer
+/// a native record over notification receipt when both identify the request.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RequestOccurrence {
+    pub millis: i64,
+    pub native: bool,
+}
+
+impl RequestOccurrence {
+    pub fn merge(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (None, time) | (time, None) => time,
+            (Some(a), Some(b)) => Some(if (!a.native, a.millis) <= (!b.native, b.millis) {
+                a
+            } else {
+                b
+            }),
+        }
+    }
+}
+
+pub fn unix_millis() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|value| value.as_millis().try_into().ok())
+        .unwrap_or_default()
+}
+
 /// Request evidence stored alongside the original flat counts JSON. This
 /// reads legacy records and preserves the count payload on older peers.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RequestMeter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<RequestOccurrence>,
     #[serde(flatten)]
     pub counts: TokenCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -663,6 +695,7 @@ impl RequestMeter {
     /// Apply only after corroborating the response identity. An older wire
     /// observation can contain only optional defaults and no model evidence.
     pub fn normalized(mut self) -> Self {
+        self.occurrence = self.occurrence.filter(|time| time.millis > 0);
         if !self.provider_counts {
             self.counts = self.counts.without_unproven_optional_zeros();
         }
@@ -674,6 +707,7 @@ impl RequestMeter {
 
     pub fn merge(&self, other: &Self) -> Option<Self> {
         Some(Self {
+            occurrence: RequestOccurrence::merge(self.occurrence, other.occurrence),
             counts: self.counts.merge_reported(
                 self.provider_counts,
                 other.counts,
@@ -730,6 +764,8 @@ pub struct RunTokenUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<TokenModel>,
     pub observed_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<RequestOccurrence>,
 }
 
 impl RunTokenUsage {
@@ -750,6 +786,39 @@ impl RunTokenUsage {
             })
             && RequestMeter::valid_evidence(self.last, self.model.as_ref())
             && self.observed_at > 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenRange {
+    #[default]
+    All,
+    #[serde(rename = "24h")]
+    Last24Hours,
+    Today,
+    #[serde(rename = "7d")]
+    Last7Days,
+    ThisWeek,
+    #[serde(rename = "30d")]
+    Last30Days,
+    ThisMonth,
+}
+
+impl std::str::FromStr for TokenRange {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "all" => Ok(Self::All),
+            "24h" => Ok(Self::Last24Hours),
+            "today" => Ok(Self::Today),
+            "7d" => Ok(Self::Last7Days),
+            "this_week" => Ok(Self::ThisWeek),
+            "30d" => Ok(Self::Last30Days),
+            "this_month" => Ok(Self::ThisMonth),
+            _ => Err(()),
+        }
     }
 }
 
@@ -847,6 +916,8 @@ pub enum TokenSourceGap {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NativeTokenRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<RequestOccurrence>,
     pub response_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child: Option<NativeTurnKey>,

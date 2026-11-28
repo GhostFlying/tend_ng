@@ -1,6 +1,8 @@
 """Collect native usage through real Server and Runner processes with replay and optional Web QA."""
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import http.client
 import http.server
 import json
@@ -98,8 +100,15 @@ def test_tree(args):
         settings["slot_limit"] = 3
         config.write_text(json.dumps(settings))
         token = "isolated-token-usage-fixture"
+        zone = ZoneInfo("Asia/Shanghai")
+        # Avoid a civil-date rollover during process restart and browser QA.
+        if datetime.now(zone).strftime("%H:%M") >= "23:56":
+            zone = ZoneInfo("Asia/Tokyo")
+        calendar_start = datetime.now(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+        before_range = (calendar_start - timedelta(milliseconds=1)).isoformat()
         env = {**os.environ, "TEND_TOKEN": token, "TEND_URL": f"http://{address}",
-               "CODEX_HOME": str(root / "codex-home")}
+               "CODEX_HOME": str(root / "codex-home"), "TEND_FIXTURE_BEFORE_RANGE": before_range,
+               "TEND_FIXTURE_TIME_ZONE": zone.key, "PYTHONDONTWRITEBYTECODE": "1"}
         command = [args.runner, "--config", config, "--db", root / "runner.sqlite"]
 
         def cli(*words):
@@ -223,6 +232,19 @@ def test_tree(args):
             assert children == cli("token-usage", "overview", "--parent", f"#{number}")
             assert "total" not in children and children["next_before"] is None
             assert {row["issue_id"] for row in children["issues"]} == {missing, metered}
+            dated = cli("token-usage", "overview", "--range", "today", "--time-zone", zone.key)
+            cutoff = dated["window"]["as_of"]
+            query = f"range=today&time_zone={zone.key}&as_of={cutoff}"
+            assert dated == get(f"{overview_path}?{query}"), "CLI and HTTP use the same cutoff and contract"
+            assert dated["window"]["starts_at"] >= int(calendar_start.timestamp() * 1000)
+            [dated_root] = [row for row in dated["issues"] if row["issue_id"] == parent]
+            assert dated_root["direct"]["total_tokens"]["tokens"] == "16400", dated_root
+            assert dated_root["subtree"]["total_tokens"]["tokens"] == "102400", dated_root
+            assert dated["total"]["total_tokens"]["tokens"] == "102400"
+            dated_children = get(f"{overview_path}?{query}&parent={parent}")
+            assert dated_children["window"] == dated["window"]
+            assert next(row["direct"] for row in dated_children["issues"]
+                        if row["issue_id"] == metered)["total_tokens"]["tokens"] == "86000"
             assert get(f"{overview_path}?parent={metered}")["issues"] == []
             get(f"{overview_path}?parent=missing-fixture", 404)
             get(f"{overview_path}?before=invalid", 400)

@@ -266,6 +266,7 @@ fn apply(
                 continue;
             };
             let meter = RequestMeter {
+                occurrence: native.occurrence,
                 counts,
                 model: native.model.clone(),
                 provider_counts: false,

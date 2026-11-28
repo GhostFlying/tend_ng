@@ -7,9 +7,9 @@
 .usage-page-toolbar {
   display: flex;
   flex-wrap: wrap;
-  justify-content: flex-end;
-  align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  align-items: end;
+  gap: 10px 16px;
 }
 
 .usage-tree-heading p {
@@ -208,5 +208,104 @@
 @media (max-width: 760px) {
   .usage-source-list {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.usage-range {
+  min-inline-size: 0;
+  flex: 1 1 auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.usage-range-title {
+  padding: 0;
+  margin-block-end: 5px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.usage-range-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.usage-range-option {
+  position: relative;
+  display: inline-grid;
+}
+
+.usage-range-option input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.usage-range-option span {
+  display: grid;
+  min-height: 36px;
+  place-items: center;
+  padding-inline: 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--label);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.usage-range-option input:hover + span {
+  background: var(--active);
+}
+
+.usage-range-option input:checked + span {
+  border-color: var(--muted);
+  background: var(--active);
+  font-weight: 700;
+}
+
+.usage-range-option input:focus-visible + span {
+  outline: 2px solid currentColor;
+  outline-offset: 1px;
+}
+
+.usage-window-note {
+  margin: 8px 0 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 760px) {
+  .usage-page-toolbar {
+    position: relative;
+  }
+
+  .usage-range {
+    flex-basis: 100%;
+  }
+
+  .usage-range-options {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .usage-range-option span,
+  .usage-page-toolbar button {
+    min-height: 44px;
+    padding-inline: 4px;
+  }
+
+  /* Refresh fills the spare eighth cell of the two-by-four mobile controls. */
+  .usage-page-toolbar button {
+    position: absolute;
+    inset-inline-end: 0;
+    inset-block-end: 0;
+    inline-size: calc((100% - 15px) / 4);
   }
 }

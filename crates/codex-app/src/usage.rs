@@ -4,7 +4,7 @@
 //! the wire values with exact per-response evidence from this turn's append
 //! segment. Never substitute counts from the file for missing wire fields.
 use protocol::{
-    ModelRepair, RequestMeter, TokenCounts, TokenModel, TokenSourceGap,
+    ModelRepair, RequestMeter, RequestOccurrence, TokenCounts, TokenModel, TokenSourceGap,
     TokenSourceGap::SourceUnreadable,
 };
 use serde::Deserialize;
@@ -47,6 +47,7 @@ impl Response {
         Some(Self {
             id: id.to_owned(),
             meter: RequestMeter {
+                occurrence: None,
                 counts,
                 model: Some(model),
                 provider_counts,
@@ -315,6 +316,8 @@ struct Notice {
 
 #[derive(Deserialize)]
 struct Envelope {
+    #[serde(default)]
+    timestamp: Value,
     payload: NativeRecord,
 }
 
@@ -331,6 +334,18 @@ struct NativeRecord {
     requested_model: Value,
     #[serde(skip)]
     model: Option<TokenModel>,
+    #[serde(skip)]
+    occurrence: Option<RequestOccurrence>,
+}
+
+fn native_occurrence(timestamp: &Value) -> Option<RequestOccurrence> {
+    let millis = chrono::DateTime::parse_from_rfc3339(timestamp.as_str()?)
+        .ok()?
+        .timestamp_millis();
+    (millis > 0).then_some(RequestOccurrence {
+        millis,
+        native: true,
+    })
 }
 
 #[derive(Deserialize)]
@@ -615,12 +630,17 @@ fn snapshot(
         );
         let record = records.entry(cursor).or_insert_with(|| NativeTokenRecord {
             response_id: response.to_owned(),
+            occurrence: None,
             child,
             counts,
             invalid: false,
             variant: None,
             model: None,
         });
+        if !legacy && valid {
+            record.occurrence =
+                RequestOccurrence::merge(record.occurrence, native_occurrence(&value["timestamp"]));
+        }
         record.invalid |= !valid;
         let merge_model = if legacy {
             TokenModel::merge_legacy
@@ -813,12 +833,15 @@ impl Collector {
                     continue;
                 };
                 if tag.kind == RECORD {
-                    if let Ok(mut payload) =
-                        serde_json::from_slice::<Envelope>(&line).map(|e| e.payload)
+                    if let Ok(Envelope {
+                        timestamp,
+                        mut payload,
+                    }) = serde_json::from_slice::<Envelope>(&line)
                         && payload.thread_id == thread
                         && payload.turn_id == turn
                         && payload.valid()
                     {
+                        payload.occurrence = native_occurrence(&timestamp);
                         payload.model = Some(self.model.for_response(
                             &payload.response_model,
                             &payload.requested_model,
@@ -870,6 +893,7 @@ impl Collector {
                     accepted.push((
                         record.response_id.clone(),
                         RequestMeter {
+                            occurrence: record.occurrence,
                             counts: last.without_unproven_optional_zeros(),
                             model: record.model.clone(),
                             provider_counts: false,
@@ -961,6 +985,29 @@ mod tests {
 
     fn notice(last: i64, cursor: i64) -> Value {
         json!({"total":{"totalTokens":cursor}, "last": {"totalTokens":last,"cachedInputTokens":0}})
+    }
+
+    #[test]
+    fn native_response_time_survives_live_matching_and_explicit_history() -> anyhow::Result<()> {
+        let fixture = Fixture::new()?;
+        let path = fixture.0.join("rollout-dated-thread.jsonl");
+        let time = "2026-11-02T00:00:00.123+08:00";
+        let expected = native_occurrence(&json!(time)).unwrap();
+        let mut entry = record("thread", "turn", "resp", 10, 10);
+        entry["timestamp"] = json!(time);
+        let mut live = Collector::new(&path, "thread", false)?.unwrap();
+        fs::write(&path, format!("{entry}\n"))?;
+        live.notice(&notice(10, 10));
+        assert_eq!(
+            live.matched("thread", "turn")?[0].1.occurrence,
+            Some(expected)
+        );
+        let historical = native_snapshot(File::open(&path)?, "thread", "turn", false).unwrap();
+        assert_eq!(historical[0].occurrence, Some(expected));
+        let old_digest =
+            native_snapshot_legacy(File::open(&path)?, "thread", "turn", false).unwrap();
+        assert_eq!(old_digest[0].occurrence, None);
+        Ok(())
     }
 
     #[test]

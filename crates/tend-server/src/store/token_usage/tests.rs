@@ -82,6 +82,7 @@ pub(super) fn observation(run: &RunObservation, cursor: i64, total: Option<i64>)
             ..TokenCounts::default()
         },
         observed_at: 42,
+        occurrence: None,
         model: None,
     }
 }
@@ -659,6 +660,7 @@ fn page(item: i64, offset: i64, counts: &[(i64, i64)], done: bool) -> protocol::
             records: counts
                 .iter()
                 .map(|(key, count)| protocol::NativeTokenRecord {
+                    occurrence: None,
                     response_id: format!("resp-{key}"),
                     child: None,
                     counts: Some(TokenCounts {
@@ -936,6 +938,7 @@ fn native_recheck_does_not_hide_a_conflicting_live_actual_model() -> Result<()> 
 fn compatible_agent_repair_can_release_a_held_issue_model_without_adding_usage() {
     let actual = TokenModel::Response("gpt-6.2-sol".into());
     let issue = RequestMeter {
+        occurrence: None,
         counts: TokenCounts {
             total_tokens: Some(863),
             ..Default::default()
@@ -947,6 +950,7 @@ fn compatible_agent_repair_can_release_a_held_issue_model_without_adding_usage()
         provider_counts: false,
     };
     let agent = RequestMeter {
+        occurrence: None,
         counts: TokenCounts {
             input_tokens: Some(831),
             ..Default::default()

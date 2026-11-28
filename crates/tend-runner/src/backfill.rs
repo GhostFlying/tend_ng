@@ -124,13 +124,19 @@ impl Scanner {
         }) {
             self.cached = None;
             match self.snapshot(work) {
-                Ok((records, active, child_gap)) => {
+                Ok((mut records, active, child_gap)) => {
+                    // The deployed page digest predates occurrence metadata.
+                    // Preserve it across Reader swaps in either direction.
+                    let times: Vec<_> = records.iter_mut().map(|r| r.occurrence.take()).collect();
                     let bytes = if work.include_children {
                         serde_json::to_vec(&(&records, active, child_gap))
                     } else {
                         serde_json::to_vec(&(&records, active))
                     }
                     .expect("serializable Token evidence");
+                    for (record, time) in records.iter_mut().zip(times) {
+                        record.occurrence = time;
+                    }
                     self.cached = Some(Snapshot {
                         item: work.item,
                         digest: format!("{:x}", Sha256::digest(bytes)),

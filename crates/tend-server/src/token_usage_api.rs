@@ -1,7 +1,10 @@
-use crate::{api_error, json_response, request_bytes, store::Store};
+use crate::{
+    api_error, json_response, request_bytes,
+    store::{Store, TokenUsageWindow},
+};
 use anyhow::Result;
 use protocol::{
-    StartTokenBackfill, TOKEN_BACKFILL_PATH, TOKEN_REBUILD_PATH, TokenOverviewCursor,
+    StartTokenBackfill, TOKEN_BACKFILL_PATH, TOKEN_REBUILD_PATH, TokenOverviewCursor, TokenRange,
     TokenUsageScope,
 };
 use serde_json::Value;
@@ -18,6 +21,8 @@ pub fn overview(store: &Store, method: &Method, query: &str) -> Result<(u16, Val
         return Ok(api_error(405, "method not allowed"));
     }
     let (mut parent, mut before) = (None, None);
+    let (mut range, mut time_zone, mut as_of) = (None, None, None);
+    let now = protocol::unix_millis();
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
         match key.as_ref() {
             "parent" if parent.is_none() => {
@@ -32,6 +37,27 @@ pub fn overview(store: &Store, method: &Method, query: &str) -> Result<(u16, Val
                 };
                 before = Some(cursor);
             }
+            "range" if range.is_none() => {
+                let Ok(value) = value.parse::<TokenRange>() else {
+                    return Ok(api_error(400, "invalid Token usage range"));
+                };
+                range = Some(value);
+            }
+            "time_zone" if time_zone.is_none() => {
+                let Ok(value) = value.parse::<chrono_tz::Tz>() else {
+                    return Ok(api_error(400, "invalid IANA time zone"));
+                };
+                time_zone = Some(value);
+            }
+            "as_of" if as_of.is_none() => {
+                let Ok(value) = value.parse::<i64>() else {
+                    return Ok(api_error(400, "invalid Token usage cutoff"));
+                };
+                if value <= 0 || value > now {
+                    return Ok(api_error(400, "invalid Token usage cutoff"));
+                }
+                as_of = Some(value);
+            }
             _ => return Ok(api_error(400, "invalid Token usage query")),
         }
     }
@@ -42,9 +68,23 @@ pub fn overview(store: &Store, method: &Method, query: &str) -> Result<(u16, Val
         },
         None => None,
     };
+    let explicit_window = range.is_some() || time_zone.is_some() || as_of.is_some();
+    let Some(window) = TokenUsageWindow::new(
+        range.unwrap_or_default(),
+        time_zone.unwrap_or(chrono_tz::Asia::Shanghai),
+        as_of.unwrap_or(now),
+    ) else {
+        return Ok(api_error(400, "invalid Token usage window"));
+    };
     Ok(
-        match store.token_overview(parent.as_deref(), before.as_ref())? {
-            Some(page) => (200, serde_json::to_value(page)?),
+        match store.token_overview_at(parent.as_deref(), before.as_ref(), window)? {
+            Some(page) => {
+                let mut body = serde_json::to_value(page)?;
+                if explicit_window {
+                    body["window"] = serde_json::to_value(window)?;
+                }
+                (200, body)
+            }
             None => api_error(404, "Issue not found"),
         },
     )

@@ -422,6 +422,7 @@ fn count(
     }
     stats.conflicts += if conflict { sign } else { 0 };
     let unknown = RequestMeter {
+        occurrence: None,
         counts: TokenCounts::default(),
         model: Some(TokenModel::Unresolved),
         provider_counts: false,
@@ -480,7 +481,7 @@ fn persist(
         use protocol::TokenConflictPolicy::{PreferNative, PreferServer};
         let old: RequestMeter = serde_json::from_str(&old_raw)?;
         let merged = old.clone().normalized().merge(&meter);
-        let (next, disagreement) = match (merged, old_conflict, native_policy) {
+        let (mut next, disagreement) = match (merged, old_conflict, native_policy) {
             (_, Some(_), Some(PreferNative)) => (meter, None),
             (_, Some(_), Some(PreferServer)) => (old.clone(), None),
             (_, Some(conflict), _) => (old.clone(), Some(conflict)),
@@ -489,6 +490,7 @@ fn persist(
             (None, _, Some(PreferServer)) => (old.clone(), None),
             (None, _, _) => (old.clone(), Some(serde_json::to_string(&meter)?)),
         };
+        next.occurrence = next.occurrence.or(old.occurrence);
         let old_had_conflict = db.prepare_cached(
             "SELECT conflict IS NOT NULL FROM token_agent_requests WHERE thread=?1 AND turn=?2 AND response=?3"
         )?.query_row(params![thread, turn, response], |r| r.get::<_, bool>(0))?;
@@ -616,9 +618,37 @@ pub(super) struct SourceUsage {
     conflicts: i64,
 }
 
+fn read_slice(db: &Connection, slice: &super::range::Slice) -> Result<BTreeMap<String, Stats>> {
+    let mut sources = BTreeMap::<String, Stats>::new();
+    let mut query = db.prepare_cached(
+        "SELECT t.source, q.meter, q.conflict IS NOT NULL, q.shadowed, f.selected_model
+         FROM token_agent_requests q INDEXED BY token_agent_requests_occurrence
+         CROSS JOIN token_agent_turns t USING(thread,turn)
+         LEFT JOIN token_feishu_attempt_launch f ON f.attempt=t.attempt
+         WHERE json_extract(q.meter, '$.occurrence.millis') >= ?1
+           AND json_extract(q.meter, '$.occurrence.millis') < ?2",
+    )?;
+    let mut rows = query.query([slice.start, slice.end])?;
+    while let Some(row) = rows.next()? {
+        let source: String = row.get(0)?;
+        let meter = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        let selected = row.get_ref(4)?.as_str_or_null()?;
+        count(
+            sources.entry(source).or_default(),
+            &meter,
+            selected,
+            row.get(2)?,
+            row.get(3)?,
+            1,
+        );
+    }
+    Ok(sources)
+}
+
 pub(super) fn read_overview(
     db: &Connection,
     issue: Summary,
+    slice: &super::range::Slice,
 ) -> Result<(Breakdown, Vec<SourceUsage>)> {
     let mut tally: Tally = issue.tally.clone();
     let mut rows = vec![SourceUsage {
@@ -630,8 +660,22 @@ pub(super) fn read_overview(
         responses_without_usage: None,
         conflicts: 0,
     }];
+    let mut selected = read_slice(db, slice)?;
     for source in Source::ALL {
-        let stats = read(db, source.key())?;
+        let mut stats = if slice.sign < 0 {
+            read(db, source.key())?
+        } else {
+            Stats::default()
+        };
+        if let Some(slice_stats) = selected.remove(source.key()) {
+            stats
+                .summary
+                .tally
+                .merge(&slice_stats.summary.tally, slice.sign);
+            stats.shared_issue_responses += slice_stats.shared_issue_responses * slice.sign;
+            stats.responses_without_usage += slice_stats.responses_without_usage * slice.sign;
+            stats.conflicts += slice_stats.conflicts * slice.sign;
+        }
         tally.merge(&stats.summary.tally, 1);
         rows.push(SourceUsage {
             source: source.key(),
@@ -660,6 +704,7 @@ mod tests {
         Response {
             id: id.into(),
             meter: RequestMeter {
+                occurrence: None,
                 counts: TokenCounts {
                     total_tokens: total,
                     ..TokenCounts::default()
@@ -1046,6 +1091,7 @@ mod tests {
                 Response {
                     id: "response".into(),
                     meter: RequestMeter {
+                        occurrence: None,
                         counts: TokenCounts::from_fields([1050, 1000, hit, 0, 50, 0].map(Some)),
                         model: Some(TokenModel::Unresolved),
                         provider_counts: true,
@@ -1240,6 +1286,7 @@ mod tests {
             let observed = |total| Response {
                 id: selected.response_id.clone(),
                 meter: RequestMeter {
+                    occurrence: None,
                     counts: TokenCounts {
                         total_tokens: Some(total),
                         ..selected.last
@@ -1325,6 +1372,7 @@ mod tests {
             let counts =
                 TokenCounts::from_fields([Some(863), Some(831), Some(180), None, Some(32), None]);
             let meter = RequestMeter {
+                occurrence: None,
                 counts,
                 model: Some(model),
                 provider_counts: false,

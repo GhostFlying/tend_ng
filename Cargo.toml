@@ -18,3 +18,5 @@ ureq = { version = "2.12", default-features = false, features = ["json"] }
 uuid = { version = "1.18", features = ["v4"] }
 protocol = { path = "crates/protocol" }
 codex-app = { path = "crates/codex-app" }
+chrono = { version = "0.4.42", default-features = false, features = ["std"] }
+chrono-tz = "0.10.4"

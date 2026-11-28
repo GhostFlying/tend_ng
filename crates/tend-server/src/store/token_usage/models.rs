@@ -646,6 +646,7 @@ mod tests {
         fields: [Option<i64>; 6],
     ) {
         let meter = RequestMeter {
+            occurrence: None,
             counts: TokenCounts::from_fields(fields),
             model: Some(TokenModel::Response(id.to_owned())),
             provider_counts: true,
@@ -868,6 +869,7 @@ mod tests {
             (None, None, None, Some(0)),
         ] {
             let meter = RequestMeter {
+                occurrence: None,
                 counts: TokenCounts {
                     cache_miss_input_tokens: miss,
                     ..TokenCounts::from_fields([None, input, read, write, Some(0), None])

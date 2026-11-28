@@ -8,6 +8,7 @@ const {
   TEND_URL: url,
   TEND_TOKEN: token,
   TEND_SCREENSHOTS: images,
+  TEND_FIXTURE_TIME_ZONE: timeZone = "Asia/Shanghai",
 } = process.env;
 const [root, missing, metered, empty, parent] = process.argv.slice(2);
 assert(url && token && root && missing && metered && empty && parent);
@@ -48,6 +49,7 @@ try {
     const page = await browser.newPage({
       viewport: { width, height },
       colorScheme: "light",
+      timezoneId: timeZone,
     });
     const errors = [];
     const queries = [];
@@ -57,7 +59,8 @@ try {
       if (isAnonymousSessionProbe(message)) return;
       if (
         message.type() === "error" &&
-        message.location().url.includes(`${endpoint}?parent=`) &&
+        message.location().url.includes(`${endpoint}?`) &&
+        new URL(message.location().url).searchParams.get("parent") === parent &&
         /\b503\b/.test(message.text())
       ) {
         injected++;
@@ -68,7 +71,8 @@ try {
     });
     page.on("request", (request) => {
       const requestURL = new URL(request.url());
-      if (requestURL.pathname === endpoint) queries.push(requestURL.search);
+      if (requestURL.pathname === endpoint)
+        queries.push(Object.fromEntries(requestURL.searchParams));
     });
 
     // Follow the shared address in a new, signed-out context before navigating from either menu.
@@ -76,10 +80,16 @@ try {
     await page.getByLabel("访问令牌").fill(token);
     await page.getByRole("button", { name: "连接", exact: true }).click();
     await ready(page);
-    assert.deepEqual(queries, [""], "one root page, no eager child reads");
+    const baseQuery = { range: "all", time_zone: timeZone };
+    assert(await page.getByRole("radio", { name: "全部" }).isChecked());
+    assert.deepEqual(
+      queries,
+      [baseQuery],
+      "one root page, no eager child reads",
+    );
     assert.equal((await page.reload())?.status(), 200);
     await ready(page);
-    assert.deepEqual(queries, ["", ""]);
+    assert.deepEqual(queries, [baseQuery, baseQuery]);
 
     if (width === 390) {
       const phone = page.getByRole("navigation", { name: "手机导航" });
@@ -111,7 +121,7 @@ try {
       await sidebar.getByRole("link", { name: "Token 用量" }).click();
     }
     await ready(page);
-    assert.deepEqual(queries, ["", "", ""]);
+    assert.deepEqual(queries, [baseQuery, baseQuery, baseQuery]);
     const coverage = page.locator(".usage-overview .token-coverage");
     const method = page.locator(".usage-overview .usage-method > summary");
     await method.click();
@@ -135,7 +145,9 @@ try {
     );
 
     // Only an expanded branch reads children, and a retry does not reset siblings.
-    const childrenRead = `${url}${endpoint}?parent=${parent}`;
+    const childrenRead = (target) =>
+      target.pathname === endpoint &&
+      target.searchParams.get("parent") === parent;
     await page.route(
       childrenRead,
       (route) =>
@@ -272,12 +284,14 @@ try {
       0,
     );
     await rootRow.getByText(`#${root} 模型明细`, { exact: true }).click();
+    const as_of = queries[3].as_of;
+    assert.match(as_of, /^\d+$/);
     assert.deepEqual(queries, [
-      "",
-      "",
-      "",
-      `?parent=${parent}`,
-      `?parent=${parent}`,
+      baseQuery,
+      baseQuery,
+      baseQuery,
+      { ...baseQuery, parent, as_of },
+      { ...baseQuery, parent, as_of },
     ]);
     await noOverflow(page, width);
     if (images) {
@@ -309,7 +323,8 @@ try {
           '.usage-tree-list[aria-label="顶层 Issue"] > li',
         ).length === 34,
     );
-    assert.match(queries.at(-1), /^\?before=v1\./);
+    assert.match(queries.at(-1).before, /^v1\./);
+    assert.equal(queries.at(-1).as_of, as_of);
     assert.equal(
       await page.getByRole("button", { name: "加载更多" }).count(),
       0,
@@ -324,6 +339,60 @@ try {
       .locator(".token-section .token-total bdi")
       .getByText("86,000", { exact: true })
       .waitFor();
+    await page.goto(direct);
+    await ready(page);
+    const expectTotal = (total) =>
+      page
+        .locator(".usage-overview .token-total bdi")
+        .getByText(total, { exact: true })
+        .waitFor();
+    await page.getByRole("radio", { name: "今天", exact: true }).check();
+    await expectTotal("102,400");
+    await page.getByText("只统计有请求时刻的记录", { exact: false }).waitFor();
+    assert.equal(
+      await page.getByRole("list", { name: `#${root} 的直接子级` }).count(),
+      0,
+    );
+    assert.equal(await rootRow.locator(".usage-tree-coverage").count(), 0);
+    assert.deepEqual(
+      await rootRow.locator(".usage-tree-tokens").allTextContents(),
+      ["16,400", "102,400"],
+    );
+    assert.equal(
+      await page
+        .locator(".usage-overview .model-row")
+        .filter({ hasText: "gpt-6.2-sol" })
+        .count(),
+      0,
+    );
+    await noOverflow(page, width);
+    if (images) {
+      await page.screenshot({
+        path: join(images, `token-usage-today-${width}.png`),
+      });
+    }
+    await rootRow.getByRole("button", { name: `展开 #${root} 的子级` }).click();
+    await meteredLink.waitFor();
+    const todayCutoff = queries.at(-1).as_of;
+    assert.equal(queries.at(-1).range, "today");
+    assert.equal(queries.at(-1).parent, parent);
+    assert.match(todayCutoff, /^\d+$/);
+    await page.getByRole("button", { name: "加载更多" }).click();
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll(
+          '.usage-tree-list[aria-label="顶层 Issue"] > li',
+        ).length === 34,
+    );
+    assert.equal(queries.at(-1).as_of, todayCutoff);
+    assert.equal(queries.at(-1).range, "today");
+    await page.getByRole("radio", { name: "最近 7d", exact: true }).check();
+    await expectTotal("127,200");
+    assert.equal(queries.at(-1).range, "7d");
+    assert.equal(queries.at(-1).as_of, undefined);
+    await page.getByRole("radio", { name: "全部", exact: true }).check();
+    await expectTotal("127,200");
+    await rootRow.locator(".usage-tree-coverage").first().waitFor();
     assert.deepEqual(errors, [], `console and script errors at ${width}px`);
     assert.equal(injected, 1);
     await page.close();

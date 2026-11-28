@@ -1,4 +1,4 @@
-use super::{Breakdown, Summary, breakdown};
+use super::{Breakdown, Summary, range::Window};
 use crate::store::Store;
 use anyhow::{Result, ensure};
 use protocol::TokenOverviewCursor;
@@ -79,14 +79,33 @@ struct OverviewIssue {
 }
 
 impl Store {
+    #[cfg(test)]
     pub fn token_overview(
         &self,
         parent: Option<&str>,
         before: Option<&TokenOverviewCursor>,
     ) -> Result<Option<TokenOverview>> {
+        self.token_overview_at(
+            parent,
+            before,
+            Window::new(
+                protocol::TokenRange::All,
+                chrono_tz::Asia::Shanghai,
+                protocol::unix_millis(),
+            )
+            .expect("system clock is representable"),
+        )
+    }
+
+    pub fn token_overview_at(
+        &self,
+        parent: Option<&str>,
+        before: Option<&TokenOverviewCursor>,
+        window: Window,
+    ) -> Result<Option<TokenOverview>> {
         // A root page and its total must see the same sync/rebuild snapshot.
         let tx = self.db.unchecked_transaction()?;
-        let (total, sources) = if let Some(parent) = parent {
+        if let Some(parent) = parent {
             if !tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM issues WHERE id = ?1)",
                 [parent],
@@ -94,23 +113,19 @@ impl Store {
             )? {
                 return Ok(None);
             }
-            (None, None)
-        } else {
-            let (total, sources) = super::system::read_overview(&tx, read_global(&tx)?)?;
-            (Some(total), Some(sources))
-        };
+        }
         let (source_seq, issue_id) = before
             .map(|key| (key.source_seq, key.issue_id.as_str()))
             // Valid Issue IDs sort before '~', including at the largest sequence.
             .unwrap_or((i64::MAX, "~"));
-        let mut issues = Vec::with_capacity(PAGE_SIZE);
+        let mut issue_rows = Vec::with_capacity(PAGE_SIZE);
         let mut last = None;
         let mut next_before = None;
         {
             let mut query = tx.prepare_cached(PAGE_QUERY)?;
             let mut rows = query.query(params![parent, source_seq, issue_id, PAGE_SIZE + 1])?;
             while let Some(row) = rows.next()? {
-                if issues.len() == PAGE_SIZE {
+                if issue_rows.len() == PAGE_SIZE {
                     next_before = last.as_ref().map(TokenOverviewCursor::encode);
                     break;
                 }
@@ -119,15 +134,56 @@ impl Store {
                     source_seq: row.get(5)?,
                     issue_id: issue.clone(),
                 });
-                issues.push(OverviewIssue {
-                    issue_id: issue,
-                    number: row.get(1)?,
-                    title: row.get(2)?,
-                    direct: breakdown(row.get(3)?)?,
-                    subtree: breakdown(row.get(4)?)?,
-                    has_children: row.get(6)?,
-                });
+                issue_rows.push((
+                    issue,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, bool>(6)?,
+                ));
             }
+        }
+        let slice = window.slice();
+        let ids: Vec<&str> = issue_rows.iter().map(|row| row.0.as_str()).collect();
+        let (mut tallies, total) = super::range::issues(&tx, parent.is_none(), &ids, &slice)?;
+        let (total, sources) = if parent.is_none() {
+            let mut issue = if window.all() {
+                read_global(&tx)?
+            } else {
+                Summary::default()
+            };
+            issue.tally.merge(&total, slice.sign);
+            let (total, sources) = super::system::read_overview(&tx, issue, &slice)?;
+            (Some(total), Some(sources))
+        } else {
+            (None, None)
+        };
+        let mut issues = Vec::with_capacity(issue_rows.len());
+        for (issue_id, number, title, direct, subtree, has_children) in issue_rows {
+            let read = |raw: Option<String>| -> Result<Summary> {
+                Ok(if window.all() {
+                    raw.as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()?
+                        .unwrap_or_default()
+                } else {
+                    Summary::default()
+                })
+            };
+            let (mut direct, mut subtree) = (read(direct)?, read(subtree)?);
+            if let Some(tally) = tallies.remove(&issue_id) {
+                direct.tally.merge(&tally.direct, slice.sign);
+                subtree.tally.merge(&tally.subtree, slice.sign);
+            }
+            issues.push(OverviewIssue {
+                issue_id,
+                number,
+                title,
+                direct: direct.into(),
+                subtree: subtree.into(),
+                has_children,
+            });
         }
         tx.commit()?;
         Ok(Some(TokenOverview {

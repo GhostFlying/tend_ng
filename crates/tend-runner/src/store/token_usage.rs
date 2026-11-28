@@ -123,6 +123,7 @@ impl Store {
                         turn_id: row.get(6)?,
                         response_id: row.get(7)?,
                         observed_at: row.get(8)?,
+                        occurrence: None,
                         root: None,
                         last: TokenCounts::default(),
                         provider_counts: false,
@@ -149,6 +150,7 @@ impl Store {
                         usage.response_id = response_id.to_owned();
                     }
                 }
+                usage.occurrence = meter.occurrence;
                 usage.last = meter.counts;
                 usage.provider_counts = meter.provider_counts;
                 usage.model = meter.model;

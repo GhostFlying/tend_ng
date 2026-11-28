@@ -208,9 +208,11 @@ export function UsageHeadline({ usage }: { usage: TokenBreakdown }) {
 export function UsageMethod({
   usage,
   global = false,
+  filtered = false,
 }: {
   usage: TokenBreakdown;
   global?: boolean;
+  filtered?: boolean;
 }) {
   return (
     <details className="usage-method">
@@ -233,13 +235,13 @@ export function UsageMethod({
           估算，不是账单，不含工具与平台费。只有完全没有可用金额的已识别请求才记为未计价。
           分项缺口与普通输入价基准见模型详情。
         </p>
-        {global && (
+        {global && !filtered && (
           <p className="detail-muted">
             Run 覆盖仅指
             Issue。其他来源按各自回合计，无法验证的用量不估算，飞书研判不为计量保存会话原文。
           </p>
         )}
-        <RunCoverage usage={usage} issueRunsOnly={global} />
+        {!filtered && <RunCoverage usage={usage} issueRunsOnly={global} />}
         <RawTokenFields usage={usage} />
       </div>
     </details>

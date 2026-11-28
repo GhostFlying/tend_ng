@@ -204,10 +204,11 @@ Open `/token-usage` from Resources on desktop or More on mobile. The page shows 
 tend token-usage overview
 tend token-usage overview --parent '#123'
 tend token-usage overview --before <next_before>
+tend token-usage overview --range today --time-zone Asia/Shanghai
 tend issue token-usage '#123'
 ```
 
-Use `next_before` with the same parent when paging through children. These reads use saved projections and never start historical collection or rebuild. See the [system-wide Agent usage contract](docs/plans/system-agent-token-usage.md).
+The default range is all time. Rolling ranges are `24h`, `7d` and `30d`. Calendar ranges are `today`, `this_week` (starting Monday) and `this_month`. Web uses the browser's time zone and the API defaults to `Asia/Shanghai` when no zone is given. Pass the same range, time zone and `--as-of <window.as_of>` when expanding children or following `next_before` from a range query. Historical requests without a known timestamp remain in all time only. Reads use saved projections and indexes and never start historical collection or rebuild. See the [time range contract](docs/plans/token-usage-time-ranges.md) and [system-wide Agent usage contract](docs/plans/system-agent-token-usage.md).
 
 ### Historical maintenance
 

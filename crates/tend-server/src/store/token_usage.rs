@@ -2,6 +2,7 @@ pub(super) mod backfill;
 mod models;
 pub(super) mod overview;
 pub(super) mod pricing_migration;
+pub(super) mod range;
 pub(super) mod rebuild;
 pub(crate) mod system;
 
@@ -344,6 +345,7 @@ fn persist_verified_request(
     tally: &mut Tally,
 ) -> Result<()> {
     let meter = RequestMeter {
+        occurrence: usage.occurrence,
         counts: usage.last,
         model: usage.model.clone(),
         provider_counts: usage.provider_counts,

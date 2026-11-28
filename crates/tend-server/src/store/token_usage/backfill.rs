@@ -2,8 +2,9 @@ use super::{RequestKey as Key, Tally, VerifiedRun, verified_run};
 use crate::store::{Store, runner::FRESH_SECONDS, timing};
 use anyhow::Result;
 use protocol::{
-    NativeTokenRecord, RequestMeter, StartTokenBackfill, TokenBackfillContent, TokenBackfillPage,
-    TokenBackfillWork, TokenConflictPolicy, TokenCounts, TokenModel, TokenUsageScope,
+    NativeTokenRecord, RequestMeter, RequestOccurrence, StartTokenBackfill, TokenBackfillContent,
+    TokenBackfillPage, TokenBackfillWork, TokenConflictPolicy, TokenCounts, TokenModel,
+    TokenUsageScope,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,8 @@ struct Evidence {
     server_model: Option<TokenModel>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     server_provider_counts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_occurrence: Option<RequestOccurrence>,
     policy: TokenConflictPolicy,
 }
 
@@ -165,6 +168,11 @@ impl Evidence {
             TokenModel::merge(self.native.model.clone(), live)
         };
         RequestMeter {
+            occurrence: match decision {
+                "chose_server" => self.server_occurrence,
+                "chose_native" | "native_only" => self.native.occurrence,
+                _ => RequestOccurrence::merge(self.native.occurrence, self.server_occurrence),
+            },
             counts,
             model,
             provider_counts: decision != "chose_native"
@@ -180,6 +188,7 @@ impl Evidence {
             "native":self.native.counts,"native_variant":self.native.variant,
             "native_invalid":self.native.invalid,"prior_native":self.prior_native,
             "native_model":self.native.model,"server_model":self.server_model,
+            "native_occurrence":self.native.occurrence,"server_occurrence":self.server_occurrence,
             "server_provider_counts":self.server_provider_counts,
             "policy":self.policy,"decision":decision})
     }
@@ -318,17 +327,20 @@ pub(super) fn live(
         evidence.server_conflict,
         evidence.server_model.clone(),
         evidence.server_provider_counts,
+        evidence.server_occurrence,
     );
     match evidence.server {
         None => {
             evidence.server = Some(meter.counts);
             evidence.server_model = meter.model.clone();
             evidence.server_provider_counts = meter.provider_counts;
+            evidence.server_occurrence = meter.occurrence;
         }
         Some(first) => {
             let first = RequestMeter {
                 counts: first,
                 model: evidence.server_model.clone(),
+                occurrence: evidence.server_occurrence,
                 provider_counts: evidence.server_provider_counts,
             }
             .normalized();
@@ -338,6 +350,7 @@ pub(super) fn live(
                 evidence.server = Some(merged.counts);
                 evidence.server_provider_counts = merged.provider_counts;
                 evidence.server_model = merged.model;
+                evidence.server_occurrence = merged.occurrence;
             } else {
                 evidence.server_conflict.get_or_insert(meter.counts);
             }
@@ -349,6 +362,7 @@ pub(super) fn live(
             evidence.server_conflict,
             evidence.server_model.clone(),
             evidence.server_provider_counts,
+            evidence.server_occurrence,
         )
     {
         return Ok(true);
@@ -445,6 +459,7 @@ fn historical(
             server_conflict: old.server_conflict,
             server_model: old.server_model.clone(),
             server_provider_counts: old.server_provider_counts,
+            server_occurrence: old.server_occurrence,
             policy: if job.policy == TokenConflictPolicy::Quarantine && same {
                 old.policy
             } else {
@@ -457,6 +472,7 @@ fn historical(
             server: original.as_ref().map(|row| row.1.counts),
             server_model: original.as_ref().and_then(|row| row.1.model.clone()),
             server_provider_counts: original.as_ref().is_some_and(|row| row.1.provider_counts),
+            server_occurrence: original.as_ref().and_then(|row| row.1.occurrence),
             server_conflict: original
                 .as_ref()
                 .and_then(|row| row.2.as_ref())
@@ -469,6 +485,8 @@ fn historical(
         && same
     {
         evidence.native.model = TokenModel::merge(old.native.model.clone(), native.model.clone());
+        evidence.native.occurrence =
+            RequestOccurrence::merge(old.native.occurrence, native.occurrence);
         // A compatible older reader omits explicit miss. It cannot erase
         // direct miss evidence from a newer reader of the same request.
         let keep_miss = |current: Option<TokenCounts>, previous: Option<TokenCounts>| {
@@ -527,6 +545,7 @@ fn restore_server_copy(
         let server = RequestMeter {
             counts,
             model: evidence.server_model.clone(),
+            occurrence: evidence.server_occurrence,
             provider_counts: evidence.server_provider_counts,
         };
         // Keep even a conflicted realtime owner and its exact old evidence.

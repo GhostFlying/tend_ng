@@ -4,7 +4,9 @@ import type {
   TokenBreakdown,
   TokenOverviewIssue,
   TokenOverviewPage,
+  TokenRange,
   TokenUsageSource,
+  TokenWindow,
 } from "./api";
 import {
   coverageLabel,
@@ -21,9 +23,11 @@ import "./global-token-usage.css";
 function IssueValue({
   label,
   usage,
+  filtered,
 }: {
   label: string;
   usage: TokenBreakdown;
+  filtered: boolean;
 }) {
   return (
     <div className="usage-tree-value">
@@ -42,11 +46,13 @@ function IssueValue({
           <UsageMetrics usage={usage} />
         </dd>
       )}
-      <dd className="detail-muted usage-tree-coverage">
-        {coverageLabel(usage)}
-        {usage.started_runs > 0 &&
-          ` · ${format.format(usage.observed_runs)} / ${format.format(usage.started_runs)}`}
-      </dd>
+      {!filtered && (
+        <dd className="detail-muted usage-tree-coverage">
+          {coverageLabel(usage)}
+          {usage.started_runs > 0 &&
+            ` · ${format.format(usage.observed_runs)} / ${format.format(usage.started_runs)}`}
+        </dd>
+      )}
     </div>
   );
 }
@@ -54,9 +60,11 @@ function IssueValue({
 function IssueRow({
   issue,
   depth,
+  window,
 }: {
   issue: TokenOverviewIssue;
   depth: number;
+  window: TokenWindow;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
@@ -97,8 +105,16 @@ function IssueRow({
           <a href={issueLink(issue.issue_id, issue.number)}>{title}</a>
         </div>
         <dl className="usage-tree-values">
-          <IssueValue label="直属" usage={issue.direct} />
-          <IssueValue label="含后代" usage={issue.subtree} />
+          <IssueValue
+            label="直属"
+            usage={issue.direct}
+            filtered={window.range !== "all"}
+          />
+          <IssueValue
+            label="含后代"
+            usage={issue.subtree}
+            filtered={window.range !== "all"}
+          />
         </dl>
       </div>
       {((issue.direct.models?.length ?? 0) > 0 ||
@@ -134,6 +150,7 @@ function IssueRow({
             parent={issue.issue_id}
             label={`#${issue.number} 的直接子级`}
             depth={depth + 1}
+            window={window}
           />
         </div>
       )}
@@ -150,7 +167,13 @@ const sourceNames: Record<string, string> = {
   feishu: "飞书研判",
 };
 
-function SourceRow({ row }: { row: TokenUsageSource }) {
+function SourceRow({
+  row,
+  filtered,
+}: {
+  row: TokenUsageSource;
+  filtered: boolean;
+}) {
   const [expanded, setExpanded] = useState(false);
   const usage = row.usage;
   const name = sourceNames[row.source] ?? row.source;
@@ -186,11 +209,18 @@ function SourceRow({ row }: { row: TokenUsageSource }) {
         </summary>
         {expanded && (
           <div className="usage-source-detail">
-            <p className="detail-muted">
-              已观测 {format.format(usage.observed_runs)} /{" "}
-              {format.format(usage.started_runs)} 个{unit}
-              {notes.length > 0 && ` · ${notes.join(" · ")}`}
-            </p>
+            {(!filtered || notes.length > 0) && (
+              <p className="detail-muted">
+                {!filtered && (
+                  <>
+                    已观测 {format.format(usage.observed_runs)} /{" "}
+                    {format.format(usage.started_runs)} 个{unit}
+                    {notes.length > 0 && " · "}
+                  </>
+                )}
+                {notes.join(" · ")}
+              </p>
+            )}
             {hasRequests ? (
               <>
                 <RawTokenFields usage={usage} />
@@ -210,13 +240,19 @@ function SourceRow({ row }: { row: TokenUsageSource }) {
   );
 }
 
-function SourceRows({ rows }: { rows: TokenUsageSource[] }) {
+function SourceRows({
+  rows,
+  filtered,
+}: {
+  rows: TokenUsageSource[];
+  filtered: boolean;
+}) {
   return (
     <section className="usage-sources" aria-labelledby="usage-sources-heading">
       <h2 id="usage-sources-heading">按调用来源</h2>
       <ul className="usage-source-list">
         {rows.map((row) => (
-          <SourceRow key={row.source} row={row} />
+          <SourceRow key={row.source} row={row} filtered={filtered} />
         ))}
       </ul>
     </section>
@@ -228,14 +264,22 @@ function UsageLevel({
   label,
   depth,
   onReachable,
+  window,
 }: {
   parent?: string;
   label: string;
   depth: number;
+  window: TokenWindow;
   onReachable?: (reachable: boolean) => void;
 }) {
-  const [attempt, setAttempt] = useState<{ before: string | null }>({
+  const { range, time_zone, as_of } = window;
+  const filtered = range !== "all";
+  const [attempt, setAttempt] = useState<{
+    before: string | null;
+    cutoff?: number;
+  }>({
     before: null,
+    cutoff: as_of,
   });
   const [state, setState] = useState<{
     status: "loading" | "ready" | "error";
@@ -244,7 +288,16 @@ function UsageLevel({
 
   useEffect(() => {
     const controller = new AbortController();
-    void readTokenOverview(parent, attempt.before, controller.signal).then(
+    void readTokenOverview(
+      parent,
+      attempt.before,
+      {
+        range,
+        time_zone,
+        as_of: attempt.cutoff,
+      },
+      controller.signal,
+    ).then(
       (page) => {
         if (controller.signal.aborted) return;
         setState((previous) => ({
@@ -252,7 +305,8 @@ function UsageLevel({
           page:
             attempt.before !== null && previous.page
               ? {
-                  ...page,
+                  ...previous.page,
+                  next_before: page.next_before,
                   issues: [...previous.page.issues, ...page.issues],
                 }
               : page,
@@ -266,16 +320,26 @@ function UsageLevel({
       },
     );
     return () => controller.abort();
-  }, [parent, attempt, onReachable]);
+  }, [parent, attempt, range, time_zone, onReachable]);
 
   function load(before: string | null) {
     setState((previous) => ({ ...previous, status: "loading" }));
-    setAttempt({ before });
+    setAttempt({ before, cutoff: page?.window?.as_of ?? as_of });
   }
 
   const { status, page } = state;
   return (
     <>
+      {!parent && filtered && (
+        <p className="detail-muted usage-window-note">
+          {page?.window && (
+            <>
+              <WindowDates window={page.window} /> ·{" "}
+            </>
+          )}
+          只统计有请求时刻的记录
+        </p>
+      )}
       {page?.total && (
         <section
           className="token-pane usage-overview"
@@ -285,11 +349,11 @@ function UsageLevel({
             全系统 Agent 用量
           </h2>
           <UsageHeadline usage={page.total} />
-          <UsageMethod usage={page.total} global />
+          <UsageMethod usage={page.total} global filtered={filtered} />
           <TokenModelUsage usage={page.total} label="模型明细" />
         </section>
       )}
-      {page?.sources && <SourceRows rows={page.sources} />}
+      {page?.sources && <SourceRows rows={page.sources} filtered={filtered} />}
       {page && !parent && (
         <div className="usage-tree-heading">
           <h2>Issue 树</h2>
@@ -302,7 +366,12 @@ function UsageLevel({
         (page.issues.length ? (
           <ul className="usage-tree-list" aria-label={label}>
             {page.issues.map((issue) => (
-              <IssueRow key={issue.issue_id} issue={issue} depth={depth} />
+              <IssueRow
+                key={issue.issue_id}
+                issue={issue}
+                depth={depth}
+                window={page.window ?? window}
+              />
             ))}
           </ul>
         ) : (
@@ -346,16 +415,71 @@ function UsageLevel({
   );
 }
 
+const ranges = [
+  ["24h", "最近 24h"],
+  ["today", "今天"],
+  ["7d", "最近 7d"],
+  ["this_week", "本周"],
+  ["30d", "最近 30d"],
+  ["this_month", "本月"],
+  ["all", "全部"],
+] as const satisfies readonly (readonly [TokenRange, string])[];
+
+function WindowDates({
+  window,
+}: {
+  window: NonNullable<TokenOverviewPage["window"]>;
+}) {
+  const view = new Intl.DateTimeFormat("zh-CN", {
+    timeZone: window.time_zone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+  return (
+    <>
+      {window.starts_at === null
+        ? view.format(window.as_of)
+        : view.formatRange(window.starts_at, window.as_of)}
+      （{window.time_zone}）
+    </>
+  );
+}
+
 export function GlobalTokenUsage({
   onReachable,
 }: {
   onReachable: (reachable: boolean) => void;
 }) {
   const [revision, setRevision] = useState(0);
+  const [range, setRange] = useState<TokenRange>("all");
+  const [timeZone] = useState(
+    () => Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai",
+  );
   return (
     <main className="resource-page">
       <div className="usage-page-inner">
         <div className="usage-page-toolbar">
+          <fieldset className="usage-range">
+            <legend className="usage-range-title">时间范围</legend>
+            <div className="usage-range-options">
+              {ranges.map(([value, label]) => (
+                <label className="usage-range-option" key={value}>
+                  <input
+                    type="radio"
+                    name="token-usage-range"
+                    value={value}
+                    checked={range === value}
+                    onChange={() => setRange(value)}
+                  />
+                  <span>{label}</span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
           <button
             className="token-action"
             type="button"
@@ -365,7 +489,8 @@ export function GlobalTokenUsage({
           </button>
         </div>
         <UsageLevel
-          key={revision}
+          key={`${range}-${revision}`}
+          window={{ range, time_zone: timeZone }}
           label="顶层 Issue"
           depth={0}
           onReachable={onReachable}

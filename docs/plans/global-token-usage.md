@@ -1,6 +1,6 @@
 # 全局 Token 用量
 
-本文记录最初的 Issue 全局投影。现行根页总计和来源见 [全系统 Agent 请求用量](system-agent-token-usage.md)。
+本文记录最初的 Issue 全局投影。现行根页总计和来源见 [全系统 Agent 请求用量](system-agent-token-usage.md)，时间筛选见 [Token 用量时间范围](token-usage-time-ranges.md)。
 
 ## 目标和边界
 
