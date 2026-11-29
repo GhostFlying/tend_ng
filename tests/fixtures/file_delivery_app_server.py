@@ -10,6 +10,8 @@ import uuid
 import zlib
 
 DESIGN = "chat 里的 png 不能只提供下载，至少需要缩略图预览吧，先出个设计图我看看"
+NATIVE_DESIGN = "请用原生生图做一张设计稿给我评审，先不要实施。"
+NATIVE_PENDING = "已受理。当前没有同时满足调查类别和原生生图要求的 Agent，设计稿尚未交付。"
 FILE = "请发我一份能下载的 checklist.txt，交付后结案。"
 DISCUSSION = "只在聊天里说说 PNG 缩略图有哪些取舍，不用出稿。"
 DESIGN_TITLE = "交付 PNG 缩略图概念稿供评审"
@@ -67,7 +69,9 @@ def serve():
                 instructions = params["developerInstructions"]
                 rules = (("tend_submit_artifact", "tend_report_result", "after_report_id") if worker else (
                     "asks to receive a retrievable original", "even for small standalone work with no repository",
-                    "include image_gen in required_capabilities", "not implementing the proposed change",
+                    "immediately dispatch new work as a top-level investigation Issue",
+                    "register a report-bound Attention for review", "Only if the work actually needs native image generation",
+                    "A PNG or visual design alone can be drawn or rendered", "not implementing the proposed change",
                     "a file that is still syncing does not establish delivery", "Answer ordinary chat directly",
                 ))
                 assert all(rule in instructions for rule in rules), instructions
@@ -87,7 +91,8 @@ def serve():
                     assert "parent_issue_id" not in assignment, assignment
                     stage = assignment["work"]["title"] == DESIGN_TITLE
                     assert assignment["work"]["objective"] == (DESIGN_GOAL if stage else FILE)
-                    assert assignment["placement"]["agent"]["id"] == ("artist" if stage else "writer")
+                    owner = assignment["placement"]["agent"]
+                    assert owner["id"] == ("investigator" if stage else "writer"), owner
                     path = Path("concept.png" if stage else "checklist.txt")
                     path.write_bytes(fixture_png() if stage else b"one\ntwo\n")
                     file_id = tool("tend_submit_artifact", path=path.name)["operation_id"]
@@ -103,11 +108,16 @@ def serve():
                     answer = summary
                 elif text == DESIGN:
                     tool("tend_dispatch_issue", title=DESIGN_TITLE, objective=DESIGN_GOAL,
-                         category="implementation", required_capabilities=["image_gen"])
+                         category="investigation")
                     deadline = time.monotonic() + 20
                     while not (root / "release-dispatch").exists():
                         assert time.monotonic() < deadline, "test did not release the dispatch"
                         time.sleep(0.02)
+                elif text == NATIVE_DESIGN:
+                    receipt = tool("tend_dispatch_issue", title="原生生图设计稿待评审", objective=NATIVE_DESIGN,
+                                   category="investigation", required_capabilities=["image_gen"])
+                    assert receipt["status"] == "awaiting_assignment" and "placement" not in receipt, receipt
+                    answer = NATIVE_PENDING
                 elif text == FILE:
                     tool("tend_dispatch_issue", title=FILE_TITLE, objective=FILE, category="implementation-economy")
                 elif text == DISCUSSION:

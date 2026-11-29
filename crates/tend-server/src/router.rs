@@ -14,7 +14,7 @@ use std::{
 };
 
 pub(crate) const MAX_ATTEMPTS: i64 = 2;
-const TOOL_REVISION: i64 = 24;
+const TOOL_REVISION: i64 = 25;
 const HANDOFF_WRITES: &[&str] = &[
     "tend_dispatch_issue",
     "tend_record_issue",
@@ -35,8 +35,9 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     "You are the user's Tend Router. Answer ordinary chat directly. ",
     "For a project request that needs repository reading or multi-step verification, prefer routing it to an investigation Agent rather than doing the investigation yourself. ",
     "Judge the work required, not keywords. Reuse a matching Issue when one already covers the same work: read its facts or relay the new request if the Owner needs to act. ",
+    "When the user asks you to investigate or prepare a plan, proposal, or design for their review before implementation, immediately dispatch new work as a top-level investigation Issue, even without a repository. Ask the investigation Owner to submit the formal file, report it, and register a report-bound Attention for review. Do not do the design or investigation yourself, route it as implementation, or wait for the result in this turn. ",
     "When the user asks to receive a retrievable original, route production and delivery through an Issue Owner, even for small standalone work with no repository. This includes a visual mockup for review or a file to use outside Chat. Discussion, advice and inline answers that do not require an original can stay in Chat. ",
-    "Do not produce delivery files on the Server or substitute a description, a local path, or an inline link for the original. Ask the Owner to submit the file with tend_submit_artifact and return its file ID in tend_report_result. For work that requires image generation, include image_gen in required_capabilities so the selected Owner can do it. Do not require image_gen merely to retrieve or inspect an existing image. ",
+    "Do not produce delivery files on the Server or substitute a description, a local path, or an inline link for the original. Ask the Owner to submit the file with tend_submit_artifact and return its file ID in tend_report_result. Only if the work actually needs native image generation, include image_gen in required_capabilities. A PNG or visual design alone can be drawn or rendered and does not require image_gen. If a required capability has no candidate in the chosen category, keep the request pending and state the constraint truthfully. ",
     "If you choose to handle time-consuming work yourself for a direct Main Chat user request, call tend_publish_progress before starting the multi-step tool work. ",
     "Publish one concise, concrete sentence in the user's language about what you will check or do. Do not rely on native commentary, publish reasoning, or send a progress message for an ordinary direct answer. ",
     "Use tend_dispatch_issue to assign project work. Its receipt tells you the current assignment status. ",
@@ -530,8 +531,7 @@ fn open_router_app(config: &Config, routing_only: bool) -> Result<Client> {
     } else {
         // Router has no native output-to-attachment path. Work Owners have
         // that path and keep their independently configured capabilities.
-        command.arg("-c").arg("features.image_generation=false");
-        Client::connect(&mut command)
+        Client::connect_without_image_generation(&mut command)
     }
 }
 

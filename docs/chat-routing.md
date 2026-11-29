@@ -69,7 +69,8 @@ Router 空闲时按这个顺序选取已到达的输入。一轮可处理多条�
 | --- | --- |
 | 询问已有进展，或提出可以用当前事实回答的问题 | Router 可以直接回答，带上所依据的状态或结果。 |
 | 发起需要调查、操作或产出的新工作 | Router 建立或复用顶层 Issue。一人可交付时由 Work Agent 直接领取，独立交付需协调时由 Issue Agent 委派。 |
-| 要求拿到可取回的文件原件，例如供评审的设计图 | Router 派发或复用 Issue，由满足能力要求的 Owner 制作或取回，并用 `tend_submit_artifact` 和 `tend_report_result` 回交。无需仓库也走此路径。只有确需生图时才要求 `image_gen`。普通讨论和不要求原件的正文仍可直接回答。 |
+| 要求先调查、出方案或设计稿给用户评审 | Router 立即派发顶层 `investigation` Issue，若已有对应 Issue 则转达给原 Owner。无需仓库也走此路径。Owner 用正式文件和报告交付，通过报告绑定的 Attention 等评审，不开始实施。 |
+| 要求拿到可取回的文件原件 | Router 派发或复用 Issue，由满足能力要求的 Owner 制作或取回，并用 `tend_submit_artifact` 和 `tend_report_result` 回交。只有确需原生生图时才要求 `image_gen`，文件格式本身不决定能力要求。无匹配候选时如实保留待分配状态。普通讨论和不要求原件的正文仍可直接回答。 |
 | 在主 Chat 回复已关联 Issue 的消息 | Router 接收原话和关联，依据内容答复或沿原 Issue 转达。 |
 | 主动在某个 Issue Chat 补充要求或追问 | 直接交给对应 Issue 的 Owner。回复子 Issue 留言时沿原留言归属送达。 |
 | 同一条消息交代多个独立目标 | Router 可以分别委派。每项工作都有自己的归属，仍能从同一条原消息看到进度和结果。 |
@@ -105,7 +106,7 @@ Work Agent 将交付、证据和剩余事项保存在来源子 Issue。业务状
 
 Router 按交付约定和当前对话分别转述各 Issue 的结果，也可以重新组织成一条汇总。回报保留原话题及各项结果的引用，后续追问由 Router 沿回复关系接续。候选更新、CI 等待和普通进展保留在工作记录，用户主动问时可以得到当前状态。 同一原话题里，多份报告可以引用同一份原件。各份正文保留，下载入口按原文件身份只显示一次。
 
-Router 不在 Server 本机制作交付文件，Router 的原生生图关闭，Work Agent 的生图能力不变。派发、工作摘要、本机路径和同步中的文件都不代表原件已交付。如果 Router 回合终结时仍未发表含新原件的报告，Server 在原 Chat 回交 Owner 的原报告和附件，保留实际 Router 结算。 [实施及验收计划](plans/main-chat-file-delivery.md)
+Router 不在 Server 本机制作交付文件。普通主 Chat 复用 routing-only 的原生生图禁用项，其他普通工具和 Work Agent 的生图能力不变。派发、工作摘要、本机路径和同步中的文件都不代表原件已交付。如果 Router 回合终结时仍未发表含新原件的报告，Server 在原 Chat 回交 Owner 的原报告和附件，保留实际 Router 结算。 [实施及验收计划](plans/main-chat-file-delivery.md)
 
 用户明确要求当前 Issue 交付计划、报告或附件后原地等待确认或审阅时，Router 在派发的持续目标中注明这是阶段交付，等待用户决定是目标的一部分。要求先给用户看设计稿不授权实施稿件提出的变更。Router 先在原 Chat 回报实际结果和附件，再发布通过 `after_report_id` 与报告关联的普通 Attention。无关 Chat 和独立 Attention 不受该依赖阻塞。 若 Router 回合终结仍未发表该阶段报告，即使报告不含新原件，Server 也在原 Chat 回交 Owner 的原报告，并保留 Router 的实际结算。报告真实发布后，关联问题才可继续。交付回执不是整个 Issue 的完成条件，顶层 Issue 保持开放直到用户作答后由 Owner 决定下一步。 [工作委派与 Issue 结案](task-lifecycle.md#工作委派与-issue-结案)
 

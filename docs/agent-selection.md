@@ -47,7 +47,7 @@ Server 和 Runner 在启动时加载本机配置，默认每 60 秒复读。Runn
 | `issue-router` | Issue Agent | 顶层 Issue 的委派、跟进、汇总和结案。 |
 | `implementation` | Work Agent | 常规实现，包括方案尚需探索、涉及多组件或需要较多技术判断的工作。 |
 | `implementation-economy` | Work Agent | 范围小、路径明确、验收直接的实现，由派发方结合这项工作主动选择。 |
-| `investigation` | Work Agent | 独立交付调查结论、复现结果或证据。 |
+| `investigation` | Work Agent | 独立交付调查结论、复现结果、证据，或先给用户评审的方案和设计稿。 |
 | `review` | Review Agent | 通过子 Issue 委派独立审阅，交付指定候选和范围的审阅结果。 |
 
 `investigation` 和 `review` 按实际需要派发。缺少合格候选时，Server 保留原派发要求，并在分配结果中提供待分配原因。派发方决定是否改选。模型和 effort 只取自实际具名配置，顶层或子项角色不覆盖该配置。

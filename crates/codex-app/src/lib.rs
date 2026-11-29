@@ -21,6 +21,7 @@ use std::{
 const DISCUSSION_PROFILE: &str = "tend-discussion";
 const ROUTING_PROFILE: &str = "tend-router-routing";
 const RESPONSE_COMPLETED: &str = "rawResponse/completed";
+const IMAGE_GENERATION_FEATURE: &str = "image_generation";
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -41,7 +42,7 @@ const ROUTING_DISABLED_FEATURES: &[&str] = &[
     "browser_use_full_cdp_access",
     "in_app_browser",
     "view_image",
-    "image_generation",
+    IMAGE_GENERATION_FEATURE,
     "apps",
     "plugins",
     "remote_plugin",
@@ -57,6 +58,10 @@ const ROUTING_DISABLED_FEATURES: &[&str] = &[
     "remote_control",
     "tool_suggest",
 ];
+
+fn disable_feature(command: &mut Command, feature: &str) {
+    command.arg("-c").arg(format!("features.{feature}=false"));
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WorkThreadResume {
@@ -297,6 +302,13 @@ impl Turn {
 impl Client {
     pub fn connect(command: &mut Command) -> Result<Self> {
         Self::connect_inner(command, None)
+    }
+
+    /// Keep ordinary assistant tools, but suppress the native image tool for
+    /// callers that cannot publish its output.
+    pub fn connect_without_image_generation(command: &mut Command) -> Result<Self> {
+        disable_feature(command, IMAGE_GENERATION_FEATURE);
+        Self::connect(command)
     }
 
     fn connect_inner(command: &mut Command, limit: Option<Duration>) -> Result<Self> {
@@ -683,7 +695,7 @@ impl Client {
     ) -> Result<Self> {
         command.arg("--strict-config");
         for feature in ROUTING_DISABLED_FEATURES {
-            command.arg("-c").arg(format!("features.{feature}=false"));
+            disable_feature(command, feature);
         }
         for setting in [
             "approval_policy=\"never\"",

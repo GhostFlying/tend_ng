@@ -31,7 +31,7 @@ def runner(binary, root, env, proxy):
     config.write_text(json.dumps({
         "host_id": "file-host", "runner_id": "file-runner", "slot_limit": 1, "repos": [],
         "agents": [
-            {"id": "a-no-image", "category": "implementation", "revision": "one", "model": "fixture"},
+            {"id": "investigator", "category": "investigation", "revision": "one", "model": "fixture"},
             {"id": "artist", "category": "implementation", "revision": "one", "model": "fixture",
              "capabilities": ["image_gen"]},
             {"id": "writer", "category": "implementation-economy", "revision": "one", "model": "fixture"},
@@ -94,6 +94,7 @@ def exercise(args, root):
         assert source["issue_ids"] == [design_issue] and ack["text"] == ACCEPTANCE, (source, ack)
         before = issue(design_issue)
         assert before["source_message_id"] == design and before["objective"] == case.DESIGN_GOAL, before
+        assert before["category"] == "investigation" and before["required_capabilities"] == [], before
         assert "run" not in before and not before.get("placement") and not ack.get("artifacts"), (before, ack)
         (root / "release-dispatch").touch()
         assert wait_for(lambda: topic(design), lambda pair: pair[0]["router_state"] == "completed")[1] == [ack]
@@ -103,7 +104,7 @@ def exercise(args, root):
             waiting = wait_for(lambda: issue(design_issue), lambda row: row["status"] == "waiting")
             [png] = waiting["artifacts"]
             assert png["name"] == "concept.png" and not png["available"], png
-            assert waiting["placement"]["agent"]["id"] == "artist", waiting
+            assert waiting["placement"]["agent"]["id"] == "investigator", waiting
             assert waiting["task_id"] == before["task_id"] and waiting["issue_state"] == "open", waiting
             download = f"/api/v1/artifacts/{png['id']}"
             api(download, status=409)
@@ -141,6 +142,17 @@ def exercise(args, root):
             assert uploads == [(f"/api/v1/runners/file-runner/artifacts/{id}", 200)
                                for id in (png["id"], file["id"])], uploads
 
+            native = send(case.NATIVE_DESIGN)
+            _, [native_ack, pending] = wait_for(lambda: topic(native),
+                                                lambda pair: pair[0]["router_state"] == "completed")
+            [native_issue] = native_ack["issue_ids"]
+            blocked = issue(native_issue)
+            assert native_ack["text"] == ACCEPTANCE and pending["text"] == case.NATIVE_PENDING
+            assert not pending.get("artifacts") and not pending.get("attention"), pending
+            assert blocked["category"] == "investigation" and blocked["required_capabilities"] == ["image_gen"], blocked
+            assert blocked["status"] == "awaiting_assignment" and blocked.get("assignment_reason"), blocked
+            assert not blocked.get("placement") and not blocked.get("run"), blocked
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -148,7 +160,7 @@ def main():
         parser.add_argument(component, type=lambda value: Path(value).resolve())
     with tempfile.TemporaryDirectory(prefix="tend-file-delivery-") as folder:
         exercise(parser.parse_args(), Path(folder))
-    print("PASS Main Chat receipt, offline and syncing states, PNG review, original file fallback and download")
+    print("PASS Main Chat receipt, direct investigation PNG review, missing image capability, and original file download")
 
 
 if __name__ == "__main__":
