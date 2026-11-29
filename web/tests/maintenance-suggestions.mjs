@@ -43,10 +43,26 @@ try {
     await page.goto(base);
     await page.getByLabel("访问令牌").fill(token);
     await page.getByRole("button", { name: "连接", exact: true }).click();
-    await page
-      .getByRole("navigation", { name: mobile ? "手机导航" : "主导航" })
-      .getByRole("link", { name: "维护建议", exact: true })
-      .click();
+    if (mobile) {
+      const phone = page.getByRole("navigation", { name: "手机导航" });
+      assert.equal(
+        await phone
+          .getByRole("link", { name: "维护建议", exact: true })
+          .count(),
+        0,
+      );
+      await phone.getByRole("link", { name: "更多", exact: true }).click();
+      await page.waitForURL(`${base}/more`);
+      await page
+        .getByRole("navigation", { name: "更多导航" })
+        .getByRole("link", { name: "维护建议", exact: true })
+        .click();
+    } else {
+      await page
+        .getByRole("navigation", { name: "主导航" })
+        .getByRole("link", { name: "维护建议", exact: true })
+        .click();
+    }
     await page.waitForURL(root);
     const list = page.getByRole("region", { name: "建议列表" });
     const detail = page.getByRole("region", { name: "建议详情" });

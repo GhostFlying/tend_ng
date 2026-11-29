@@ -147,23 +147,11 @@ export function PhoneNavigation({
         <NavIcon name="feishu" />
         飞书建议
       </a>
-      {!feishu && (
-        <>
-          <a
-            className="phone-item"
-            href="/maintenance-suggestions"
-            aria-current={maintenance ? "page" : undefined}
-          >
-            <NavIcon name="maintenance" />
-            维护建议
-          </a>
-          <Notifications mobileIcon={<NavIcon name="notice" />} />
-        </>
-      )}
+      {!feishu && <Notifications mobileIcon={<NavIcon name="notice" />} />}
       <a
         className="phone-item"
         href="/more"
-        aria-current={resource ? "page" : undefined}
+        aria-current={resource || maintenance ? "page" : undefined}
       >
         <NavIcon name="more" />
         更多
@@ -182,6 +170,10 @@ export function MoreResources({
   return (
     <main className="resource-page">
       <nav className="more-resources" aria-label="更多导航">
+        <a href="/maintenance-suggestions">
+          <NavIcon name="maintenance" />
+          维护建议
+        </a>
         {resourceLinks.map(({ href, label, icon }) => (
           <a key={href} href={href}>
             <NavIcon name={icon} />
