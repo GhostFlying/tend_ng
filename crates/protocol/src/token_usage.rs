@@ -638,23 +638,54 @@ mod model_tests {
     }
 }
 
-/// Time of the individual response, independent of ledger ingestion. Prefer
-/// a native record over notification receipt when both identify the request.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestStartSource {
+    FeishuTurnSent,
+    FeishuEphemeralProcessStart,
+}
+
+/// Time of the individual request, independent of ledger ingestion.
+/// Existing native and receipt evidence keeps its original wire shape.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RequestOccurrence {
     pub millis: i64,
     pub native: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_source: Option<RequestStartSource>,
 }
 
 impl RequestOccurrence {
+    pub fn response(millis: i64, native: bool) -> Self {
+        Self {
+            millis,
+            native,
+            start_source: None,
+        }
+    }
+
+    pub fn request_start(millis: i64, source: RequestStartSource) -> Self {
+        Self {
+            millis,
+            native: false,
+            start_source: Some(source),
+        }
+    }
+
+    fn priority(self) -> (u8, i64) {
+        let rank = match self.start_source {
+            None if self.native => 0,
+            None => 1,
+            Some(RequestStartSource::FeishuTurnSent) => 2,
+            Some(RequestStartSource::FeishuEphemeralProcessStart) => 3,
+        };
+        (rank, self.millis)
+    }
+
     pub fn merge(a: Option<Self>, b: Option<Self>) -> Option<Self> {
         match (a, b) {
             (None, time) | (time, None) => time,
-            (Some(a), Some(b)) => Some(if (!a.native, a.millis) <= (!b.native, b.millis) {
-                a
-            } else {
-                b
-            }),
+            (Some(a), Some(b)) => Some(if a.priority() <= b.priority() { a } else { b }),
         }
     }
 }

@@ -237,6 +237,9 @@ fn assess(
         turn.status == TurnStatus::Completed,
         "Feishu assessment did not complete"
     );
+    if let Err(error) = store.complete_feishu_metering(&attempt) {
+        eprintln!("Complete Feishu model metering: {error:#}");
+    }
     let answers = turn.answers()?;
     let answer = answers.last().context("missing Feishu assessment answer")?;
     let output = answer.text.trim();
@@ -345,6 +348,12 @@ struct AnalysisTurn<'a> {
 }
 
 impl TurnHandler for AnalysisTurn<'_> {
+    fn turn_start_sent(&mut self, millis: i64) {
+        if let Err(error) = self.store.record_feishu_turn_sent(self.attempt, millis) {
+            eprintln!("Record Feishu model turn start: {error:#}");
+        }
+    }
+
     fn send_turn_frame<T>(
         &self,
         send: impl FnOnce(codex_app::TurnFramePermit) -> Result<T>,

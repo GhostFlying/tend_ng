@@ -35,7 +35,7 @@
 
 `tend token-usage backfill --all --job <id>` 同时登记既有 Runner 页式作业以及 Server 侧按尝试扫描的队列。Server 只在收到显式全量受理或恢复其已持久的未完项时读原件，使用已绑定路径或所属的本机 Codex home。飞书只使用 attempt 登记的原 home，按已核实原 thread、turn 获取有效逐请求记录。子 Agent 仍保留自己的 native 键，只取原 session 和根 turn 能对应的记录。历史副本补齐相容字段，且不把历史中没有出现的实时键扣掉。Server 请求写入按批推进。普通 GET 不查询作业状态或历史表。
 
-`tend token-usage status <id>` 保留原有 Runner 分页，在 `server` 字段返回按来源归组的已扫描、进行中前缀和缺口（例如原件缺失、未核实 turn、内容不相容和 ephemeral）。新飞书会话按原 home 查找。旧 ephemeral 会话没有 rollout，保留已保存的逐请求证据，但不借新配置推断型号或重造原件。启用采集前的覆盖不可反推。保留同一 job ID 用于重试已受理作业，用新 ID 可重扫更新后的证据。缩小范围的回填和现有显式重建仍只作用于 Runner 和 Issue 投影，后者不读原件。
+`tend token-usage status <id>` 保留原有 Runner 分页，在 `server` 字段返回按来源归组的已扫描、进行中前缀和缺口（例如原件缺失、未核实 turn、内容不相容和 ephemeral）。新飞书会话按原 home 查找。旧 ephemeral 会话没有 rollout，不借新配置推断型号或重造原件。若已持久保存 UTC 专用进程启动时刻，且该 attempt 唯一拥有根回合并恰有一笔已验证用量，则全量作业补写该请求的时间。状态 `gap / ephemeral_no_history_time_reconciled` 表示已对账请求时间，但仍没有原件，`native_keys` 仍为 0。启用采集前的覆盖不可反推。保留同一 job ID 用于重试已受理作业，用新 ID 可重扫更新后的证据。缩小范围的回填和现有显式重建仍只作用于 Runner 和 Issue 投影，后者不读原件。
 
 ## 边界
 

@@ -139,6 +139,10 @@ impl<H: crate::TurnHandler> crate::TurnHandler for MeteredTurn<'_, H> {
         self.inner.send_turn_frame(send)
     }
 
+    fn turn_start_sent(&mut self, millis: i64) {
+        self.inner.turn_start_sent(millis);
+    }
+
     fn started(&mut self, turn: &str) -> anyhow::Result<()> {
         self.inner.started(turn)?;
         self.turn = Some(turn.to_owned());
@@ -252,6 +256,27 @@ impl ChildRollouts {
         root_turn: &str,
         active: bool,
     ) -> (Vec<protocol::NativeTokenRecord>, Option<TokenSourceGap>) {
+        self.read_snapshot(session, root_turn, active, TimestampEvidence::Metered)
+    }
+
+    /// Local history may retain time for a verified child key whose usage
+    /// is invalid. Runner's paged snapshot intentionally keeps its old policy.
+    pub fn snapshot_with_rejected_times(
+        &self,
+        session: &str,
+        root_turn: &str,
+        active: bool,
+    ) -> (Vec<protocol::NativeTokenRecord>, Option<TokenSourceGap>) {
+        self.read_snapshot(session, root_turn, active, TimestampEvidence::BoundRequest)
+    }
+
+    fn read_snapshot(
+        &self,
+        session: &str,
+        root_turn: &str,
+        active: bool,
+        time_evidence: TimestampEvidence,
+    ) -> (Vec<protocol::NativeTokenRecord>, Option<TokenSourceGap>) {
         let mut found = Vec::new();
         let mut gap = self.unreadable.then_some(TokenSourceGap::SourceAmbiguous);
         if let Some(children) = self.sessions.get(session) {
@@ -259,7 +284,13 @@ impl ChildRollouts {
                 let result = File::open(path)
                     .map_err(|_| TokenSourceGap::SourceUnreadable)
                     .and_then(|file| {
-                        snapshot(file, thread, Scope::Child { session, root_turn }, active)
+                        snapshot(
+                            file,
+                            thread,
+                            Scope::Child { session, root_turn },
+                            active,
+                            time_evidence,
+                        )
                     });
                 match result {
                     Ok(records) => found.extend(records),
@@ -342,10 +373,7 @@ fn native_occurrence(timestamp: &Value) -> Option<RequestOccurrence> {
     let millis = chrono::DateTime::parse_from_rfc3339(timestamp.as_str()?)
         .ok()?
         .timestamp_millis();
-    (millis > 0).then_some(RequestOccurrence {
-        millis,
-        native: true,
-    })
+    (millis > 0).then_some(RequestOccurrence::response(millis, true))
 }
 
 #[derive(Deserialize)]
@@ -462,7 +490,30 @@ pub fn native_snapshot(
     turn: &str,
     active: bool,
 ) -> Result<Vec<protocol::NativeTokenRecord>, protocol::TokenSourceGap> {
-    snapshot(file, thread, Scope::Turn(turn), active)
+    snapshot(
+        file,
+        thread,
+        Scope::Turn(turn),
+        active,
+        TimestampEvidence::Metered,
+    )
+}
+
+/// Local history may use a bound request's envelope even when its usage is
+/// rejected. Does not change count validation or the Runner snapshot contract.
+pub fn native_snapshot_with_rejected_times(
+    file: File,
+    thread: &str,
+    turn: &str,
+    active: bool,
+) -> Result<Vec<protocol::NativeTokenRecord>, TokenSourceGap> {
+    snapshot(
+        file,
+        thread,
+        Scope::Turn(turn),
+        active,
+        TimestampEvidence::BoundRequest,
+    )
 }
 
 /// Byte-compatible records for a pre-child Server's snapshot digest. This
@@ -473,7 +524,19 @@ pub fn native_snapshot_legacy(
     turn: &str,
     active: bool,
 ) -> Result<Vec<protocol::NativeTokenRecord>, protocol::TokenSourceGap> {
-    snapshot(file, thread, Scope::LegacyTurn(turn), active)
+    snapshot(
+        file,
+        thread,
+        Scope::LegacyTurn(turn),
+        active,
+        TimestampEvidence::Metered,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum TimestampEvidence {
+    Metered,
+    BoundRequest,
 }
 
 enum Scope<'a> {
@@ -490,6 +553,7 @@ fn snapshot(
     thread: &str,
     scope: Scope<'_>,
     active: bool,
+    time_evidence: TimestampEvidence,
 ) -> Result<Vec<protocol::NativeTokenRecord>, TokenSourceGap> {
     use protocol::{NativeTokenRecord, NativeTurnKey, TokenSourceGap::*};
 
@@ -637,7 +701,7 @@ fn snapshot(
             variant: None,
             model: None,
         });
-        if !legacy && valid {
+        if !legacy && (valid || matches!(time_evidence, TimestampEvidence::BoundRequest)) {
             record.occurrence =
                 RequestOccurrence::merge(record.occurrence, native_occurrence(&value["timestamp"]));
         }
@@ -1324,6 +1388,44 @@ mod tests {
         assert_eq!(
             native_snapshot(File::open(&path)?, "thread", "turn", true),
             Err(SourceCorrupt)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_history_keeps_bound_time_without_changing_the_paged_snapshot() -> anyhow::Result<()> {
+        let dir = Fixture::new()?;
+        let path = dir.0.join("native.jsonl");
+        let mut file = File::create(&path)?;
+        for (turn, key, cursor, last, time) in [
+            ("turn", "bad-cursor", 1, 2, "2026-11-23T16:00:01Z"),
+            ("turn", "negative", 4, -1, "2026-11-23T16:00:01Z"),
+            ("turn", "bad-clock", 4, -1, "not-a-time"),
+            ("other-turn", "foreign", 4, -1, "2026-11-22T16:00:01Z"),
+        ] {
+            let mut line = record("thread", turn, key, cursor, last);
+            line["timestamp"] = json!(time);
+            writeln!(file, "{line}")?;
+        }
+        let normal = native_snapshot(File::open(&path)?, "thread", "turn", false).unwrap();
+        let legacy = native_snapshot_legacy(File::open(&path)?, "thread", "turn", false).unwrap();
+        let mut local =
+            native_snapshot_with_rejected_times(File::open(&path)?, "thread", "turn", false)
+                .unwrap();
+        let expected = native_occurrence(&json!("2026-11-23T16:00:01Z")).unwrap();
+        assert_eq!(local.len(), 3);
+        for row in &mut local {
+            assert!(row.invalid);
+            assert_eq!(
+                row.occurrence.take(),
+                (row.response_id != "bad-clock").then_some(expected)
+            );
+        }
+        assert_eq!(local, normal);
+        assert!(
+            legacy
+                .iter()
+                .all(|row| row.invalid && row.occurrence.is_none())
         );
         Ok(())
     }

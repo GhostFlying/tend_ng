@@ -1,10 +1,13 @@
 //! Explicit history maintenance. The only files considered belong to a
 //! previously recorded Tend attempt. No discovery runs on the read path.
-use super::{Source, Store, bind_child, persist};
+use super::{Source, Store, bind_child, persist, request_start};
 use anyhow::Result;
 use codex_app::{
     ProcessIdentity, rollout_home,
-    usage::{ChildRollouts, Rollouts, native_snapshot, rollout_index},
+    usage::{
+        ChildRollouts, Rollouts, native_snapshot, native_snapshot_with_rejected_times,
+        rollout_index,
+    },
     validate_home,
 };
 use protocol::{NativeTokenRecord, RequestMeter, StartTokenBackfill, TokenSourceGap};
@@ -215,16 +218,28 @@ pub(super) fn drain(store: &mut Store, router: &Path, discussion: Option<&Path>)
                 .process
                 .as_ref()
                 .is_none_or(|process| !process.is_stopped().unwrap_or(false));
-        let root = open_rollout(&item, home, &mut indexes)
-            .and_then(|file| native_snapshot(file, &item.thread, turn, active));
+        let keep_rejected_times = item.source == Source::Feishu.key();
+        let root = open_rollout(&item, home, &mut indexes).and_then(|file| {
+            if keep_rejected_times {
+                native_snapshot_with_rejected_times(file, &item.thread, turn, active)
+            } else {
+                native_snapshot(file, &item.thread, turn, active)
+            }
+        });
         let (mut records, child_gap) = match indexes
             .entry(home.to_owned())
             .or_insert_with(|| rollout_index(home))
         {
-            Ok(rollouts) => children
-                .entry(home.to_owned())
-                .or_insert_with(|| ChildRollouts::from_rollouts(rollouts))
-                .snapshot(&item.thread, turn, active),
+            Ok(rollouts) => {
+                let child_index = children
+                    .entry(home.to_owned())
+                    .or_insert_with(|| ChildRollouts::from_rollouts(rollouts));
+                if keep_rejected_times {
+                    child_index.snapshot_with_rejected_times(&item.thread, turn, active)
+                } else {
+                    child_index.snapshot(&item.thread, turn, active)
+                }
+            }
             Err(reason) => (Vec::new(), Some(*reason)),
         };
         let gap = match root {
@@ -263,6 +278,21 @@ fn apply(
                 (n.valid() || n.missing()) && !native.invalid && native.variant.is_none()
             }) else {
                 invalid = true;
+                if item.source == Source::Feishu.key() {
+                    let (thread, native_turn) = native
+                        .child
+                        .as_ref()
+                        .map_or((item.thread.as_str(), turn), |child| {
+                            (child.thread_id.as_str(), child.turn_id.as_str())
+                        });
+                    request_start::record_native_gap(
+                        &tx,
+                        &item.attempt,
+                        (&item.thread, turn),
+                        (thread, native_turn, &native.response_id),
+                        native.occurrence,
+                    )?;
+                }
                 continue;
             };
             let meter = RequestMeter {
@@ -330,9 +360,18 @@ fn finish(
     detail: Option<&str>,
     found: usize,
 ) -> Result<()> {
-    db.execute(
+    let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let reconciled =
+        item.source == Source::Feishu.key() && request_start::reconcile(&tx, &item.attempt, true)?;
+    let detail = if detail == Some("ephemeral_no_history") && reconciled {
+        Some("ephemeral_no_history_time_reconciled")
+    } else {
+        detail
+    };
+    tx.execute(
         "UPDATE token_agent_backfill SET state=?3, detail=?4, responses=?5 WHERE job=?1 AND attempt=?2",
         params![item.job.job_id, item.attempt, state, detail, found],
     )?;
+    tx.commit()?;
     Ok(())
 }

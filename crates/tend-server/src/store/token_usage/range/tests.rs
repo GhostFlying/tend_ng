@@ -73,10 +73,7 @@ fn date_range_reports_request_totals_sources_prices_tree_and_legacy_gaps() -> Re
     let grand = native_run("grand-run", "grand");
     let metered = |run, id, time: Option<i64>, total: i64, priced: bool| {
         let mut request = observation(run, id, Some(total));
-        request.occurrence = time.map(|millis| RequestOccurrence {
-            millis,
-            native: true,
-        });
+        request.occurrence = time.map(|millis| RequestOccurrence::response(millis, true));
         request.last = if priced {
             TokenCounts::from_fields([Some(total), Some(total - 4), Some(3), None, Some(4), None])
         } else {
@@ -124,10 +121,7 @@ fn date_range_reports_request_totals_sources_prices_tree_and_legacy_gaps() -> Re
     let agent = |id: &str, total, time| Response {
         id: id.into(),
         meter: RequestMeter {
-            occurrence: Some(RequestOccurrence {
-                millis: time,
-                native: false,
-            }),
+            occurrence: Some(RequestOccurrence::response(time, false)),
             counts: TokenCounts {
                 total_tokens: Some(total),
                 ..TokenCounts::default()
@@ -192,10 +186,7 @@ fn date_range_reports_request_totals_sources_prices_tree_and_legacy_gaps() -> Re
     // A later receipt cannot move the original timestamp. A real same-key
     // usage disagreement is still quarantined in both cached read paths.
     let mut replay = at_start;
-    replay.occurrence = Some(RequestOccurrence {
-        millis: end + 1,
-        native: false,
-    });
+    replay.occurrence = Some(RequestOccurrence::response(end + 1, false));
     sync(&mut store, "runner", &[], &[replay])?;
     let mut conflict = child_usage;
     conflict.last.total_tokens = Some(100);
@@ -237,10 +228,10 @@ fn date_range_reports_request_totals_sources_prices_tree_and_legacy_gaps() -> Re
 fn overlapping_keys_keep_issue_ownership_and_one_effective_time() -> Result<()> {
     let boundary = ms("2026-01-03T00:00:00Z");
     let time = |after: bool, native| {
-        Some(RequestOccurrence {
-            millis: boundary + if after { 1 } else { -1 },
+        Some(RequestOccurrence::response(
+            boundary + if after { 1 } else { -1 },
             native,
-        })
+        ))
     };
     for agent_first in [true, false] {
         for (issue_time, agent_time, compatible, day) in [
@@ -452,7 +443,7 @@ fn branch_agent_time_cache_migrates_and_tracks_both_ledgers() -> Result<()> {
             Response {
                 id: "resp-1".into(),
                 meter: RequestMeter {
-                    occurrence: Some(RequestOccurrence { millis: ms, native }),
+                    occurrence: Some(RequestOccurrence::response(ms, native)),
                     counts: TokenCounts {
                         total_tokens: Some(total),
                         ..TokenCounts::default()

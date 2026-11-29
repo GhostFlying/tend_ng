@@ -155,6 +155,14 @@ def run(args, root):
             assert sources()["feishu"]["usage"]["estimate"]["usd"] is None
             assert sql("SELECT DISTINCT selected_model,codex_home FROM token_feishu_attempt_launch") == [
                 ("fixture-confirmed-model", str(assessor_home / ".codex-ark"))]
+            wait_for(lambda: sql("SELECT count(*) FROM token_feishu_attempt_launch "
+                                 "WHERE turn_completed=1 AND turn_sent_ms > 0"),
+                     lambda rows: rows == [(4,)])
+            assert sql("""SELECT count(*) FROM token_feishu_attempt_launch f
+                          JOIN token_agent_turns t ON f.attempt=t.attempt
+                          JOIN token_agent_requests q USING(thread,turn)
+                          WHERE json_extract(q.meter, '$.occurrence.millis') >= f.turn_sent_ms
+                            AND json_type(q.meter, '$.occurrence.start_source') IS NULL""") == [(4,)]
 
             # A completed native turn whose startup reply was dropped is
             # recoverable, but its queued meter must not be guessed live.

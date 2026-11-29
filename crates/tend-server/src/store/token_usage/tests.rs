@@ -691,10 +691,7 @@ fn backfill_count_policy_preserves_the_verified_time_and_owner() -> Result<()> {
         RequestOccurrence, TokenBackfillContent::Records, TokenConflictPolicy::*,
         TokenUsageScope::All,
     };
-    let time = RequestOccurrence {
-        millis: 1_767_323_045_000,
-        native: true,
-    };
+    let time = RequestOccurrence::response(1_767_323_045_000, true);
     for live_first in [true, false] {
         let fixture = Fixture::new()?;
         let mut store = Store::initialize(&fixture.file())?;
@@ -706,10 +703,7 @@ fn backfill_count_policy_preserves_the_verified_time_and_owner() -> Result<()> {
         live.occurrence = Some(if live_first {
             time
         } else {
-            RequestOccurrence {
-                millis: time.millis + 86_400_000,
-                native: false,
-            }
+            RequestOccurrence::response(time.millis + 86_400_000, false)
         });
         sync(
             &mut store,
@@ -784,10 +778,7 @@ fn backfill_count_policy_preserves_the_verified_time_and_owner() -> Result<()> {
 #[test]
 fn conflicting_live_counts_keep_the_same_date_in_both_orders() -> Result<()> {
     use protocol::{RequestOccurrence, TokenConflictPolicy::PreferNative, TokenUsageScope::All};
-    let time = RequestOccurrence {
-        millis: 1_767_323_045_000,
-        native: true,
-    };
+    let time = RequestOccurrence::response(1_767_323_045_000, true);
     for history_first in [true, false] {
         for dated_first in [false, true] {
             let fixture = Fixture::new()?;
@@ -905,10 +896,7 @@ fn backfill_legacy_and_time_bound_pages_cannot_change_modes_mid_scan() -> Result
                 unreachable!()
             };
             *occurrence_snapshot = Some("2".repeat(64));
-            records[0].occurrence = Some(RequestOccurrence {
-                millis: 1,
-                native: true,
-            });
+            records[0].occurrence = Some(RequestOccurrence::response(1, true));
         }
         deliver(&mut store, "runner", &last)?;
         let status = store.token_backfill_status("mixed", 0)?.unwrap();

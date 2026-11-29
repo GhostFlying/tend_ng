@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
 mod history;
+mod request_start;
 pub(crate) use history::spawn_history;
 pub(in crate::store) use history::{backfill_status, enqueue};
+pub(in crate::store) use request_start::migrate as migrate_request_start;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Source {
@@ -313,6 +315,14 @@ pub(in crate::store) fn bind(db: &Connection, id: &str, turn: &str) -> Result<()
         stats.summary.legacy_unobserved += i64::from(legacy);
     } else {
         stats.shared_turn_attempts += 1;
+        let owner: Option<String> = db.query_row(
+            "SELECT attempt FROM token_agent_turns WHERE thread=?1 AND turn=?2 AND source='feishu'",
+            params![thread, turn],
+            |r| r.get(0),
+        ).optional()?;
+        if let Some(owner) = owner {
+            request_start::reconcile(db, &owner, false)?;
+        }
     }
     write(db, &source, &stats)
 }
@@ -449,9 +459,9 @@ fn persist(
     if ![thread, turn, response].into_iter().all(valid_native_id) {
         return Ok(false);
     }
-    let Some((source, observed, legacy, selected_model)) = db
+    let Some((source, observed, legacy, selected_model, owner)) = db
         .prepare_cached(
-            "SELECT t.source, t.observed, t.legacy, f.selected_model FROM token_agent_turns t
+            "SELECT t.source, t.observed, t.legacy, f.selected_model, t.attempt FROM token_agent_turns t
          JOIN token_agent_attempts a ON a.id=t.attempt OR (a.thread=t.thread AND a.turn=t.turn)
          LEFT JOIN token_feishu_attempt_launch f ON f.attempt=t.attempt
          WHERE a.id=?1 AND t.thread=?2 AND t.turn=?3",
@@ -462,6 +472,7 @@ fn persist(
                 r.get::<_, bool>(1)?,
                 r.get::<_, bool>(2)?,
                 r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })
         .optional()?
@@ -469,7 +480,16 @@ fn persist(
         return Ok(false);
     };
     let selected_model = selected_model.as_deref();
-    let meter = meter.normalized();
+    let mut meter = meter.normalized();
+    if source == Source::Feishu.key() {
+        let time = request_start::native_gap_time(
+            db,
+            &owner,
+            (thread, turn, response),
+            native_policy.is_some(),
+        )?;
+        meter.occurrence = protocol::RequestOccurrence::merge(meter.occurrence, time);
+    }
     let previous: Option<(String, Option<String>, bool)> = db.prepare_cached(
         "SELECT meter, conflict, shadowed FROM token_agent_requests WHERE thread=?1 AND turn=?2 AND response=?3"
     )?.query_row(params![thread, turn, response], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
@@ -552,6 +572,9 @@ fn persist(
             previous_agent.as_ref(),
             conflict.is_none().then_some(&meter),
         )?;
+    }
+    if source == Source::Feishu.key() {
+        request_start::reconcile(db, &owner, false)?;
     }
     Ok(conflict.is_some())
 }
@@ -733,6 +756,8 @@ mod tests {
             },
         }
     }
+
+    mod request_start;
 
     fn attempt(store: &Store, id: &str, source: Source, thread: &str, turn: &str) -> Result<()> {
         let process = codex_app::ProcessIdentity {

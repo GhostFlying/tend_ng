@@ -41,6 +41,7 @@ pub(crate) use work::DispatchRequest;
 pub(crate) fn remove_agent_usage_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
         "DROP TRIGGER IF EXISTS token_request_bind_agent_occurrence;
+         DROP TABLE IF EXISTS token_feishu_rejected_native_keys;
          DROP TABLE IF EXISTS token_feishu_attempt_launch;
          DROP TABLE IF EXISTS token_agent_backfill;
          DROP TABLE IF EXISTS token_agent_requests;
@@ -106,7 +107,8 @@ const ISSUE_NATIVE_REPLIES_SCHEMA: i64 = 59;
 const FEISHU_CHAT_RULES_SCHEMA: i64 = 60;
 const TOKEN_TIME_RANGES_SCHEMA: i64 = 61;
 const TOKEN_BRANCH_OCCURRENCE_SCHEMA: i64 = 62;
-pub(crate) const SCHEMA_VERSION: i64 = TOKEN_BRANCH_OCCURRENCE_SCHEMA;
+const TOKEN_REQUEST_START_SCHEMA: i64 = 63;
+pub(crate) const SCHEMA_VERSION: i64 = TOKEN_REQUEST_START_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -424,6 +426,9 @@ impl Store {
         }
         if version < TOKEN_BRANCH_OCCURRENCE_SCHEMA {
             token_usage::range::migrate_branch_occurrence(&tx)?;
+        }
+        if version < TOKEN_REQUEST_START_SCHEMA {
+            agent_metering::migrate_request_start(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

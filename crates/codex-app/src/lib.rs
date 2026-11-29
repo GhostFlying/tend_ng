@@ -164,6 +164,9 @@ pub trait TurnHandler {
     fn send_turn_frame<T>(&self, send: impl FnOnce(TurnFramePermit) -> Result<T>) -> Result<T> {
         send(TurnFramePermit::Default)
     }
+    /// The admitted turn/start was written. The clock was sampled at send,
+    /// before waiting for a native reply.
+    fn turn_start_sent(&mut self, _millis: i64) {}
     fn checks_controls(&self) -> bool {
         false
     }
@@ -876,21 +879,26 @@ impl Client {
             params["approvalPolicy"] = json!("never");
             params["runtimeWorkspaceRoots"] = json!([]);
         }
-        let request_id = handler.send_turn_frame(|permit| match permit {
-            TurnFramePermit::Default => self.send_request("turn/start", params),
-            TurnFramePermit::Bounded(timeout) => {
-                self.request_id += 1;
-                let id = self.request_id;
-                self.write_bounded(
-                    &json!({"id": id, "method": "turn/start", "params": params}),
-                    timeout,
-                )?;
-                Ok(id)
-            }
-            TurnFramePermit::Suppress { .. } => {
-                anyhow::bail!("App Server turn/start was not admitted")
-            }
+        let (request_id, sent_at) = handler.send_turn_frame(|permit| {
+            let sent_at = protocol::unix_millis();
+            let id = match permit {
+                TurnFramePermit::Default => self.send_request("turn/start", params)?,
+                TurnFramePermit::Bounded(timeout) => {
+                    self.request_id += 1;
+                    let id = self.request_id;
+                    self.write_bounded(
+                        &json!({"id": id, "method": "turn/start", "params": params}),
+                        timeout,
+                    )?;
+                    id
+                }
+                TurnFramePermit::Suppress { .. } => {
+                    anyhow::bail!("App Server turn/start was not admitted")
+                }
+            };
+            Ok((id, sent_at))
         })?;
+        handler.turn_start_sent(sent_at);
         let startup_deadline = Instant::now() + RPC_TIMEOUT;
         let mut turn_id: Option<String> = None;
         let mut before_start = VecDeque::new();
@@ -1207,10 +1215,7 @@ fn observe_response(
     response.meter.occurrence = event["_tend_received_at"]
         .as_i64()
         .filter(|&millis| millis > 0)
-        .map(|millis| protocol::RequestOccurrence {
-            millis,
-            native: false,
-        });
+        .map(|millis| protocol::RequestOccurrence::response(millis, false));
     if event_thread == thread && event_turn == turn {
         handler.request_usage(thread, turn, response);
     } else if event_thread != thread
