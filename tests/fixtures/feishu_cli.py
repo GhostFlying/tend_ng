@@ -89,6 +89,23 @@ name_only = msg("nameonly", "qa", "移动端发布协作", "仅文字 @你 无�
 other_topic = msg("other_topic", "qa", "移动端发布协作", "@你 另一个话题不应归入灰度",
                   epoch - 5400, mentions=mark, thread="qa_other", position=101)
 messages = [qa, docs, old, release, release2, all_only, self_post, name_only, other_topic]
+independent = msg("qa_independent", "qa", "移动端发布协作", "@你 能独立核对另一项回归吗？",
+                  epoch-550, mentions=mark, author="程文", thread="qa", position=126, reply_to="qa_parent")
+if state.get("same_topic_independent"):
+    messages.append(independent)
+
+
+def qa_next():
+    row = msg("qa_next", "qa", "移动端发布协作",
+              "新进展：QA 要求验收设备覆盖 Android 12 和 15，阈值继续待确认。",
+              epoch-300, author="沈言", thread="qa", position=127)
+    if edit := state.get("continuity_edit"):
+        row["body"]["content"] = json.dumps({"text": f"验收设备范围第 {edit} 版。"}, ensure_ascii=False)
+        row["update_time"] = str((epoch-280+edit) * 1000)
+        row["updated"] = True
+    return row
+
+
 if state.get("progress"):
     messages.append(release3)
 reference = msg("spec_table", "spec", "新版对照表讨论", "周四版，耗时单位从秒改成毫秒。", epoch-700,
@@ -374,8 +391,7 @@ elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages/mget"]:
                      author="顾宁", reply_to="release_anchor", position=122)
         all_messages[parent["message_id"]] = parent
     if state.get("progress"):
-        after = msg("qa_next", "qa", "移动端发布协作", "新进展：QA 要求验收设备覆盖 Android 12 和 15，阈值继续待确认。",
-                    epoch-300, author="沈言", thread="qa", position=127)
+        after = qa_next()
         all_messages[after["message_id"]] = after
     selected = [dict(all_messages[id]) for id in sorted(ids) if id in all_messages]
     if races == "hydrate" and {"om_race_hydrate", "om_race_normal"} <= ids:
@@ -453,9 +469,12 @@ elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages"] and json.loads(arg(
         ambiguous.pop("thread_message_position")
         ambiguous.pop("message_position")
         rows = [before, qa, ambiguous, qa_reply]
+        if state.get("same_topic_independent"):
+            if not state.get("continuity_partial"):
+                rows.remove(ambiguous)
+            rows.append(independent)
         if state.get("progress"):
-            rows.insert(0, msg("qa_next", "qa", "移动端发布协作", "新进展：QA 要求验收设备覆盖 Android 12 和 15，阈值继续待确认。",
-                               epoch - 300, author="沈言", thread="qa", position=127))
+            rows.insert(0, qa_next())
         if state.get("big_payload"):
             rows.extend(msg(f"large_{i}", "qa", "移动端发布协作", "补充材料" * 300,
                             epoch-60+i, author="沈言", thread="qa", position=200+i)

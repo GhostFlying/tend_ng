@@ -15,6 +15,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+mod assessment;
+pub(in crate::store) use assessment::register as register_assessment;
+pub(crate) use assessment::{
+    AssessmentHome, AssessmentLaunch, AssessmentOutcome, AssessmentRecoveryProof,
+    migrate_assessment_sessions,
+};
+
 pub const RETENTION: i64 = 7 * 24 * 60 * 60;
 
 pub fn migrate_chat_rules(db: &Connection) -> Result<()> {
@@ -1199,6 +1206,10 @@ impl Store {
                             || card.relationship == protocol::FeishuRelationship::Unclear
                     }));
         let final_topic = thread.as_deref().or(job.topic.as_deref());
+        // A failed scan can temporarily downgrade the background view.
+        // Restoring coverage that was already available during this material
+        // revision is not another revision, including between correction turns.
+        let coverage_completed = coverage_completed && !assessment::prior_after_covered(&tx, job)?;
         if !changed.is_empty() || folded || coverage_completed {
             if saved.assessment.is_some() {
                 let folded_ids = if folded {
@@ -1233,51 +1244,11 @@ impl Store {
              AND json_extract(evidence,'$.observation.through')>0
              AND COALESCE(json_extract(evidence,'$.anchor.source.edit_time_unknown'),0)=0
              AND (assessment_state='pending' OR (assessment_state='failed' AND assessed_at<=?3))
+             AND NOT EXISTS (SELECT 1 FROM feishu_assessment_sessions a WHERE a.suggestion_id=s.id
+                             AND a.feedback_revision=s.material_revision AND a.blocked=1)
              ORDER BY assessed_at,updated_at DESC,id LIMIT 1",
             params![owner, now-RETENTION, now-300], context_row,
         ).optional()?.map(Ok).map(decode_context).transpose()
-    }
-
-    pub fn record_feishu_assessment(
-        &mut self,
-        owner: &str,
-        job: &ContextJob,
-        result: Option<AssessmentResult>,
-        now: i64,
-    ) -> Result<()> {
-        let (tx, clock) = timing::begin(&mut self.db, "feishu_assessment")?;
-        let Some(mut saved) = read_evidence(&tx, owner, &job.id)? else {
-            return Ok(());
-        };
-        if !current_material(&tx, owner, job)? || saved.anchor.created_at < now - RETENTION {
-            return Ok(());
-        }
-        let state = if let Some(AssessmentResult {
-            assessment,
-            mut cited,
-            observation,
-            references,
-        }) = result
-        {
-            cited.retain(|m| m.created_at >= now - RETENTION);
-            if saved.assessment.as_ref() != Some(&assessment)
-                || saved.assessed_references.as_ref() != Some(&references)
-                || saved.cited != cited
-            {
-                saved.revision += 1;
-            }
-            saved.assessment = Some(assessment);
-            saved.assessed_observation = Some(observation);
-            saved.assessed_references = Some(references);
-            saved.cited = cited;
-            "assessed"
-        } else {
-            "failed"
-        };
-        tx.execute("UPDATE feishu_suggestions SET evidence=?2,assessment_state=?3,assessed_at=?4,aux_first_at=?5 WHERE id=?1",
-            params![job.id,serde_json::to_string(&saved)?,state,now,aux_first(&saved)])?;
-        timing::commit(tx, clock)?;
-        Ok(())
     }
 
     pub fn feishu_status(&self, owner: Option<&str>) -> Result<Value> {
@@ -1961,10 +1932,27 @@ mod chat_rule_tests {
             },
             Path::new("/fixture/feishu"),
             "model",
-            Some((owner, &job)),
+            Some(AssessmentLaunch {
+                owner,
+                job: &job,
+                binding: "binding",
+                home: &AssessmentHome {
+                    configured: "/fixture/feishu".into(),
+                    stamp: protocol::WorkspaceStamp {
+                        path: "/fixture/feishu".into(),
+                        device: 1,
+                        inode: 2,
+                    },
+                },
+                last_attempt: None,
+                frontier: None,
+                pending_frontier: "{}",
+                input_sha256: "fixture",
+                source_after_covered: false,
+            }),
         );
         assert!(result.is_err());
-        store.record_feishu_assessment(owner, &job, None, now)?;
+        store.record_feishu_assessment(owner, &job, None, AssessmentOutcome::Retry, now)?;
         assert_eq!(
             store.feishu_detail(owner, &job.id)?.unwrap()["assessment_status"],
             "pending"

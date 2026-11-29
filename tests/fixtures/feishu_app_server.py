@@ -23,6 +23,65 @@ def result(request, body):
     print(json.dumps({"id": request["id"], "result": body}), flush=True)
 
 
+def path_for(thread):
+    return home / "sessions" / f"rollout-2026-01-01T00-00-00-{thread}.jsonl"
+
+
+def events():
+    return [json.loads(line) for line in rollout.read_text().splitlines()]
+
+
+def retain(kind, body):
+    with rollout.open("a") as file:
+        file.write(json.dumps({"type": kind, "payload": body}, ensure_ascii=False) + "\n")
+
+
+def thread_result(request):
+    result(request, {"thread": {"id": thread, "ephemeral": False, "path": str(rollout),
+                               "status": {"type": "idle"}},
+                     "model": "fixture-confirmed-model", "approvalPolicy": "never", "runtimeWorkspaceRoots": [],
+                     "activePermissionProfile": {"id": "tend-router-routing"},
+                     "sandbox": {"type": "readOnly", "networkAccess": False}})
+    stall = root / "stall-next"
+    if stall.exists():
+        stall.unlink()
+        capacity = fcntl.fcntl(sys.stdin.fileno(), fcntl.F_SETPIPE_SZ, 4096)
+        (root / "stalled").write_text(f"{os.getpid()} {capacity}")
+        while True:
+            signal.pause()
+
+
+def apply_input(previous, raw):
+    if raw.get("kind") != "delta":
+        assert previous is None
+        return raw
+    assert previous is not None and previous["id"] == raw["id"]
+    assert not {"anchor", "owner", "before", "after", "direct", "references"} & raw.keys()
+    roles = ("direct", "before", "after")
+    messages = {m["id"]: m for m in [previous["anchor"], *(m for key in roles for m in previous[key])]}
+    for id in raw["removed_ids"]:
+        del messages[id]
+    for m in raw["upsert"]:
+        assert messages.get(m["id"]) != m, ("redundant delta", m["id"])
+        messages[m["id"]] = m
+    assert sorted(messages) == raw["active_evidence_ids"]
+    changes = raw["sections"]
+    refs = {(r["id"], r["relation"]): r for r in previous["references"]}
+    for r in raw["removed_references"]:
+        del refs[r["id"], r["relation"]]
+    for r in raw["reference_changes"]:
+        refs[r["id"], r["relation"]] = r
+    return {
+        **previous, "revision": raw["revision"],
+        "anchor": messages[raw["anchor_id"]],
+        "references": list(refs.values()),
+        "thread": raw.get("thread", previous["thread"]),
+        "observation": {**previous["observation"], **raw["observation_changes"], "through": raw["through"]},
+        **{key: [messages[id] for id in changes.get(key, [m["id"] for m in previous[key]])] for key in roles},
+        "related_reply_ids": changes.get("related_reply_ids", previous["related_reply_ids"]),
+    }
+
+
 for line in sys.stdin:
     request = json.loads(line)
     params = request.get("params", {})
@@ -48,12 +107,7 @@ for line in sys.stdin:
             thread = str(uuid.uuid4())
             sessions = home / "sessions"
             sessions.mkdir(exist_ok=True)
-            metering_inbox = (root / "inbox-meter-fixture").exists()
-            path_key = f"2026-11-29T11-44-00-{thread}" if metering_inbox else thread
-            rollout = sessions / f"rollout-{path_key}.jsonl"
-            def retain(kind, body):
-                with rollout.open("a") as file:
-                    file.write(json.dumps({"type": kind, "payload": body}, ensure_ascii=False) + "\n")
+            rollout = path_for(thread)
             pause_rollout = root / "hold-race-rollout"
             if pause_rollout.exists():
                 pause_rollout.unlink()
@@ -61,22 +115,48 @@ for line in sys.stdin:
                 (root / "entered-race-rollout").write_text(f"{os.getpid()}\n{rollout}\n")
             else:
                 retain("session_meta", {"id": thread})
-            result(request, {"thread": {"id": thread, "ephemeral": False, "path": str(rollout)},
-                             "model": "fixture-confirmed-model", "approvalPolicy": "never", "runtimeWorkspaceRoots": [],
-                             "activePermissionProfile": {"id": "tend-router-routing"},
-                             "sandbox": {"type": "readOnly", "networkAccess": False}})
-            stall = root / "stall-next"
-            if stall.exists():
-                stall.unlink()
-                capacity = fcntl.fcntl(sys.stdin.fileno(), fcntl.F_SETPIPE_SZ, 4096)
-                (root / "stalled").write_text(f"{os.getpid()} {capacity}")
-                while True:
-                    signal.pause()
+            previous = None
+            thread_result(request)
+        case "thread/resume":
+            assert params["excludeTurns"] and "validation_feedback" in params["developerInstructions"]
+            assert params["permissions"] == "tend-router-routing"
+            assert params["config"]["mcp_servers"] == {} and params["config"]["web_search"] == "disabled"
+            assert params["cwd"] == str(Path.cwd())
+            assert params["model"] == "deepseek-v4.1-flash"
+            thread = params["threadId"]
+            transient = root / f"transient-resume-{thread}"
+            false_missing = root / f"missing-resume-{thread}"
+            rollout = path_for(thread)
+            if transient.exists() or false_missing.exists() or not rollout.is_file():
+                if transient.exists():
+                    transient.unlink()
+                    error = {"code": -32603, "message": "temporary fixture resume failure"}
+                else:
+                    false_missing.unlink(missing_ok=True)
+                    error = {"code": -32600, "message": f"no rollout found for thread id {thread}"}
+                print(json.dumps({"id": request["id"], "error": error}), flush=True)
+                continue
+            previous = None
+            for event in events():
+                if event["type"] == "fixture_input":
+                    previous = apply_input(previous, event["payload"])
+            thread_result(request)
+        case "thread/turns/list":
+            assert params["threadId"] == thread
+            result(request, {"data": [e["payload"] for e in reversed(events()) if e["type"] == "fixture_turn"],
+                             "nextCursor": None})
         case "turn/start":
             assert params["threadId"] == thread and params["effort"] == "high"
             assert params["permissions"] == "tend-router-routing"
-            context = json.loads(params["input"][0]["text"])
+            metering_inbox = (root / "inbox-meter-fixture").exists()
+            raw = json.loads(params["input"][0]["text"])
+            context = apply_input(previous, raw)
+            previous = context
             anchor = context["anchor"]["id"]
+            if raw.get("kind") == "delta":
+                assert raw["anchor_id"] == anchor
+                assert "not_a_source_id" not in str(raw)
+                assert set(raw["active_gap_codes"]) == set(context["observation"]["gaps"])
             if anchor.startswith("om_race_"):
                 with (root / "race-starts.jsonl").open("a") as log:
                     log.write(json.dumps(anchor) + "\n")
@@ -86,8 +166,43 @@ for line in sys.stdin:
             assert "cited" not in context and "assessment" not in context
             material = [context["anchor"], *context["direct"], *context["before"], *context["after"]]
             assert len({m["id"] for m in material}) == len(material)
-            retain("fixture_input", context)
             turn = str(uuid.uuid4())
+            user = {"id": turn + "-user", "type": "userMessage",
+                    "clientId": params["clientUserMessageId"], "content": params["input"]}
+            failure = root / f"abort-turn-{anchor}"
+            mode = failure.read_text() if failure.exists() else None
+            failure.unlink(missing_ok=True)
+            if mode in ("empty-completion", "empty-after-ack"):
+                # The App Server allocated a turn but did not accept the
+                # submitted material. A placeholder with the same client ID
+                # still is not the original input.
+                items = [] if mode == "empty-completion" else [{**user, "content": []}]
+                retain("fixture_rejected_input", raw)
+                retain("fixture_turn", {"id": turn, "status": "failed", "items": items})
+                result(request, {"turn": {"id": turn, "status": "inProgress", "items": []}})
+                if mode == "empty-completion":
+                    print(json.dumps({"method": "turn/completed", "params": {
+                        "threadId": thread, "turn": {"id": turn, "status": "failed", "items": []}}}), flush=True)
+                    continue
+                sys.exit(0)
+            retain("fixture_input", raw)
+            # Real Codex materializes the persisted text fragments as a
+            # single string on history reload, unlike the live user item.
+            historical_user = {**user, "content": [{"type": "text",
+                "text": "".join(part["text"] for part in user["content"])}]}
+            retain("fixture_turn", {"id": turn, "status": "completed" if mode in (None, "lost-start") else "interrupted",
+                                    "items": [historical_user]})
+            if mode == "lost-start":
+                retain("event_msg", {"type": "task_started", "turn_id": turn})
+                retain("event_msg", {"type": "user_message", "client_id": user["clientId"],
+                                     "message": historical_user["content"][0]["text"]})
+                retain("token_usage_record", {
+                    "thread_id": thread, "turn_id": turn, "response_id": "fixture-recovered-response",
+                    "usage": {"total_tokens": 25, "input_tokens": 15, "output_tokens": 10},
+                    "thread_token_usage": {"total_tokens": 25},
+                })
+                retain("event_msg", {"type": "task_complete", "turn_id": turn})
+                sys.exit(0)
             if metering_inbox:
                 retain("turn_context", {"turn_id": turn, "model": "fixture-confirmed-model"})
                 retain("response_item", {
@@ -95,6 +210,8 @@ for line in sys.stdin:
                     "content": [{"type": "input_text", "text": part["text"]} for part in params["input"]],
                 })
             result(request, {"turn": {"id": turn, "status": "inProgress", "items": []}})
+            if mode == "after-input":
+                sys.exit(0)
 
             def tool(name, arguments):
                 call = str(uuid.uuid4())
@@ -328,6 +445,16 @@ for line in sys.stdin:
             else:
                 headline, overview, questions, disposition = "补齐另一个发布话题", "原消息没有足够材料支持行动。", [], "unclear"
                 request_copy = "顾宁发来一条需核实的发布消息。"
+            invalid = root / f"invalid-basis-{anchor}"
+            feedback = raw.get("validation_feedback")
+            if invalid.exists():
+                if feedback:
+                    assert feedback["code"] == "question_basis", feedback
+                    assert "card.question.basis" in feedback["instruction"]
+                    assert anchor in feedback["active_evidence_ids"]
+                if not feedback or invalid.read_text() == "always":
+                    questions = ["还需确认什么？"]
+                    question_basis = "not_a_source_id"
             with (root / "assessed.jsonl").open("a", encoding="utf-8") as log:
                 log.write(json.dumps([anchor, context["revision"], [reply["id"] for reply in replies]]) + "\n")
             response = {"headline": headline, "card": {
@@ -358,8 +485,11 @@ for line in sys.stdin:
                     "text": json.dumps(response, ensure_ascii=False)}
             print(json.dumps({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": item}},
                              ensure_ascii=False), flush=True)
+            if metering_inbox:
+                retain("event_msg", {"type": "task_complete", "turn_id": turn})
             print(json.dumps({"method": "turn/completed", "params": {
-                "threadId": thread, "turn": {"id": turn, "status": "completed", "items": [item]}}},
+                "threadId": thread, "turn": {"id": turn, "status": "completed",
+                             "items": [user, item] if anchor == "om_qa_independent" else [item]}}},
                 ensure_ascii=False), flush=True)
         case _:
             raise AssertionError(request)

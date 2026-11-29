@@ -6,6 +6,7 @@ use serde::{Serialize, Serializer};
 
 mod reconcile;
 pub(crate) use reconcile::command;
+pub(in crate::store) use reconcile::recover_native_turn;
 
 pub(super) fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -33,7 +34,8 @@ pub(super) fn register(
     // Keep the original ID after aliasing/expiry. Never move or overwrite an
     // association, including on repeated offline runs.
     Ok(db.execute(
-        "INSERT INTO feishu_assessment_attempts VALUES(?1,?2,?3,?4,?5)
+        "INSERT INTO feishu_assessment_attempts(attempt,owner,suggestion_id,revision,started_at)
+         VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(attempt) DO NOTHING",
         params![attempt, owner, suggestion, revision, started_at],
     )? == 1)
@@ -194,6 +196,69 @@ pub(super) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn session_migration_keeps_preexisting_associations_without_inventing_versions() -> Result<()> {
+        let root = TempDir::new()?;
+        let path = root.0.join("fixture.sqlite");
+        let store = Store::initialize(&path)?;
+        store.db.execute_batch(
+            "DROP TABLE feishu_assessment_sessions;
+             ALTER TABLE feishu_assessment_attempts DROP COLUMN recovery_proof;
+             ALTER TABLE feishu_assessment_attempts DROP COLUMN chat_rule_version;
+             ALTER TABLE feishu_assessment_attempts DROP COLUMN material_revision;
+             INSERT INTO token_agent_attempts(id,source,thread,turn)
+               VALUES ('existing','feishu','old-thread','old-turn');
+             PRAGMA user_version=66;",
+        )?;
+        assert!(register(
+            &store.db,
+            "existing",
+            "ou_fixture",
+            "card",
+            7,
+            Some(123)
+        )?);
+        drop(store);
+
+        let store = Store::initialize(&path)?;
+        let association = store.db.query_row(
+            "SELECT owner,suggestion_id,revision,started_at,material_revision,chat_rule_version,recovery_proof
+             FROM feishu_assessment_attempts WHERE attempt='existing'",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                ))
+            },
+        )?;
+        assert_eq!(
+            association,
+            (
+                "ou_fixture".into(),
+                "card".into(),
+                7,
+                Some(123),
+                None,
+                None,
+                None
+            )
+        );
+        let count: i64 =
+            store
+                .db
+                .query_row("SELECT count(*) FROM feishu_assessment_sessions", [], |r| {
+                    r.get(0)
+                })?;
+        assert_eq!(count, 0);
+        Ok(())
     }
 
     #[test]

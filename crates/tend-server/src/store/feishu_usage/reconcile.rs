@@ -1,7 +1,7 @@
 //! Explicit offline binding of already-metered Feishu attempts. No native
 //! payload or new request gets written. Non-Feishu homes are never searched.
 use super::register;
-use crate::feishu::ASSESSMENT_PROMPT;
+use crate::feishu::{ASSESSMENT_PROMPT, assessment_input_digest};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::DateTime;
 use codex_app::{usage::rollout_index, validate_home};
@@ -9,7 +9,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::File,
     io::{BufRead, BufReader, Read},
@@ -145,8 +145,21 @@ fn reconcile(db: &Connection, apply: bool) -> Result<Value> {
 struct Packet {
     id: String,
     revision: i64,
-    anchor: Anchor,
+    anchor: Option<Anchor>,
+    anchor_id: Option<String>,
+    kind: Option<String>,
     owner: Option<Person>,
+}
+
+impl Packet {
+    fn valid(&self) -> bool {
+        let anchor = match (self.kind.as_deref(), &self.anchor, &self.anchor_id) {
+            (None, Some(anchor), None) => Some(anchor.id.as_str()),
+            (Some("delta"), None, Some(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        protocol::valid_id(&self.id) && self.revision > 0 && anchor.is_some_and(|id| !id.is_empty())
+    }
 }
 #[derive(Deserialize)]
 struct Anchor {
@@ -167,20 +180,131 @@ fn read_input(path: &Path, thread: &str, turn: &str) -> Result<Input> {
         path.symlink_metadata()?.is_file() && path.canonicalize()? == path,
         "not the original regular file"
     );
+    let mut input = None;
+    visit_rollout(File::open(path)?, thread, |value, active| {
+        let payload = &value["payload"];
+        let kind = value["type"].as_str();
+        if kind != Some("response_item")
+            || payload["type"] != "message"
+            || payload["role"] != "user"
+        {
+            return Ok(());
+        }
+        let Some(content) = payload["content"].as_array() else {
+            return Ok(());
+        };
+        if !content.iter().all(|item| item["type"] == "input_text") {
+            return Ok(());
+        }
+        // Codex can retain the two input-text parts or concatenate them. The
+        // complete packet must be the app's input, not JSON nested inside chat
+        // text, a tool result or a model answer.
+        let paper = match content.as_slice() {
+            [context, prompt] if prompt["text"].as_str() == Some(ASSESSMENT_PROMPT) => {
+                context["text"].as_str()
+            }
+            [message] => message["text"]
+                .as_str()
+                .and_then(|s| s.strip_suffix(ASSESSMENT_PROMPT)),
+            _ => None,
+        };
+        let Some(paper) = paper else { return Ok(()) };
+        let active = active.context("Feishu input outside a native turn")?;
+        if active != turn {
+            return Ok(());
+        }
+        ensure!(input.is_none(), "ambiguous Feishu input");
+        let packet: Packet = serde_json::from_str(paper)?;
+        ensure!(packet.valid(), "invalid Feishu packet identity");
+        let started_at = value["timestamp"]
+            .as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.timestamp());
+        input = Some(Input { packet, started_at });
+        Ok(())
+    })?;
+    input.context("no Feishu packet")
+}
+
+/// Proof from the original retained log, independent of the card's current
+/// session or whether its old App Server profile is still configured.
+pub(in crate::store) struct NativeAssessmentTurn {
+    pub id: String,
+    pub completed: bool,
+}
+
+pub(in crate::store) fn recover_native_turn(
+    file: File,
+    thread: &str,
+    attempt: &str,
+    input_sha256: &str,
+) -> Result<Option<NativeAssessmentTurn>> {
+    let mut recovered: Option<NativeAssessmentTurn> = None;
+    let mut failed = BTreeSet::new();
+    visit_rollout(file, thread, |value, active| {
+        let payload = &value["payload"];
+        if value["type"] != "event_msg" {
+            return Ok(());
+        }
+        match payload["type"].as_str() {
+            Some("user_message") if payload["client_id"] == attempt => {
+                let id = active.context("original assessment input outside a native turn")?;
+                ensure!(protocol::valid_id(id), "invalid recovered native turn");
+                ensure!(recovered.is_none(), "ambiguous original assessment input");
+                let text = payload["message"]
+                    .as_str()
+                    .context("no original assessment text")?;
+                ensure!(
+                    [
+                        "images",
+                        "local_images",
+                        "audio",
+                        "local_audio",
+                        "text_elements"
+                    ]
+                    .iter()
+                    .all(|key| payload[*key].is_null()
+                        || payload[*key].as_array().is_some_and(Vec::is_empty))
+                        && assessment_input_digest([text]) == input_sha256,
+                    "native input does not match the admitted assessment"
+                );
+                recovered = Some(NativeAssessmentTurn {
+                    id: id.to_owned(),
+                    completed: false,
+                });
+            }
+            Some("error") => {
+                if let Some(id) = active {
+                    failed.insert(id.to_owned());
+                }
+            }
+            Some("task_complete" | "turn_complete") => {
+                if let Some(confirmed) = &mut recovered
+                    && active == Some(confirmed.id.as_str())
+                    && !failed.contains(&confirmed.id)
+                {
+                    confirmed.completed = true;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(recovered)
+}
+
+fn visit_rollout(
+    file: File,
+    thread: &str,
+    mut visit: impl FnMut(&Value, Option<&str>) -> Result<()>,
+) -> Result<()> {
     const MAX_LINE: u64 = 1024 * 1024;
     const MAX_FILE: u64 = 32 * MAX_LINE;
-    let file = File::open(path)?;
     let mut reader = BufReader::new(file).take(MAX_FILE);
     let mut bytes = Vec::new();
     let mut session = false;
-    #[derive(PartialEq, Eq)]
-    enum Boundary {
-        Awaiting,
-        Open,
-        Ended,
-    }
-    let mut boundary = Boundary::Awaiting;
-    let mut input = None;
+    let mut active_turn: Option<String> = None;
+    let mut closed = BTreeSet::new();
     loop {
         bytes.clear();
         if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut bytes)? == 0 {
@@ -215,62 +339,34 @@ fn read_input(path: &Path, thread: &str, turn: &str) -> Result<Input> {
             Some("task_complete" | "turn_complete" | "turn_aborted")
         );
         if opens || ends {
-            ensure!(
-                payload["turn_id"].as_str() == Some(turn),
-                "different or unknown native turn"
-            );
-            if ends {
-                boundary = Boundary::Ended;
-            } else {
-                ensure!(
-                    boundary != Boundary::Ended,
-                    "native turn reopened after its end"
-                );
-                boundary = Boundary::Open;
-            }
-        }
-        if kind != Some("response_item")
-            || payload["type"] != "message"
-            || payload["role"] != "user"
-        {
-            continue;
-        }
-        let Some(content) = payload["content"].as_array() else {
-            continue;
-        };
-        if !content.iter().all(|item| item["type"] == "input_text") {
-            continue;
-        }
-        // Codex can retain the two input-text parts or concatenate them. The
-        // complete packet must be the app's input, not JSON nested inside chat
-        // text, a tool result or a model answer.
-        let paper = match content.as_slice() {
-            [context, prompt] if prompt["text"].as_str() == Some(ASSESSMENT_PROMPT) => {
-                context["text"].as_str()
-            }
-            [message] => message["text"]
+            let id = payload["turn_id"]
                 .as_str()
-                .and_then(|s| s.strip_suffix(ASSESSMENT_PROMPT)),
-            _ => None,
-        };
-        let Some(paper) = paper else { continue };
-        ensure!(
-            boundary == Boundary::Open,
-            "Feishu input outside the original native turn"
-        );
-        ensure!(input.is_none(), "ambiguous Feishu input");
-        let packet: Packet = serde_json::from_str(paper)?;
-        ensure!(
-            protocol::valid_id(&packet.id) && packet.revision > 0 && !packet.anchor.id.is_empty(),
-            "invalid Feishu packet identity"
-        );
-        let started_at = value["timestamp"]
-            .as_str()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.timestamp());
-        input = Some(Input { packet, started_at });
+                .filter(|id| !id.is_empty())
+                .context("unknown native turn")?;
+            if ends {
+                ensure!(
+                    active_turn.as_deref().is_none_or(|active| active == id),
+                    "native turn ended outside its own boundary"
+                );
+                visit(&value, active_turn.as_deref())?;
+                active_turn = None;
+                closed.insert(id.to_owned());
+                continue;
+            } else {
+                ensure!(!closed.contains(id), "native turn reopened after its end");
+                if active_turn.as_deref() != Some(id)
+                    && let Some(previous) = active_turn.replace(id.to_owned())
+                {
+                    // A process can exit after recording a turn's input but
+                    // before its closing event. A distinct starting turn is
+                    // still a boundary, not proof of the prior turn settling.
+                    closed.insert(previous);
+                }
+            }
+        }
+        visit(&value, active_turn.as_deref())?;
     }
-    input.context("no Feishu packet")
+    Ok(())
 }
 
 #[cfg(test)]
@@ -286,8 +382,65 @@ mod tests {
     }
 
     #[test]
-    fn feishu_usage_reconciliation_requires_original_thread_one_turn_and_exact_packet() -> Result<()>
-    {
+    fn recovers_only_a_unique_complete_client_input_in_its_original_turn() -> Result<()> {
+        let temp = TempDir::new()?;
+        let path = temp.0.join("fixture.jsonl");
+        let encode = |kind: &str, payload: Value| json!({"type":kind,"payload":payload});
+        let binding = encode("session_meta", json!({"id":"thread"}));
+        let event =
+            |kind: &str, turn: &str| encode("event_msg", json!({"type":kind,"turn_id":turn}));
+        let user = |attempt: &str, message: &str| {
+            encode(
+                "event_msg",
+                json!({"type":"user_message","client_id":attempt,"message":message}),
+            )
+        };
+        let input = format!("{{}}{ASSESSMENT_PROMPT}");
+        let digest = assessment_input_digest([&input[..]]);
+        let subject = || recover_native_turn(File::open(&path)?, "thread", "attempt", &digest);
+        let write = |rows: &[Value]| -> Result<()> {
+            fs::write(
+                &path,
+                rows.iter()
+                    .map(|row| format!("{row}\n"))
+                    .collect::<String>(),
+            )?;
+            Ok(())
+        };
+        let prefix = [
+            binding.clone(),
+            event("task_started", "other"),
+            user("another-attempt", &input),
+            event("task_complete", "other"),
+            event("task_started", "original"),
+        ];
+        let mut rows = prefix.to_vec();
+        rows.push(user("attempt", ""));
+        write(&rows)?;
+        assert!(subject().is_err());
+        rows.pop();
+        write(&rows)?;
+        assert!(subject()?.is_none());
+        rows.push(user("attempt", &input));
+        write(&rows)?;
+        let partial = subject()?.expect("matching input");
+        assert_eq!(partial.id, "original");
+        assert!(!partial.completed);
+        rows.push(event("task_complete", "original"));
+        write(&rows)?;
+        assert!(subject()?.expect("matching input and completion").completed);
+        rows.insert(rows.len() - 1, event("error", "original"));
+        write(&rows)?;
+        assert!(!subject()?.expect("matching failed input").completed);
+        rows.insert(rows.len() - 1, user("attempt", &input));
+        write(&rows)?;
+        assert!(subject().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn feishu_usage_reconciliation_requires_original_thread_bound_turn_and_exact_packet()
+    -> Result<()> {
         let temp = TempDir::new()?;
         let path = temp.0.join("fixture.jsonl");
         let packet = json!({"id":"original","revision":4,"anchor":{"id":"om_fixture",
@@ -357,6 +510,33 @@ mod tests {
         altered[2] = user_item(vec![format!("{packet}{ASSESSMENT_PROMPT}")]);
         write(&altered)?;
         assert!(read_input(&path, "native-thread", "native-turn").is_ok());
+        let mut continued = rows.clone();
+        let delta = json!({
+            "kind":"delta", "id":"original", "revision":5, "anchor_id":"om_fixture",
+            "upsert":[],"active_evidence_ids":["om_fixture"]
+        });
+        continued.extend([
+            json!({"type":"turn_context","payload":{"turn_id":"next-turn"}}),
+            user_item(vec![format!("{delta}{ASSESSMENT_PROMPT}")]),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"next-turn"}}),
+        ]);
+        write(&continued)?;
+        assert_eq!(
+            read_input(&path, "native-thread", "native-turn")?
+                .packet
+                .revision,
+            4
+        );
+        assert_eq!(
+            read_input(&path, "native-thread", "next-turn")?
+                .packet
+                .revision,
+            5
+        );
+        assert!(read_input(&path, "native-thread", "absent-turn").is_err());
+        continued.push(json!({"type":"turn_context","payload":{"turn_id":"native-turn"}}));
+        write(&continued)?;
+        assert!(read_input(&path, "native-thread", "next-turn").is_err());
         altered[0]["payload"]["forked_from_id"] = json!("source");
         write(&altered)?;
         assert!(read_input(&path, "native-thread", "native-turn").is_err());

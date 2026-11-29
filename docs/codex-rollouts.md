@@ -6,7 +6,7 @@ Tend 托管的每个新会话都向 Codex App Server 请求持久化的原生 th
 | --- | --- | --- |
 | 主 Chat Router，含使用原用户证据的受限转交 | Server 的绝对 `CODEX_HOME` | 按原输入和 attempt 查原 thread、turn。已有正常 Router thread 的接续不换 home。 |
 | 普通讨论、草稿、快速转交总结、旧式隔离接收 | Discussion 配置的 `codex_home` | 普通讨论复用兼容 thread。总结使用登记的有界前沿或另起 thread。旧式隔离接收使用独立 thread，不写入普通 Router 的绑定。 |
-| 飞书研判 | 研判配置的 `home/.codex-ark` | 每个研判 attempt 使用一个新 thread，且只进行隔离研判。排障从保存的原 attempt 读回，业务重试不在旧 thread 再跑。 |
+| 飞书研判 | 研判配置的 `home/.codex-ark` | 按实际建议 ID 保存兼容的隔离 thread。启动或恢复只在原绑定和只读研判 profile 下进行。本轮前沿不明时先核对原 attempt，本轮仅引用当前证据。 |
 | Runner 的 Issue、Work、Review Agent 和其原生子 Agent | 该 Run 的 launcher 使用的 `app_servers.<name>.codex_home` 或 Runner 的绝对 `CODEX_HOME` | 原 Run 恢复及按需读取使用原 launch 绑定。同 Task 的兼容且已停妥 thread 按原规则复用。同机替换继续保留原 home 与查找索引，有经验证的交接 binding 时按原 thread 续接。 |
 
 ## 同机换代续接
@@ -30,12 +30,14 @@ Server 运维从对应 attempt 定位 `thread` 和 `turn`。主 Router 和 Discu
 本机只读查证可按已知 attempt ID 查询这些字段，无需读取正文。
 
 ```sql
-SELECT a.source, a.thread, a.turn, a.rollout, f.codex_home, f.selected_model
+SELECT a.source, a.thread, a.turn, a.rollout, f.codex_home, f.selected_model,
+       s.suggestion_id, s.revision, s.material_revision, s.chat_rule_version
 FROM token_agent_attempts a
 LEFT JOIN token_feishu_attempt_launch f ON f.attempt = a.id
+LEFT JOIN feishu_assessment_attempts s ON s.attempt = a.id
 WHERE a.id = :attempt_id;
 ```
 
-飞书登记 `thread/start` 回报的此次选定模型。用量只在取得原生 response ID 后沿同一个 attempt、thread 和 turn 归集。仅当原生模型未知时，用量汇总以启动选择作回退，不将其写成逐请求的原生证据。原生回合、请求或实际响应模型优先，明确冲突保持未知，不从当前配置补猜旧记录。显式全量 `tend token-usage backfill --all` 会扫描新飞书 attempt 的原 home。旧无原件尝试报告 `ephemeral_no_history`，已登记持久 home 却找不到文件报告 `source_missing`。实时已保存的计数不因文件缺失而移除。 [系统来源用量](plans/system-agent-token-usage.md)
+飞书登记 `thread/start` 或 `thread/resume` 回报的此次选定模型。新研判以 `feishu_assessment_attempts.attempt` 关联同一个用量 attempt，保留当时的原建议 ID、所有者、材料版本与会话规则版本。临时卡归并和业务保留到期不重写历史绑定。当前建议的接续记录保留短期材料指纹和范围元数据。重启后确认原进程停妥、原 thread 可接续，再按已登记的 native turn 或客户端 attempt ID 查找原生用户输入，并核对整个文本流的摘要，兼容实时分项与历史合并。空的失败 turn 或仅有 turn ID 不推进前沿。没有收到启动回执时，用查证的原 turn 回填该 attempt 的计量绑定。原端报告缺失、原 home 的规范路径/设备/inode 均可核对、目录可读且无对应原件时才认定丢失。同路径重建的目录不替代原 home，配置路径未改变的别名重定向也不换 thread。经有效配置显式切换到另一条实际 home 路径且原进程已停妥时，新材料从当前完整包开始。已登记的旧 attempt 保留原 home，不迁移原件或改写用量归属。发送前记录的原目录身份和完整输入摘要也跟随 attempt 保留。显式 Token 回填可在原进程停妥后从原件核对客户端 ID 和完整输入，再补绑原 turn，不启动旧模型。用量只在取得原生 response ID 后沿同一个 attempt、thread 和 turn 归集。仅当原生模型未知时，用量汇总以启动选择作回退，不将其写成逐请求的原生证据。原生回合、请求或实际响应模型优先，明确冲突保持未知，不从当前配置补猜旧记录。显式全量 `tend token-usage backfill --all` 会扫描新飞书 attempt 的原 home。旧无原件尝试报告 `ephemeral_no_history`，已登记持久 home 却找不到文件报告 `source_missing`。实时已保存的计数不因文件缺失而移除。 [系统来源用量](plans/system-agent-token-usage.md)
 
 飞书卡的历史关联对账与请求回填是不同操作。`tend-server reconcile-feishu-usage` 检查已有计量 attempt 的原 home 和原始输入，只补 suggestion ID / revision，不修改请求证据。普通页面和启动迁移不读取原件。 [离线对账](feishu-suggestions.md#建议列表与研判用量)

@@ -3,7 +3,7 @@
 use super::{Breakdown, Summary, Tally};
 use crate::store::{
     Store,
-    feishu::{ContextJob, current_material},
+    feishu::{AssessmentLaunch, current_material, register_assessment},
 };
 use anyhow::{Context, Result, ensure};
 use codex_app::usage::{Response, valid_native_id};
@@ -160,14 +160,14 @@ impl Store {
         process: &codex_app::ProcessIdentity,
         home: &Path,
         selected_model: &str,
-        assessment: Option<(&str, &ContextJob)>,
+        assessment: Option<AssessmentLaunch<'_>>,
     ) -> Result<()> {
         // Skip registration for already-stale candidates. This is preflight,
         // not admission for the later turn/start frame.
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        if let Some((owner, job)) = assessment {
+        if let Some(launch) = &assessment {
             ensure!(
-                current_material(&tx, owner, job)?,
+                current_material(&tx, launch.owner, launch.job)?,
                 "Feishu assessment no longer current"
             );
         }
@@ -180,15 +180,8 @@ impl Store {
                 selected_model
             ],
         )?;
-        if let Some((owner, job)) = assessment {
-            super::super::feishu_usage::register(
-                &tx,
-                id,
-                owner,
-                &job.id,
-                job.evidence.revision,
-                Some(crate::feishu::now()),
-            )?;
+        if let Some(assessment) = assessment {
+            register_assessment(&tx, id, thread, assessment)?;
         }
         tx.commit()?;
         Ok(())

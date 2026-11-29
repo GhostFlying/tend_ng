@@ -404,6 +404,44 @@ impl Client {
         ))
     }
 
+    /// Resume the exact restricted analysis thread. Only an explicit missing
+    /// rollout permits the caller to start a new thread.
+    pub fn resume_analysis(
+        &mut self,
+        thread_id: &str,
+        instructions: &str,
+        model: &str,
+    ) -> Result<Option<String>> {
+        let cwd = self
+            .routing_cwd
+            .as_deref()
+            .context("analysis requires a verified restricted App Server")?;
+        let mut params = json!({
+            "threadId": thread_id, "excludeTurns": true, "model": model,
+            "developerInstructions": instructions
+        });
+        routing_thread_scope(&mut params, cwd);
+        let response = match self.call("thread/resume", params) {
+            Ok(response) => response,
+            Err(error) if missing_work_rollout(&error, thread_id) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        verify_persistent_thread(&response)?;
+        verify_routing_scope(&response)?;
+        ensure!(
+            response["thread"]["id"] == thread_id && response["thread"]["status"]["type"] == "idle",
+            "App Server did not confirm the original analysis thread is idle"
+        );
+        let selected = response["model"]
+            .as_str()
+            .filter(|model| protocol::TokenModel::valid_id(model))
+            .context("App Server did not confirm the analysis model")?
+            .to_owned();
+        self.remember_work_rollout(&response["thread"], thread_id);
+        self.rollout_fresh = false;
+        Ok(Some(selected))
+    }
+
     fn start_thread_inner(
         &mut self,
         cwd: &Path,

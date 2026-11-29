@@ -32,6 +32,8 @@ def main():
     if args.screenshots:
         with tempfile.TemporaryDirectory(prefix="tend-feishu-visual-") as directory:
             run(args, Path(directory), design=True)
+    with tempfile.TemporaryDirectory(prefix="tend-feishu-continuity-") as directory:
+        run(args, Path(directory), continuity=True)
     with tempfile.TemporaryDirectory(prefix="tend-feishu-rule-races-") as directory:
         run(args, Path(directory), rule_races=True)
     if sys.platform == "linux":
@@ -40,7 +42,7 @@ def main():
                 run(args, Path(directory), provider_shutdown=stop)
 
 
-def run(args, root, *, rule_races=False, provider_shutdown=None, design=False):
+def run(args, root, *, rule_races=False, provider_shutdown=None, design=False, continuity=False):
     at = int(time.time())
     address = free_port()
     env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": "test-only-feishu", "TEND_URL": f"http://{address}"}
@@ -183,6 +185,9 @@ def run(args, root, *, rule_races=False, provider_shutdown=None, design=False):
                 "TEND_FEISHU_CLOCK": str((day + 12 * 3600) * 1000),
             }, check=True, timeout=45)
         return
+    if continuity:
+        verify_assessment_continuity(args, root, db, env, options, cli, use, card, set_state, set_checkpoints)
+        return
     if rule_races:
         verify_rule_races(args, root, db, env, options, use, card, wait_scan, list_calls, set_state)
         return
@@ -193,15 +198,23 @@ def run(args, root, *, rule_races=False, provider_shutdown=None, design=False):
 
     with server(args.server, root, env, listen=address):
         [(current_schema,)] = sql(db, "PRAGMA user_version")
-        assert current_schema >= 60
+        assert current_schema >= 67
         assert feed()["scan"]["phase"] == "disabled" and not feed()["suggestions"]
         use("sync", error="HTTP 409")
 
+    set_checkpoints("DROP TABLE feishu_assessment_sessions")
+    set_checkpoints("PRAGMA user_version=66")
+    with server(args.server, root, env, listen=address):
+        assert sql(db, "PRAGMA user_version") == [(current_schema,)]
+        assert sql(db, "SELECT count(*) FROM feishu_assessment_sessions") == [(0,)]
+        assert sql(db, "SELECT count(*) FROM feishu_assessment_attempts") == [(0,)]
     set_checkpoints("DROP TABLE feishu_chat_rules")
     set_checkpoints("PRAGMA user_version=59")
     with server(args.server, root, env, listen=address):
         assert sql(db, "PRAGMA user_version") == [(current_schema,)]
         assert sql(db, "SELECT count(*) FROM feishu_chat_rules") == [(0,)]
+        assert sql(db, "SELECT count(*) FROM feishu_assessment_sessions") == [(0,)]
+        assert sql(db, "SELECT count(*) FROM feishu_assessment_attempts") == [(0,)]
 
     # Simulate schema 56: chat archives, maintenance and Issue title history
     # exist, but auxiliary Feishu evidence expiry does not.
@@ -362,6 +375,10 @@ def run(args, root, *, rule_races=False, provider_shutdown=None, design=False):
         assert {r["revision"] for r in usage["rounds"]} == {before["revision"], updated - 1}, usage
         assert all(r["turn_confirmed"] and r["requests"] == 1 for r in usage["rounds"]), usage
         assert len(usage["rounds"]) == 2
+        assert sql(db, """SELECT count(DISTINCT a.thread),count(DISTINCT a.turn),
+                                  count(DISTINCT f.material_revision),min(f.chat_rule_version)
+                           FROM feishu_assessment_attempts f JOIN token_agent_attempts a ON a.id=f.attempt
+                           WHERE f.suggestion_id=?""", id) == [(1, 2, 2, 0)]
         assert all("assessment_usage" not in c for c in feed()["suggestions"])
         assert advanced["ignored"] is False and "Android 12" in advanced["evidence"]["assessment"]["overview"]
         assert [m["id"] for m in advanced["evidence"]["replies"]] == ["om_qa_reply", "om_qa_next"]
@@ -391,6 +408,8 @@ def run(args, root, *, rule_races=False, provider_shutdown=None, design=False):
         assert len(originals) == 2 and all("om_release_deleted" in evidence for evidence, in originals)
         print("PASS deletion read during fold is absent from current advice but both selected old snapshots remain unchanged", flush=True)
         assert sql(db, "SELECT suggestion_id FROM feishu_mentions WHERE message_id='om_release_final'") == [(release_id,)]
+        assert not sql(db, "SELECT thread FROM feishu_assessment_sessions WHERE suggestion_id=?", provisional_id)
+        assert sql(db, "SELECT count(*) FROM feishu_assessment_attempts WHERE suggestion_id=?", provisional_id) == [(1,)]
         print("PASS native topic parent, verified ordering, and assessed reference convergence; a late-discovered non-mention parent folds its @ child into the original card without rewriting receipts", flush=True)
 
         # The first poll reached its budget. The next scan must reuse the
@@ -421,6 +440,7 @@ def run(args, root, *, rule_races=False, provider_shutdown=None, design=False):
         offline = root / "offline.sqlite"
         with sqlite3.connect(db) as source, sqlite3.connect(offline) as copy:
             source.backup(copy)
+            copy.execute("DELETE FROM feishu_assessment_sessions WHERE suggestion_id=?", (id,))
             deleted = copy.execute("DELETE FROM feishu_assessment_attempts WHERE suggestion_id=?",
                                    (id,)).rowcount
             assert deleted == 2
@@ -434,8 +454,8 @@ def run(args, root, *, rule_races=False, provider_shutdown=None, design=False):
         linked = json.loads(subprocess.check_output([*reconcile, "--apply"], text=True))
         assert linked == {"applied": True, "attempts": {"linked": 2}}, linked
         assert json.loads(subprocess.check_output([*reconcile, "--apply"], text=True))["attempts"] == {}
-        assert sql(offline, """SELECT revision FROM feishu_assessment_attempts
-            WHERE suggestion_id=? ORDER BY revision""", id) == [(before["revision"],), (updated - 1,)]
+        assert sql(offline, """SELECT revision,material_revision,chat_rule_version FROM feishu_assessment_attempts
+            WHERE suggestion_id=? ORDER BY revision""", id) == [(before["revision"], None, None), (updated - 1, None, None)]
         assert sql(offline, "SELECT * FROM token_agent_requests ORDER BY thread,turn,response") == before_ledger
         print("PASS explicit local dry run and idempotent offline repair using original ID/revision; ledger unchanged", flush=True)
 
@@ -899,6 +919,319 @@ def run(args, root, *, rule_races=False, provider_shutdown=None, design=False):
                 **env, "TEND_SCREENSHOTS": str(args.screenshots),
                 "TEND_FEISHU_CHAT_RULE": hist,
             }, check=True, timeout=45)
+
+
+def verify_assessment_continuity(args, root, db, env, options, cli, use, card, set_state, update):
+    private = root / "assessor-home"
+    sessions = private / ".codex-ark" / "sessions"
+    stubborn = private / "invalid-basis-om_qa_anchor"
+    stubborn.write_text("always")
+    hold_first = private / "hold-qa-assessment"
+    hold_first.touch()
+    (private / "invalid-basis-om_qa_independent").write_text("once")
+    (private / "system-meter-fixture").touch()
+    (root / "fixture-qa-read-parent").touch()
+    set_state("recover", same_topic_independent=True)
+
+    def status(anchor, expected):
+        return wait_for(lambda: card(anchor), lambda c: c and c["assessment_status"] == expected)
+
+    def attempts(id):
+        return sql(db, """SELECT a.thread,a.turn,f.material_revision,f.chat_rule_version,l.selected_model,
+                                  (SELECT COUNT(*) FROM token_agent_requests r WHERE r.thread=a.thread AND r.turn=a.turn)
+                           FROM feishu_assessment_attempts f JOIN token_agent_attempts a ON a.id=f.attempt
+                           JOIN token_feishu_attempt_launch l ON l.attempt=f.attempt
+                           WHERE f.suggestion_id=? AND f.owner='ou_fixture_owner' ORDER BY f.attempt""", id)
+
+    def rollout(thread, directory=sessions):
+        return directory / f"rollout-2026-01-01T00-00-00-{thread}.jsonl"
+
+    def native(thread, kind="fixture_input", *, directory=sessions):
+        return [row["payload"] for row in map(json.loads, rollout(thread, directory).read_text().splitlines())
+                if row["type"] == kind]
+
+    def retry(id):
+        update("UPDATE feishu_suggestions SET assessed_at=1 WHERE id=?", id)
+
+    def fail_turn(id, mode, edit):
+        fault = private / "abort-turn-om_qa_anchor"
+        fault.write_text(mode)
+        rescan(id, progress=True, continuity_edit=edit)
+        wait_for(fault.exists, lambda exists: not exists)
+        status("om_qa_anchor", "failed")
+
+    def rescan(id, **state):
+        set_state("recover", same_topic_independent=True, **state)
+        update("UPDATE feishu_suggestions SET checked_at=1 WHERE id=?", id)
+        use("sync")
+        wait_for(lambda: sql(db, "SELECT checked_at FROM feishu_suggestions WHERE id=?", id)[0][0], lambda t: t > 1)
+
+    with server(args.server, root, env, **options):
+        wait_for((private / "qa-assessment-has-input").exists, bool)
+        id = card("om_qa_anchor")["evidence"]["id"]
+        # Downgrade coverage after the full-coverage first turn has started
+        # but before its invalid answer and the correction are settled.
+        update("""UPDATE feishu_suggestions
+                   SET context_cursor=NULL,evidence=json_set(evidence,'$.context_status','unavailable',
+                   '$.observation.after_status','unavailable',
+                   '$.observation.gaps',json('["source_unavailable"]')) WHERE id=?""", id)
+        hold_first.unlink()
+        original = status("om_qa_anchor", "failed")["evidence"]
+        independent = status("om_qa_independent", "assessed")["evidence"]
+        id = original["id"]
+        assert id != independent["id"]
+        assert original["anchor"]["source"]["thread_id"] == independent["anchor"]["source"]["thread_id"] == "omt_qa"
+        own = attempts(id)
+        other = attempts(independent["id"])
+        assert len(own) == len(other) == 2
+        thread, = {row[0] for row in own}
+        separate, = {row[0] for row in other}
+        assert thread != separate
+        assert {row[2] for row in own} == {own[0][2]}
+        assert len({row[1] for row in own + other}) == 4
+        assert all(row[3:] == (0, "fixture-confirmed-model", 1) for row in own + other)
+        initial, correction = native(thread)
+        assert initial["anchor"]["id"] == "om_qa_anchor"
+        assert "om_qa_independent" not in {m["id"] for m in [*initial["before"], *initial["after"]]}
+        assert correction["kind"] == "delta" and correction["upsert"] == [] and correction["removed_ids"] == []
+        assert correction["validation_feedback"]["code"] == "question_basis"
+        assert native(separate)[0]["anchor"]["id"] == "om_qa_independent"
+        assert native(separate)[1]["validation_feedback"]["code"] == "question_basis"
+        assert initial["observation"]["after_status"] == "read"
+        assert correction["observation_changes"]["after_status"] == "unavailable"
+        retry(id)
+
+    # Restart, overlap scan, recovery of previously known coverage and an expired retry timer must not wake a blocked revision.
+    with server(args.server, root, env, **options):
+        rescan(id)
+        time.sleep(2.2)
+        assert card("om_qa_anchor")["assessment_status"] == "failed"
+        assert attempts(id) == own
+        stubborn.unlink()
+
+        # Real new evidence reopens it. A temporary resume error retains the thread
+        # and does not even register a model attempt.
+        (private / f"transient-resume-{thread}").touch()
+        rescan(id, progress=True)
+        wait_for(lambda: (private / f"transient-resume-{thread}").exists(), lambda exists: not exists)
+        status("om_qa_anchor", "failed")
+        assert attempts(id) == own and native(thread) == [initial, correction]
+        update("UPDATE feishu_suggestions SET assessed_at=1 WHERE id=?", id)
+        status("om_qa_anchor", "assessed")
+        third = native(thread)[-1]
+        assert len(attempts(id)) == 3
+        assert [m["id"] for m in third["upsert"]] == ["om_qa_next"] and not third["removed_ids"]
+        assert "validation_feedback" not in third
+        assert third["from_material_revision"] == own[0][2] < third["material_revision"]
+
+        # A transport loss after admission retains the native input.
+        fail_turn(id, "after-input", 1)
+        edit = native(thread)[-1]
+        assert [m["id"] for m in edit["upsert"]] == ["om_qa_next"]
+        assert "第 1 版" in edit["upsert"][0]["text"]
+        assert len(attempts(id)) == 4
+        retry(id)
+
+    with server(args.server, root, env, **options):
+        status("om_qa_anchor", "assessed")
+        recovered = native(thread)[-1]
+        assert len(attempts(id)) == 5
+        assert recovered["from_material_revision"] == recovered["material_revision"] == edit["material_revision"]
+        assert recovered["upsert"] == [] and recovered["removed_ids"] == []
+        assert {row[0] for row in attempts(id)} == {thread}
+
+        # These failures allocate a turn ID but do not retain the input.
+        # Full native history may even contain a placeholder for the client ID.
+        for edit, mode in [(2, "empty-completion"), (3, "empty-after-ack")]:
+            fail_turn(id, mode, edit)
+            rejected = native(thread, "fixture_rejected_input")[-1]
+            retry(id)
+            status("om_qa_anchor", "assessed")
+            resent = native(thread)[-1]
+            assert resent["upsert"] == rejected["upsert"]
+            assert resent["material_revision"] == rejected["material_revision"]
+            assert resent["from_material_revision"] < resent["material_revision"]
+            [row] = resent["upsert"]
+            assert row["id"] == "om_qa_next" and f"第 {edit} 版" in row["text"]
+
+        # The original attempt got no live turn ID, but its input and
+        # response are in native history. Recover the same metering key.
+        fail_turn(id, "lost-start", 4)
+        [unbound] = [row for row in attempts(id) if row[1] is None]
+        assert unbound[0] == thread
+        original_native = native(thread, "fixture_turn")[-1]
+        old_attempt = original_native["items"][0]["clientId"]
+        original_turn = original_native["id"]
+        retry(id)
+        status("om_qa_anchor", "assessed")
+        assert native(thread)[-1]["upsert"] == []
+        assert sql(db, "SELECT turn FROM token_agent_attempts WHERE id=?", old_attempt) == [(original_turn,)]
+        for job in ("fixture-feishu-historical-first", "fixture-feishu-historical-repeat"):
+            cli("token-usage", "backfill", "--all", "--job", job)
+            wait_for(lambda: cli("token-usage", "status", job), lambda result: result["state"].startswith("finished"))
+            assert sql(db, "SELECT detail,responses FROM token_agent_backfill WHERE job=? AND attempt=?",
+                       job, old_attempt) == [(None, 1)]
+            assert sql(db, """SELECT count(*) FROM token_agent_requests
+                            WHERE thread=? AND turn=? AND response='fixture-recovered-response'""",
+                       thread, original_turn) == [(1,)]
+
+        # A false negative with an intact original cannot fork the card.
+        before = attempts(id)
+        false_missing = private / f"missing-resume-{thread}"
+        false_missing.touch()
+        rescan(id, progress=True, continuity_edit=5)
+        wait_for(false_missing.exists, lambda exists: not exists)
+        status("om_qa_anchor", "failed")
+        assert attempts(id) == before
+
+        # Nor can absence be inferred when the original home cannot be
+        # authoritatively searched, even if no active rollout is visible.
+        offline = private / "saved-fixture-rollout.jsonl"
+        rollout(thread).rename(offline)
+        bad_root = sessions.parent / "archived_sessions"
+        bad_root.write_text("fixture unreadable session layout")
+        retry(id)
+        wait_for(lambda: sql(db, "SELECT assessed_at FROM feishu_suggestions WHERE id=?", id)[0][0],
+                 lambda t: t > 1)
+        assert attempts(id) == before
+        bad_root.unlink()
+        offline.rename(rollout(thread))
+        retry(id)
+        status("om_qa_anchor", "assessed")
+        assert {row[0] for row in attempts(id)} == {thread}
+        assert [m["id"] for m in native(thread)[-1]["upsert"]] == ["om_qa_next"]
+
+
+    # On restart Tend may prepare an empty home at the same canonical path.
+    # The prior directory and its native record are still intact elsewhere.
+    home = sessions.parent
+    original_home = private / "temporarily-detached-home"
+    saved_stamp, = sql(db, "SELECT home_stamp FROM feishu_assessment_sessions WHERE suggestion_id=?", id)
+    before = attempts(id)
+    old_inode = home.stat().st_ino
+    home.rename(original_home)
+    with server(args.server, root, env, **options):
+        assert home.stat().st_ino != old_inode
+        rescan(id, progress=True, continuity_edit=6)
+        status("om_qa_anchor", "failed")
+        assert attempts(id) == before
+        assert sql(db, "SELECT home_stamp FROM feishu_assessment_sessions WHERE suggestion_id=?", id) == [saved_stamp]
+        assert (original_home / "sessions" / rollout(thread).name).is_file()
+    home.rename(private / "empty-replacement-home")
+    original_home.rename(home)
+    assert home.stat().st_ino == old_inode
+    with server(args.server, root, env, **options):
+        retry(id)
+        status("om_qa_anchor", "assessed")
+        assert len(attempts(id)) == len(before) + 1 and {row[0] for row in attempts(id)} == {thread}
+        [latest_edit] = native(thread)[-1]["upsert"]
+        assert latest_edit["id"] == "om_qa_next" and "第 6 版" in latest_edit["text"]
+
+        # A confirmed loss in a readable home sends only the current full packet.
+        rollout(thread).unlink()
+        rescan(id, progress=True, continuity_edit=7)
+        status("om_qa_anchor", "assessed")
+        replacement, = {row[0] for row in attempts(id)} - {thread}
+        first, = native(replacement)
+        assert first.get("kind") != "delta" and first["anchor"]["id"] == "om_qa_anchor"
+        assert any("第 7 版" in m["text"] for m in first["after"])
+        assert not any("第 6 版" in m["text"] for m in first["after"])
+
+        # A real first completion of partial coverage, with no new message
+        # version on that scan, is still allowed to advance a blocked card.
+        stubborn.write_text("always")
+        rescan(id, progress=True, continuity_edit=8, continuity_partial=True)
+        status("om_qa_anchor", "failed")
+        first_partial, partial_correction = native(replacement)[-2:]
+        assert first_partial["observation_changes"]["after_status"] == "partial"
+        stubborn.unlink()
+        rescan(id, progress=True, continuity_edit=8)
+        status("om_qa_anchor", "assessed")
+        complete = native(replacement)[-1]
+        assert complete["upsert"] == [] and complete["observation_changes"]["after_status"] == "read"
+        assert complete["material_revision"] > partial_correction["material_revision"]
+        all_attempts = attempts(id)
+        assert len({row[1] for row in all_attempts}) == len(all_attempts)
+        # Store the old response on disk, but do not deliver its startup
+        # receipt or any live notifications. Then stop and change homes
+        # without allowing a same-home retry.
+        fail_turn(id, "lost-start", 9)
+        old_native = native(replacement, "fixture_turn")[-1]
+        lost_attempt = old_native["items"][0]["clientId"]
+        lost_turn = old_native["id"]
+        assert sql(db, "SELECT turn FROM token_agent_attempts WHERE id=?", lost_attempt) == [(None,)]
+    # Explicitly changing the configured path is a different case from
+    # finding a new inode behind unchanged configuration. The original
+    # rollout and each old launch binding must stay where they were.
+    old_record = rollout(replacement).read_bytes()
+    old_launches = sql(db, """SELECT f.attempt,a.thread,a.turn,l.codex_home
+                          FROM feishu_assessment_attempts f JOIN token_agent_attempts a ON a.id=f.attempt
+                          JOIN token_feishu_attempt_launch l ON l.attempt=f.attempt
+                          WHERE f.suggestion_id=? ORDER BY f.attempt""", id)
+    feishu_config = options["feishu_config"]
+    config = json.loads(feishu_config.read_text())
+    next_private = root / "configured-next-assessor-home"
+    next_private.mkdir()
+    (next_private / "system-meter-fixture").touch()
+    config["agent"]["home"] = str(next_private)
+    feishu_config.write_text(json.dumps(config))
+    next_home = next_private / ".codex-ark"
+    next_sessions = next_home / "sessions"
+    with server(args.server, root, env, **options):
+        rescan(id, progress=True, continuity_edit=10)
+        status("om_qa_anchor", "assessed")
+        rotated, = {row[0] for row in attempts(id)} - {thread, replacement}
+        full, = native(rotated, directory=next_sessions)
+        assert full.get("kind") != "delta" and full["anchor"]["id"] == "om_qa_anchor"
+        assert any("第 10 版" in m["text"] for m in full["after"])
+        assert not any("第 9 版" in m["text"] for m in full["after"])
+        rescan(id, progress=True, continuity_edit=11)
+        status("om_qa_anchor", "assessed")
+        _, delta = native(rotated, directory=next_sessions)
+        [current_edit] = delta["upsert"]
+        assert delta["kind"] == "delta" and "第 11 版" in current_edit["text"]
+        assert rollout(replacement).read_bytes() == old_record
+        launches = sql(db, """SELECT f.attempt,a.thread,a.turn,l.codex_home
+                           FROM feishu_assessment_attempts f JOIN token_agent_attempts a ON a.id=f.attempt
+                           JOIN token_feishu_attempt_launch l ON l.attempt=f.attempt
+                           WHERE f.suggestion_id=? ORDER BY f.attempt""", id)
+        assert [row for row in launches if row[1] != rotated] == old_launches
+        assert [row[3] for row in launches if row[1] == rotated] == [str(next_home)] * 2
+        assert [row[-1] for row in attempts(id) if row[0] == rotated] == [1, 1]
+        [(saved,)] = sql(db, "SELECT home_stamp FROM feishu_assessment_sessions WHERE suggestion_id=?", id)
+        assert json.loads(saved)["stamp"]["inode"] == next_home.stat().st_ino
+        # Only explicit history repair binds the old response. The latest
+        # session is already on a different thread and cannot provide it.
+        assert sql(db, "SELECT turn FROM token_agent_attempts WHERE id=?", lost_attempt) == [(None,)]
+        assert sql(db, "SELECT thread FROM feishu_assessment_sessions WHERE suggestion_id=?", id) == [(rotated,)]
+        # Even a matching copy at the old path cannot establish identity
+        # when it is not the original directory.
+        detached = private / "detached-original-after-rotation"
+        home.rename(detached)
+        sessions.mkdir(parents=True)
+        rollout(replacement).write_bytes(old_record)
+        job = "fixture-feishu-rotated-unverified-home"
+        cli("token-usage", "backfill", "--all", "--job", job)
+        wait_for(lambda: cli("token-usage", "status", job), lambda result: result["state"].startswith("finished"))
+        assert sql(db, "SELECT detail,responses FROM token_agent_backfill WHERE job=? AND attempt=?",
+                   job, lost_attempt) == [("source_unreadable", 0)]
+        assert sql(db, "SELECT turn FROM token_agent_attempts WHERE id=?", lost_attempt) == [(None,)]
+        home.rename(private / "unverified-copy-after-rotation")
+        detached.rename(home)
+        for job in ("fixture-feishu-rotated-first", "fixture-feishu-rotated-repeat"):
+            cli("token-usage", "backfill", "--all", "--job", job)
+            wait_for(lambda: cli("token-usage", "status", job), lambda result: result["state"].startswith("finished"))
+            assert sql(db, """SELECT a.thread,a.turn,l.codex_home,l.turn_completed
+                              FROM token_agent_attempts a JOIN token_feishu_attempt_launch l ON l.attempt=a.id
+                              WHERE a.id=?""", lost_attempt) == [(replacement, lost_turn, str(home), 1)]
+            assert sql(db, "SELECT detail,responses FROM token_agent_backfill WHERE job=? AND attempt=?",
+                       job, lost_attempt) == [(None, 1)]
+            assert sql(db, """SELECT count(*) FROM token_agent_requests
+                              WHERE thread=? AND turn=? AND response='fixture-recovered-response'""",
+                       replacement, lost_turn) == [(1,)]
+        assert rollout(replacement).read_bytes() == old_record
+    print("PASS explicit home path transition sends a current full packet, then a delta, and two backfills recover the original unacknowledged response exactly once after rotation", flush=True)
+    print("PASS per-card threads, exact deltas, coverage recovery without wake loops, verified native input recovery, lost-start backfill and original-home identity fencing", flush=True)
 
 
 def verify_provider_shutdown(args, root, env, options, stop):

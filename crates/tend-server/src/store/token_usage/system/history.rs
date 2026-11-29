@@ -1,6 +1,7 @@
 //! Explicit history maintenance. The only files considered belong to a
 //! previously recorded Tend attempt. No discovery runs on the read path.
-use super::{Source, Store, bind_child, persist, request_start};
+use super::{Source, Store, bind, bind_child, persist, request_start};
+use crate::store::{feishu::AssessmentRecoveryProof, feishu_usage::recover_native_turn};
 use anyhow::Result;
 use codex_app::{
     ProcessIdentity, rollout_home,
@@ -17,6 +18,7 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::mpsc::{SyncSender, sync_channel},
     thread,
@@ -78,15 +80,19 @@ struct Item {
     codex_home: Option<PathBuf>,
     process: Option<ProcessIdentity>,
     settled: bool,
+    feishu_completed: bool,
+    feishu_proof: Option<AssessmentRecoveryProof>,
 }
 
 fn next(db: &Connection) -> Result<Option<Item>> {
     let mut query = db.prepare_cached(
         "SELECT j.request, a.id, a.source, a.thread, a.turn, a.rollout,
-                a.process_pid, a.process_start, i.outcome IS NOT NULL, f.codex_home
+                a.process_pid, a.process_start, i.outcome IS NOT NULL, f.codex_home,
+                COALESCE(f.turn_completed,0), fa.recovery_proof
          FROM token_agent_backfill b JOIN token_backfill_jobs j ON b.job=j.id
          JOIN token_agent_attempts a ON a.id=b.attempt
          LEFT JOIN token_feishu_attempt_launch f ON f.attempt=a.id
+         LEFT JOIN feishu_assessment_attempts fa ON fa.attempt=a.id
          LEFT JOIN router_attempts ra ON ra.id=a.id LEFT JOIN router_inputs i ON ra.seq=i.seq
          WHERE b.state='pending' ORDER BY b.job,b.attempt LIMIT 1",
     )?;
@@ -103,11 +109,26 @@ fn next(db: &Connection) -> Result<Option<Item>> {
                 r.get::<_, Option<String>>(7)?,
                 r.get(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get(10)?,
+                r.get::<_, Option<String>>(11)?,
             ))
         })
         .optional()?;
     row.map(
-        |(job, attempt, source, thread, turn, rollout, pid, started, settled, codex_home)| {
+        |(
+            job,
+            attempt,
+            source,
+            thread,
+            turn,
+            rollout,
+            pid,
+            started,
+            settled,
+            codex_home,
+            feishu_completed,
+            proof,
+        )| {
             Ok(Item {
                 job: serde_json::from_str(&job)?,
                 attempt,
@@ -120,6 +141,10 @@ fn next(db: &Connection) -> Result<Option<Item>> {
                     .zip(started)
                     .map(|(pid, started_at)| ProcessIdentity { pid, started_at }),
                 settled,
+                feishu_completed,
+                feishu_proof: proof
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok()),
             })
         },
     )
@@ -148,7 +173,14 @@ fn original_home<'a>(
         None => configured.ok_or(BindingMissing)?,
     };
     let info = fs::symlink_metadata(home).map_err(io_gap)?;
-    if !info.is_dir() || validate_home(home).ok().as_deref() != Some(home) {
+    if !info.is_dir()
+        || validate_home(home).ok().as_deref() != Some(home)
+        || item.feishu_proof.as_ref().is_some_and(|proof| {
+            proof.home.path != home
+                || info.dev() != proof.home.device
+                || info.ino() != proof.home.inode
+        })
+    {
         return Err(SourceUnreadable);
     }
     Ok(home)
@@ -182,21 +214,81 @@ fn open_rollout(item: &Item, home: &Path, indexes: &mut Indexes) -> Result<File,
     }
 }
 
+fn repair_feishu_turn(
+    store: &mut Store,
+    item: &mut Item,
+    home: &Path,
+    indexes: &mut Indexes,
+) -> Result<()> {
+    let Some(proof) = &item.feishu_proof else {
+        return Ok(());
+    };
+    // Only the stopped original process and original directory may supply
+    // new identity evidence. Current card session and configuration are not
+    // inputs to this repair.
+    if !item
+        .process
+        .as_ref()
+        .is_some_and(|p| p.is_stopped().unwrap_or(false))
+        || proof.home.path != home
+        || !fs::symlink_metadata(home).is_ok_and(|m| {
+            m.is_dir() && m.dev() == proof.home.device && m.ino() == proof.home.inode
+        })
+    {
+        return Ok(());
+    }
+    let Ok(file) = open_rollout(item, home, indexes) else {
+        return Ok(());
+    };
+    let Ok(Some(native)) =
+        recover_native_turn(file, &item.thread, &item.attempt, &proof.input_sha256)
+    else {
+        return Ok(());
+    };
+    if item.turn.as_ref().is_some_and(|known| known != &native.id) {
+        return Ok(());
+    }
+    if original_home(item, item.codex_home.as_deref()).ok() != Some(home) {
+        return Ok(());
+    }
+    {
+        let tx = store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let conflict: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM token_agent_turns WHERE thread=?1 AND turn=?2 AND attempt<>?3)",
+            params![item.thread, native.id, item.attempt],
+            |r| r.get(0),
+        )?;
+        if conflict {
+            return Ok(());
+        }
+        bind(&tx, &item.attempt, &native.id)?;
+        tx.commit()?;
+    }
+    if native.completed {
+        store.complete_feishu_metering(&item.attempt)?;
+    }
+    item.turn = Some(native.id);
+    Ok(())
+}
+
 pub(super) fn drain(store: &mut Store, router: &Path, discussion: Option<&Path>) -> Result<()> {
     let mut indexes = Indexes::new();
     let mut children = HashMap::<PathBuf, ChildRollouts>::new();
     let mut previous = String::new();
-    while let Some(item) = next(&store.db)? {
+    while let Some(mut item) = next(&store.db)? {
         if previous != item.job.job_id {
             indexes.clear();
             children.clear();
             previous.clone_from(&item.job.job_id);
         }
-        let Some(turn) = &item.turn else {
+        let feishu = item.source == Source::Feishu.key();
+        if item.turn.is_none() && !(feishu && item.feishu_proof.is_some()) {
             finish(&store.db, &item, "gap", Some("turn_identity_missing"), 0)?;
             continue;
-        };
-        if item.source == Source::Feishu.key() && item.codex_home.is_none() {
+        }
+        if feishu && item.codex_home.is_none() {
             finish(&store.db, &item, "gap", Some("ephemeral_no_history"), 0)?;
             continue;
         }
@@ -206,20 +298,27 @@ pub(super) fn drain(store: &mut Store, router: &Path, discussion: Option<&Path>)
             _ => discussion,
         };
         let home = match original_home(&item, configured_home) {
-            Ok(home) => home,
+            Ok(home) => home.to_owned(),
             Err(gap) => {
                 let reason = serde_json::to_value(gap)?;
                 finish(&store.db, &item, "gap", reason.as_str(), 0)?;
                 continue;
             }
         };
+        if feishu && (item.turn.is_none() || !item.feishu_completed) {
+            repair_feishu_turn(store, &mut item, &home, &mut indexes)?;
+        }
+        let Some(turn) = &item.turn else {
+            finish(&store.db, &item, "gap", Some("turn_identity_missing"), 0)?;
+            continue;
+        };
         let active = !item.settled
             && item
                 .process
                 .as_ref()
                 .is_none_or(|process| !process.is_stopped().unwrap_or(false));
-        let keep_rejected_times = item.source == Source::Feishu.key();
-        let root = open_rollout(&item, home, &mut indexes).and_then(|file| {
+        let keep_rejected_times = feishu;
+        let root = open_rollout(&item, &home, &mut indexes).and_then(|file| {
             if keep_rejected_times {
                 native_snapshot_with_rejected_times(file, &item.thread, turn, active)
             } else {
@@ -228,7 +327,7 @@ pub(super) fn drain(store: &mut Store, router: &Path, discussion: Option<&Path>)
         });
         let (mut records, child_gap) = match indexes
             .entry(home.to_owned())
-            .or_insert_with(|| rollout_index(home))
+            .or_insert_with(|| rollout_index(&home))
         {
             Ok(rollouts) => {
                 let child_index = children

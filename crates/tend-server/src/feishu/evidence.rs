@@ -3,8 +3,13 @@ use protocol::{
     FeishuEvidence, FeishuMentionBinding, FeishuObservation, FeishuPerson, FeishuReference,
     FeishuSuggestionEvidence,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{cmp::Ordering, collections::HashSet};
+use sha2::{Digest, Sha256};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashSet},
+};
 
 pub(super) fn visible(e: &FeishuEvidence, through: i64) -> bool {
     let uncertainty = |minute, subsecond| if minute { 59 } else { i64::from(subsecond) };
@@ -124,6 +129,19 @@ pub(super) struct Packet<'a> {
     related_replies: &'a [String],
 }
 
+/// The current packet's citation frontier. No message bodies or previous
+/// tool results are copied from the native conversation into SQLite.
+#[derive(Deserialize, Serialize)]
+pub(super) struct Frontier {
+    material_revision: i64,
+    messages: BTreeMap<String, String>,
+    sections: Value,
+    references: Vec<FeishuReference>,
+    observation: FeishuObservation,
+    thread: Option<String>,
+    resumed_at_ms: Option<i64>,
+}
+
 impl<'a> Packet<'a> {
     pub fn new(
         e: &'a FeishuSuggestionEvidence,
@@ -204,6 +222,109 @@ impl<'a> Packet<'a> {
             "related_reply_ids":self.after.iter().map(|m| &m.id)
                 .filter(|id| self.related_replies.contains(id)).collect::<Vec<_>>(),
         })
+    }
+
+    pub fn frontier(&self, material_revision: i64, resumed_at_ms: Option<i64>) -> Frontier {
+        let messages = self
+            .messages()
+            .map(|m| {
+                let mut content = for_model(m, &self.owner.id);
+                // Display name refreshes do not change a source version.
+                content.sender.clear();
+                for person in &mut content.source.mentions {
+                    person.name.clear();
+                }
+                let bytes = serde_json::to_vec(&(content, &m.source.content_key))
+                    .expect("Feishu evidence is serializable");
+                (m.id.clone(), format!("{:x}", Sha256::digest(bytes)))
+            })
+            .collect();
+        let ids = |messages: &[&FeishuEvidence]| {
+            messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>()
+        };
+        Frontier {
+            material_revision,
+            messages,
+            sections: json!({
+                "anchor":self.anchor.id,
+                "direct":ids(&self.direct),
+                "before":ids(&self.before),
+                "after":ids(&self.after),
+                "related_reply_ids":self.after.iter().map(|m| &m.id)
+                    .filter(|id| self.related_replies.contains(id)).collect::<Vec<_>>(),
+            }),
+            references: self.references.to_vec(),
+            observation: self.observation.clone(),
+            thread: self.thread.map(str::to_owned),
+            resumed_at_ms,
+        }
+    }
+
+    pub fn delta(&self, previous: &Frontier, current: &Frontier) -> Value {
+        let changed = self
+            .messages()
+            .filter(|m| previous.messages.get(&m.id) != current.messages.get(&m.id))
+            .map(|m| for_model(m, &self.owner.id))
+            .collect::<Vec<_>>();
+        let removed = previous
+            .messages
+            .keys()
+            .filter(|id| !current.messages.contains_key(*id))
+            .collect::<Vec<_>>();
+        let sections = current
+            .sections
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(name, ids)| previous.sections.get(*name) != Some(*ids))
+            .map(|(name, ids)| (name.clone(), ids.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        let observation = serde_json::to_value(&current.observation).unwrap();
+        let old_observation = serde_json::to_value(&previous.observation).unwrap();
+        let observation_changes = observation
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(name, value)| {
+                name.as_str() != "through" && old_observation.get(*name) != Some(*value)
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        let reference_changes = current
+            .references
+            .iter()
+            .filter(|r| !previous.references.contains(r))
+            .collect::<Vec<_>>();
+        let removed_references = previous
+            .references
+            .iter()
+            .filter(|r| {
+                !current
+                    .references
+                    .iter()
+                    .any(|now| now.id == r.id && now.relation == r.relation)
+            })
+            .map(|r| json!({"id":r.id, "relation":r.relation}))
+            .collect::<Vec<_>>();
+        let mut delta = json!({
+            "kind":"delta", "id":self.id, "revision":self.revision,
+            "from_material_revision":previous.material_revision,
+            "material_revision":current.material_revision,
+            "anchor_id":self.anchor.id,
+            "through":current.observation.through,
+            "active_evidence_ids":current.messages.keys().collect::<Vec<_>>(),
+            "active_gap_codes":current.observation.gaps,
+            "upsert":changed, "removed_ids":removed, "sections":sections,
+            "observation_changes":observation_changes,
+            "reference_changes":reference_changes, "removed_references":removed_references
+        });
+        if current.thread != previous.thread {
+            delta["thread"] = json!(current.thread);
+        }
+        if current.resumed_at_ms != previous.resumed_at_ms {
+            delta["source_resume_boundary_ms"] = json!(current.resumed_at_ms);
+        }
+        delta
     }
 
     pub fn messages(&self) -> impl Iterator<Item = &FeishuEvidence> {

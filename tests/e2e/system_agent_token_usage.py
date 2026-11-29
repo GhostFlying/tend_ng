@@ -171,6 +171,12 @@ def run(args, root):
             assert requests("router") == before_recovery
             initial = overview()
 
+        # Remove real, correctly located Feishu fixture rollouts. A missing
+        # original must not remove any usage already saved by live metering.
+        feishu_rollouts = list((assessor_home / ".codex-ark" / "sessions").glob("rollout-*.jsonl"))
+        assert len(feishu_rollouts) == 4
+        for path in feishu_rollouts:
+            path.unlink()
         replacement = {**env, "CODEX_HOME": str(root / "replacement-router-home")}
         with server(args.server, root, replacement, **options):
             assert overview() == initial
@@ -203,6 +209,7 @@ def run(args, root):
             assert any(r["source"] == "router" and r["state"] == "scanned" for r in rows), rows
             assert any(r["source"] == "feishu" and r["detail"] == "source_missing"
                        and r["attempts"] == 4 for r in rows), rows
+            assert requests("feishu") == 4
             assert requests("router") == before_recovery + 1
             assert sources()["discussion"]["responses_without_usage"] == 0
             assert sources()["discussion"]["usage"]["cache_write_input_tokens"] == {
