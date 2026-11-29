@@ -1,3 +1,4 @@
+import { AgentName } from "./AgentName";
 import { useState } from "react";
 import { issueLink, issueTitle, type IssueMessage, type Message } from "./api";
 import { Markdown } from "./Markdown";
@@ -74,26 +75,37 @@ export function IssueAgentReply({
     const firstLine = message.text.trimStart().split("\n", 1)[0];
     return (
       <li className="message" id={`message-${message.id}`}>
-        <details
-          className="child-agent-reply"
-          onToggle={(event) => setOpen(event.currentTarget.open)}
-        >
-          <summary>
+        <div className="child-agent-reply">
+          <div className="child-agent-heading">
+            <button
+              type="button"
+              className="text-button child-agent-toggle"
+              aria-expanded={open}
+              aria-controls={`child-reply-${message.id}`}
+              aria-label={open ? "收起子 Issue 答复" : "展开子 Issue 答复"}
+              onClick={() => setOpen(!open)}
+            >
+              <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+            </button>
             <span className="child-agent-source" title={issue}>
               {message.short_number
                 ? `#${message.short_number}`
                 : message.issue_title}
             </span>
-            <strong>{message.author}</strong>
+            <strong>
+              <AgentName name={message.author} link={message.agent_link} />
+            </strong>
             <span className="child-agent-preview">{firstLine}</span>
-          </summary>
-          {open && (
-            <div className="child-agent-body">
-              {source}
-              {body}
-            </div>
-          )}
-        </details>
+          </div>
+          <div id={`child-reply-${message.id}`} hidden={!open}>
+            {open && (
+              <div className="child-agent-body">
+                {source}
+                {body}
+              </div>
+            )}
+          </div>
+        </div>
       </li>
     );
   }
@@ -101,7 +113,9 @@ export function IssueAgentReply({
   return (
     <li className="message" id={`message-${message.id}`}>
       <div className="message-heading">
-        <span className="author">{message.author}</span>
+        <span className="author">
+          <AgentName name={message.author} link={message.agent_link} />
+        </span>
         {label && <span className="message-state">{label}</span>}
         {descendant && source}
       </div>

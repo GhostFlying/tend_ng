@@ -110,7 +110,15 @@ impl Store {
         };
         // A new reservation can belong to a continuation or handoff. Only an
         // accepted assignment establishes or changes this Issue's named Owner.
-        let owner_agent_id = super::work::accepted_owner(&tx, id)?.and_then(|(_, agent)| agent);
+        let (owner_assignment_id, owner_agent_id) = super::work::accepted_owner(&tx, id)?
+            .map_or((None, None), |(assignment, agent)| {
+                (Some(assignment), agent)
+            });
+        let owner_agent_link = match owner_agent_id.as_deref() {
+            Some(author) => super::agent_links::Definitions::new(&tx)
+                .link(owner_assignment_id.as_deref(), author)?,
+            None => None,
+        };
         let title_history = super::issue_title::history(&tx, id, i64::MAX)?;
         let title_history = (!title_history.changes.is_empty()).then_some(title_history);
         let roots = serde_json::to_string(&[id])?;
@@ -215,6 +223,7 @@ impl Store {
             title: card.title,
             stage: card.stage,
             owner_agent_id,
+            owner_agent_link,
             title_history,
             objective,
             repo_ids: card.repo_ids,

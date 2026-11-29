@@ -18,6 +18,22 @@ export type AgentProfile = {
   capabilities: string[];
 };
 
+export type AgentDefinitionLink =
+  | {
+      kind: "runner";
+      runner_id: string;
+      agent_id: string;
+      assignment_id: string;
+    }
+  | { kind: "router"; name: string };
+
+export type AgentAssignmentSnapshot = {
+  assignment_id: string;
+  runner_id: string;
+  host_id: string;
+  agent: AgentProfile;
+};
+
 export type RunnerInstance = {
   profile: {
     host_id: string;
@@ -38,7 +54,10 @@ export type RunnerInstance = {
 };
 
 export type AgentDirectory = {
-  router: Pick<AgentProfile, "id" | "model" | "reasoning_effort">;
+  router: Pick<AgentProfile, "id" | "model" | "reasoning_effort"> & {
+    name?: string;
+  };
+  source_assignment?: AgentAssignmentSnapshot;
   runners: RunnerInstance[];
   activity: {
     runner_id: string;
@@ -164,6 +183,7 @@ type IssueTitleChange = {
   old_title: string;
   new_title: string;
   actor: { kind: "user" } | { kind: "owner"; agent_id: string };
+  agent_link?: AgentDefinitionLink;
   changed_at: number;
 };
 
@@ -178,6 +198,7 @@ export type IssueOverviewData = {
   title: string;
   stage: BoardStage;
   owner_agent_id?: string;
+  owner_agent_link?: AgentDefinitionLink;
   title_history?: IssueTitleHistory;
   objective: string;
   repo_ids: string[];
@@ -246,6 +267,7 @@ export type IssueMessage = {
   issue_title: string;
   kind: "user" | "agent" | "dispatch" | "relay" | "run" | "takeover";
   author: string;
+  agent_link?: AgentDefinitionLink;
   text: string;
   reply_to: string | null;
   run_id: string | null;
@@ -639,6 +661,7 @@ export type RunningTask = {
   task_id: string;
   category: string;
   agent_id: string;
+  agent_link?: AgentDefinitionLink;
   started_at: number | null;
   issue: ActivityIssue;
   root_issue: ActivityIssue;
@@ -671,9 +694,10 @@ export async function readExecutionHosts(signal: AbortSignal) {
   ).json() as Promise<ExecutionHostSnapshot>;
 }
 
-export async function readAgents(signal: AbortSignal) {
+export async function readAgents(signal: AbortSignal, assignment: string) {
+  const query = assignment ? `?${new URLSearchParams({ assignment })}` : "";
   return (
-    await request("/api/v1/agents", { signal })
+    await request(`/api/v1/agents${query}`, { signal })
   ).json() as Promise<AgentDirectory>;
 }
 

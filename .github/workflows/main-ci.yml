@@ -48,8 +48,10 @@ jobs:
         run: python3 -B tests/e2e/runtime_agent_categories.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check the Runner protocol window
         run: python3 -B tests/e2e/protocol_window.py target/release/tend-server target/release/tend target/release/tend-runner
-      - name: Check the execution host activity projection
-        run: python3 -B tests/e2e/resources.py target/release/tend-server target/release/tend target/release/tend-runner
+      - name: Check execution host activity and named Agent links
+        run: |
+          python3 -B tests/e2e/resources.py target/release/tend-server target/release/tend target/release/tend-runner
+          python3 -B tests/e2e/named_agent_links.py target/release/tend-server
       - name: Check the persistent Runner handoff budget
         run: cargo test --release --locked -p tend-server store::handoff
       - name: Check the packaged Runner upgrade entry

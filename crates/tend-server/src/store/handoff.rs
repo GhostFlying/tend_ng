@@ -545,7 +545,7 @@ impl Store {
             }).collect()
     }
 
-    pub fn agent_directory(&self, router: &Value) -> Result<Value> {
+    pub fn agent_directory(&self, router: &Value, assignment: Option<&str>) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
         let runners = self.runner_instances()?;
         let activity = {
@@ -561,8 +561,14 @@ impl Store {
                           "revision": row.get::<_, String>(2)?, "running": row.get::<_, u32>(3)?}))
             })?.collect::<rusqlite::Result<Vec<_>>>()?
         };
+        let mut directory = json!({"router": router, "runners": runners, "activity": activity});
+        if let Some(id) = assignment
+            && let Some(source) = super::agent_links::assignment(&tx, id)?
+        {
+            directory["source_assignment"] = serde_json::to_value(source)?;
+        }
         tx.commit()?;
-        Ok(json!({"router": router, "runners": runners, "activity": activity}))
+        Ok(directory)
     }
 
     pub fn runner_retirement(&self, runner: &str, root: &Path) -> Result<Option<Retirement>> {

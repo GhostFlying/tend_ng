@@ -552,7 +552,17 @@ fn handle(
         return Ok((200, serde_json::to_value(store.runner_instances()?)?));
     }
     if path == "/api/v1/agents" && request.method() == &Method::Get {
-        return Ok((200, store.agent_directory(router)?));
+        let assignment = if query.is_empty() {
+            None
+        } else if let Some(id) = query
+            .strip_prefix("assignment=")
+            .filter(|id| protocol::valid_id(id))
+        {
+            Some(id)
+        } else {
+            return Ok(api_error(400, "invalid agent source assignment"));
+        };
+        return Ok((200, store.agent_directory(router, assignment)?));
     }
     if let Some(version) = path
         .strip_prefix("/api/v1/upgrade-check/")
@@ -1060,7 +1070,23 @@ fn handle(
             };
             if issue {
                 return Ok(match store.issue_messages(id, before)? {
-                    Some(page) => (200, serde_json::to_value(page)?),
+                    Some(mut page) => {
+                        if let Some(name) = router["name"].as_str() {
+                            for message in &mut page.messages {
+                                if let Some(protocol::DispatchProvenance::MainChat {
+                                    agent_name: Some(original),
+                                }) = &message.dispatch_provenance
+                                    && original == name
+                                {
+                                    message.agent_link =
+                                        Some(protocol::AgentDefinitionLink::Router {
+                                            name: name.to_owned(),
+                                        });
+                                }
+                            }
+                        }
+                        (200, serde_json::to_value(page)?)
+                    }
                     None => api_error(404, "Issue not found"),
                 });
             }

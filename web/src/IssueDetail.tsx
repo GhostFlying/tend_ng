@@ -17,6 +17,7 @@ import type {
   IssueProposal,
   ProposalVersion,
 } from "./api";
+import { AgentName } from "./AgentName";
 import { Chat } from "./Chat";
 import { IssueAttention } from "./IssueAttention";
 import { IssueTitleTimeline } from "./IssueTitleTimeline";
@@ -526,7 +527,12 @@ function IssueProperties({ data }: { data: IssueOverviewData }) {
         </div>
         <div>
           <dt>负责 Agent</dt>
-          <dd>{data.owner_agent_id ?? "未领取"}</dd>
+          <dd>
+            <AgentName
+              name={data.owner_agent_id ?? "未领取"}
+              link={data.owner_agent_link}
+            />
+          </dd>
         </div>
         {data.repo_ids.length > 0 && (
           <div>

@@ -25,6 +25,8 @@ pub struct IssueTitleChange {
     pub old_title: String,
     pub new_title: String,
     pub actor: IssueTitleActor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_link: Option<crate::AgentDefinitionLink>,
     pub changed_at: i64,
 }
 

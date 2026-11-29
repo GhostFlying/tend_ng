@@ -39,6 +39,7 @@ fn read_change(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Issue
             None => IssueTitleActor::User,
         },
         changed_at: row.get(offset + 5)?,
+        agent_link: None,
     })
 }
 
@@ -144,22 +145,44 @@ impl Store {
 
 pub(super) fn history(db: &Connection, issue: &str, before: i64) -> Result<IssueTitleHistory> {
     let mut statement = db.prepare(&format!(
-        "SELECT seq, {CHANGE_COLUMNS} FROM issue_title_changes
+        "SELECT seq, {CHANGE_COLUMNS}, runner_operation_id FROM issue_title_changes
          WHERE issue_id = ?1 AND old_title <> new_title AND seq < ?2 ORDER BY seq DESC LIMIT ?3"
     ))?;
     let mut rows = statement
         .query_map(params![issue, before, HISTORY_PAGE_SIZE + 1], |row| {
-            Ok((row.get(0)?, read_change(row, 1)?))
+            Ok((
+                row.get(0)?,
+                read_change(row, 1)?,
+                row.get::<_, Option<String>>(7)?,
+            ))
         })?
-        .collect::<rusqlite::Result<Vec<(i64, IssueTitleChange)>>>()?;
+        .collect::<rusqlite::Result<Vec<(i64, IssueTitleChange, Option<String>)>>>()?;
     let next_before = if rows.len() > HISTORY_PAGE_SIZE {
         rows.pop();
-        rows.last().map(|(seq, _)| *seq)
+        rows.last().map(|(seq, _, _)| *seq)
     } else {
         None
     };
+    let mut definitions = super::agent_links::Definitions::new(db);
+    let mut changes = Vec::with_capacity(rows.len());
+    for (_, mut change, operation_id) in rows {
+        if let (IssueTitleActor::Owner { agent_id }, Some(op)) = (&change.actor, operation_id) {
+            let assignment = db
+                .prepare_cached(
+                    "SELECT a.id FROM runner_operations op
+                 JOIN runner_assignments a ON a.id = json_extract(op.operation, '$.assignment_id')
+                    AND a.runner_id = op.runner_id
+                 JOIN tasks t ON t.id = a.task_id AND t.issue_id = ?2
+                 WHERE op.id = ?1",
+                )?
+                .query_row(params![op, issue], |row| row.get::<_, String>(0))
+                .optional()?;
+            change.agent_link = definitions.link(assignment.as_deref(), agent_id)?;
+        }
+        changes.push(change);
+    }
     Ok(IssueTitleHistory {
-        changes: rows.into_iter().map(|(_, change)| change).collect(),
+        changes,
         next_before,
     })
 }

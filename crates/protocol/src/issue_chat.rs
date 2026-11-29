@@ -44,6 +44,20 @@ pub struct IssueNativeReply {
     pub user_message_ids: Vec<String>,
 }
 
+/// Exact directory target for a structured, named author on a user read.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentDefinitionLink {
+    Runner {
+        runner_id: String,
+        agent_id: String,
+        assignment_id: String,
+    },
+    Router {
+        name: String,
+    },
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct IssueMessage {
     pub id: String,
@@ -53,6 +67,8 @@ pub struct IssueMessage {
     pub issue_title: String,
     pub kind: IssueMessageKind,
     pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_link: Option<AgentDefinitionLink>,
     pub text: String,
     pub reply_to: Option<String>,
     pub run_id: Option<String>,

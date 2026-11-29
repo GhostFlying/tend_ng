@@ -1,15 +1,20 @@
+import { AgentName } from "./AgentName";
 import { issueLink, issueTitle } from "./api";
 import type { IssueMessage } from "./api";
 
 export function DispatchAuthor({
   provenance,
+  link,
 }: {
   provenance: IssueMessage["dispatch_provenance"];
+  link?: IssueMessage["agent_link"];
 }) {
   if (provenance?.origin === "main_chat") {
     return provenance.agent_name ? (
       <>
-        <span className="author">{provenance.agent_name}</span>
+        <span className="author">
+          <AgentName name={provenance.agent_name} link={link} />
+        </span>
         <span className="message-state">来自主会话</span>
       </>
     ) : (
@@ -20,7 +25,9 @@ export function DispatchAuthor({
     return <span className="author">来自其他会话</span>;
   }
   return (
-    <span className="author">{provenance?.agent_name ?? "Issue 委派"}</span>
+    <span className="author">
+      <AgentName name={provenance?.agent_name ?? "Issue 委派"} link={link} />
+    </span>
   );
 }
 
@@ -34,7 +41,10 @@ export function IssueTakeoverEvent({
   return (
     <li className="takeover-row message-heading" id={`message-${message.id}`}>
       <span>
-        <strong>{message.author}</strong> 已接手
+        <strong>
+          <AgentName name={message.author} link={message.agent_link} />
+        </strong>{" "}
+        已接手
       </span>
       {descendant && (
         <a

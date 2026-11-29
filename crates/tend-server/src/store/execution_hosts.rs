@@ -7,7 +7,7 @@ const CURRENT_RUNS: &str = "
 WITH RECURSIVE running AS MATERIALIZED (
     SELECT record.id, record.task_id, a.runner_id, t.category, t.issue_id,
            json_extract(a.contract, '$.placement.agent.id') AS agent,
-           json_extract(record.observation, '$.started_at') AS started_at
+           json_extract(record.observation, '$.started_at') AS started_at, a.id AS assignment_id
     FROM task_runs record
     JOIN tasks t ON t.id = record.task_id AND t.current_assignment = record.assignment_id
     JOIN runner_assignments a ON a.id = record.assignment_id AND a.state = 'accepted'
@@ -23,7 +23,7 @@ WITH RECURSIVE running AS MATERIALIZED (
     FROM ancestors path JOIN issues i ON i.id = path.parent_id
 )
 SELECT run.runner_id, run.id, run.task_id, run.category, run.agent, run.started_at,
-       child.id, child.title, child_number.number, root.id, root.title, root_number.number
+       child.id, child.title, child_number.number, root.id, root.title, root_number.number, run.assignment_id
 FROM running run
 JOIN issues child ON child.id = run.issue_id
 JOIN ancestors path ON path.run_id = run.id AND path.parent_id IS NULL
@@ -81,6 +81,8 @@ struct Running {
     task_id: String,
     category: String,
     agent_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_link: Option<protocol::AgentDefinitionLink>,
     started_at: Option<i64>,
     issue: Issue,
     root_issue: Issue,
@@ -111,15 +113,19 @@ fn running(db: &Connection, cutoff: i64) -> Result<BTreeMap<String, Vec<Running>
                 task_id: row.get(2)?,
                 category: row.get(3)?,
                 agent_id: row.get(4)?,
+                agent_link: None,
                 started_at: row.get(5)?,
                 issue: issue(row, 6)?,
                 root_issue: issue(row, 9)?,
             },
+            row.get::<_, String>(12)?,
         ))
     })?;
     let mut result = BTreeMap::<_, Vec<_>>::new();
+    let mut definitions = super::agent_links::Definitions::new(db);
     for row in rows {
-        let (runner, data) = row?;
+        let (runner, mut data, assignment) = row?;
+        data.agent_link = definitions.link(Some(&assignment), &data.agent_id)?;
         result.entry(runner).or_default().push(data);
     }
     Ok(result)

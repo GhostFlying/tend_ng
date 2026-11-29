@@ -118,6 +118,7 @@ fn read_message(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Issu
         issue_title: row.get(offset + 2)?,
         kind,
         author: row.get(offset + 4)?,
+        agent_link: None,
         text: row.get(offset + 5)?,
         reply_to: row.get(offset + 6)?,
         run_id: row.get(offset + 7)?,
@@ -275,6 +276,58 @@ fn enqueue(db: &Connection, target: &str, source_task: &str, message: &IssueMess
     )
 }
 
+// Only the public page is enriched. The persisted Runner input stays unchanged.
+fn project_agent_links(db: &Connection, page: &mut [(i64, IssueMessage)]) -> Result<()> {
+    let ids: Vec<_> = page
+        .iter()
+        .filter_map(|(_, m)| match m.kind {
+            IssueMessageKind::Agent | IssueMessageKind::Run | IssueMessageKind::Takeover => {
+                Some(&m.id)
+            }
+            IssueMessageKind::Dispatch if m.source_message_id.is_none() => Some(&m.id),
+            IssueMessageKind::Relay if m.forwarded_from.is_some() => Some(&m.id),
+            _ => None,
+        })
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut query = db.prepare_cached(
+        "SELECT m.id, a.id
+         FROM json_each(?1) ids CROSS JOIN issue_messages m ON m.id = ids.value
+         LEFT JOIN task_runs r ON r.id = m.run_id
+         LEFT JOIN runner_operations op ON op.id = m.id AND (
+              (m.kind = 'relay' AND json_extract(op.operation, '$.action.kind') = 'forward_issue_message'
+                   AND json_extract(op.operation, '$.action.child_issue_id') = m.issue_id
+                   AND json_extract(op.operation, '$.action.message_id') = m.forwarded_from)
+              OR (m.kind = 'dispatch' AND EXISTS (
+                  SELECT 1 FROM child_dispatches c JOIN tasks child ON child.id = c.task_id
+                  WHERE c.operation_id = op.id AND child.issue_id = m.issue_id
+              ))
+         )
+         JOIN runner_assignments a ON a.id = coalesce(m.assignment_id, r.assignment_id,
+             json_extract(op.operation, '$.assignment_id'))
+         WHERE op.id IS NULL OR op.runner_id = a.runner_id",
+    )?;
+    let ids = query
+        .query_map([serde_json::to_string(&ids)?], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+    let mut definitions = super::agent_links::Definitions::new(db);
+    for (_, m) in page {
+        let author = match m.dispatch_provenance.as_ref() {
+            Some(DispatchProvenance::IssueDelegation {
+                agent_name: Some(name),
+            }) => name,
+            Some(_) => continue,
+            None => &m.author,
+        };
+        m.agent_link = definitions.link(ids.get(&m.id).map(String::as_str), author)?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn issue_messages(&self, issue: &str, before: i64) -> Result<Option<IssueMessagePage>> {
         let header = self
@@ -314,6 +367,7 @@ impl Store {
             None
         };
         super::native_replies::enrich_page(&tx, &mut page)?;
+        project_agent_links(&tx, &mut page)?;
         let approvals =
             super::proposals::issue_events(&tx, issue, next_before.unwrap_or(0), before)?
                 .into_iter()
@@ -404,7 +458,12 @@ impl Store {
         )?;
         let saved = message(&tx, &id)?;
         enqueue(&tx, &task, &task, &saved)?;
-        super::router_feedback::accept_work(&tx, &source, issue, "已将这条补充加入 Issue 的处理队列。")?;
+        super::router_feedback::accept_work(
+            &tx,
+            &source,
+            issue,
+            "已将这条补充加入 Issue 的处理队列。",
+        )?;
         super::board::commit(tx)?;
         Ok(Some(saved))
     }

@@ -1,3 +1,4 @@
+mod agent_links;
 mod artifacts;
 pub(crate) mod attention;
 mod backlog;

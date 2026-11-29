@@ -272,14 +272,10 @@
   padding: 12px;
 }
 
-.agent-category-names button {
+.agent-category-names a {
   display: block;
   text-align: left;
   padding-block: 2px;
-}
-
-.agent-category-names button:hover {
-  text-decoration: underline;
 }
 
 .agent-inspector,

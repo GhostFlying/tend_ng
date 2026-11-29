@@ -23,10 +23,12 @@ import {
 import type {
   Artifact,
   AttentionStatus,
+  IssueMessage,
   Message,
   Page,
   PendingMessage,
 } from "./api";
+import { AgentName } from "./AgentName";
 import { ChatProposal, DecisionTime } from "./ProposalApproval";
 import { discussionLink } from "./discussionApi";
 import { DiscussionProgress } from "./DiscussionProgress";
@@ -198,11 +200,13 @@ function RunRow({
   id,
   run,
   author,
+  agentLink,
   issue,
 }: {
   id: string;
   run: string;
   author: string;
+  agentLink?: IssueMessage["agent_link"];
   issue?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -231,20 +235,22 @@ function RunRow({
   }
   return (
     <li className="run-row" id={`message-${id}`}>
-      <button
-        type="button"
-        className="text-button run-toggle"
-        aria-expanded={open}
-        aria-controls={`run-${run}`}
-        onClick={toggle}
-      >
-        <span aria-hidden="true">{open ? "▾" : "▸"}</span>
-        <span>{open ? "收起执行过程" : "查看执行过程"}</span>
+      <div className="run-heading">
+        <button
+          type="button"
+          className="text-button run-toggle"
+          aria-expanded={open}
+          aria-controls={`run-${run}`}
+          onClick={toggle}
+        >
+          <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+          <span>{open ? "收起执行过程" : "查看执行过程"}</span>
+        </button>
         <span className="run-author">
-          {author}
+          <AgentName name={author} link={agentLink} />
           {issue ? ` · ${issue}` : ""}
         </span>
-      </button>
+      </div>
       {open && (
         <div id={`run-${run}`} className="run-detail">
           {error ? (
@@ -318,17 +324,23 @@ function MessageRow({
     >
       <div className="message-heading">
         {detail?.kind === "dispatch" ? (
-          <DispatchAuthor provenance={detail.dispatch_provenance} />
+          <DispatchAuthor
+            provenance={detail.dispatch_provenance}
+            link={detail.agent_link}
+          />
         ) : (
           <span className="author">
-            {user
-              ? "你"
-              : (detail?.author ??
-                (message.author === "discussion"
-                  ? "讨论助手"
-                  : message.author === "maintenance"
-                    ? "维护建议"
-                    : "Tend"))}
+            {user ? (
+              "你"
+            ) : detail ? (
+              <AgentName name={detail.author} link={detail.agent_link} />
+            ) : message.author === "discussion" ? (
+              "讨论助手"
+            ) : message.author === "maintenance" ? (
+              "维护建议"
+            ) : (
+              "Tend"
+            )}
           </span>
         )}
         {descendant && detail && (
@@ -933,6 +945,7 @@ export function Chat({
           id={message.id}
           run={detail.run_id}
           author={detail.author}
+          agentLink={detail.agent_link}
           issue={
             descendant
               ? issueTitle(detail.issue_title, detail.short_number)

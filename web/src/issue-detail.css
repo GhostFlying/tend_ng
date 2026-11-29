@@ -952,15 +952,11 @@ p.issue-objective {
   min-width: 0;
 }
 
-.original-agent-reply > summary,
-.child-agent-reply > summary {
+.original-agent-reply > summary {
   color: var(--muted);
   cursor: pointer;
   font-size: 13px;
   line-height: 22px;
-}
-
-.original-agent-reply > summary {
   width: fit-content;
 }
 
@@ -974,22 +970,19 @@ p.issue-objective {
   width: 100%;
 }
 
-.child-agent-reply > summary {
+.child-agent-heading {
   display: flex;
   gap: 8px;
-  align-items: baseline;
+  align-items: center;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 22px;
 }
 
-.child-agent-reply > summary::-webkit-details-marker {
-  display: none;
-}
-
-.child-agent-reply > summary::before {
-  content: "▸";
-}
-
-.child-agent-reply[open] > summary::before {
-  content: "▾";
+.child-agent-toggle {
+  flex: 0 0 24px;
+  min-height: 24px;
+  margin-inline-end: -4px;
 }
 
 .child-agent-source,

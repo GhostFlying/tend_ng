@@ -1256,6 +1256,7 @@ mod tests {
                 issue_title: "Child".into(),
                 kind,
                 author: "sender".into(),
+                agent_link: None,
                 text: "message".into(),
                 reply_to: None,
                 run_id: None,

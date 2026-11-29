@@ -111,16 +111,17 @@ try {
   assert(retried.ok());
   assert.deepEqual(await retried.json(), await original.json());
   const nativeAnswer = "适用于 macOS，使用终端执行即可。";
-  const summary = desktop
-    .locator(".child-agent-reply > summary")
-    .filter({ hasText: nativeAnswer });
-  await summary.click();
+  const childToggle = desktop
+    .locator(".child-agent-heading")
+    .filter({ hasText: nativeAnswer })
+    .getByRole("button");
+  await childToggle.click();
   const childReply = desktop.locator(".child-agent-body").filter({
     has: desktop.getByText(nativeAnswer, { exact: true }),
   });
   await childReply.getByRole("link", { name: followup, exact: true }).waitFor();
   assert.deepEqual(reads, []);
-  await summary.click();
+  await childToggle.click();
   assert.equal(
     await desktop.getByRole("paragraph").filter({ hasText: followup }).count(),
     1,

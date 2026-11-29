@@ -551,6 +551,7 @@ a {
 }
 
 .message-heading,
+.run-heading,
 .run-toggle {
   display: flex;
   align-items: baseline;
@@ -559,10 +560,23 @@ a {
 
 .run-author {
   color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+a.agent-name-link {
+  color: var(--label);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+a.agent-name-link:focus-visible {
+  outline: 2px solid var(--label);
+  outline-offset: 2px;
 }
 
 .message-heading,
-.run-toggle {
+.run-heading {
   flex-wrap: wrap;
 }
 

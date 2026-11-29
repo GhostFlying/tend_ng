@@ -1,14 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { issueLink, readAgents, readExecutionHosts } from "./api";
 import type {
   AgentDirectory,
+  AgentAssignmentSnapshot,
   AgentProfile,
   ExecutionHost,
   ExecutionRunner,
   RunnerInstance,
   RunningTask,
 } from "./api";
+import { AgentName, agentKey } from "./AgentName";
 import { replacePageQuery, usePageURL } from "./navigation";
 import "./resources.css";
 import "./execution-hosts.css";
@@ -85,7 +87,7 @@ function currentRunners(runners: RunnerInstance[]) {
 function entries(data: AgentDirectory): Entry[] {
   const work = currentRunners(data.runners).flatMap((runner) =>
     runner.profile.agents.map((agent) => ({
-      key: `${runner.profile.runner_id}:${agent.id}`,
+      key: agentKey(runner.profile.runner_id, agent.id),
       agent,
       runner,
       running:
@@ -103,9 +105,13 @@ function entries(data: AgentDirectory): Entry[] {
   return all.sort((a, b) => busy(b) - busy(a));
 }
 
-function runtimeName(entry: Entry) {
-  return entry.agent.app_server
-    ? `Codex · ${entry.agent.app_server}`
+function entryName(entry: Entry) {
+  return entry.runner ? entry.agent.id : (entry.agent.name ?? "Router");
+}
+
+function runtimeName(agent: Entry["agent"]) {
+  return agent.app_server
+    ? `Codex · ${agent.app_server}`
     : "Codex · app-server";
 }
 
@@ -165,7 +171,7 @@ function AgentRow({
       onClick={(event) => onClick(event.currentTarget)}
     >
       <span className="agent-identity">
-        <strong>{runner ? agent.id : "Router"}</strong>
+        <strong>{entryName(entry)}</strong>
         <span className="agent-activity">{activity(entry, failed)}</span>
         <small>
           {runner ? runner.profile.runner_id : "主对话、路由 · router"}
@@ -173,7 +179,7 @@ function AgentRow({
       </span>
       <span className="agent-desktop-fact">{agent.category ?? "—"}</span>
       <span className="agent-desktop-fact">{location}</span>
-      <span className="agent-desktop-fact">{runtimeName(entry)}</span>
+      <span className="agent-desktop-fact">{runtimeName(entry.agent)}</span>
       <span className="agent-desktop-fact">{model}</span>
       <span className="agent-state">
         {state === "在线" && <i aria-hidden="true" />}
@@ -184,7 +190,7 @@ function AgentRow({
           ? `${agent.category ?? "—"} · ${location} · ${runner.profile.runner_id}`
           : "主对话、路由 · 服务端"}
         <small>
-          {runtimeName(entry)} · {model}
+          {runtimeName(entry.agent)} · {model}
         </small>
       </span>
       <span className="agent-chevron" aria-hidden="true">
@@ -207,13 +213,18 @@ function Facts({ values }: { values: [string, ReactNode][] }) {
   );
 }
 
-function AgentDetails({ entry, failed }: { entry: Entry; failed: boolean }) {
+function CurrentAgentDefinition({
+  entry,
+  failed,
+}: {
+  entry: Entry;
+  failed: boolean;
+}) {
   const { agent, runner } = entry;
   return (
     <>
-      <h2 tabIndex={-1}>{runner ? agent.id : "Router"}</h2>
       {agent.description && <p>{agent.description}</p>}
-      <h3>定义</h3>
+      <h3>现行定义</h3>
       <Facts
         values={[
           ["Agent ID", agent.id],
@@ -225,7 +236,7 @@ function AgentDetails({ entry, failed }: { entry: Entry; failed: boolean }) {
           ...(runner
             ? [["Runner", runner.profile.runner_id] as [string, string]]
             : []),
-          ["运行方式", runtimeName(entry)],
+          ["运行方式", runtimeName(entry.agent)],
           ["模型", agent.model ?? "默认模型"],
           ["推理", agent.reasoning_effort ?? "默认"],
           ...(agent.revision
@@ -250,22 +261,97 @@ function AgentDetails({ entry, failed }: { entry: Entry; failed: boolean }) {
   );
 }
 
+function AgentDetails({
+  entry,
+  source,
+  failed,
+}: {
+  entry?: Entry;
+  source?: AgentAssignmentSnapshot;
+  failed: boolean;
+}) {
+  return (
+    <>
+      <h2 tabIndex={-1}>{entry ? entryName(entry) : source?.agent.id}</h2>
+      {entry ? (
+        <CurrentAgentDefinition entry={entry} failed={failed} />
+      ) : (
+        <p role="status">目录中已无这份 Agent 的现行定义。</p>
+      )}
+      {source && (
+        <>
+          <h3>来源分配快照</h3>
+          <Facts
+            values={[
+              ["类别", source.agent.category],
+              ["运行位置", source.host_id],
+              ["Runner", source.runner_id],
+              ["运行方式", runtimeName(source.agent)],
+              ["模型", source.agent.model ?? "默认模型"],
+              ["推理", source.agent.reasoning_effort ?? "默认"],
+              ["配置版本", source.agent.revision],
+            ]}
+          />
+        </>
+      )}
+    </>
+  );
+}
+
+const clearSource = { assignment: "", router: "" };
+const clearSelection = { selected: "", ...clearSource };
+
 export function Agents(props: Props) {
-  const { data, failed, refresh } = useResource(props, readAgents);
   const { searchParams } = usePageURL();
   const categoryTab = searchParams.get("tab") === "categories";
   const search = searchParams.get("q") ?? "";
   const category = searchParams.get("category") ?? "";
   const location = searchParams.get("location") ?? "";
   const selectedKey = searchParams.get("selected") ?? "";
+  const assignment = searchParams.get("assignment") ?? "";
+  const routerName = searchParams.get("router");
+  const sourceId =
+    selectedKey && /^[a-zA-Z0-9_-]{1,128}$/.test(assignment) ? assignment : "";
+  const read = useCallback(
+    async (signal: AbortSignal) => ({
+      directory: await readAgents(signal, sourceId),
+      sourceId,
+    }),
+    [sourceId],
+  );
+  const { data: latest, failed, refresh } = useResource(props, read);
+  const data = latest?.directory;
   const scroller = useRef<HTMLElement>(null);
+  const inspector = useRef<HTMLElement>(null);
   const detail = useRef<HTMLElement>(null);
   const restore = useRef<{ row: HTMLButtonElement; top: number } | null>(null);
   const all = data ? entries(data) : [];
-  const selected = !categoryTab
-    ? all.find((entry) => entry.key === selectedKey)
-    : undefined;
-  const selectedId = selected?.key;
+  const snapshot = data?.source_assignment;
+  const source =
+    !categoryTab &&
+    sourceId &&
+    snapshot?.assignment_id === sourceId &&
+    agentKey(snapshot.runner_id, snapshot.agent.id) === selectedKey
+      ? snapshot
+      : undefined;
+  const matches = !categoryTab
+    ? all.filter((entry) => entry.key === selectedKey)
+    : [];
+  const entry = matches.length === 1 ? matches[0] : undefined;
+  const selected =
+    entry &&
+    (!assignment ||
+      (source && entry.runner?.profile.host_id === source.host_id)) &&
+    (routerName === null || (!entry.runner && entry.agent.name === routerName))
+      ? entry
+      : undefined;
+  const showDetails = !!(selected || source);
+  const panelKey = showDetails ? `${selectedKey}|${sourceId}` : "";
+  const missingTarget =
+    !categoryTab &&
+    !showDetails &&
+    !!selectedKey &&
+    latest?.sourceId === sourceId;
   const hosts = [
     ...new Set(
       all.flatMap((entry) =>
@@ -273,7 +359,7 @@ export function Agents(props: Props) {
       ),
     ),
   ];
-  const methods = [...new Set(all.map(runtimeName))];
+  const methods = [...new Set(all.map((entry) => runtimeName(entry.agent)))];
   const query = search.trim().toLowerCase();
   const visible = all.filter((entry) => {
     const host = entry.runner?.profile.host_id ?? "服务端";
@@ -281,27 +367,33 @@ export function Agents(props: Props) {
       (!category || entry.agent.category === category) &&
       (!location ||
         location === `host:${host}` ||
-        location === `method:${runtimeName(entry)}`) &&
-      `${entry.agent.id} ${host} ${entry.runner?.profile.runner_id ?? ""}`
+        location === `method:${runtimeName(entry.agent)}`) &&
+      `${entryName(entry)} ${entry.agent.id} ${host} ${entry.runner?.profile.runner_id ?? ""}`
         .toLowerCase()
         .includes(query)
     );
   });
 
   useEffect(() => {
-    if (!window.matchMedia("(max-width: 1399px)").matches) return;
-    if (selectedId) {
+    if (panelKey) {
+      const narrow = window.matchMedia("(max-width: 1399px)").matches;
       if (scroller.current) scroller.current.scrollTop = 0;
-      detail.current?.querySelector("h2")?.focus({ preventScroll: true });
+      (narrow ? detail : inspector).current
+        ?.querySelector("h2")
+        ?.focus({ preventScroll: true });
     } else if (restore.current) {
       if (scroller.current) scroller.current.scrollTop = restore.current.top;
       restore.current.row.focus({ preventScroll: true });
       restore.current = null;
     }
-  }, [selectedId]);
+  }, [panelKey]);
 
   function switchTab(tab: boolean) {
-    replacePageQuery({ tab: tab ? "categories" : "", q: "", selected: "" });
+    replacePageQuery({
+      tab: tab ? "categories" : "",
+      q: "",
+      ...clearSelection,
+    });
   }
 
   function tabKeys(event: KeyboardEvent<HTMLDivElement>) {
@@ -324,7 +416,7 @@ export function Agents(props: Props) {
           {data ? "暂时无法读取，显示上次结果。" : "暂时无法读取 Agent。"}
         </p>
       )}
-      <div className="agent-catalog" data-detail={!!selected}>
+      <div className="agent-catalog" data-detail={showDetails}>
         <div
           className="agent-tabs"
           role="tablist"
@@ -350,7 +442,7 @@ export function Agents(props: Props) {
             Categories
           </button>
         </div>
-        <div className="agent-grid" data-selected={!!selected}>
+        <div className="agent-grid" data-selected={showDetails}>
           <div>
             <div className="agent-toolbar">
               <label className="agent-search">
@@ -370,7 +462,10 @@ export function Agents(props: Props) {
                   aria-label={categoryTab ? "搜索类别" : "搜索名称或 ID"}
                   value={search}
                   onChange={(event) =>
-                    replacePageQuery({ q: event.target.value, selected: "" })
+                    replacePageQuery({
+                      q: event.target.value,
+                      ...clearSelection,
+                    })
                   }
                 />
               </label>
@@ -382,7 +477,7 @@ export function Agents(props: Props) {
                     onChange={(event) =>
                       replacePageQuery({
                         category: event.target.value,
-                        selected: "",
+                        ...clearSelection,
                       })
                     }
                   >
@@ -399,7 +494,7 @@ export function Agents(props: Props) {
                     onChange={(event) =>
                       replacePageQuery({
                         location: event.target.value,
-                        selected: "",
+                        ...clearSelection,
                       })
                     }
                   >
@@ -446,23 +541,14 @@ export function Agents(props: Props) {
                         {all
                           .filter((entry) => entry.agent.category === item.id)
                           .map((entry) => (
-                            <button
-                              className="text-button"
+                            <a
+                              className="agent-name-link"
                               key={entry.key}
-                              type="button"
-                              onClick={() =>
-                                replacePageQuery({
-                                  tab: "",
-                                  q: "",
-                                  category: item.id,
-                                  location: "",
-                                  selected: entry.key,
-                                })
-                              }
+                              href={`/agents?${new URLSearchParams({ category: item.id, selected: entry.key })}`}
                             >
                               {entry.agent.id} ·{" "}
                               {entry.runner?.profile.runner_id}
-                            </button>
+                            </a>
                           ))}
                       </div>
                     </div>
@@ -487,6 +573,11 @@ export function Agents(props: Props) {
                     正在读取 Agent…
                   </p>
                 )}
+                {missingTarget && (
+                  <p className="resource-warning" role="status">
+                    目录中没有这个 Agent 的定义。
+                  </p>
+                )}
                 {data && !visible.length && (
                   <p className="resource-empty">没有符合筛选条件的 Agent。</p>
                 )}
@@ -494,7 +585,7 @@ export function Agents(props: Props) {
                   <AgentRow
                     key={entry.key}
                     entry={entry}
-                    selected={selectedId === entry.key}
+                    selected={selected?.key === entry.key}
                     failed={failed}
                     onClick={(row) => {
                       restore.current = {
@@ -502,7 +593,8 @@ export function Agents(props: Props) {
                         top: scroller.current?.scrollTop ?? 0,
                       };
                       replacePageQuery({
-                        selected: selectedId === entry.key ? "" : entry.key,
+                        ...clearSource,
+                        selected: selected?.key === entry.key ? "" : entry.key,
                       });
                     }}
                   />
@@ -510,18 +602,19 @@ export function Agents(props: Props) {
               </div>
             )}
           </div>
-          {selected && (
+          {showDetails && (
             <aside
+              ref={inspector}
               className="agent-inspector"
-              aria-label={`${selected.agent.id} 详情`}
+              aria-label={`${selected ? entryName(selected) : source?.agent.id} 详情`}
             >
-              <AgentDetails entry={selected} failed={failed} />
+              <AgentDetails entry={selected} source={source} failed={failed} />
             </aside>
           )}
         </div>
         <p className="agent-footer">定义由对应环境维护，此页只读。</p>
       </div>
-      {selected && (
+      {showDetails && (
         <section
           className="agent-standalone"
           ref={detail}
@@ -530,11 +623,11 @@ export function Agents(props: Props) {
           <button
             type="button"
             className="text-button agent-back"
-            onClick={() => replacePageQuery({ selected: "" })}
+            onClick={() => replacePageQuery(clearSelection)}
           >
             ‹ 返回列表
           </button>
-          <AgentDetails entry={selected} failed={failed} />
+          <AgentDetails entry={selected} source={source} failed={failed} />
         </section>
       )}
     </main>
@@ -641,7 +734,7 @@ function RunningTasks({
                       className="host-task-agent"
                       aria-label={`执行者 ${run.agent_id}`}
                     >
-                      {run.agent_id}
+                      <AgentName name={run.agent_id} link={run.agent_link} />
                     </span>
                     <span
                       className="host-run-time"

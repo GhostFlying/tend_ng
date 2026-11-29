@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { readIssueTitleHistory, type IssueTitleHistory } from "./api";
+import { AgentName } from "./AgentName";
 import { DecisionTime } from "./ProposalApproval";
 
 export function IssueTitleTimeline({
@@ -64,11 +65,22 @@ export function IssueTitleTimeline({
       <summary>改名历史</summary>
       <ol>
         {page.changes.map(
-          ({ operation_id, old_title, new_title, actor, changed_at }) => (
+          ({
+            operation_id,
+            old_title,
+            new_title,
+            actor,
+            agent_link,
+            changed_at,
+          }) => (
             <li key={`${actor.kind}:${operation_id}`}>
               <p className="issue-title-history-meta">
                 <strong>
-                  {actor.kind === "owner" ? actor.agent_id : "用户"}
+                  {actor.kind === "owner" ? (
+                    <AgentName name={actor.agent_id} link={agent_link} />
+                  ) : (
+                    "用户"
+                  )}
                 </strong>
                 <DecisionTime time={changed_at} />
               </p>
