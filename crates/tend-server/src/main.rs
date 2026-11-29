@@ -30,7 +30,7 @@ use std::{
 use store::{Accepted, Store};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--router-cwd <dir>] [--router-name <name>] [--router-model <model>] [--router-effort <effort>] [--web-dir <dist-dir>] [--web-origin <https-origin>] [--github-cli <program>] [--codebase-cli <program>] [--agent-categories <json-file>] [--discussion-config <json-file>] [--feishu-suggestions-config <json-file>] [--app-server <program> <args>...]\n\nTEND_TOKEN authenticates users of the API.";
+const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--router-cwd <dir>] [--router-name <name>] [--router-model <model>] [--router-effort <effort>] [--web-dir <dist-dir>] [--web-origin <https-origin>] [--github-cli <program>] [--codebase-cli <program>] [--agent-categories <json-file>] [--discussion-config <json-file>] [--feishu-suggestions-config <json-file>] [--app-server <program> <args>...]\n       tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]\n\nTEND_TOKEN authenticates users of the API.";
 const MAX_REQUEST_BYTES: u64 = protocol::MAX_REQUEST_BYTES as u64;
 
 fn main() -> Result<()> {
@@ -41,6 +41,13 @@ fn main() -> Result<()> {
     {
         args.next();
         return feishu::provider_process::supervise(args).context("supervise Feishu CLI");
+    }
+    if args
+        .peek()
+        .is_some_and(|arg| arg == "reconcile-feishu-usage")
+    {
+        args.next();
+        return store::feishu_usage::command(args);
     }
     let mut db = None;
     let mut listen = DEFAULT_LISTEN.to_owned();

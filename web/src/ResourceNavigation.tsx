@@ -10,10 +10,23 @@ type IconName =
   | "hosts"
   | "usage"
   | "more"
-  | "notice";
+  | "notice"
+  | "bell"
+  | "scan"
+  | "left"
+  | "right"
+  | "link";
 
 export function NavIcon({ name }: { name: IconName }) {
   const shape = {
+    scan: (
+      <path d="M17.2 5.5v4h-4M2.8 14.5v-4h4m10-2a6.4 6.4 0 0 0-11.1-3M3.3 12a6.4 6.4 0 0 0 11 2.8" />
+    ),
+    left: <path d="m12.5 4.5-5.5 5.5 5.5 5.5" />,
+    right: <path d="m7.5 4.5 5.5 5.5-5.5 5.5" />,
+    link: (
+      <path d="m8 12 4-4m-3.4 6-1.6 1.6a3.3 3.3 0 0 1-4.7-4.7l3.4-3.4a3.3 3.3 0 0 1 4.7 0m-.8 5a3.3 3.3 0 0 0 4.7 0l3.4-3.4a3.3 3.3 0 0 0-4.7-4.7L11.4 6" />
+    ),
     chat: <path d="M3.5 4.5h13v9h-8l-4.5 3v-3H3.5z" />,
     discussion: <path d="M3.5 4.5h13v9h-8l-4.5 3v-3H3.5zM7 8h6m-6 2.5h4" />,
     feishu: (
@@ -50,6 +63,9 @@ export function NavIcon({ name }: { name: IconName }) {
         <circle cx="10" cy="10" r="1" />
         <circle cx="15.5" cy="10" r="1" />
       </>
+    ),
+    bell: (
+      <path d="M4 13.5h12L14.4 11V7.5a4.4 4.4 0 0 0-8.8 0V11zm4.2 2.8a2 2 0 0 0 3.6 0" />
     ),
     notice: (
       <>
@@ -131,15 +147,19 @@ export function PhoneNavigation({
         <NavIcon name="feishu" />
         飞书建议
       </a>
-      <a
-        className="phone-item"
-        href="/maintenance-suggestions"
-        aria-current={maintenance ? "page" : undefined}
-      >
-        <NavIcon name="maintenance" />
-        维护建议
-      </a>
-      <Notifications mobileIcon={<NavIcon name="notice" />} />
+      {!feishu && (
+        <>
+          <a
+            className="phone-item"
+            href="/maintenance-suggestions"
+            aria-current={maintenance ? "page" : undefined}
+          >
+            <NavIcon name="maintenance" />
+            维护建议
+          </a>
+          <Notifications mobileIcon={<NavIcon name="notice" />} />
+        </>
+      )}
       <a
         className="phone-item"
         href="/more"

@@ -1,4 +1,5 @@
 mod agent;
+pub(crate) use agent::ASSESSMENT_PROMPT;
 mod api;
 mod context;
 pub(crate) mod evidence;

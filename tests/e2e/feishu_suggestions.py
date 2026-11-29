@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from zoneinfo import ZoneInfo
 
 from chat import lose_first_response, server, wait_for
 from discussions import sql
@@ -28,6 +29,9 @@ def main():
         args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="tend-feishu-fixture-") as directory:
         run(args, Path(directory))
+    if args.screenshots:
+        with tempfile.TemporaryDirectory(prefix="tend-feishu-visual-") as directory:
+            run(args, Path(directory), design=True)
     with tempfile.TemporaryDirectory(prefix="tend-feishu-rule-races-") as directory:
         run(args, Path(directory), rule_races=True)
     if sys.platform == "linux":
@@ -36,13 +40,15 @@ def main():
                 run(args, Path(directory), provider_shutdown=stop)
 
 
-def run(args, root, *, rule_races=False, provider_shutdown=None):
+def run(args, root, *, rule_races=False, provider_shutdown=None, design=False):
     at = int(time.time())
     address = free_port()
     env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": "test-only-feishu", "TEND_URL": f"http://{address}"}
     db = root / "server.sqlite"
     (root / "assessor-home").mkdir()
     (root / "assessor-cwd").mkdir()
+    if not (rule_races or provider_shutdown):
+        (root / "assessor-home" / "inbox-meter-fixture").touch()
     (root / "discussion-home").mkdir()
     (root / "discussion-cwd").mkdir()
     (root / "discussion-home" / "synthetic-key").write_text("configured-discussion-key\n")
@@ -149,6 +155,34 @@ def run(args, root, *, rule_races=False, provider_shutdown=None):
 
     options = dict(listen=address, feishu_config=feishu, discussion_config=discussion,
                    web_dir=WEB / "dist" if args.screenshots else None)
+    if design:
+        local = datetime.now(ZoneInfo("Asia/Shanghai"))
+        day = int(local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        if at < day + 12 * 3600:
+            day -= 86400
+        rows = json.loads((TESTS / "fixtures/feishu_suggestion_inbox.json").read_text())
+
+        def state(progress):
+            set_state("design", design_rows=rows, design_day=day, progress=progress)
+
+        state(False)
+        with server(args.server, root, env, **options):
+            wait_for(lambda: feed()["suggestions"],
+                     lambda cards: len(cards) == 7 and all(c["assessment_status"] == "assessed" for c in cards))
+            id = card("om_design_android")["evidence"]["id"]
+            assert use("read", id)["assessment_usage"]["input"] == "3100"
+            state(True)
+            set_checkpoints("UPDATE feishu_suggestions SET checked_at=0 WHERE id=?", id)
+            use("sync")
+            current = wait_for(lambda: use("read", id),
+                               lambda c: c["evidence"]["assessment"] and c["assessment_usage"]["input"] == "8200")
+            assert len(current["evidence"]["replies"]) == 2
+            assert len(current["assessment_usage"]["rounds"]) == 2
+            subprocess.run(["node", WEB / "tests/feishu-suggestions.mjs"], env={
+                **env, "TEND_SCREENSHOTS": str(args.screenshots), "TEND_FEISHU_DESIGN": id,
+                "TEND_FEISHU_CLOCK": str((day + 12 * 3600) * 1000),
+            }, check=True, timeout=45)
+        return
     if rule_races:
         verify_rule_races(args, root, db, env, options, use, card, wait_scan, list_calls, set_state)
         return
@@ -323,6 +357,12 @@ def run(args, root, *, rule_races=False, provider_shutdown=None):
         advanced = wait_for(lambda: use("read", id),
                             lambda c: c["evidence"]["revision"] > revision and c["evidence"]["assessment"])
         updated = advanced["evidence"]["revision"]
+        usage = advanced["assessment_usage"]
+        assert (usage["input"], usage["cached"], usage["output"]) == ("8200", "6100", "420"), usage
+        assert {r["revision"] for r in usage["rounds"]} == {before["revision"], updated - 1}, usage
+        assert all(r["turn_confirmed"] and r["requests"] == 1 for r in usage["rounds"]), usage
+        assert len(usage["rounds"]) == 2
+        assert all("assessment_usage" not in c for c in feed()["suggestions"])
         assert advanced["ignored"] is False and "Android 12" in advanced["evidence"]["assessment"]["overview"]
         assert [m["id"] for m in advanced["evidence"]["replies"]] == ["om_qa_reply", "om_qa_next"]
         assert next(d for d in advanced["discussions"] if d["chat_id"] == existing)["revision"] == revision
@@ -336,6 +376,11 @@ def run(args, root, *, rule_races=False, provider_shutdown=None):
         assert len(feed()["suggestions"]) == 4
         assert use("read", provisional_id)["evidence"]["id"] == release_id
         assert nested["aliases"] == [provisional_id]
+        merged_usage = use("read", provisional_id)["assessment_usage"]
+        original_attempts = {a for a, in sql(db, """SELECT attempt FROM feishu_assessment_attempts
+            WHERE suggestion_id IN (?, ?)""", release_id, provisional_id)}
+        assert merged_usage["rounds"] and {r["attempt"] for r in merged_usage["rounds"]} == original_attempts
+        assert merged_usage["cached"] is None and merged_usage["input"] is not None
         assert next(d for d in nested["discussions"] if d["suggestion_id"] == provisional_id)["chat_id"] == prior_discussion
         assert next(h for h in nested["handoffs"] if h["suggestion_id"] == provisional_id)["handoff"] == prior_handoff
         assert use("discuss", provisional_id, provisional_rev)["chat_id"] == prior_discussion
@@ -363,6 +408,7 @@ def run(args, root, *, rule_races=False, provider_shutdown=None):
         assert int(json.loads(latest_page[latest_page.index("--params") + 1])["end_time"]) == cursor["through"]
         assert len([line for line in assessor_log.read_text().splitlines() if "om_qa_anchor" in line]) == 2
         print("PASS direct @ filter, topic aggregation, later non-mention reply, resolved suggestion, ignore/restore semantics and no Runner use", flush=True)
+        print("PASS two measured revisions on one suggestion, native key deduplication, alias ownership, unknown cache and detail-only usage", flush=True)
 
         if args.screenshots:
             subprocess.run(["node", WEB / "tests/feishu-suggestions.mjs"], env={
@@ -371,6 +417,27 @@ def run(args, root, *, rule_races=False, provider_shutdown=None):
                 "TEND_FEISHU_PRIOR_MESSAGE": prior_handoff["request"]["message_id"],
                 "TEND_FEISHU_CACHED_DETAIL": json.dumps(provisional, ensure_ascii=False),
             }, check=True, timeout=80)
+
+        offline = root / "offline.sqlite"
+        with sqlite3.connect(db) as source, sqlite3.connect(offline) as copy:
+            source.backup(copy)
+            deleted = copy.execute("DELETE FROM feishu_assessment_attempts WHERE suggestion_id=?",
+                                   (id,)).rowcount
+            assert deleted == 2
+            copy.commit()
+        with sqlite3.connect(offline) as copy:
+            before_ledger = copy.execute("SELECT * FROM token_agent_requests ORDER BY thread,turn,response").fetchall()
+        reconcile = [args.server, "reconcile-feishu-usage", "--db", offline]
+        preview = json.loads(subprocess.check_output(reconcile, text=True))
+        assert preview == {"applied": False, "attempts": {"eligible": 2}}, preview
+        assert not sql(offline, "SELECT 1 FROM feishu_assessment_attempts WHERE suggestion_id=?", id)
+        linked = json.loads(subprocess.check_output([*reconcile, "--apply"], text=True))
+        assert linked == {"applied": True, "attempts": {"linked": 2}}, linked
+        assert json.loads(subprocess.check_output([*reconcile, "--apply"], text=True))["attempts"] == {}
+        assert sql(offline, """SELECT revision FROM feishu_assessment_attempts
+            WHERE suggestion_id=? ORDER BY revision""", id) == [(before["revision"],), (updated - 1,)]
+        assert sql(offline, "SELECT * FROM token_agent_requests ORDER BY thread,turn,response") == before_ledger
+        print("PASS explicit local dry run and idempotent offline repair using original ID/revision; ledger unchanged", flush=True)
 
         consult = cli("chat", "send", existing, "仅记录用户补充：回滚阈值保留待确认，不实施。")["message_id"]
         wait_for(lambda: cli("chat", "read", existing)["messages"],

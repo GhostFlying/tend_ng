@@ -180,6 +180,16 @@ impl Store {
                 selected_model
             ],
         )?;
+        if let Some((owner, job)) = assessment {
+            super::super::feishu_usage::register(
+                &tx,
+                id,
+                owner,
+                &job.id,
+                job.evidence.revision,
+                Some(crate::feishu::now()),
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

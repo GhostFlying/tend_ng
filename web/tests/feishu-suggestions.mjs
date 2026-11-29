@@ -17,12 +17,14 @@ const {
   TEND_FEISHU_TOPIC: topic,
   TEND_FEISHU_EXPANDED: expanded,
   TEND_FEISHU_CHAT_RULE: chatRule,
+  TEND_FEISHU_DESIGN: design,
+  TEND_FEISHU_CLOCK: fixtureTime,
 } = process.env;
 const errors = [];
 const browser = await chromium.launch({ channel: "chromium" });
 try {
   for (const [name, viewport] of Object.entries({
-    desktop: { width: 1440, height: 960 },
+    desktop: { width: 1440, height: 900 },
     mobile: { width: 390, height: 844 },
   })) {
     const mobile = name === "mobile";
@@ -35,6 +37,7 @@ try {
       timezoneId: "Asia/Shanghai",
     });
     const page = await context.newPage();
+    if (fixtureTime) await page.clock.setFixedTime(Number(fixtureTime));
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("console", (message) => {
       if (
@@ -59,26 +62,110 @@ try {
       .waitFor();
     const list = page.getByRole("region", { name: "建议列表" });
     const detail = page.getByRole("region", { name: "建议详情" });
+    const sources = detail.locator(".fs-sources");
+    const openSources = async () => {
+      if ((await sources.getAttribute("open")) === null)
+        await sources.locator("summary").click();
+    };
+    const action = async (label) => {
+      await detail.getByRole("button", { name: "更多建议操作" }).click();
+      await detail.getByRole("button", { name: label, exact: true }).click();
+    };
+    const back = page.getByRole("link", { name: "返回建议列表" });
+    const header = await page.locator(".fs-intro").boundingBox();
+    assert.equal(header.height, mobile ? 53 : 68);
+    assert.equal(await page.locator(".content > .header").count(), 0);
+    assert.equal(await detail.isVisible(), !mobile);
+    if (design) {
+      const link = list.getByRole("link", {
+        name: /确认 Android 灰度是否扩大到 20%/,
+      });
+      await link.waitFor();
+      assert.equal(await link.locator("time").innerText(), "11:42");
+      const at = Number(fixtureTime) - 18 * 60_000;
+      assert.equal(
+        await link.locator("time").getAttribute("datetime"),
+        new Date(at).toISOString(),
+      );
+      assert.equal(await list.locator(".fs-row").count(), 5);
+      assert.deepEqual(await list.locator(".fs-group").allTextContents(), [
+        "今天",
+        "昨天",
+      ]);
+      if (mobile) {
+        assert.equal(await page.locator(".phone-nav .phone-item").count(), 5);
+        await shot(page, "approved-fixture-mobile-list");
+        await link.click();
+        await page.waitForURL(`${base}/feishu-suggestions?id=${design}`);
+      } else {
+        const left = await list.boundingBox();
+        const right = await detail.boundingBox();
+        assert.equal(Math.round(left.x), 204);
+        assert.equal(Math.round(right.x), 624);
+        assert.equal(Math.round(left.x + left.width), Math.round(right.x));
+      }
+      await detail
+        .getByRole("heading", { name: "确认 Android 灰度是否扩大到 20%" })
+        .waitFor();
+      assert.equal(
+        await detail.locator(".fs-byline time").getAttribute("datetime"),
+        new Date(at).toISOString(),
+      );
+      const usage = detail.locator(".fs-usage");
+      await usage
+        .locator("summary")
+        .getByText(/输入 8\.2k.*缓存 6\.1k.*输出 420/)
+        .waitFor();
+      assert.equal(await list.isVisible(), !mobile);
+      assert.equal(await sources.getAttribute("open"), null);
+      await shot(
+        page,
+        mobile ? "approved-fixture-mobile-detail" : "approved-fixture-desktop",
+      );
+      await openSources();
+      assert.equal(await sources.locator(".fs-message").count(), 3);
+      assert.ok(
+        await sources
+          .getByText("对比结果已补齐。你确认后我们再调比例。")
+          .isVisible(),
+      );
+      await sources.locator("summary").click();
+      await usage.locator("summary").click();
+      assert.equal(await usage.locator("li").count(), 2);
+      await shot(
+        page,
+        mobile
+          ? "approved-fixture-mobile-rounds"
+          : "approved-fixture-desktop-rounds",
+      );
+      if (mobile) {
+        await back.click();
+        await link.waitFor();
+        assert.equal(await detail.isVisible(), false);
+      }
+      await context.close();
+      continue;
+    }
     if (chatRule) {
       const link = list.locator(`a[href="/feishu-suggestions?id=${chatRule}"]`);
       await link.click();
       await page.waitForURL(`${base}/feishu-suggestions?id=${chatRule}`);
-      await detail.getByRole("button", { name: "忽略此会话" }).click();
+      await action("忽略此会话");
       const confirm = detail.getByRole("button", { name: "确认忽略会话" });
       await confirm.waitFor();
       await shot(page, `feishu-ignore-chat-${name}`);
       await detail.getByRole("button", { name: "取消", exact: true }).click();
       await confirm.waitFor({ state: "hidden" });
-      await detail.getByRole("button", { name: "忽略此会话" }).click();
+      await action("忽略此会话");
       await confirm.click();
       await detail.getByText("会话已忽略", { exact: true }).waitFor();
       await detail.getByRole("link", { name: /查看.*主 Chat 转交/ }).waitFor();
-      if (mobile)
-        await detail.getByRole("link", { name: /返回建议列表/ }).click();
+      if (mobile) await back.click();
       else await page.goto(`${base}/feishu-suggestions`);
       await page.waitForURL(`${base}/feishu-suggestions`);
       await list.getByRole("link", { name: /请看正式包的新检查项/ }).waitFor();
       await link.waitFor({ state: "detached" });
+      await page.getByRole("button", { name: "更多扫描设置" }).click();
       await page.getByRole("button", { name: "已忽略会话 (1)" }).click();
       const rules = page.getByRole("region", { name: "已忽略的会话" });
       await rules.getByText("oc_rule_muted", { exact: true }).waitFor();
@@ -87,6 +174,10 @@ try {
         .getByRole("button", { name: /恢复会话.*oc_rule_muted/ })
         .click();
       await rules.getByText("没有已忽略的会话。").waitFor();
+      await page
+        .getByRole("dialog")
+        .getByRole("button", { name: "关闭", exact: true })
+        .click();
       await link.waitFor();
       await context.close();
       continue;
@@ -121,6 +212,7 @@ try {
       await detail
         .getByText("此话题还未看到验收回复。", { exact: false })
         .waitFor();
+      await openSources();
       await detail.getByText("在已查范围内未看到相关回复。").waitFor();
       assert.doesNotMatch(await detail.innerText(), /旧群聊验收/);
       await detail.getByRole("button", { name: "请求依据 2" }).click();
@@ -133,7 +225,7 @@ try {
       continue;
     }
     if (roles) {
-      await list.getByRole("link", { name: /顾宁请你负责审批/ }).click();
+      await list.locator(`a[href="/feishu-suggestions?id=${roles}"]`).click();
       await page.waitForURL(`${base}/feishu-suggestions?id=${roles}`);
       await detail.getByText("当前轮到你审批。", { exact: false }).waitFor();
       await detail.getByRole("button", { name: "请求依据 1" }).click();
@@ -150,18 +242,19 @@ try {
       continue;
     }
     if (relationship) {
-      await list.getByRole("link", { name: /确认周二的演示时间/ }).waitFor();
-      assert.doesNotMatch(await list.innerText(), /新手册已经发出/);
+      await list.getByRole("link", { name: /周二演示时间/ }).waitFor();
+      assert.doesNotMatch(await list.innerText(), /新手册已发/);
       if (mobile) await shot(page, "feishu-relationship-mobile-list");
       await list.getByRole("button", { name: "仅知会" }).click();
-      await list.getByRole("link", { name: /新手册已经发出/ }).waitFor();
-      assert.match(await list.innerText(), /当前未见需要你操作/);
+      await list.getByRole("link", { name: /新手册已发/ }).waitFor();
+      assert.doesNotMatch(await list.innerText(), /当前未见需要你操作/);
       await list.getByRole("button", { name: "已忽略" }).click();
       await list.getByRole("link", { name: /周四版对照表/ }).click();
       await page.waitForURL(`${base}/feishu-suggestions?id=${relationship}`);
       await detail
         .getByText("你已确认用毫秒，王文负责改表。", { exact: false })
         .waitFor();
+      await openSources();
       await detail
         .getByText("未能核实 2 条直接回复对象或引用的原文。")
         .waitFor();
@@ -191,7 +284,26 @@ try {
       .getByRole("heading", { name: "确认 Android 灰度窗口与回滚阈值" })
       .waitFor();
     assert.match(await detail.innerText(), /Android 12 和 15/);
-    assert.match(await detail.innerText(), /来源与后续/);
+    assert.match(await detail.innerText(), /来源消息/);
+    assert.equal(await sources.getAttribute("open"), null);
+    assert.equal(await list.isVisible(), !mobile);
+    assert.equal(await back.isVisible(), mobile);
+    const usage = detail.locator(".fs-usage");
+    await usage
+      .locator("summary")
+      .getByText(/输入 8\.2k.*缓存 6\.1k.*输出 420/)
+      .waitFor();
+    await usage.locator("summary").click();
+    const rounds = usage.locator("li");
+    assert.equal(await rounds.count(), 2);
+    for (const value of [
+      /输入 3,100.*缓存 2,000.*输出 170/,
+      /输入 5,100.*缓存 4,100.*输出 250/,
+    ])
+      await rounds.filter({ hasText: value }).waitFor();
+    assert.doesNotMatch(await usage.innerText(), /\$|价格/);
+    await shot(page, `feishu-usage-rounds-${name}`);
+    await usage.locator("summary").click();
     await detail.getByRole("button", { name: "请求依据 1" }).click();
     await detail
       .locator(".fs-message:focus")
@@ -224,6 +336,8 @@ try {
       await detail.getByRole("button", { name: "带入讨论" }).count(),
       1,
     );
+    await sources.locator("summary").click();
+    await detail.evaluate((pane) => pane.scrollTo(0, 0));
     await shot(page, mobile ? "feishu-mobile-detail" : "feishu-desktop");
     await checkScanAndAssessment(page, detail, mobile);
     await detail.getByRole("button", { name: "带入讨论" }).click();
@@ -234,15 +348,20 @@ try {
     await page.waitForURL(/\/discussions\?chat=/);
     await page.getByRole("heading", { name: "已有的验收讨论" }).waitFor();
     await page.goBack();
-    await detail.getByRole("button", { name: "忽略", exact: true }).click();
-    await detail.getByRole("button", { name: "撤销忽略", exact: true }).click();
-    await detail.getByRole("button", { name: "忽略", exact: true }).waitFor();
+    await action("忽略这条建议");
+    await detail.getByText("已忽略", { exact: true }).waitFor();
+    await action("恢复这条建议");
+    await detail.getByText("需要你行动", { exact: true }).waitFor();
     if (mobile) {
-      await detail.getByRole("link", { name: /返回建议列表/ }).click();
+      await back.click();
       await list.getByRole("link", { name: /确认 Android 灰度窗口/ }).waitFor();
       assert.ok(!(await detail.isVisible()));
       await list.getByRole("button", { name: "已解决" }).click();
       await list.getByRole("link", { name: /本地启动文档已补齐/ }).click();
+      await detail
+        .locator(".fs-usage summary")
+        .getByText(/缓存 未知/)
+        .waitFor();
       await detail.getByRole("button", { name: "转交主 Chat" }).click();
       const receipt = detail.getByRole("link", { name: /查看主 Chat 转交/ });
       await receipt.waitFor();
@@ -307,7 +426,7 @@ try {
               .count(),
             0,
           );
-          await detail.getByRole("link", { name: /返回建议列表/ }).click();
+          await back.click();
           await list
             .getByRole("link", { name: /确认周五发布负责人/ })
             .waitFor();
@@ -328,32 +447,42 @@ try {
 }
 assert.deepEqual(errors, []);
 console.log(
-  "PASS Chromium desktop and 390px scan alignment, wrapped status, assessment copy, navigation, real Web attach and ignore restoration",
+  "PASS Chromium desktop and 390px inbox, source/usage disclosures, scan and assessment states, attach, handoff, and ignore restoration",
 );
 
 async function checkScanAndAssessment(page, detail, mobile) {
   const scan = page.locator(".fs-scan");
-  await scan.getByText(/^上次成功扫描 /).waitFor();
   const button = scan.getByRole("button", { name: "扫描新消息" });
-  const buttonWidth = (await assertScanRow(scan, button)).width;
+  if (mobile) await page.getByRole("link", { name: "返回建议列表" }).click();
+  const before = await button.boundingBox();
+  assert.ok(before);
+  if (mobile)
+    assert.equal(await scan.locator(".fs-scan-stamp").isVisible(), false);
+  else await scan.getByText(/^上次扫描 /).waitFor();
   const feedUrl = "**/api/v1/feishu-suggestions";
+  const detailUrl = `**/api/v1/feishu-suggestions/${id}`;
   let state;
-  // Keep the real fixture response except for the status fields under test.
-  // This makes each branch stable even if the fixture assessor runs another job.
+  const modifyCard = (card) => {
+    card.evidence.assessment = null;
+    card.assessment_status = state === "failed" ? "failed" : "pending";
+  };
+  // Status branches are isolated from the fixture assessor's queue timing.
   await page.route(feedUrl, async (route) => {
     const response = await route.fetch();
     const feed = await response.json();
-    const card = feed.suggestions.find((item) => item.evidence.id === id);
-    card.evidence.assessment = null;
-    card.assessment_status = state === "failed" ? "failed" : "pending";
+    modifyCard(feed.suggestions.find((item) => item.evidence.id === id));
     if (state === "pending") {
-      card.evidence.context_status = "pending";
-      card.evidence.replies = [];
       feed.scan.phase = "failed";
       feed.scan.gap = "identity";
     }
     if (state === "unconfigured") feed.assessor = null;
     await route.fulfill({ response, json: feed });
+  });
+  await page.route(detailUrl, async (route) => {
+    const response = await route.fetch();
+    const card = await response.json();
+    modifyCard(card);
+    await route.fulfill({ response, json: card });
   });
   try {
     for (const [variant, copy] of [
@@ -362,60 +491,29 @@ async function checkScanAndAssessment(page, detail, mobile) {
       ["unconfigured", "未配置分析 Agent，可查看飞书原文。"],
     ]) {
       state = variant;
-      await page.reload();
+      if (state === "pending") {
+        await page.goto(`${base}/feishu-suggestions`);
+        await page.getByText(/本机飞书身份不可用/).waitFor();
+        assert.equal((await button.boundingBox()).width, before.width);
+        await button.click({ trial: true });
+        await shot(page, mobile ? "feishu-scan-390px" : "feishu-scan-desktop");
+      }
+      await page.goto(`${base}/feishu-suggestions?id=${id}`);
       await detail.getByText(copy, { exact: true }).waitFor();
+      await detail.locator(".fs-sources summary").click();
       await detail
         .getByRole("link", { name: /飞书原文/ })
         .first()
         .waitFor();
-      if (state !== "pending") continue;
-      const gap = scan.getByText(/本机飞书身份不可用/);
-      await gap.waitFor();
-      if (mobile) {
-        assert.ok(
-          await gap.evaluate((element) => {
-            const range = document.createRange();
-            range.selectNodeContents(element);
-            return range.getClientRects().length > 1;
-          }),
-          "the scan gap should wrap at 390px",
-        );
-      }
-      assert.equal((await assertScanRow(scan, button)).width, buttonWidth);
-      await button.click({ trial: true });
-      await shot(page, mobile ? "feishu-scan-390px" : "feishu-scan-desktop");
     }
   } finally {
     await page.unroute(feedUrl);
+    await page.unroute(detailUrl);
   }
   await page.reload();
   await detail
     .getByRole("heading", { name: "确认 Android 灰度窗口与回滚阈值" })
     .waitFor();
-}
-
-async function assertScanRow(scan, button) {
-  const status = await scan.locator(".fs-scan-copy").boundingBox();
-  const action = await button.boundingBox();
-  const row = await scan.boundingBox();
-  assert.ok(
-    status && action && row,
-    "scan status and button should be visible",
-  );
-  const center = ({ y, height }) => y + height / 2;
-  assert.ok(
-    Math.abs(center(status) - center(action)) <= 1,
-    "scan row should be vertically centered",
-  );
-  assert.ok(
-    status.x + status.width < action.x,
-    "scan status and button should not overlap",
-  );
-  assert.ok(
-    action.x + action.width <= row.x + row.width + 1,
-    "scan button should fit inside its row",
-  );
-  return action;
 }
 
 async function shot(page, name) {

@@ -197,7 +197,7 @@ def exercise(server_bin, cli_bin, root, screenshots):
         assert not regular["enabled"] and regular["router"]["count"] == 24
 
         with sqlite3.connect(path) as db:
-            assert db.execute("PRAGMA user_version").fetchone() == (64,)
+            assert db.execute("PRAGMA user_version").fetchone()[0] >= 64
             assert "turn_sent_ms" in {column[1] for column in db.execute("PRAGMA table_info(token_feishu_attempt_launch)")}
             overview_plan = db.execute(
                 "EXPLAIN QUERY PLAN SELECT category,source,count(*) FROM implementation_selections "

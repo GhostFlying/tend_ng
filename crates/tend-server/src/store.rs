@@ -13,6 +13,7 @@ mod execution_hosts;
 mod external;
 pub(crate) mod external_routing;
 pub mod feishu;
+pub(crate) mod feishu_usage;
 mod handoff;
 pub(crate) mod implementation_usage;
 mod issue_chat;
@@ -44,6 +45,7 @@ pub(crate) fn remove_agent_usage_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
         "DROP TRIGGER IF EXISTS token_request_bind_agent_occurrence;
          DROP TABLE IF EXISTS token_feishu_rejected_native_keys;
+         DROP TABLE IF EXISTS feishu_assessment_attempts;
          DROP TABLE IF EXISTS token_feishu_attempt_launch;
          DROP TABLE IF EXISTS token_agent_backfill;
          DROP TABLE IF EXISTS token_agent_requests;
@@ -111,7 +113,9 @@ const TOKEN_TIME_RANGES_SCHEMA: i64 = 61;
 const TOKEN_BRANCH_OCCURRENCE_SCHEMA: i64 = 62;
 const TOKEN_REQUEST_START_SCHEMA: i64 = 63;
 const IMPLEMENTATION_USAGE_SCHEMA: i64 = 64;
-pub(crate) const SCHEMA_VERSION: i64 = IMPLEMENTATION_USAGE_SCHEMA;
+const FEISHU_ASSESSMENT_ATTEMPT_SCHEMA: i64 = 65;
+const FEISHU_SOURCE_ORDER_SCHEMA: i64 = 66;
+pub(crate) const SCHEMA_VERSION: i64 = FEISHU_SOURCE_ORDER_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -435,6 +439,12 @@ impl Store {
         }
         if version < IMPLEMENTATION_USAGE_SCHEMA {
             implementation_usage::migrate(&tx)?;
+        }
+        if version < FEISHU_ASSESSMENT_ATTEMPT_SCHEMA {
+            feishu_usage::migrate(&tx)?;
+        }
+        if version < FEISHU_SOURCE_ORDER_SCHEMA {
+            feishu::migrate_source_order(&tx, crate::feishu::now())?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

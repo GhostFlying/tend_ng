@@ -48,7 +48,9 @@ for line in sys.stdin:
             thread = str(uuid.uuid4())
             sessions = home / "sessions"
             sessions.mkdir(exist_ok=True)
-            rollout = sessions / f"rollout-{thread}.jsonl"
+            metering_inbox = (root / "inbox-meter-fixture").exists()
+            path_key = f"2026-11-29T11-44-00-{thread}" if metering_inbox else thread
+            rollout = sessions / f"rollout-{path_key}.jsonl"
             def retain(kind, body):
                 with rollout.open("a") as file:
                     file.write(json.dumps({"type": kind, "payload": body}, ensure_ascii=False) + "\n")
@@ -86,6 +88,12 @@ for line in sys.stdin:
             assert len({m["id"] for m in material}) == len(material)
             retain("fixture_input", context)
             turn = str(uuid.uuid4())
+            if metering_inbox:
+                retain("turn_context", {"turn_id": turn, "model": "fixture-confirmed-model"})
+                retain("response_item", {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": part["text"]} for part in params["input"]],
+                })
             result(request, {"turn": {"id": turn, "status": "inProgress", "items": []}})
 
             def tool(name, arguments):
@@ -103,7 +111,15 @@ for line in sys.stdin:
             request_ids = [anchor]
             current_ids = [m["id"] for m in replies] or [anchor]
             question_basis = current_ids[-1]
-            if anchor == "om_qa_anchor":
+            if anchor.startswith("om_design_"):
+                inbox = json.loads((root.parent / "feishu-scenario.json").read_text())["design_rows"]
+                row = next(row for row in inbox if row["key"] == anchor.removeprefix("om_design_"))
+                headline, request_copy = row["headline"], row["request"]
+                overview = (row["progress"] if row["key"] != "android" or replies
+                            else "首轮覆盖 5%，正在等对比结果。")
+                disposition, questions = row["relationship"], []
+                inbox_counts = row["usage"][int(row["key"] == "android" and bool(replies))]
+            elif anchor == "om_qa_anchor":
                 assert context["thread"] == "omt_qa"
                 assert context["anchor"]["source"]["reply_to"] == "om_qa_parent"
                 assert context["anchor"]["source"]["root_id"] == "om_qa_parent"
@@ -320,12 +336,23 @@ for line in sys.stdin:
                 "question": {"text": questions[0], "basis": question_basis} if questions else None,
             }}
             retain("fixture_answer", response)
-            if (root / "system-meter-fixture").exists():
+            system_meter = (root / "system-meter-fixture").exists()
+            if system_meter or metering_inbox:
                 assert params["threadId"] == thread
+                if anchor.startswith("om_design_"):
+                    counts = inbox_counts
+                elif metering_inbox and anchor == "om_qa_anchor":
+                    counts = (3100, 2000, 170) if len(replies) == 1 else (5100, 4100, 250)
+                else:
+                    counts = (1000, None, 220)
+                incoming, cache, outgoing = counts
+                usage = {"totalTokens": incoming + outgoing, "inputTokens": incoming, "outputTokens": outgoing}
+                if cache is not None:
+                    usage["cachedInputTokens"] = cache
                 for _ in range(2):
                     print(json.dumps({"method": "rawResponse/completed", "params": {
                         "threadId": thread, "turnId": turn, "responseId": "fixture-feishu-response",
-                        "usage": {"totalTokens": 1220, "inputTokens": 1000, "outputTokens": 220},
+                        "usage": usage,
                     }}), flush=True)
             item = {"type": "agentMessage", "id": turn + "-answer", "phase": "final_answer",
                     "text": json.dumps(response, ensure_ascii=False)}

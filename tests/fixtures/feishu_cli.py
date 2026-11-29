@@ -266,6 +266,27 @@ if edges == "new":
                 reply["update_time"] = str(at*1000+100)
             edge_replies[key].append(reply)
 
+inbox = state.get("design_rows")
+inbox_chats = {}
+inbox_replies = []
+if inbox:
+    messages = []
+    for row in inbox:
+        key = f"design_{row['key']}"
+        inbox_chats[f"oc_{key}"] = row["chat"]
+        for position, (minutes, author, text) in enumerate(row["sources"]):
+            if position and row["key"] == "android" and not state.get("progress"):
+                continue
+            source = msg(key if position == 0 else f"{key}_{position}", key, "", text,
+                         state["design_day"] + minutes * 60, author=author,
+                         sender=f"ou_design_{key}_{position}", mentions=mark if position == 0 else None,
+                         reply_to=key if position else None, position=101 + position)
+            if position:
+                inbox_replies.append(source)
+            else:
+                messages.append(source)
+
+
 def seconds(value):
     return int(value) // 1000
 
@@ -333,6 +354,7 @@ elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages/mget"]:
     all_messages = {m["message_id"]: m for m in messages + hydrated + [
         qa_reply, docs_reply, reference, boundary_target, extra_before, handover, spec_noise, unknown_quote,
     ]}
+    all_messages.update((m["message_id"], m) for m in inbox_replies)
     all_messages.update(edge_messages)
     all_messages.update((m["message_id"], m) for m in rule_context)
     for replies in edge_replies.values():
@@ -417,7 +439,7 @@ elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages/mget"]:
 elif args[:3] == ["im", "chats", "get"]:
     assert arg("--as") == "user"
     title = {"oc_qa": "移动端发布协作", "oc_docs": "研发体验", "oc_release": "发布支持",
-             "oc_spec": "新版对照表讨论", **edge_names, **rule_names}[arg("--chat-id")]
+             "oc_spec": "新版对照表讨论", **edge_names, **rule_names, **inbox_chats}[arg("--chat-id")]
     print(json.dumps({"ok": True, "identity": "user", "data": {"name": title}}, ensure_ascii=False))
 elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages"] and json.loads(arg("--params"))["container_id_type"] == "thread":
     query = json.loads(arg("--params"))
@@ -462,7 +484,9 @@ elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages"]:
     query = json.loads(arg("--params"))
     assert arg("--as") == "user" and query["start_time"] and query["container_id_type"] == "chat"
     assert query["only_thread_root_messages"] is True
-    if races and query["container_id"] in rule_names:
+    if query["container_id"] in inbox_chats:
+        page([m for m in inbox_replies if m["chat_id"] == query["container_id"]])
+    elif races and query["container_id"] in rule_names:
         if query["page_size"] == "12":
             if races == "read":
                 hold("race-read")

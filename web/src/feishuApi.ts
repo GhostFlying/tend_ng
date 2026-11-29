@@ -38,7 +38,24 @@ type FeishuObservation = {
   gaps: string[];
 };
 
+type FeishuUsageCounts = {
+  input: string | null;
+  cached: string | null;
+  output: string | null;
+};
+
+export type FeishuAssessmentUsage = FeishuUsageCounts & {
+  rounds: (FeishuUsageCounts & {
+    attempt: string;
+    revision: number;
+    started_at: number | null;
+    turn_confirmed: boolean;
+    requests: number;
+  })[];
+};
+
 export type FeishuCard = {
+  assessment_usage?: FeishuAssessmentUsage;
   chat_id: string;
   chat_ignored: boolean;
   evidence: {
@@ -77,6 +94,7 @@ export type FeishuCard = {
     } | null;
   };
   updated_at: number;
+  source_at: number;
   ignored: boolean;
   assessment_status: "pending" | "assessed" | "failed";
   aliases: string[];

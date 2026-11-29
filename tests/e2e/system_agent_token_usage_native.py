@@ -36,12 +36,18 @@ def responses():
                        for part in item.get("content", []) if part.get("type") == "input_text"]
             last = prompts[-1]
             if last.startswith("研判这组材料"):
-                evidence = next(json.loads(part) for part in prompts if part.startswith('{"id":'))
+                evidence = next(json.loads(part) for part in prompts if part.startswith("{"))
                 anchor = evidence["anchor"]["id"]
-                assert not request.get("tools"), "assessment exposed runtime tools"
+                assert {tool.get("name") for tool in request.get("tools", [])} == {
+                    "feishu_read_material", "feishu_read_page"
+                }, "assessment has unexpected tools"
                 assert request["model"] == FEISHU_MODEL, "settings did not select the intended Feishu model"
-                text = json.dumps({"headline": ASSESSED, "overview": "synthetic local provider response",
-                                   "open_questions": [], "evidence_ids": [anchor], "disposition": "unclear"})
+                text = json.dumps({"headline": ASSESSED, "card": {
+                    "request": "synthetic local provider request",
+                    "current": "synthetic local provider response",
+                    "request_ids": [anchor], "current_ids": [anchor],
+                    "relationship": "unclear", "question": None,
+                }})
                 source = "feishu"
             else:
                 assert last in PROMPTS, last
@@ -195,6 +201,53 @@ env_key = "ARK_API_KEY"
             USING(thread,turn) WHERE t.source='feishu'""")
         assert {key for key, _ in meters} == {key for source, key in calls if source == "feishu"}
         assert all(ASSESSED not in raw and json.loads(raw)["provider_counts"] for _, raw in meters)
+
+    offline = root / "native-offline.sqlite"
+    with sqlite3.connect(root / "server.sqlite") as source, sqlite3.connect(offline) as copy:
+        source.backup(copy)
+        relation_query = """SELECT attempt,owner,suggestion_id,revision
+            FROM feishu_assessment_attempts ORDER BY attempt"""
+        ledger_query = "SELECT * FROM token_agent_requests ORDER BY thread,turn,response"
+        original = copy.execute(relation_query).fetchall()
+        ledger = copy.execute(ledger_query).fetchall()
+        assert len(original) == 4
+        copy.execute("DELETE FROM feishu_assessment_attempts")
+        copy.commit()
+    reply = json.loads(subprocess.check_output(
+        [args.server, "reconcile-feishu-usage", "--db", offline, "--apply"], text=True, env=env))
+    assert reply == {"applied": True, "attempts": {"linked": 4}}, reply
+    with sqlite3.connect(offline) as copy:
+        assert copy.execute(relation_query).fetchall() == original
+        assert copy.execute(ledger_query).fetchall() == ledger
+    print("PASS four associations reconstituted from actual Codex local fixture rollouts without changing the ledger")
+    # Reuse an authentic fixture sequence, but place its input after the
+    # exact turn's terminal frame in a separate isolated home and DB copy.
+    thread, turn, *_ = bindings[0]
+    [original_rollout] = feishu_home.joinpath("sessions").rglob(f"rollout-*-{thread}.jsonl")
+    records = confirm_rollout(feishu_home, thread, turn)
+    packet = next(i for i, row in enumerate(records)
+                  if row["type"] == "response_item" and row["payload"].get("role") == "user"
+                  and any("研判这组材料" in part.get("text", "") for part in row["payload"]["content"]))
+    end = next(i for i, row in enumerate(records) if row["type"] == "event_msg"
+               and row["payload"]["type"] in ("task_complete", "turn_complete"))
+    assert packet < end
+    records.insert(packet, records.pop(end))
+    bad_home = root / "fixture-ended"
+    (bad_home / "archived_sessions").mkdir(parents=True)
+    (bad_home / "archived_sessions" / original_rollout.name).write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in records))
+    with sqlite3.connect(offline) as copy:
+        [attempt] = copy.execute("SELECT id FROM token_agent_attempts WHERE thread=? AND turn=?", (thread, turn)).fetchone()
+        copy.execute("DELETE FROM feishu_assessment_attempts WHERE attempt=?", (attempt,))
+        copy.execute("UPDATE token_feishu_attempt_launch SET codex_home=? WHERE attempt=?", (str(bad_home), attempt))
+    for apply in ([], ["--apply"]):
+        rejected = json.loads(subprocess.check_output(
+            [args.server, "reconcile-feishu-usage", "--db", offline, *apply], text=True, env=env))
+        assert rejected["attempts"] == {"input_unverified": 1}, rejected
+    with sqlite3.connect(offline) as copy:
+        assert not copy.execute("SELECT 1 FROM feishu_assessment_attempts WHERE attempt=?", (attempt,)).fetchone()
+        assert copy.execute(ledger_query).fetchall() == ledger
+    print("PASS public offline command rejects an input recorded after its exact native turn ended")
 
     confirm_reopened(feishu_home, [(thread, turn) for thread, turn, *_ in bindings])
     config = json.loads(feishu.read_text())

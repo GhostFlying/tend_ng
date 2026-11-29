@@ -155,6 +155,12 @@ function App() {
   const discussions = path === "/discussions";
   const feishu = path === "/feishu-suggestions";
   const maintenance = path === "/maintenance-suggestions";
+  const feishuLink = (
+    <a href="/feishu-suggestions" aria-current={feishu ? "page" : undefined}>
+      <NavIcon name="feishu" />
+      <span>飞书建议</span>
+    </a>
+  );
   const resourceTitle =
     path === "/agents"
       ? "Agents"
@@ -181,6 +187,7 @@ function App() {
   return (
     <div
       className={connected ? "app connected" : "app"}
+      data-feishu={connected && feishu ? true : undefined}
       onClick={followPageLink}
     >
       {connected && (
@@ -231,13 +238,14 @@ function App() {
                 <NavIcon name="discussion" />
                 <span>讨论</span>
               </a>
-              <DiscussionStart sidebar />
+              {!feishu && <DiscussionStart sidebar />}
             </div>
             {discussions && (
               <Suspense fallback={null}>
                 <DiscussionSidebar key={discussionChat} chat={discussionChat} />
               </Suspense>
             )}
+            {feishu && feishuLink}
             <a
               href="/issues"
               aria-current={board || issue ? "page" : undefined}
@@ -246,13 +254,13 @@ function App() {
               <NavIcon name="board" />
               <span>看板</span>
             </a>
-            <a
-              href="/feishu-suggestions"
-              aria-current={feishu ? "page" : undefined}
-            >
-              <NavIcon name="feishu" />
-              <span>飞书建议</span>
-            </a>
+
+            {!feishu && feishuLink}
+            {feishu && (
+              <div className="fs-rail-notice">
+                <Notifications mobileIcon={<NavIcon name="bell" />} />
+              </div>
+            )}
             <a
               href="/maintenance-suggestions"
               aria-current={maintenance ? "page" : undefined}
@@ -278,47 +286,50 @@ function App() {
         </aside>
       )}
       <div className="content" data-issue={!!issue}>
-        <header
-          className={
-            connected && resourceTitle ? "header resource-header" : "header"
-          }
-          data-resource={connected && resourceTitle ? path.slice(1) : undefined}
-        >
-          {connected && issue ? (
-            <nav className="issue-crumb" aria-label="当前位置">
-              <a href="/issues" className="text-button">
-                返回看板
-              </a>
-              <span aria-hidden="true">/</span>
-              <span>
-                {issueNumber ? `Issue #${issueNumber}` : "Issue 详情"}
-              </span>
-            </nav>
-          ) : (
-            <h1>
-              {(connected &&
-                (resourceTitle ||
-                  (board && "Issue 看板") ||
-                  (discussions && "讨论") ||
-                  (feishu && "飞书建议") ||
-                  (maintenance && "维护建议"))) ||
-                "Tend"}
-            </h1>
-          )}
-          {connected && !resourceTitle && (
-            <div className="header-actions">
-              <Notifications key={page} />
-              <button
-                type="button"
-                className="text-button"
-                disabled={ending}
-                onClick={() => void disconnect()}
-              >
-                断开连接
-              </button>
-            </div>
-          )}
-        </header>
+        {!(connected && feishu) && (
+          <header
+            className={
+              connected && resourceTitle ? "header resource-header" : "header"
+            }
+            data-resource={
+              connected && resourceTitle ? path.slice(1) : undefined
+            }
+          >
+            {connected && issue ? (
+              <nav className="issue-crumb" aria-label="当前位置">
+                <a href="/issues" className="text-button">
+                  返回看板
+                </a>
+                <span aria-hidden="true">/</span>
+                <span>
+                  {issueNumber ? `Issue #${issueNumber}` : "Issue 详情"}
+                </span>
+              </nav>
+            ) : (
+              <h1>
+                {(connected &&
+                  (resourceTitle ||
+                    (board && "Issue 看板") ||
+                    (discussions && "讨论") ||
+                    (maintenance && "维护建议"))) ||
+                  "Tend"}
+              </h1>
+            )}
+            {connected && !resourceTitle && (
+              <div className="header-actions">
+                <Notifications key={page} />
+                <button
+                  type="button"
+                  className="text-button"
+                  disabled={ending}
+                  onClick={() => void disconnect()}
+                >
+                  断开连接
+                </button>
+              </div>
+            )}
+          </header>
+        )}
         {connected && notice && (
           <p className="session-notice" role="status">
             {notice}
@@ -363,6 +374,8 @@ function App() {
               <FeishuSuggestions
                 selected={query.get("id")}
                 onReachable={setReachable}
+                ending={ending}
+                onDisconnect={() => void disconnect()}
               />
             </Suspense>
           ) : maintenance ? (

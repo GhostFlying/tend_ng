@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { ReactNode } from "react";
+import { NavIcon } from "./ResourceNavigation";
 import {
   discussionLink,
   listDiscussions,
@@ -15,6 +17,7 @@ import {
   feishuSync,
 } from "./feishuApi";
 import type {
+  FeishuAssessmentUsage,
   FeishuCard,
   FeishuFeed,
   FeishuIgnoredChat,
@@ -22,9 +25,17 @@ import type {
   FeishuRelationship,
 } from "./feishuApi";
 import { navigate, trackPageVisit } from "./navigation";
+import { compactTokens, format } from "./tokenDisplay";
 import "./feishu-suggestions.css";
 
 const base = "/feishu-suggestions";
+const narrowScreen = "(max-width: 760px)";
+const isNarrow = () => window.matchMedia(narrowScreen).matches;
+function subscribeScreen(update: () => void) {
+  const media = window.matchMedia(narrowScreen);
+  media.addEventListener("change", update);
+  return () => media.removeEventListener("change", update);
+}
 const detailLink = (id: string) => `${base}?id=${encodeURIComponent(id)}`;
 const date = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit",
@@ -34,6 +45,49 @@ const date = new Intl.DateTimeFormat("zh-CN", {
   hour12: false,
 });
 const stamp = (time: number) => date.format(time * 1000);
+const clock = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+const timeOf = (time: number) => clock.format(time * 1000);
+const calendar = new Intl.DateTimeFormat("zh-CN", {
+  month: "long",
+  day: "numeric",
+});
+
+function dayOf(time: number) {
+  const value = new Date(time * 1000);
+  const now = new Date();
+  if (now.toDateString() === value.toDateString()) return "今天";
+  now.setDate(now.getDate() - 1);
+  if (now.toDateString() === value.toDateString()) return "昨天";
+  return value.getFullYear() === now.getFullYear()
+    ? calendar.format(value)
+    : value.toLocaleDateString("zh-CN");
+}
+
+function compareCards(a: FeishuCard, b: FeishuCard) {
+  return (
+    b.source_at - a.source_at ||
+    (a.evidence.id < b.evidence.id
+      ? 1
+      : a.evidence.id === b.evidence.id
+        ? 0
+        : -1)
+  );
+}
+
+function groupByDay(cards: FeishuCard[]) {
+  const grouped = new Map<string, FeishuCard[]>();
+  for (const card of cards) {
+    const day = dayOf(card.source_at);
+    const rows = grouped.get(day);
+    if (rows) rows.push(card);
+    else grouped.set(day, [card]);
+  }
+  return Array.from(grouped);
+}
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : "操作暂时无法完成。";
 
@@ -122,6 +176,103 @@ function matchesId(card: FeishuCard, id: string | null) {
   return id !== null && (card.evidence.id === id || card.aliases.includes(id));
 }
 
+function ActionsMenu({
+  label,
+  children,
+}: {
+  label: string;
+  children: (close: () => void) => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const shell = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    function outside(event: PointerEvent) {
+      if (
+        event.target instanceof Node &&
+        !shell.current?.contains(event.target)
+      )
+        setOpen(false);
+    }
+    function escape(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        setOpen(false);
+        button.current?.focus();
+      }
+    }
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+
+  return (
+    <div className="fs-menu-wrap" ref={shell}>
+      <button
+        type="button"
+        className="fs-icon-button"
+        aria-label={label}
+        aria-expanded={open}
+        ref={button}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <NavIcon name="more" />
+      </button>
+      {open && <div className="fs-menu">{children(() => setOpen(false))}</div>}
+    </div>
+  );
+}
+
+function Dialog({
+  title,
+  close,
+  children,
+}: {
+  title: string;
+  close: () => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => ref.current?.showModal(), []);
+  return (
+    <dialog
+      ref={ref}
+      aria-label={title}
+      className="fs-dialog"
+      onClose={close}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          const box = event.currentTarget.getBoundingClientRect();
+          if (
+            event.clientX < box.left ||
+            event.clientX > box.right ||
+            event.clientY < box.top ||
+            event.clientY > box.bottom
+          )
+            close();
+        }
+      }}
+    >
+      <header>
+        <h2>{title}</h2>
+        <button
+          type="button"
+          className="fs-icon-button"
+          aria-label="关闭"
+          onClick={close}
+        >
+          ×
+        </button>
+      </header>
+      {children}
+    </dialog>
+  );
+}
+
 function IgnoredChats({
   chats,
   busy,
@@ -138,7 +289,9 @@ function IgnoredChats({
       aria-labelledby="ignored-feishu-title"
     >
       <header>
-        <h3 id="ignored-feishu-title">已忽略的会话</h3>
+        <span className="fs-visually-hidden" id="ignored-feishu-title">
+          已忽略的会话
+        </span>
         <p>仅影响 Tend 飞书建议。恢复后只接收新消息，不补扫忽略期间的消息。</p>
       </header>
       {chats.length > 0 ? (
@@ -171,10 +324,15 @@ function IgnoredChats({
 export function FeishuSuggestions({
   selected,
   onReachable,
+  ending,
+  onDisconnect,
 }: {
   selected: string | null;
   onReachable: (online: boolean) => void;
+  ending: boolean;
+  onDisconnect: () => void;
 }) {
+  const narrow = useSyncExternalStore(subscribeScreen, isNarrow);
   const [data, setData] = useState<FeishuFeed | null>(null);
   const [extra, setExtra] = useState<{
     cards: FeishuCard[];
@@ -192,6 +350,7 @@ export function FeishuSuggestions({
   const [notice, setNotice] = useState("");
   const [reload, setReload] = useState(0);
   const [showRules, setShowRules] = useState(false);
+  const [rulesError, setRulesError] = useState("");
   const [changingChat, setChangingChat] = useState(false);
   const ignoredChats = data?.ignored_chats ?? [];
   const ignoredIds = new Set(ignoredChats.map((chat) => chat.chat_id));
@@ -200,20 +359,28 @@ export function FeishuSuggestions({
     if (!cards.some((item) => item.evidence.id === card.evidence.id))
       cards.push(card);
   }
-  // A paginated card is only cached, so a fresh detail may resolve its
-  // ID to an uncached canonical card. Let that response retire the stale row.
-  const freshDetail = outside?.requested === selected ? outside?.card : null;
+  const panel = useRef<HTMLElement>(null);
+  // Fresh detail can resolve a cached/deep-linked card to a newer canonical
+  // ID. Retire stale rows without dropping the feed's pagination cursor.
+  const selectedDetail = outside?.requested === selected ? outside?.card : null;
   const superseded = new Set([
     ...cards.flatMap((card) => card.aliases),
-    ...(freshDetail?.aliases ?? []),
+    ...(outside?.card.aliases ?? []),
   ]);
   const visible = cards.filter((card) => !superseded.has(card.evidence.id));
-  const filtered = visible.filter(
-    (card) => !ignoredIds.has(card.chat_id) && tabOf(card) === tab,
-  );
   const selectedCard =
-    freshDetail ?? visible.find((card) => matchesId(card, selected)) ?? null;
-  const active = selected ? selectedCard : (filtered[0] ?? null);
+    selectedDetail ?? visible.find((card) => matchesId(card, selected)) ?? null;
+  const shownTab =
+    selectedCard && !selectedCard.chat_ignored ? tabOf(selectedCard) : tab;
+  const filtered = visible
+    .filter((card) => !ignoredIds.has(card.chat_id) && tabOf(card) === shownTab)
+    .sort(compareCards);
+  const fallback = selected ? selectedCard : (filtered[0] ?? null);
+  const detailId =
+    selected ?? (narrow ? null : (fallback?.evidence.id ?? null));
+  const active =
+    outside?.requested === detailId ? (outside?.card ?? fallback) : fallback;
+  const activeId = active?.evidence.id;
   const next = extra ? extra.next : data?.next_before;
 
   useEffect(() => {
@@ -226,43 +393,6 @@ export function FeishuSuggestions({
         setData(feed);
         setError("");
         onReachable(true);
-        if (
-          selected &&
-          !feed.suggestions.some((item) => matchesId(item, selected))
-        ) {
-          try {
-            const card = await feishuCard(selected, controller.signal);
-            if (controller.signal.aborted) return;
-            setOutside({ requested: selected, card });
-            setExtra((page) => {
-              if (
-                !page?.cards.some((item) =>
-                  card.aliases.includes(item.evidence.id),
-                )
-              )
-                return page;
-              return {
-                ...page,
-                cards: [
-                  ...page.cards.filter(
-                    (item) =>
-                      item.evidence.id !== card.evidence.id &&
-                      !card.aliases.includes(item.evidence.id),
-                  ),
-                  card,
-                ],
-              };
-            });
-            setSelectedError("");
-          } catch (error) {
-            if (controller.signal.aborted) return;
-            setOutside(null);
-            setSelectedError(errorText(error));
-          }
-        } else {
-          setOutside(null);
-          setSelectedError("");
-        }
       } catch (error) {
         if (controller.signal.aborted) return;
         setError(errorText(error));
@@ -276,7 +406,59 @@ export function FeishuSuggestions({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [selected, reload, onReachable]);
+  }, [reload, onReachable]);
+
+  useEffect(() => {
+    if (!detailId) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function load(id: string) {
+      try {
+        const card = await feishuCard(id, controller.signal);
+        if (controller.signal.aborted) return;
+        setOutside({ requested: id, card });
+        setExtra((page) => {
+          if (
+            !page?.cards.some((item) => card.aliases.includes(item.evidence.id))
+          )
+            return page;
+          return {
+            ...page,
+            cards: [
+              ...page.cards.filter(
+                (item) =>
+                  item.evidence.id !== card.evidence.id &&
+                  !card.aliases.includes(item.evidence.id),
+              ),
+              card,
+            ],
+          };
+        });
+        setSelectedError("");
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setOutside((saved) => (saved?.requested === id ? null : saved));
+        setSelectedError(errorText(error));
+      }
+      if (!controller.signal.aborted)
+        timer = setTimeout(() => void load(id), 4500);
+    }
+    void load(detailId);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [detailId, reload]);
+
+  useEffect(() => {
+    panel.current?.scrollTo(0, 0);
+  }, [activeId]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(""), 3500);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   async function more() {
     if (!next || loadingMore) return;
@@ -327,46 +509,76 @@ export function FeishuSuggestions({
     }
   }
 
+  const scan = data?.scan;
   return (
-    <main className="fs-page">
+    <main className="fs-page" data-detail={!!selected}>
       <header className="fs-intro">
-        <div>
-          <p className="fs-eyebrow">
-            <span aria-hidden="true" /> 飞书收件
-          </p>
-          <h2>值得跟进的飞书消息</h2>
-          <p>只收集明确 @ 你的消息；同一话题有新进展时更新，不打扰主 Chat。</p>
-        </div>
-        <div className="fs-scan" id="scan-status">
-          <div className="fs-scan-copy">
-            {data && <ScanStatus scan={data.scan} />}
-          </div>
-          {data && data.scan.phase !== "disabled" && (
-            <div className="fs-scan-actions">
-              <button
-                type="button"
-                className="fs-button"
-                aria-expanded={showRules}
-                aria-controls={showRules ? "ignored-feishu-chats" : undefined}
-                onClick={() => setShowRules((value) => !value)}
-              >
-                已忽略会话
-                {ignoredChats.length ? ` (${ignoredChats.length})` : ""}
-              </button>
-              <button
-                type="button"
-                className="fs-button"
-                onClick={() => void refresh()}
-                disabled={refreshing}
-              >
-                扫描新消息
-              </button>
-            </div>
+        <h1>飞书建议</h1>
+        <a className="fs-back" href={base} aria-label="返回建议列表">
+          <NavIcon name="left" /> 飞书建议
+        </a>
+        <div className="fs-scan" id="scan-status" tabIndex={-1}>
+          {scan && (
+            <span className="fs-scan-stamp">
+              {scan.phase === "disabled"
+                ? "尚未配置飞书采集"
+                : scan.phase === "running"
+                  ? "正在扫描"
+                  : scan.last_success_at
+                    ? `上次扫描 ${
+                        dayOf(scan.last_success_at) === "今天"
+                          ? timeOf(scan.last_success_at)
+                          : stamp(scan.last_success_at)
+                      }`
+                    : "尚无成功扫描"}
+            </span>
           )}
+          {scan && scan.phase !== "disabled" && (
+            <button
+              type="button"
+              className="fs-button"
+              onClick={() => void refresh()}
+              disabled={refreshing}
+            >
+              <NavIcon name="scan" /> 扫描新消息
+            </button>
+          )}
+          <ActionsMenu label="更多扫描设置">
+            {(close) => (
+              <>
+                {scan && (
+                  <div className="fs-scan-copy">
+                    <ScanStatus scan={scan} />
+                  </div>
+                )}
+                {scan && scan.phase !== "disabled" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      close();
+                      setRulesError("");
+                      setShowRules(true);
+                    }}
+                  >
+                    已忽略会话
+                    {ignoredChats.length ? ` (${ignoredChats.length})` : ""}
+                  </button>
+                )}
+                <button type="button" disabled={ending} onClick={onDisconnect}>
+                  断开连接
+                </button>
+              </>
+            )}
+          </ActionsMenu>
         </div>
       </header>
+      {scan?.gap && (
+        <p className="fs-inline fs-gap" role="status">
+          {gaps[scan.gap] || "来源仍有未确认的缺口。"}
+        </p>
+      )}
       {notice && (
-        <p role="status" className="fs-inline">
+        <p role="status" className="fs-notice">
           {notice}
         </p>
       )}
@@ -376,105 +588,99 @@ export function FeishuSuggestions({
         </p>
       )}
       {showRules && (
-        <IgnoredChats
-          chats={ignoredChats}
-          busy={changingChat}
-          restore={(id) =>
-            void changeChat(id, false).catch((error) =>
-              setNotice(errorText(error)),
-            )
-          }
-        />
+        <Dialog title="已忽略会话" close={() => setShowRules(false)}>
+          <IgnoredChats
+            chats={ignoredChats}
+            busy={changingChat}
+            restore={(id) => {
+              setRulesError("");
+              void changeChat(id, false).catch((error) =>
+                setRulesError(errorText(error)),
+              );
+            }}
+          />
+          {rulesError && (
+            <p className="fs-gap" role="alert">
+              {rulesError}
+            </p>
+          )}
+        </Dialog>
       )}
-      <div className="fs-layout" data-detail={!!selected}>
+      <div className="fs-layout">
         <section className="fs-feed" aria-label="建议列表">
           <div className="fs-tabs" aria-label="建议状态">
             {tabs.map(([key, label]) => (
               <button
                 type="button"
                 key={key}
-                aria-pressed={tab === key}
+                aria-pressed={shownTab === key}
                 onClick={() => {
                   setTab(key);
                   if (selected) navigate(base);
                 }}
               >
                 {label}
+                {shownTab === key && (
+                  <span aria-hidden="true">
+                    {filtered.length}
+                    {next ? "+" : ""}
+                  </span>
+                )}
               </button>
             ))}
           </div>
-          {filtered.map((card) => {
-            const ev = card.evidence;
-            const copy = ev.assessment?.card;
-            return (
-              <a
-                className="fs-row"
-                key={ev.id}
-                href={detailLink(ev.id)}
-                aria-current={
-                  ev.id === active?.evidence.id ? "true" : undefined
-                }
+          <div className="fs-list">
+            {groupByDay(filtered).map(([day, group]) => (
+              <div key={day}>
+                <h2 className="fs-group">{day}</h2>
+                <div className="fs-rows">
+                  {group.map((card) => {
+                    const ev = card.evidence;
+                    const at = card.source_at;
+                    return (
+                      <a
+                        className="fs-row"
+                        key={ev.id}
+                        href={detailLink(ev.id)}
+                        aria-current={ev.id === activeId ? "true" : undefined}
+                      >
+                        <span className="fs-row-title">
+                          <strong>{titleOf(card)}</strong>
+                          <time dateTime={new Date(at * 1000).toISOString()}>
+                            {timeOf(at)}
+                          </time>
+                        </span>
+                        <span className="fs-row-meta">
+                          {ev.chat_name || "飞书会话"} · {ev.anchor.sender}
+                        </span>
+                      </a>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+            {filtered.length === 0 && (
+              <p className="fs-empty">
+                {data
+                  ? scan?.phase === "disabled"
+                    ? "启用本机飞书采集后，建议会出现在这里。"
+                    : "当前没有此状态的建议。"
+                  : "正在读取飞书建议…"}
+              </p>
+            )}
+            {next && (
+              <button
+                className="fs-button fs-more"
+                type="button"
+                disabled={loadingMore}
+                onClick={() => void more()}
               >
-                <span className="fs-row-meta">
-                  <span>{ev.chat_name || "飞书会话"}</span>
-                  <time
-                    dateTime={new Date(card.updated_at * 1000).toISOString()}
-                  >
-                    {stamp(card.updated_at)}
-                  </time>
-                </span>
-                <strong className={copy ? "fs-request" : undefined}>
-                  {copy?.request || titleOf(card)}
-                </strong>
-                {copy && (
-                  <>
-                    <span className="fs-row-current">{copy.current}</span>
-                    {copy.question && (
-                      <span className="fs-row-question">
-                        待确认 · {copy.question.text}
-                      </span>
-                    )}
-                  </>
-                )}
-                <span className="fs-row-foot">
-                  <span className="fs-row-tags">
-                    <span className="fs-pill neutral">
-                      {copy ? relationships[copy.relationship] : "查看原消息"}
-                    </span>
-                    {!!ev.changed?.length && <span>材料有更新</span>}
-                    {ev.coverage_changed && <span>已补齐读取范围</span>}
-                  </span>
-                  {card.discussions.some((item) => item.attached) && (
-                    <span>讨论已关联</span>
-                  )}
-                </span>
-              </a>
-            );
-          })}
-          {filtered.length === 0 && (
-            <p className="fs-empty">
-              {data
-                ? data.scan.phase === "disabled"
-                  ? "启用本机飞书采集后，建议会出现在这里。"
-                  : "当前没有此状态的建议。"
-                : "正在读取飞书建议…"}
-            </p>
-          )}
-          {next && (
-            <button
-              className="fs-button fs-more"
-              type="button"
-              disabled={loadingMore}
-              onClick={() => void more()}
-            >
-              更多建议
-            </button>
-          )}
+                更多建议
+              </button>
+            )}
+          </div>
         </section>
-        <section className="fs-panel" aria-label="建议详情">
-          <a className="fs-back" href={base}>
-            ← 返回建议列表
-          </a>
+        <section className="fs-panel" ref={panel} aria-label="建议详情">
           {active ? (
             <SuggestionDetail
               key={active.evidence.id}
@@ -484,7 +690,7 @@ export function FeishuSuggestions({
                 data ? ignoredIds.has(active.chat_id) : active.chat_ignored
               }
               changingChat={changingChat}
-              onIgnoreChat={() => changeChat(active.chat_id, true)}
+              onChangeChat={(ignored) => changeChat(active.chat_id, ignored)}
               onChange={() => {
                 setExtra(null);
                 setReload((value) => value + 1);
@@ -562,19 +768,97 @@ function SourceRow({
   );
 }
 
+function UsageNumber({
+  value,
+  short,
+}: {
+  value: string | null;
+  short?: boolean;
+}) {
+  if (value == null) return <>未知</>;
+  const exact = format.format(BigInt(value));
+  if (!short || BigInt(value) < 1000n) return <>{exact}</>;
+  const tenths = (BigInt(value) + 50n) / 100n;
+  const shown =
+    BigInt(value) < 999950n
+      ? `${tenths / 10n}${tenths % 10n ? `.${tenths % 10n}` : ""}k`
+      : compactTokens({ tokens: value, reported_requests: 1 });
+  return <span title={exact}>{shown}</span>;
+}
+
+function UsageFields({
+  counts: { input, cached, output },
+  short,
+}: {
+  counts: Pick<FeishuAssessmentUsage, "input" | "cached" | "output">;
+  short?: boolean;
+}) {
+  return (
+    <span className="fs-usage-fields">
+      输入{" "}
+      <strong>
+        <UsageNumber value={input} short={short} />
+      </strong>
+      （缓存 <UsageNumber value={cached} short={short} />）{" · "}输出{" "}
+      <strong>
+        <UsageNumber value={output} short={short} />
+      </strong>
+    </span>
+  );
+}
+
+function AssessmentUsage({ usage }: { usage?: FeishuAssessmentUsage }) {
+  const rounds = usage?.rounds ?? [];
+  return (
+    <details className="fs-usage">
+      <summary>
+        <span className="fs-summary-label">
+          <NavIcon name="usage" /> 研判用量
+        </span>
+        {usage && rounds.length > 0 ? (
+          <UsageFields counts={usage} short />
+        ) : (
+          <span>未记录</span>
+        )}
+      </summary>
+      {rounds.length > 0 ? (
+        <div className="fs-rounds">
+          <p>已关联 {rounds.length} 次研判尝试。缓存读取已计入输入。</p>
+          <ol>
+            {rounds.map((round) => (
+              <li key={round.attempt}>
+                <span>
+                  {round.started_at == null
+                    ? "时间未知"
+                    : stamp(round.started_at)}
+                  {" · "}材料第 {round.revision} 版
+                  {!round.turn_confirmed ? " · 回合未确认" : ""}
+                </span>
+                <UsageFields counts={round} />
+              </li>
+            ))}
+          </ol>
+        </div>
+      ) : (
+        <p className="fs-rounds">尚无可归属到这条建议的用量记录。</p>
+      )}
+    </details>
+  );
+}
+
 function SuggestionDetail({
   card,
   assessor,
   chatIgnored,
   changingChat,
-  onIgnoreChat,
+  onChangeChat,
   onChange,
 }: {
   card: FeishuCard;
   assessor: boolean;
   chatIgnored: boolean;
   changingChat: boolean;
-  onIgnoreChat: () => Promise<void>;
+  onChangeChat: (ignored: boolean) => Promise<void>;
   onChange: () => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -585,6 +869,7 @@ function SuggestionDetail({
   const [confirmChatIgnore, setConfirmChatIgnore] = useState(false);
   const ev = card.evidence;
   const { id, revision, anchor, assessment } = ev;
+  const at = card.source_at;
   const copy = assessment?.card;
   const observation = ev.assessed_observation ?? ev.observation;
   const references = ev.assessed_references ?? ev.references ?? [];
@@ -605,8 +890,10 @@ function SuggestionDetail({
       ].map((message) => [message.id, message]),
     ).values(),
   ).sort(compareSources);
+  const sourceDisclosure = useRef<HTMLDetailsElement>(null);
   const sourceNodes = useRef(new Map<string, HTMLLIElement>());
   function showSource(sourceId: string) {
+    if (sourceDisclosure.current) sourceDisclosure.current.open = true;
     const node = sourceNodes.current.get(sourceId);
     node?.focus({ preventScroll: true });
     node?.scrollIntoView({ block: "nearest" });
@@ -682,73 +969,122 @@ function SuggestionDetail({
 
   return (
     <article className="fs-detail">
-      <div className="fs-detail-meta">
-        <span className="fs-pill">明确 @ 我</span>
-        <span>{ev.chat_name || "飞书会话"}</span>
-        {card.ignored && <span className="fs-pill neutral">已忽略</span>}
-        {chatIgnored && <span className="fs-pill neutral">会话已忽略</span>}
-        {copy ? (
-          <span className="fs-pill neutral">
-            {relationships[copy.relationship]}
+      <div className="fs-detail-head">
+        <div className="fs-detail-meta">
+          <span
+            className={
+              tabOf(card) === "open" && !chatIgnored
+                ? "fs-kind"
+                : "fs-kind neutral"
+            }
+          >
+            {chatIgnored
+              ? "会话已忽略"
+              : card.ignored
+                ? "已忽略"
+                : copy
+                  ? relationships[copy.relationship]
+                  : assessment?.disposition === "resolved"
+                    ? "已解决"
+                    : "明确 @ 我"}
           </span>
-        ) : assessment?.disposition === "resolved" ? (
-          <span className="fs-pill neutral">已解决</span>
-        ) : null}
+        </div>
+        <ActionsMenu label="更多建议操作">
+          {(close) => (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  close();
+                  void act(() => feishuIgnore(id, revision, !card.ignored));
+                }}
+              >
+                {card.ignored ? "恢复这条建议" : "忽略这条建议"}
+              </button>
+              <button
+                type="button"
+                disabled={changingChat}
+                onClick={() => {
+                  close();
+                  if (chatIgnored) {
+                    setError("");
+                    void onChangeChat(false).catch((error) =>
+                      setError(errorText(error)),
+                    );
+                  } else {
+                    setConfirmChatIgnore(true);
+                  }
+                }}
+              >
+                {chatIgnored ? "恢复此会话" : "忽略此会话"}
+              </button>
+            </>
+          )}
+        </ActionsMenu>
       </div>
-      <h3>{titleOf(card)}</h3>
-      {copy ? (
-        <>
+      <h2>{titleOf(card)}</h2>
+      <p className="fs-byline">
+        {ev.chat_name || "飞书会话"} · {anchor.sender} ·{" "}
+        <time dateTime={new Date(at * 1000).toISOString()}>
+          {dayOf(at)} {timeOf(at)}
+        </time>
+      </p>
+      <div className="fs-body">
+        {copy ? (
+          <>
+            <p className="fs-overview">
+              {copy.request} {citations(copy.request_ids, "请求依据")}
+            </p>
+            <p className="fs-overview">
+              {copy.current} {citations(copy.current_ids, "进展依据")}
+            </p>
+            {copy.question && (
+              <div className="fs-questions">
+                <h4>待确认</h4>
+                <p>
+                  {copy.question.text}{" "}
+                  {citations([copy.question.basis], "待确认依据")}
+                </p>
+                {!sources.some((m) => m.id === copy.question?.basis) && (
+                  <small>{evidenceGap(copy.question.basis)}</small>
+                )}
+              </div>
+            )}
+          </>
+        ) : assessment ? (
+          <>
+            <p className="fs-overview">{assessment.overview}</p>
+            {!!assessment.open_questions.length && (
+              <div className="fs-questions">
+                <h4>尚待确认</h4>
+                <ul>
+                  {assessment.open_questions.map((question, index) => (
+                    <li key={index}>{question}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </>
+        ) : (
           <p className="fs-overview">
-            {copy.request} {citations(copy.request_ids, "请求依据")}
+            {!assessor
+              ? "未配置分析 Agent，可查看飞书原文。"
+              : card.assessment_status === "failed"
+                ? "分析未成功，仍可查看飞书原文。"
+                : chatIgnored
+                  ? "此会话已忽略，尚未开始的研判已暂停。"
+                  : "已收录，等待 Agent 分析。现在可以查看飞书原文。"}
           </p>
-          <p className="fs-overview">
-            {copy.current} {citations(copy.current_ids, "进展依据")}
-          </p>
-          {copy.question && (
-            <div className="fs-questions">
-              <h4>待确认</h4>
-              <p>
-                {copy.question.text}{" "}
-                {citations([copy.question.basis], "待确认依据")}
-              </p>
-              {!sources.some((m) => m.id === copy.question?.basis) && (
-                <small>{evidenceGap(copy.question.basis)}</small>
-              )}
-            </div>
-          )}
-        </>
-      ) : assessment ? (
-        <>
-          <p className="fs-overview">{assessment.overview}</p>
-          {!!assessment.open_questions.length && (
-            <div className="fs-questions">
-              <h4>尚待确认</h4>
-              <ul>
-                {assessment.open_questions.map((question, index) => (
-                  <li key={index}>{question}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </>
-      ) : (
-        <p className="fs-overview">
-          {!assessor
-            ? "未配置分析 Agent，可查看飞书原文。"
-            : card.assessment_status === "failed"
-              ? "分析未成功，仍可查看飞书原文。"
-              : chatIgnored
-                ? "此会话已忽略，尚未开始的研判已暂停。"
-                : "已收录，等待 Agent 分析。现在可以查看飞书原文。"}
-        </p>
-      )}
+        )}
+      </div>
       <div className="fs-actions">
         {handoff?.message_id ? (
           <a
             className="fs-button primary"
             href={`/#message-${handoff.message_id}`}
           >
-            查看主 Chat 转交 ↗
+            <NavIcon name="feishu" /> 查看主 Chat 转交 ↗
           </a>
         ) : (
           <button
@@ -765,6 +1101,7 @@ function SuggestionDetail({
               )
             }
           >
+            <NavIcon name="feishu" />
             {handoff?.status === "queued"
               ? "正在生成转交…"
               : handoff?.status === "failed"
@@ -779,105 +1116,99 @@ function SuggestionDetail({
           aria-expanded={choosing}
           onClick={() => void showChoices()}
         >
-          带入讨论
+          <NavIcon name="discussion" /> 带入讨论
         </button>
-        <button
-          type="button"
-          className="fs-tertiary"
-          disabled={busy}
-          onClick={() =>
-            void act(() => feishuIgnore(id, revision, !card.ignored))
-          }
-        >
-          {card.ignored ? "撤销忽略" : "忽略"}
-        </button>
-        {!chatIgnored && (
-          <button
-            type="button"
-            className="fs-tertiary"
-            aria-expanded={confirmChatIgnore}
-            disabled={changingChat}
-            onClick={() => setConfirmChatIgnore((open) => !open)}
-          >
-            忽略此会话
-          </button>
-        )}
       </div>
       {confirmChatIgnore && !chatIgnored && (
-        <div className="fs-picker">
+        <Dialog
+          title={`忽略「${ev.chat_name || "飞书会话"}」？`}
+          close={() => setConfirmChatIgnore(false)}
+        >
           <p>
             将隐藏此会话的建议并停止收录新消息，即使有人 @
             你。已有建议和转交保留，飞书本身不受影响。
           </p>
-          <button
-            type="button"
-            className="fs-button"
-            disabled={changingChat}
-            onClick={() => {
-              setError("");
-              void onIgnoreChat()
-                .then(() => setConfirmChatIgnore(false))
-                .catch((error) => setError(errorText(error)));
-            }}
-          >
-            确认忽略会话
-          </button>
-          <button
-            type="button"
-            className="fs-tertiary"
-            disabled={changingChat}
-            onClick={() => setConfirmChatIgnore(false)}
-          >
-            取消
-          </button>
-        </div>
+          <div className="fs-dialog-actions">
+            <button
+              type="button"
+              className="fs-button"
+              disabled={changingChat}
+              onClick={() => setConfirmChatIgnore(false)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="fs-button primary"
+              disabled={changingChat}
+              onClick={() => {
+                setError("");
+                void onChangeChat(true)
+                  .then(() => setConfirmChatIgnore(false))
+                  .catch((error) => {
+                    setConfirmChatIgnore(false);
+                    setError(errorText(error));
+                  });
+              }}
+            >
+              确认忽略会话
+            </button>
+          </div>
+        </Dialog>
       )}
       {choosing && (
-        <div className="fs-picker">
-          <p>
-            只附上飞书参考，不发送消息。补充想法后，可以从讨论转交最终事项。
-          </p>
-          <button
-            type="button"
-            className="fs-button"
-            disabled={busy}
-            onClick={() => void discuss()}
-          >
-            {card.discussions.some((item) => item.attached)
-              ? "新建或继续此建议的讨论"
-              : "新建讨论"}
-          </button>
-          <label>
-            选择已有讨论
-            <select
-              value={target}
-              onChange={(event) => setTarget(event.target.value)}
-              disabled={!choices?.length || busy}
+        <Dialog title="带入讨论" close={() => setChoosing(false)}>
+          <div className="fs-picker">
+            <p>
+              只附上飞书参考，不发送消息。补充想法后，可以从讨论转交最终事项。
+            </p>
+            <button
+              type="button"
+              className="fs-button"
+              disabled={busy}
+              onClick={() => void discuss()}
             >
-              <option value="">
-                {choices
-                  ? choices.length
-                    ? "请选择"
-                    : "暂无已有讨论"
-                  : "正在读取…"}
-              </option>
-              {choices?.map((choice) => (
-                <option value={choice.chat_id} key={choice.chat_id}>
-                  {choice.title}
-                  {choice.archived ? "（已归档）" : ""}
+              {card.discussions.some((item) => item.attached)
+                ? "新建或继续此建议的讨论"
+                : "新建讨论"}
+            </button>
+            <label>
+              选择已有讨论
+              <select
+                value={target}
+                onChange={(event) => setTarget(event.target.value)}
+                disabled={!choices?.length || busy}
+              >
+                <option value="">
+                  {choices
+                    ? choices.length
+                      ? "请选择"
+                      : "暂无已有讨论"
+                    : "正在读取…"}
                 </option>
-              ))}
-            </select>
-          </label>
-          <button
-            type="button"
-            className="fs-button"
-            disabled={!target || busy}
-            onClick={() => void discuss(target)}
-          >
-            附到所选讨论
-          </button>
-        </div>
+                {choices?.map((choice) => (
+                  <option value={choice.chat_id} key={choice.chat_id}>
+                    {choice.title}
+                    {choice.archived ? "（已归档）" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="fs-button"
+              disabled={!target || busy}
+              onClick={() => void discuss(target)}
+            >
+              附到所选讨论
+            </button>
+            {error && (
+              <p className="fs-gap" role="alert">
+                {error}
+              </p>
+            )}
+          </div>
+        </Dialog>
       )}
       {error && (
         <p role="alert" className="fs-gap">
@@ -951,10 +1282,17 @@ function SuggestionDetail({
           )}
         </div>
       )}
-      <section className="fs-sources" aria-label="来源与后续">
-        <h4>
-          来源与后续 <span>{sources.length} 条材料</span>
-        </h4>
+      <details className="fs-sources" ref={sourceDisclosure}>
+        <summary>
+          <span className="fs-summary-label">
+            <NavIcon name="link" /> 来源消息 <small>{sources.length} 条</small>
+          </span>
+          <span className="fs-chevron">
+            <NavIcon name="right" />
+          </span>
+        </summary>
+        {!!ev.changed?.length && <p className="fs-coverage">材料有更新。</p>}
+        {ev.coverage_changed && <p className="fs-coverage">已补齐读取范围。</p>}
         {!!observation?.through && (
           <p className="fs-coverage">
             {copy ? "研判观察截至" : "观察截至"} {stamp(observation.through)}
@@ -1017,7 +1355,8 @@ function SuggestionDetail({
             />
           ))}
         </ul>
-      </section>
+      </details>
+      <AssessmentUsage usage={card.assessment_usage} />
     </article>
   );
 }

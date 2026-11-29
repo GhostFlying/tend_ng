@@ -4,7 +4,7 @@ use super::{
     timing,
 };
 use crate::feishu::evidence::{canonical_mentions, in_topic, relationship_ids, sort, topic_thread};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use protocol::{
     DiscussionQuickHandoff, DiscussionQuickRequest, DiscussionReference, DiscussionSource,
     FeishuAssessment, FeishuEvidence, FeishuIgnoredChat, FeishuObservation, FeishuPerson,
@@ -126,6 +126,95 @@ pub fn migrate_source_expiry(db: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS feishu_suggestions_aux_expiry ON feishu_suggestions(aux_first_at)
             WHERE aux_first_at IS NOT NULL;",
     )?;
+    Ok(())
+}
+
+pub fn migrate_source_order(db: &Connection, now: i64) -> Result<()> {
+    for (name, ddl) in [
+        (
+            "source_at",
+            "ALTER TABLE feishu_suggestions ADD COLUMN source_at INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "source_order_until",
+            "ALTER TABLE feishu_suggestions ADD COLUMN source_order_until INTEGER",
+        ),
+    ] {
+        let installed: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('feishu_suggestions') WHERE name=?1)",
+            [name],
+            |row| row.get(0),
+        )?;
+        if !installed {
+            db.execute(ddl, [])?;
+        }
+    }
+    // Only project ordering metadata. The existing cleanup marker is an
+    // input to assessment scheduling and must not be changed by this step.
+    let mut after = String::new();
+    loop {
+        let batch = source_order_rows(
+            db,
+            "SELECT id,evidence,topic FROM feishu_suggestions WHERE id>?1 ORDER BY id LIMIT 128",
+            [&after],
+        )?;
+        if batch.is_empty() {
+            break;
+        }
+        for (id, raw, topic) in batch {
+            let evidence = serde_json::from_str(&raw)?;
+            write_source_order(db, &id, &evidence, topic.as_deref(), now)?;
+            after = id;
+        }
+    }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS feishu_suggestions_source_order
+         ON feishu_suggestions(owner,source_at DESC,id DESC);
+         CREATE INDEX IF NOT EXISTS feishu_suggestions_source_order_expiry
+         ON feishu_suggestions(source_order_until)
+         WHERE source_order_until IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+fn source_order_rows(
+    db: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+) -> Result<Vec<(String, String, Option<String>)>> {
+    let mut stmt = db.prepare_cached(sql)?;
+    Ok(stmt
+        .query_map(args, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn write_source_order(
+    db: &Connection,
+    id: &str,
+    e: &FeishuSuggestionEvidence,
+    topic: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    let thread = topic_thread(topic);
+    let cutoff = now - RETENTION;
+    let clock = |m: &FeishuEvidence| (m.created_at.max(m.updated_at), m.created_at);
+    // Same-minute topic position can prove a later reply even when its
+    // stored creation second is earlier. It may age out before the anchor.
+    // If two sources tie, prefer the one that remains visible for longer.
+    let (at, basis_at) = e
+        .mentions
+        .iter()
+        .filter(|m| m.id == e.anchor.id || in_topic(m, thread))
+        .chain(e.replies.iter().filter(|m| in_topic(m, thread)))
+        .filter(|m| m.created_at >= cutoff)
+        .map(clock)
+        .fold(clock(&e.anchor), std::cmp::max);
+    let until = (basis_at < e.anchor.created_at).then(|| basis_at.saturating_add(RETENTION));
+    db.prepare_cached(
+        "UPDATE feishu_suggestions SET source_at=?2,source_order_until=?3
+         WHERE id=?1 AND (source_at IS NOT ?2 OR source_order_until IS NOT ?3)",
+    )?
+    .execute(params![id, at, until])?;
     Ok(())
 }
 
@@ -394,6 +483,7 @@ fn remember_changes(
 fn save_changed(
     db: &Connection,
     evidence: &mut FeishuSuggestionEvidence,
+    topic: Option<&str>,
     now: i64,
     new_material: bool,
 ) -> Result<()> {
@@ -407,7 +497,7 @@ fn save_changed(
          WHERE id=?1",
         params![evidence.id, serde_json::to_string(evidence)?, now, new_material,aux_first(evidence)],
     )?;
-    Ok(())
+    write_source_order(db, &evidence.id, evidence, topic, now)
 }
 
 fn add_mention(db: &Connection, owner: &str, m: &FeishuMessage, now: i64) -> Result<()> {
@@ -456,12 +546,19 @@ fn add_mention(db: &Connection, owner: &str, m: &FeishuMessage, now: i64) -> Res
                 params![id,discovered_thread],
             )?;
             remember_changes(&mut saved, [e.id.clone()]);
-            save_changed(db, &mut saved, now, true)?;
+            save_changed(
+                db,
+                &mut saved,
+                discovered_thread.as_deref().or(topic.as_deref()),
+                now,
+                true,
+            )?;
         } else {
             db.execute(
                 "UPDATE feishu_suggestions SET evidence=?2 WHERE id=?1",
                 params![id, serde_json::to_string(&saved)?],
             )?;
+            write_source_order(db, &id, &saved, topic.as_deref(), now)?;
         }
         return Ok(());
     }
@@ -513,17 +610,18 @@ fn add_mention(db: &Connection, owner: &str, m: &FeishuMessage, now: i64) -> Res
         }
         saved.replies.retain(|old| old.id != e.id);
         saved.related_replies.retain(|id| id != &e.id);
-        db.execute(
+        let final_topic: Option<String> = db.query_row(
             "UPDATE feishu_suggestions SET first_at=MIN(first_at,?2),last_at=MAX(last_at,?2),checked_at=0,context_cursor=NULL,
-             topic=CASE WHEN ?3 IS NOT NULL THEN ?3 ELSE COALESCE(topic,?4) END WHERE id=?1",
+             topic=CASE WHEN ?3 IS NOT NULL THEN ?3 ELSE COALESCE(topic,?4) END WHERE id=?1 RETURNING topic",
             params![id,e.created_at,m.thread_id,topic],
+            |row| row.get(0),
         )?;
         if saved.assessment.is_some() {
             saved.changed.clear();
             saved.coverage_changed = false;
         }
         remember_changes(&mut saved, [e.id.clone()]);
-        save_changed(db, &mut saved, now, true)?;
+        save_changed(db, &mut saved, final_topic.as_deref(), now, true)?;
         id
     } else {
         if known_reply.is_some() {
@@ -559,9 +657,9 @@ fn add_mention(db: &Connection, owner: &str, m: &FeishuMessage, now: i64) -> Res
             cited: vec![],
         };
         db.execute(
-            "INSERT INTO feishu_suggestions(id,owner,chat_id,topic,first_at,last_at,updated_at,evidence)
-             VALUES(?1,?2,?3,?4,?5,?5,?6,?7)",
-            params![id,owner,m.chat_id,topic,e.created_at,now,serde_json::to_string(&saved)?],
+            "INSERT INTO feishu_suggestions(id,owner,chat_id,topic,first_at,last_at,updated_at,evidence,source_at)
+             VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8)",
+            params![id,owner,m.chat_id,topic,e.created_at,now,serde_json::to_string(&saved)?,e.created_at.max(e.updated_at)],
         )?;
         id
     };
@@ -792,6 +890,42 @@ impl Store {
     }
 
     pub fn prune_feishu(&mut self, now: i64) -> Result<()> {
+        self.prune_feishu_material(now)?;
+        self.refresh_expired_source_order(now)
+    }
+
+    fn refresh_expired_source_order(&mut self, now: i64) -> Result<()> {
+        let due: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM feishu_suggestions WHERE source_order_until<?1)",
+            [now],
+            |row| row.get(0),
+        )?;
+        if !due {
+            return Ok(());
+        }
+        let (tx, clock) = timing::begin(&mut self.db, "feishu_source_order_expiry")?;
+        loop {
+            let batch = source_order_rows(
+                &tx,
+                "SELECT id,evidence,topic FROM feishu_suggestions
+                 WHERE source_order_until<?1 ORDER BY source_order_until LIMIT 128",
+                [now],
+            )?;
+            if batch.is_empty() {
+                break;
+            }
+            // Reproject only the order columns. In particular, do not
+            // refresh evidence, cursors, revisions or assessment state.
+            for (id, raw, topic) in batch {
+                let evidence = serde_json::from_str(&raw)?;
+                write_source_order(&tx, &id, &evidence, topic.as_deref(), now)?;
+            }
+        }
+        timing::commit(tx, clock)?;
+        Ok(())
+    }
+
+    fn prune_feishu_material(&mut self, now: i64) -> Result<()> {
         let cutoff = now - RETENTION;
         let due: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM feishu_suggestions WHERE first_at<?1)
@@ -845,7 +979,7 @@ impl Store {
                 saved.coverage_changed = false;
                 tx.execute("UPDATE feishu_suggestions SET first_at=?2,context_cursor=NULL,checked_at=0 WHERE id=?1",
                     params![id,saved.anchor.created_at])?;
-                save_changed(&tx, &mut saved, now, false)?;
+                save_changed(&tx, &mut saved, topic.as_deref(), now, false)?;
             }
         }
         tx.execute("DELETE FROM feishu_mentions WHERE created_at<?1", [cutoff])?;
@@ -1064,6 +1198,7 @@ impl Store {
                             .is_some_and(|q| old_observation.gaps.contains(&q.basis))
                             || card.relationship == protocol::FeishuRelationship::Unclear
                     }));
+        let final_topic = thread.as_deref().or(job.topic.as_deref());
         if !changed.is_empty() || folded || coverage_completed {
             if saved.assessment.is_some() {
                 let folded_ids = if folded {
@@ -1077,13 +1212,14 @@ impl Store {
             if had_observation {
                 remember_changes(&mut saved, changed);
             }
-            save_changed(&tx, &mut saved, now, true)?;
+            save_changed(&tx, &mut saved, final_topic, now, true)?;
         }
         let cursor = next.as_ref().map(serde_json::to_string).transpose()?;
         tx.execute(
             "UPDATE feishu_suggestions SET checked_at=?2,evidence=?3,context_cursor=?4,aux_first_at=?5,topic=COALESCE(?6,topic) WHERE id=?1",
             params![job.id, now, serde_json::to_string(&saved)?, cursor,aux_first(&saved),thread],
         )?;
+        write_source_order(&tx, &job.id, &saved, final_topic, now)?;
         timing::commit(tx, clock)?;
         Ok(())
     }
@@ -1163,10 +1299,10 @@ impl Store {
     pub fn feishu_list(&self, owner: &str, before: Option<(i64, &str)>) -> Result<Value> {
         let (at, id) = before.unwrap_or((i64::MAX, ""));
         let mut stmt = self.db.prepare(
-            "SELECT evidence,updated_at,ignored_material_revision,assessment_state,material_revision,topic,s.chat_id,0
+            "SELECT evidence,updated_at,ignored_material_revision,assessment_state,material_revision,topic,s.chat_id,0,source_at
              FROM feishu_suggestions s LEFT JOIN feishu_chat_rules r ON r.owner=s.owner AND r.chat_id=s.chat_id
-             WHERE s.owner=?1 AND first_at>=unixepoch()-?2 AND (updated_at,id)<(?3,?4) AND r.ignored_at_ms IS NULL
-             ORDER BY updated_at DESC,id DESC LIMIT 51",
+             WHERE s.owner=?1 AND first_at>=unixepoch()-?2 AND (source_at,id)<(?3,?4) AND r.ignored_at_ms IS NULL
+             ORDER BY source_at DESC,id DESC LIMIT 51",
         )?;
         let mut rows = stmt.query(params![owner, RETENTION, at, id])?;
         let mut items = Vec::new();
@@ -1182,8 +1318,8 @@ impl Store {
         let mut next = None;
         if has_more && let Some(last) = items.last() {
             next = Some(format!(
-                "{}:{}",
-                last["updated_at"].as_i64().unwrap_or_default(),
+                "source:{}:{}",
+                last["source_at"].as_i64().unwrap_or_default(),
                 last["evidence"]["id"].as_str().unwrap_or_default()
             ));
         }
@@ -1192,7 +1328,7 @@ impl Store {
 
     pub fn feishu_detail(&self, owner: &str, id: &str) -> Result<Option<Value>> {
         let mut stmt = self.db.prepare(
-            "SELECT evidence,updated_at,ignored_material_revision,assessment_state,material_revision,topic,s.chat_id,r.ignored_at_ms IS NOT NULL
+            "SELECT evidence,updated_at,ignored_material_revision,assessment_state,material_revision,topic,s.chat_id,r.ignored_at_ms IS NOT NULL,source_at
              FROM feishu_suggestions s LEFT JOIN feishu_chat_rules r ON r.owner=s.owner AND r.chat_id=s.chat_id
              WHERE s.owner=?1 AND id=COALESCE(
                (SELECT suggestion_id FROM feishu_suggestion_aliases WHERE owner=?1 AND former_id=?2),?2)
@@ -1200,7 +1336,15 @@ impl Store {
         )?;
         let mut rows = stmt.query(params![owner, id, RETENTION])?;
         rows.next()?
-            .map(|row| self.feishu_card(owner, row))
+            .map(|row| {
+                let mut card = self.feishu_card(owner, row)?;
+                let canonical = card["evidence"]["id"]
+                    .as_str()
+                    .context("missing Feishu card ID")?;
+                card["assessment_usage"] =
+                    json!(super::feishu_usage::detail(&self.db, owner, canonical)?);
+                Ok(card)
+            })
             .transpose()
     }
 
@@ -1247,7 +1391,7 @@ impl Store {
             handoffs.push(json!({"revision":revision,"suggestion_id":suggestion,"handoff":discussion::quick_status(&self.db,&chat,&bridge_operation(&chat))?}));
         }
         Ok(json!({
-            "evidence":evidence,"updated_at":row.get::<_,i64>(1)?,"ignored":ignored,
+            "evidence":evidence,"updated_at":row.get::<_,i64>(1)?,"source_at":row.get::<_,i64>(8)?,"ignored":ignored,
             "chat_id":row.get::<_,String>(6)?,"chat_ignored":row.get::<_,bool>(7)?,
             "assessment_status":row.get::<_,String>(3)?,"discussions":discussions,"handoffs":handoffs,"aliases":aliases,
         }))
@@ -1583,6 +1727,194 @@ mod chat_rule_tests {
                 },
             },
         }
+    }
+
+    #[test]
+    fn feishu_source_order_is_global_across_pages_and_survives_migration() -> Result<()> {
+        let root = super::super::feishu_usage::tests::TempDir::new()?;
+        let path = root.0.join("source-order.sqlite");
+        let mut store = Store::initialize(&path)?;
+        let owner = "ou_page_fixture";
+        let now = crate::feishu::now();
+        let recent = now - 60;
+        let old = now - 86_400;
+        store.record_feishu_window(
+            owner,
+            now - 10,
+            now - 10,
+            true,
+            &mut [message("om_recent", "oc_fixture", recent * 1000)],
+        )?;
+        let mut older = (0..50)
+            .map(|n| message(&format!("om_old_{n}"), "oc_fixture", old * 1000))
+            .collect::<Vec<_>>();
+        store.record_feishu_window(owner, now, now, true, &mut older)?;
+
+        // This is the old page boundary: every earlier message was written
+        // later by catch-up, so the actual newest source is not on page 1.
+        let old_limit: i64 = store.db.query_row(
+            "SELECT count(*) FROM (
+                SELECT evidence FROM feishu_suggestions WHERE owner=?1
+                ORDER BY updated_at DESC,id DESC LIMIT 50
+             ) WHERE json_extract(evidence,'$.anchor.id')='om_recent'",
+            [owner],
+            |row| row.get(0),
+        )?;
+        assert_eq!(old_limit, 0);
+        let read_pages = |store: &Store| -> Result<Vec<Value>> {
+            let first = store.feishu_list(owner, None)?;
+            let items = first["suggestions"].as_array().unwrap();
+            assert_eq!(items.len(), 50);
+            assert_eq!(items[0]["evidence"]["anchor"]["id"], "om_recent");
+            assert_eq!(items[0]["source_at"], recent);
+            assert_eq!(items[0]["updated_at"], now - 10);
+            assert_eq!(items[1]["source_at"], old);
+            let last = &items[49];
+            let id = last["evidence"]["id"].as_str().unwrap();
+            assert_eq!(first["next_before"], format!("source:{old}:{id}"));
+            let second = store.feishu_list(owner, Some((old, id)))?;
+            assert_eq!(second["suggestions"].as_array().unwrap().len(), 1);
+            let rest = &second["suggestions"][0];
+            assert_eq!(rest["source_at"], old);
+            assert!(rest["evidence"]["id"].as_str().unwrap() < id);
+            assert_eq!(second["next_before"], Value::Null);
+            let all = items
+                .iter()
+                .cloned()
+                .chain([rest.clone()])
+                .collect::<Vec<_>>();
+            assert_eq!(
+                all.iter()
+                    .map(|row| row["evidence"]["id"].as_str())
+                    .collect::<HashSet<_>>()
+                    .len(),
+                51
+            );
+            Ok(all)
+        };
+        let pages = read_pages(&store)?;
+
+        // Reconstruct v65 without the source key and verify a real reopen
+        // reprojects only that key, leaving the card and ingestion clocks.
+        store.db.execute_batch(
+            "DROP INDEX feishu_suggestions_source_order;
+             DROP INDEX feishu_suggestions_source_order_expiry;
+             ALTER TABLE feishu_suggestions DROP COLUMN source_at;
+             ALTER TABLE feishu_suggestions DROP COLUMN source_order_until;
+             PRAGMA user_version=65;",
+        )?;
+        drop(store);
+        let mut store = Store::initialize(&path)?;
+        assert_eq!(read_pages(&store)?, pages);
+        assert_eq!(read_pages(&Store::initialize(&path)?)?, pages);
+
+        older[0].evidence.updated_at = now - 1;
+        older[0].evidence.text = "edited source".into();
+        store.record_feishu_window(owner, now, now, true, &mut older[..1])?;
+        let updated = &store.feishu_list(owner, None)?["suggestions"][0];
+        assert_eq!(updated["source_at"], now - 1);
+        let detail = store
+            .feishu_detail(owner, updated["evidence"]["id"].as_str().unwrap())?
+            .unwrap();
+        assert_eq!(detail["source_at"], updated["source_at"]);
+        assert_eq!(
+            detail["evidence"]["anchor"]["id"],
+            updated["evidence"]["anchor"]["id"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn feishu_source_order_expiry_does_not_reschedule_assessed_cards() -> Result<()> {
+        let mut store = Store::initialize(Path::new(":memory:"))?;
+        let owner = "ou_fixture";
+        // 12:00:00 reply, 12:00:39 anchor, cutoff at 12:00:20.
+        // A later native position and minute-rounded reply make this valid.
+        let now: i64 = 1_800_000_020;
+        let boundary = now - RETENTION - 20;
+        let anchor_at = boundary + 39;
+        let edit_at = boundary + 50;
+        let mut anchor = message("om_anchor", "oc_fixture", anchor_at * 1000);
+        anchor.thread_id = Some("omt_fixture".into());
+        anchor.evidence.source.thread_id = Some("omt_fixture".into());
+        anchor.evidence.source.position = Some(120);
+        store.record_feishu_window(owner, now, now, true, &mut [anchor])?;
+        let id: String = store.db.query_row(
+            "SELECT id FROM feishu_suggestions WHERE owner=?1",
+            [owner],
+            |r| r.get(0),
+        )?;
+        let id = id.as_str();
+        let mut evidence = read_evidence(&store.db, owner, id)?.unwrap();
+        let mut reply = message("om_reply", "oc_fixture", boundary * 1000).evidence;
+        reply.updated_at = edit_at;
+        reply.source.thread_id = Some("omt_fixture".into());
+        reply.source.position = Some(121);
+        reply.source.created_minute_precision = true;
+        evidence.replies.push(reply);
+        evidence.assessment = Some(serde_json::from_value(json!({
+            "headline":"fixed assessment", "overview":"unchanged",
+            "open_questions":[],"evidence_ids":["om_anchor"],"disposition":"open"
+        }))?);
+        evidence.revision = 8;
+        evidence.observation.through = now - 1;
+        assert_eq!(aux_first(&evidence), None);
+        store.db.execute(
+            "UPDATE feishu_suggestions SET evidence=?2,checked_at=?3,assessed_at=?4,
+                updated_at=?5,assessment_state='assessed',material_revision=7 WHERE id=?1",
+            params![
+                id,
+                serde_json::to_string(&evidence)?,
+                now - 3,
+                now - 2,
+                now - 4
+            ],
+        )?;
+        let snapshot = |store: &Store| -> Result<Value> {
+            Ok(store.db.query_row(
+                "SELECT json_object('evidence',evidence,'updated_at',updated_at,
+                'checked_at',checked_at,'assessed_at',assessed_at,'state',assessment_state,
+                'material_revision',material_revision,'cursor',context_cursor,'aux',aux_first_at)
+                FROM feishu_suggestions WHERE id=?1",
+                [id],
+                |row| {
+                    let raw: String = row.get(0)?;
+                    Ok(serde_json::from_str(&raw).expect("SQL JSON"))
+                },
+            )?)
+        };
+        let original = snapshot(&store)?;
+        let order = |store: &Store| -> Result<(i64, Option<i64>)> {
+            Ok(store.db.query_row(
+                "SELECT source_at,source_order_until FROM feishu_suggestions WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        };
+
+        // Migration after expiry must exclude the expired reply without
+        // activating the existing allowance for business material cleanup.
+        migrate_source_order(&store.db, now)?;
+        assert_eq!(order(&store)?, (anchor_at, None));
+        store.prune_feishu(now)?;
+        assert_eq!(snapshot(&store)?, original);
+        assert!(store.feishu_assessment_job(owner, now)?.is_none());
+        assert!(store.feishu_context_jobs(owner, now)?.is_empty());
+
+        // A still-visible early reply was the ranking source before expiry.
+        // At equality it is still visible, and the next second updates only
+        // the rank. Both cases keep the original stored assessment.
+        let expiry = boundary + RETENTION;
+        migrate_source_order(&store.db, expiry)?;
+        assert_eq!(order(&store)?, (edit_at, Some(expiry)));
+        store.prune_feishu(expiry)?;
+        assert_eq!(order(&store)?, (edit_at, Some(expiry)));
+        store.prune_feishu(expiry + 1)?;
+        assert_eq!(order(&store)?, (anchor_at, None));
+        assert_eq!(snapshot(&store)?, original);
+        assert!(store.feishu_assessment_job(owner, expiry + 1)?.is_none());
+        assert!(store.feishu_context_jobs(owner, expiry + 1)?.is_empty());
+        Ok(())
     }
 
     #[test]

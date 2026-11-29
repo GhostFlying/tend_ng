@@ -71,7 +71,8 @@ fn handle(
     if rest.is_empty() && method == Method::Get {
         let before = if let Some(before) = query.get("before") {
             let Some((at, id)) = before
-                .split_once(':')
+                .strip_prefix("source:")
+                .and_then(|key| key.split_once(':'))
                 .and_then(|(at, id)| Some((at.parse::<i64>().ok()?, id)))
                 .filter(|(_, id)| valid_id(id))
             else {

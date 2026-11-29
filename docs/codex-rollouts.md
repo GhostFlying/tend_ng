@@ -37,3 +37,5 @@ WHERE a.id = :attempt_id;
 ```
 
 飞书登记 `thread/start` 回报的此次选定模型。用量只在取得原生 response ID 后沿同一个 attempt、thread 和 turn 归集。仅当原生模型未知时，用量汇总以启动选择作回退，不将其写成逐请求的原生证据。原生回合、请求或实际响应模型优先，明确冲突保持未知，不从当前配置补猜旧记录。显式全量 `tend token-usage backfill --all` 会扫描新飞书 attempt 的原 home。旧无原件尝试报告 `ephemeral_no_history`，已登记持久 home 却找不到文件报告 `source_missing`。实时已保存的计数不因文件缺失而移除。 [系统来源用量](plans/system-agent-token-usage.md)
+
+飞书卡的历史关联对账与请求回填是不同操作。`tend-server reconcile-feishu-usage` 检查已有计量 attempt 的原 home 和原始输入，只补 suggestion ID / revision，不修改请求证据。普通页面和启动迁移不读取原件。 [离线对账](feishu-suggestions.md#建议列表与研判用量)
