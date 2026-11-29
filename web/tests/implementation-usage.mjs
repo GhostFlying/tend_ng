@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { chromium } from "playwright";
+import { collectPageErrors } from "./console-errors.mjs";
 
 const {
   TEND_URL: url,
@@ -24,9 +25,51 @@ try {
       colorScheme: "light",
     });
     const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+    collectPageErrors(page, errors);
+    const requests = [];
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === usagePath) {
+        requests.push(request.url());
+      }
+    });
     await page.goto(url + "/agents");
     await page.getByLabel("访问令牌").fill(token);
+    await page.getByRole("button", { name: "连接", exact: true }).click();
+
+    const suffix = mobile ? "phone" : "desktop";
+    const tabs = page.getByRole("tablist", { name: "目录内容" });
+    const agentsTab = tabs.getByRole("tab", { name: "Agents", exact: true });
+    const categoriesTab = tabs.getByRole("tab", { name: "Categories" });
+    const dispatchTab = tabs.getByRole("tab", { name: "派发统计" });
+    const agents = page.getByRole("tabpanel", { name: "Agents", exact: true });
+    const usage = page.getByRole("region", { name: "实施档位选用" });
+    await agents.getByRole("button", { name: /Cedar/ }).waitFor();
+    assert.equal(page.url(), url + "/agents");
+    assert.equal(await page.title(), "Tend");
+    assert.equal(await page.locator("vite-error-overlay").count(), 0);
+    assert.equal(await agentsTab.getAttribute("aria-selected"), "true");
+    assert(await agents.getByRole("searchbox").isVisible());
+    assert.equal(await usage.count(), 0);
+    if (width !== 320) {
+      await page.screenshot({
+        path: join(output, `agents-directory-${suffix}.png`),
+      });
+    }
+    await agentsTab.press("ArrowRight");
+    const categories = page.getByRole("tabpanel", { name: "Categories" });
+    await categories.getByRole("searchbox", { name: "搜索类别" }).waitFor();
+    await categories
+      .getByText("Implementation Complex", { exact: true })
+      .waitFor();
+    assert.equal(await categoriesTab.getAttribute("aria-selected"), "true");
+    assert(
+      await categoriesTab.evaluate(
+        (element) => element === document.activeElement,
+      ),
+    );
+    assert.equal(await usage.count(), 0);
+    assert.deepEqual(requests, []);
+
     const [overviewResponse] = await Promise.all([
       page.waitForResponse((response) => {
         const request = new URL(response.url());
@@ -35,9 +78,14 @@ try {
           request.search === "?range=last_7_days"
         );
       }),
-      page.getByRole("button", { name: "连接", exact: true }).click(),
+      mobile ? dispatchTab.tap() : categoriesTab.press("ArrowRight"),
     ]);
-    const usage = page.getByRole("region", { name: "实施档位选用" });
+    assert.equal(overviewResponse.status(), 200);
+    assert.equal(requests.length, 1);
+    assert.equal(await dispatchTab.getAttribute("aria-selected"), "true");
+    assert.equal(new URL(page.url()).searchParams.get("tab"), "dispatch");
+    assert.equal(await page.getByRole("searchbox").count(), 0);
+    assert(await page.getByRole("tabpanel", { name: "派发统计" }).isVisible());
     const row = (category) =>
       usage.getByRole("row").filter({
         has: page.getByRole("rowheader").filter({
@@ -83,10 +131,10 @@ try {
     assert(geometry.contents <= geometry.card, JSON.stringify(geometry));
     assert(geometry.touchHeight >= 44, JSON.stringify(geometry));
     if (width === 320) {
+      assert.deepEqual(errors, []);
       await page.close();
       continue;
     }
-    const suffix = mobile ? "phone" : "desktop";
     await page.screenshot({
       path: join(output, `agents-implementation-${suffix}.png`),
     });
@@ -189,14 +237,55 @@ try {
         (route) =>
           route.continue({ url: `${route.request().url()}&as_of=${edge}` }),
       );
-      await page.getByRole("button", { name: "重新读取", exact: true }).click();
+      await dispatchTab.press("Home");
+      await agents.getByRole("searchbox").waitFor();
+      const readsBeforeReopen = requests.length;
+      assert.equal(await usage.count(), 0);
+      assert(
+        await agentsTab.evaluate(
+          (element) => element === document.activeElement,
+        ),
+      );
+      await agentsTab.press("End");
       const zero = regular.getByRole("button", { name: /Owner.*0 个 Issue/ });
       await zero.waitFor();
+      assert.equal(requests.length, readsBeforeReopen + 1);
       assert.equal(await zero.textContent(), "0");
       assert.deepEqual(
         await regular.locator("button small").allTextContents(),
         ["100%"],
       );
+      const readsBeforeWrap = requests.length;
+      await dispatchTab.press("ArrowRight");
+      await agents.getByRole("searchbox").waitFor();
+      assert.equal(requests.length, readsBeforeWrap);
+      assert.equal(await usage.count(), 0);
+
+      // Hold an actual summary request open and prove leaving aborts it.
+      const pending = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const matcher = "**/api/v1/agents/implementation-usage?range=last_7_days";
+      await page.unroute(matcher);
+      await page.route(matcher, async (route) => {
+        pending.resolve(route.request());
+        await release.promise;
+        await route.abort();
+      });
+      try {
+        await agentsTab.press("ArrowLeft");
+        const request = await pending.promise;
+        const cancelled = page.waitForEvent("requestfailed", {
+          predicate: (failed) => failed === request,
+          timeout: 3000,
+        });
+        await dispatchTab.press("ArrowLeft");
+        assert.equal((await cancelled).failure().errorText, "net::ERR_ABORTED");
+        await categories.getByRole("searchbox").waitFor();
+        assert.equal(await usage.count(), 0);
+      } finally {
+        release.resolve();
+        await page.unrouteAll({ behavior: "wait" });
+      }
     }
     assert.deepEqual(errors, []);
     await page.close();
@@ -205,5 +294,5 @@ try {
   await browser.close();
 }
 console.log(
-  "PASS real Agents render, ranges, keyboard focus, two-source drill-down, pagination, Issue navigation and mobile geometry",
+  "PASS real Agents render, lazy third tab, request cancellation, ranges, keyboard focus, two-source drill-down, pagination, Issue navigation and mobile geometry",
 );

@@ -98,6 +98,10 @@
   gap: 16px;
 }
 
+.agent-grid[hidden] {
+  display: none;
+}
+
 .agent-toolbar {
   display: flex;
   align-items: center;

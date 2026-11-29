@@ -55,7 +55,6 @@ function useResource<T>(
   return {
     data,
     failed,
-    revision,
     refresh: () => setRevision((value) => value + 1),
   };
 }
@@ -319,10 +318,20 @@ function AgentDetails({
 
 const clearSource = { assignment: "", router: "" };
 const clearSelection = { selected: "", ...clearSource };
+const agentTabs = [
+  { value: "", label: "Agents", panel: "agent-directory-panel" },
+  { value: "categories", label: "Categories", panel: "agent-directory-panel" },
+  { value: "dispatch", label: "派发统计", panel: "agent-dispatch-panel" },
+] as const;
 
 export function Agents(props: Props) {
   const { searchParams } = usePageURL();
-  const categoryTab = searchParams.get("tab") === "categories";
+  const tab =
+    agentTabs.find(({ value }) => searchParams.get("tab") === value) ??
+    agentTabs[0];
+  const categoryTab = tab.value === "categories";
+  const usageTab = tab.value === "dispatch";
+  const agentsTab = tab.value === "";
   const search = searchParams.get("q") ?? "";
   const requestedCategory = searchParams.get("category") ?? "";
   const location = searchParams.get("location") ?? "";
@@ -338,7 +347,7 @@ export function Agents(props: Props) {
     }),
     [sourceId],
   );
-  const { data: latest, failed, revision, refresh } = useResource(props, read);
+  const { data: latest, failed, refresh } = useResource(props, read);
   const data = latest?.directory;
   const scroller = useRef<HTMLElement>(null);
   const inspector = useRef<HTMLElement>(null);
@@ -362,13 +371,13 @@ export function Agents(props: Props) {
 
   const snapshot = data?.source_assignment;
   const source =
-    !categoryTab &&
+    agentsTab &&
     sourceId &&
     snapshot?.assignment_id === sourceId &&
     agentKey(snapshot.runner_id, snapshot.agent.id) === selectedKey
       ? snapshot
       : undefined;
-  const matches = !categoryTab
+  const matches = agentsTab
     ? all.filter((entry) => entry.key === selectedKey)
     : [];
   const entry = matches.length === 1 ? matches[0] : undefined;
@@ -382,10 +391,7 @@ export function Agents(props: Props) {
   const showDetails = !!(selected || source);
   const panelKey = showDetails ? `${selectedKey}|${sourceId}` : "";
   const missingTarget =
-    !categoryTab &&
-    !showDetails &&
-    !!selectedKey &&
-    latest?.sourceId === sourceId;
+    agentsTab && !showDetails && !!selectedKey && latest?.sourceId === sourceId;
   const hosts = [
     ...new Set(
       all.flatMap((entry) =>
@@ -417,7 +423,13 @@ export function Agents(props: Props) {
   // older/partial response so a later authoritative refresh can restore it.
   const catalogueKnown = Array.isArray(data?.categories);
   useEffect(() => {
-    if (!failed && catalogueKnown && requestedCategory && !category) {
+    if (
+      !usageTab &&
+      !failed &&
+      catalogueKnown &&
+      requestedCategory &&
+      !category
+    ) {
       replacePageQuery({
         category: "",
         // Exact source links are independent of a directory filter.
@@ -425,6 +437,7 @@ export function Agents(props: Props) {
       });
     }
   }, [
+    usageTab,
     failed,
     catalogueKnown,
     requestedCategory,
@@ -447,21 +460,32 @@ export function Agents(props: Props) {
     }
   }, [panelKey]);
 
-  function switchTab(tab: boolean) {
+  function switchTab(next: (typeof agentTabs)[number]) {
+    if (tab === next) return;
+    restore.current = null;
+    if (scroller.current) scroller.current.scrollTop = 0;
     replacePageQuery({
-      tab: tab ? "categories" : "",
+      tab: next.value,
       q: "",
       ...clearSelection,
+      usageSource: "",
+      usageTier: "",
     });
   }
 
   function tabKeys(event: KeyboardEvent<HTMLDivElement>) {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
+    const index = agentTabs.indexOf(tab);
     const next =
-      event.key === "Home" ? false : event.key === "End" ? true : !categoryTab;
-    switchTab(next);
-    event.currentTarget.querySelectorAll("button")[Number(next)]?.focus();
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? agentTabs.length - 1
+          : (index + (event.key === "ArrowRight" ? 1 : -1) + agentTabs.length) %
+            agentTabs.length;
+    switchTab(agentTabs[next]);
+    event.currentTarget.querySelectorAll("button")[next]?.focus();
   }
 
   return (
@@ -470,39 +494,49 @@ export function Agents(props: Props) {
       aria-label="Agents"
       ref={scroller}
     >
-      {failed && (
+      {!usageTab && failed && (
         <p className="resource-warning" role="status">
           {data ? "暂时无法读取，显示上次结果。" : "暂时无法读取 Agent。"}
         </p>
       )}
       <div className="agent-catalog" data-detail={showDetails}>
-        <ImplementationUsage revision={revision} />
         <div
           className="agent-tabs"
           role="tablist"
           aria-label="目录内容"
           onKeyDown={tabKeys}
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={!categoryTab}
-            tabIndex={categoryTab ? -1 : 0}
-            onClick={() => switchTab(false)}
-          >
-            Agents
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={categoryTab}
-            tabIndex={categoryTab ? 0 : -1}
-            onClick={() => switchTab(true)}
-          >
-            Categories
-          </button>
+          {agentTabs.map((entry, index) => (
+            <button
+              key={entry.value}
+              id={`agent-tab-${index}`}
+              type="button"
+              role="tab"
+              aria-controls={entry.panel}
+              aria-selected={tab === entry}
+              tabIndex={tab === entry ? 0 : -1}
+              onClick={() => switchTab(entry)}
+            >
+              {entry.label}
+            </button>
+          ))}
         </div>
-        <div className="agent-grid" data-selected={showDetails}>
+        <div
+          id="agent-dispatch-panel"
+          role="tabpanel"
+          aria-labelledby="agent-tab-2"
+          hidden={!usageTab}
+        >
+          {usageTab && <ImplementationUsage />}
+        </div>
+        <div
+          id="agent-directory-panel"
+          role="tabpanel"
+          aria-labelledby={categoryTab ? "agent-tab-1" : "agent-tab-0"}
+          className="agent-grid"
+          data-selected={showDetails}
+          hidden={usageTab}
+        >
           <div>
             <div className="agent-toolbar">
               <label className="agent-search">
@@ -584,7 +618,7 @@ export function Agents(props: Props) {
               <Refresh onClick={refresh} />
             </div>
             {categoryTab ? (
-              <div role="tabpanel" aria-label="Categories">
+              <div>
                 <div className="agent-category-row agent-table-head">
                   <span>类别</span>
                   <span>说明</span>
@@ -638,7 +672,7 @@ export function Agents(props: Props) {
                 ))}
               </div>
             ) : (
-              <div role="tabpanel" aria-label="Agents">
+              <div>
                 <p className="agent-activity-note">
                   运行任务优先，组内保留目录顺序。任务数按 Runner
                   上报的实际运行记录计数。
@@ -695,7 +729,9 @@ export function Agents(props: Props) {
             </aside>
           )}
         </div>
-        <p className="agent-footer">定义由对应环境维护，此页只读。</p>
+        {!usageTab && (
+          <p className="agent-footer">定义由对应环境维护，此页只读。</p>
+        )}
       </div>
       {showDetails && (
         <section

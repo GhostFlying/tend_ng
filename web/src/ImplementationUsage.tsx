@@ -20,7 +20,7 @@ const percentage = new Intl.NumberFormat("zh-CN", {
   maximumFractionDigits: 1,
 });
 
-export function ImplementationUsage({ revision }: { revision: number }) {
+export function ImplementationUsage() {
   const { searchParams } = usePageURL();
   const range =
     searchParams.get("usageRange") === "all" ? "all" : "last_7_days";
@@ -62,7 +62,7 @@ export function ImplementationUsage({ revision }: { revision: number }) {
         Issue。
       </p>
       <UsageWindow
-        key={`${range}:${revision}`}
+        key={range}
         range={range}
         source={source === "router" || source === "owner" ? source : null}
         category={category}

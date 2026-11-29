@@ -64,10 +64,16 @@ try {
     const errors = [];
     const documents = [];
     const rolloutReads = [];
+    const statsReads = [];
     collectPageErrors(page, errors);
     page.on("request", (request) => {
       if (request.resourceType() === "document") documents.push(request.url());
       if (request.url().endsWith("/rollout")) rolloutReads.push(request.url());
+      if (
+        new URL(request.url()).pathname ===
+        "/api/v1/agents/implementation-usage"
+      )
+        statsReads.push(request.url());
     });
     await page.goto(`${base}/issues/168`);
     await page.getByLabel("访问令牌").fill(token);
@@ -293,6 +299,7 @@ try {
       0,
     );
     assert.deepEqual(errors, []);
+    assert.deepEqual(statsReads, []);
     await page.close();
   }
 } finally {
