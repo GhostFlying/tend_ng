@@ -112,7 +112,7 @@ function Delivery({
           {image ? "图片" : html ? "HTML 原件" : markdown ? "Markdown" : "附件"}
         </span>
       </div>
-      {image && <ArtifactImage file={file} caption={false} />}
+      {image && <ArtifactImage file={file} />}
       <div className="delivery-file-actions">
         <button
           className="download"

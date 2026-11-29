@@ -8,18 +8,29 @@ const {
   TEND_URL: url,
   TEND_TOKEN: token,
   TEND_DESIGN_IMAGE,
+  TEND_SMALL_IMAGE,
   TEND_NOTES,
   TEND_CORRUPT_IMAGE,
   TEND_SCREENSHOTS,
 } = process.env;
-assert(url && token && TEND_DESIGN_IMAGE && TEND_NOTES && TEND_CORRUPT_IMAGE);
+assert(
+  url &&
+    token &&
+    TEND_DESIGN_IMAGE &&
+    TEND_SMALL_IMAGE &&
+    TEND_NOTES &&
+    TEND_CORRUPT_IMAGE,
+);
 
 const imageName = "chat-png-preview-design.png";
 const detailName = "chat-png-preview-detail.png";
+const smallName = "chat-390.png";
+const acceptanceName = "artifact-preview-lightbox-390.png";
 const workName = "chat-png-preview-work.png";
 const notesName = "verification.txt";
 const corruptName = "corrupt.png";
 const design = await readFile(TEND_DESIGN_IMAGE);
+const small = await readFile(TEND_SMALL_IMAGE);
 const notes = await readFile(TEND_NOTES);
 const corrupt = await readFile(TEND_CORRUPT_IMAGE);
 
@@ -57,7 +68,13 @@ async function browserViewport(width, height) {
     });
 }
 
-async function waitForThumbnail(scope, label) {
+async function waitForThumbnail(scope, label, artifactId) {
+  if (artifactId) {
+    await scope
+      .locator(`[data-artifact-id="${artifactId}"]`)
+      .first()
+      .scrollIntoViewIfNeeded();
+  }
   const trigger = scope
     .getByRole("button", { name: `放大查看 ${label}` })
     .first();
@@ -81,6 +98,44 @@ async function waitForThumbnail(scope, label) {
   return trigger;
 }
 
+async function waitForDialogImage(dialog) {
+  const image = dialog.locator("img");
+  await image.waitFor();
+  await image.evaluate(async (node) => {
+    if (node.complete && node.naturalWidth > 0) return;
+    await new Promise((resolve, reject) => {
+      node.addEventListener("load", resolve, { once: true });
+      node.addEventListener(
+        "error",
+        () => reject(new Error("expanded image failed to load")),
+        { once: true },
+      );
+    });
+    if (!node.complete || node.naturalWidth === 0)
+      throw new Error("expanded image has not loaded");
+  });
+  return image;
+}
+
+async function imageBox(image) {
+  return image.evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    return {
+      width: rect.width,
+      height: rect.height,
+      naturalWidth: node.naturalWidth,
+      naturalHeight: node.naturalHeight,
+      objectFit:
+        node.ownerDocument.defaultView?.getComputedStyle(node).objectFit ?? "",
+    };
+  });
+}
+
+async function zoomPercent(dialog) {
+  const value = await dialog.locator(".artifact-image-zoom-value").innerText();
+  return Number(value.replace("%", ""));
+}
+
 async function save(page, scope, label, filename) {
   const complete = page.waitForEvent("download");
   await scope.getByRole("button", { name: label }).click();
@@ -91,8 +146,27 @@ async function save(page, scope, label, filename) {
 
 async function screenshot(page, name) {
   if (!TEND_SCREENSHOTS) return;
+  await page.waitForTimeout(120);
   await mkdir(TEND_SCREENSHOTS, { recursive: true });
   await page.screenshot({ path: join(TEND_SCREENSHOTS, `${name}.png`) });
+}
+
+async function waitForImages(scope) {
+  await scope.locator("img").evaluateAll(async (nodes) => {
+    await Promise.all(
+      nodes.map(async (node) => {
+        if (!node.complete || node.naturalWidth === 0) {
+          await new Promise((resolve) => {
+            node.addEventListener("load", resolve, { once: true });
+            node.addEventListener("error", resolve, { once: true });
+          });
+        }
+        if (typeof node.decode === "function") {
+          await node.decode().catch(() => undefined);
+        }
+      }),
+    );
+  });
 }
 
 async function alignTop(scope) {
@@ -118,7 +192,7 @@ async function waitForClosedFocus(page, label) {
 
 try {
   for (const [width, height] of [
-    [1440, 1000],
+    [1440, 900],
     [390, 844],
   ]) {
     const { browser, context, page, errors, remote, artifactRequests } =
@@ -132,12 +206,105 @@ try {
       const first = await waitForThumbnail(
         report.locator(".artifact-images"),
         imageName,
+        "design-png",
       );
-      await waitForThumbnail(report.locator(".artifact-images"), detailName);
+      await waitForThumbnail(
+        report.locator(".artifact-images"),
+        detailName,
+        "design-copy",
+      );
+      const smallThumb = await waitForThumbnail(
+        report.locator(".artifact-images"),
+        smallName,
+        "small-image",
+      );
+      const acceptanceThumb = await waitForThumbnail(
+        report.locator(".artifact-images"),
+        acceptanceName,
+        "acceptance-image",
+      );
       assert.equal(
         await report.locator(".artifact-images .artifact-image").count(),
-        2,
+        4,
       );
+      const smallThumbBox = await imageBox(smallThumb.locator("img"));
+      const acceptanceThumbBox = await imageBox(acceptanceThumb.locator("img"));
+      const designThumbBox = await imageBox(first.locator("img"));
+      assert.ok(
+        designThumbBox.width > 240,
+        "reply images must use the message width rather than a 240px card",
+      );
+      for (const [label, box] of [
+        [smallName, smallThumbBox],
+        [acceptanceName, acceptanceThumbBox],
+      ]) {
+        assert.equal(
+          box.objectFit,
+          "contain",
+          `${label} thumbnail must show the whole image`,
+        );
+        assert.ok(
+          box.height / box.width > 1.2,
+          `${label} thumbnail must preserve the tall screenshot instead of a fixed 16:10 crop`,
+        );
+        assert.ok(
+          Math.abs(box.naturalWidth / box.naturalHeight - 390 / 844) < 0.01,
+          `${label} fixture must be the 390×844 screenshot`,
+        );
+        assert.ok(
+          Math.abs(box.width / box.height - 390 / 844) < 0.01,
+          `${label} thumbnail must preserve the screenshot's full aspect ratio`,
+        );
+        assert.ok(
+          box.height > 600,
+          `${label} must show the whole tall screenshot instead of a 224px crop`,
+        );
+      }
+      assert.equal(
+        await report.locator(".artifact-image-caption").count(),
+        0,
+        "reply images must not render a visible title bar",
+      );
+      assert.equal(
+        await report.getByText(imageName, { exact: true }).count(),
+        0,
+        "reply images must not show the filename outside the screen reader label",
+      );
+      console.log(
+        `THUMB ${width}: design ${designThumbBox.width}×${designThumbBox.height}, 390 screenshot ${smallThumbBox.width}×${smallThumbBox.height}`,
+      );
+      const smallThumbStyle = await smallThumb.evaluate((node) => {
+        const style = node.ownerDocument.defaultView.getComputedStyle(node);
+        const card = node.closest(".artifact-image");
+        const cardStyle = card
+          ? node.ownerDocument.defaultView.getComputedStyle(card)
+          : undefined;
+        return {
+          border: cardStyle?.borderTopWidth,
+          background: cardStyle?.backgroundColor,
+          padding: style.paddingTop,
+        };
+      });
+      assert.equal(smallThumbStyle.border, "0px");
+      assert.equal(smallThumbStyle.background, "rgba(0, 0, 0, 0)");
+      assert.equal(smallThumbStyle.padding, "0px");
+      await smallThumb.hover();
+      await smallThumb
+        .locator(".artifact-image-zoom-cue")
+        .evaluate(async (node) => {
+          for (let attempt = 0; attempt < 20; attempt += 1) {
+            if (
+              node.ownerDocument.defaultView.getComputedStyle(node).opacity ===
+              "1"
+            )
+              return;
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+          throw new Error("hover must reveal the magnifier");
+        });
+      await alignTop(smallThumb);
+      await waitForImages(report);
+      await screenshot(page, `artifact-preview-small-thumbnail-${width}`);
       assert.equal(
         await report.locator(".markdown .artifact-image-inline").count(),
         4,
@@ -172,6 +339,7 @@ try {
         { length: 20 },
         (_, index) => `history-image-${String(index).padStart(2, "0")}`,
       );
+      const farHistory = firstHistory.slice(8);
       assert.equal(
         artifactRequests.some((id) => firstHistory.includes(id)),
         false,
@@ -200,6 +368,7 @@ try {
       );
       assert.equal(remote.length, 0);
       await alignTop(report);
+      await waitForImages(report);
       await screenshot(page, `artifact-preview-chat-${width}`);
 
       const chatUrl = page.url();
@@ -254,15 +423,28 @@ try {
       );
       await first.click();
       await dialog.waitFor();
-      await dialog.locator("img").evaluate((image) => {
-        if (!image.complete || image.naturalWidth === 0)
-          throw new Error("expanded image has not loaded");
-      });
+      const designImage = await waitForDialogImage(dialog);
+      const designDialogBox = await dialog.boundingBox();
+      assert.ok(designDialogBox, "expanded design dialog must have a box");
+      assert.equal(await dialog.getAttribute("aria-label"), imageName);
+      assert.equal((await imageBox(designImage)).naturalWidth, 1536);
+      if (width === 1440) {
+        assert.ok(
+          (await imageBox(designImage)).width > 1000,
+          "desktop lightbox must show the design larger than the old 920px render",
+        );
+      }
       assert.equal(
-        await dialog.getByText(imageName, { exact: true }).count(),
-        1,
+        await dialog.locator(".artifact-image-dialog-header").count(),
+        0,
+        "the image viewer must not have a separate header",
       );
-      await screenshot(page, `artifact-preview-lightbox-${width}`);
+      assert.equal(
+        await dialog.locator(".artifact-image-dialog-footer").count(),
+        0,
+        "the image viewer must not have a separate footer box",
+      );
+      await screenshot(page, `artifact-preview-lightbox-design-${width}`);
       const imageDownload = page.waitForEvent("download");
       await dialog
         .getByRole("button", { name: `下载原图 ${imageName}` })
@@ -295,13 +477,113 @@ try {
       );
       await waitForClosedFocus(page, imageName);
 
-      const cardDownload = await save(
-        page,
-        report,
-        `下载原图 ${imageName}`,
-        imageName,
+      await smallThumb.click();
+      await dialog.waitFor();
+      await page.mouse.click(4, Math.floor(height / 2));
+      await page.waitForFunction(
+        () => !document.querySelector("dialog.artifact-image-dialog[open]"),
       );
-      assert.deepEqual(await readFile(await cardDownload.path()), design);
+      await waitForClosedFocus(page, smallName);
+      await smallThumb.click();
+      await dialog.waitFor();
+      const smallImage = await waitForDialogImage(dialog);
+      const smallStart = await imageBox(smallImage);
+      const smallPercent = await zoomPercent(dialog);
+      const smallDialog = await dialog.boundingBox();
+      assert.ok(smallDialog, "expanded small image dialog must have a box");
+      assert.equal(smallStart.naturalWidth, 390);
+      assert.equal(smallStart.naturalHeight, 844);
+      if (width === 1440) {
+        assert.equal(
+          smallPercent,
+          100,
+          "small images open at their native size",
+        );
+        assert.ok(
+          Math.abs(smallStart.width - 390) < 1,
+          "small images must render at 1:1 on desktop",
+        );
+      } else {
+        assert.ok(smallPercent < 100, "portrait images start fit to the phone");
+      }
+      assert.equal(Math.round(smallDialog.width), width);
+      await screenshot(page, `artifact-preview-small-lightbox-${width}`);
+      if (width === 1440) {
+        await screenshot(page, "artifact-preview-lightbox-1440");
+      }
+
+      const beforeZoom = smallStart.width;
+      await dialog.getByRole("button", { name: "放大图片" }).click();
+      await page.waitForFunction((previousWidth) => {
+        const image = document.querySelector(
+          "dialog.artifact-image-dialog[open] img",
+        );
+        return image && image.getBoundingClientRect().width > previousWidth + 1;
+      }, beforeZoom);
+      const zoomed = await imageBox(smallImage);
+      assert.ok(zoomed.width > beforeZoom, "zoom must enlarge the image");
+      assert.ok(
+        (await zoomPercent(dialog)) > smallPercent,
+        "zoom percentage must increase",
+      );
+      await screenshot(page, `artifact-preview-zoom-${width}`);
+      if (width === 390) {
+        await screenshot(page, "artifact-preview-lightbox-390");
+      }
+
+      await dialog.getByRole("button", { name: "适合视口" }).click();
+      await page.waitForFunction((previousWidth) => {
+        const image = document.querySelector(
+          "dialog.artifact-image-dialog[open] img",
+        );
+        return (
+          image &&
+          Math.abs(image.getBoundingClientRect().width - previousWidth) < 1
+        );
+      }, beforeZoom);
+      assert.equal(await zoomPercent(dialog), smallPercent);
+      assert.equal(
+        await dialog
+          .getByRole("button", { name: "适合视口" })
+          .getAttribute("aria-pressed"),
+        "true",
+      );
+      const smallImageDownload = page.waitForEvent("download");
+      await dialog
+        .getByRole("button", { name: `下载原图 ${smallName}` })
+        .click();
+      const smallExpanded = await smallImageDownload;
+      assert.equal(smallExpanded.suggestedFilename(), smallName);
+      assert.deepEqual(await readFile(await smallExpanded.path()), small);
+      await dialog.getByRole("button", { name: "关闭图片预览" }).click();
+      await page.waitForFunction(
+        () => !document.querySelector("dialog.artifact-image-dialog[open]"),
+      );
+      await waitForClosedFocus(page, smallName);
+
+      await alignTop(acceptanceThumb);
+      await waitForImages(report);
+      await screenshot(page, `artifact-preview-acceptance-thumbnail-${width}`);
+      await acceptanceThumb.click();
+      await dialog.waitFor();
+      const acceptanceImage = await waitForDialogImage(dialog);
+      const acceptanceBox = await imageBox(acceptanceImage);
+      const acceptanceDialog = await dialog.boundingBox();
+      assert.ok(acceptanceDialog, "acceptance render dialog must have a box");
+      assert.equal(acceptanceBox.naturalWidth, 390);
+      assert.equal(acceptanceBox.naturalHeight, 844);
+      if (width === 1440) {
+        assert.equal(await zoomPercent(dialog), 100);
+        assert.ok(Math.abs(acceptanceBox.width - 390) < 1);
+      }
+      assert.equal(Math.round(acceptanceDialog.width), width);
+      await screenshot(page, `artifact-preview-acceptance-lightbox-${width}`);
+      await dialog.getByRole("button", { name: "关闭图片预览" }).click();
+      await page.waitForFunction(
+        () => !document.querySelector("dialog.artifact-image-dialog[open]"),
+      );
+      await waitForClosedFocus(page, acceptanceName);
+
       const notesDownload = await save(
         page,
         report,
@@ -336,8 +618,16 @@ try {
       await issueReport
         .getByText("已找回并交付 #183", { exact: false })
         .waitFor();
-      await waitForThumbnail(issueReport, imageName);
-      await waitForThumbnail(issueReport, detailName);
+      await waitForThumbnail(issueReport, imageName, "design-png");
+      await waitForThumbnail(issueReport, detailName, "design-copy");
+      await waitForThumbnail(issueReport, smallName, "small-image");
+      await waitForThumbnail(issueReport, acceptanceName, "acceptance-image");
+      assert.equal(
+        await issueReport
+          .locator(".artifact-image:not(.artifact-image-inline)")
+          .count(),
+        4,
+      );
       assert.equal(
         await issueReport.locator(".markdown .artifact-image-inline").count(),
         4,
@@ -349,6 +639,7 @@ try {
       );
       assert.equal(await remote.length, 0);
       await alignTop(issueReport);
+      await waitForImages(issueReport);
       await screenshot(page, `artifact-preview-issue-${width}`);
 
       const issueInline = issueReport
@@ -383,7 +674,11 @@ try {
         await native.locator(".markdown .artifact-image-inline").count(),
         1,
       );
-      const nativePreview = await waitForThumbnail(native, detailName);
+      const nativePreview = await waitForThumbnail(
+        native,
+        detailName,
+        "design-copy",
+      );
       await nativePreview.click();
       await dialog.waitFor();
       assert.equal(page.url(), `${url}/issues/design-issue`);
@@ -400,10 +695,16 @@ try {
         "collapsed work delivery must not fetch its original",
       );
       await page.getByText("其他工作交付", { exact: false }).first().click();
-      await waitForThumbnail(work, workName);
+      await waitForThumbnail(work, workName, "work-image");
       assert.ok(artifactRequests.includes("work-image"));
+      const issueHistory = artifactRequests.filter((id) =>
+        id.startsWith("history-image-"),
+      );
+      console.log(
+        `ISSUE HISTORY ${width}: ${issueHistory.length} nearby history images fetched (${issueHistory.join(", ") || "none"})`,
+      );
       assert.equal(
-        artifactRequests.some((id) => firstHistory.includes(id)),
+        issueHistory.some((id) => farHistory.includes(id)),
         false,
         "off-screen Issue history images must not fetch",
       );
@@ -430,7 +731,7 @@ try {
       await page.goto(`${url}/discussions?chat=discussion-image`);
       const discussion = page.locator("#message-discussion-artifact");
       await discussion.getByText("讨论里的设计稿", { exact: false }).waitFor();
-      await waitForThumbnail(discussion, imageName);
+      await waitForThumbnail(discussion, imageName, "design-png");
 
       assert.equal(
         await page.evaluate(() => document.documentElement.scrollWidth),

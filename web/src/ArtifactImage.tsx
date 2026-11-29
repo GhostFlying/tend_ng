@@ -9,6 +9,19 @@ type CachedImage = {
   refs: number;
 };
 
+type ImageSize = {
+  width: number;
+  height: number;
+};
+
+type Viewport = {
+  width: number;
+  height: number;
+};
+
+const MOBILE_BREAKPOINT = 760;
+const MAX_ZOOM = 4;
+
 const imageCache = new Map<string, CachedImage>();
 
 function acquireImage(file: Artifact) {
@@ -74,34 +87,69 @@ function CloseIcon() {
   );
 }
 
-function sizeLabel(bytes: number) {
-  return bytes < 1024
-    ? `${bytes} B`
-    : bytes < 1024 * 1024
-      ? `${(bytes / 1024).toFixed(1)} KiB`
-      : `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+function MagnifierIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+    >
+      <circle cx="8.5" cy="8.5" r="4.75" />
+      <path d="m12 12 4 4M8.5 6.5v4M6.5 8.5h4" />
+    </svg>
+  );
+}
+
+function currentViewport(): Viewport {
+  return typeof window === "undefined"
+    ? { width: 0, height: 0 }
+    : { width: window.innerWidth, height: window.innerHeight };
+}
+
+function fitScaleFor(image: ImageSize, viewport: Viewport) {
+  if (
+    image.width <= 0 ||
+    image.height <= 0 ||
+    viewport.width <= 0 ||
+    viewport.height <= 0
+  ) {
+    return 1;
+  }
+  const mobile = viewport.width <= MOBILE_BREAKPOINT;
+  const maxDialogWidth = viewport.width;
+  const maxDialogHeight = viewport.height;
+  const horizontalChrome = mobile ? 24 : 48;
+  const verticalChrome = mobile ? 112 : 48;
+  return Math.min(
+    1,
+    Math.max(0.05, (maxDialogWidth - horizontalChrome) / image.width),
+    Math.max(0.05, (maxDialogHeight - verticalChrome) / image.height),
+  );
 }
 
 export function ArtifactImage({
   file,
-  caption = true,
   inline = false,
 }: {
   file: Artifact;
-  caption?: boolean;
   inline?: boolean;
 }) {
   const frame = useRef<HTMLSpanElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const dialogId = useId();
-  const titleId = useId();
   const [open, setOpen] = useState(false);
   const [source, setSource] = useState<string>();
   const [previewError, setPreviewError] = useState("");
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState("");
   const [nearby, setNearby] = useState(false);
+  const [imageSize, setImageSize] = useState<ImageSize>();
+  const [viewport, setViewport] = useState(currentViewport);
+  const [manualScale, setManualScale] = useState<number>();
   const { id, name, bytes, available } = file;
 
   useEffect(() => {
@@ -163,6 +211,14 @@ export function ArtifactImage({
     }
   }, [open]);
 
+  useEffect(() => {
+    function resize() {
+      setViewport(currentViewport());
+    }
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+
   async function saveFile() {
     setDownloadError("");
     setDownloading(true);
@@ -178,6 +234,7 @@ export function ArtifactImage({
   }
 
   function close() {
+    setDownloadError("");
     if (dialog.current?.open) dialog.current.close();
     else setOpen(false);
   }
@@ -185,14 +242,38 @@ export function ArtifactImage({
   function openViewer() {
     const node = dialog.current;
     if (!node) return;
+    setManualScale(undefined);
     setOpen(true);
     if (!node.open) node.showModal();
+  }
+
+  function rememberSize(image: HTMLImageElement) {
+    if (image.naturalWidth <= 0 || image.naturalHeight <= 0) return;
+    setImageSize((previous) =>
+      previous?.width === image.naturalWidth &&
+      previous.height === image.naturalHeight
+        ? previous
+        : { width: image.naturalWidth, height: image.naturalHeight },
+    );
   }
 
   function decodeFailed() {
     setOpen(false);
     setSource(undefined);
     setPreviewError("图片无法解码");
+  }
+
+  const fitScale = imageSize ? fitScaleFor(imageSize, viewport) : 1;
+  const scale = manualScale ?? fitScale;
+  const atMinimum = scale <= fitScale + 0.001;
+  const atMaximum = scale >= MAX_ZOOM - 0.001;
+
+  function zoomBy(factor: number) {
+    const next = Math.min(
+      MAX_ZOOM,
+      Math.max(fitScale, (manualScale ?? fitScale) * factor),
+    );
+    setManualScale(Math.abs(next - fitScale) < 0.001 ? undefined : next);
   }
 
   const image = source ? (
@@ -211,8 +292,12 @@ export function ArtifactImage({
         alt=""
         loading="lazy"
         decoding="async"
+        onLoad={(event) => rememberSize(event.currentTarget)}
         onError={decodeFailed}
       />
+      <span className="artifact-image-zoom-cue" aria-hidden="true">
+        <MagnifierIcon />
+      </span>
     </button>
   ) : (
     <span
@@ -234,31 +319,14 @@ export function ArtifactImage({
       <span ref={frame} className="artifact-image-frame">
         {image}
       </span>
-      {!inline && caption && (
-        <span className="artifact-image-caption">
-          <span className="artifact-image-name" title={file.name}>
-            {name}
-          </span>
-          <button
-            className="artifact-image-download"
-            type="button"
-            aria-label={`下载原图 ${name}`}
-            disabled={!available || downloading}
-            onClick={() => void saveFile()}
-          >
-            <DownloadIcon />
-            <span>{downloading ? "下载中" : "下载"}</span>
-          </button>
-        </span>
-      )}
       {downloadError && (
         <span className="artifact-image-error" role="alert">
           {downloadError}
         </span>
       )}
-      {inline && previewError && available && (
+      {previewError && available && (
         <button
-          className="artifact-image-download artifact-image-inline-download"
+          className="artifact-image-download artifact-image-error-download"
           type="button"
           aria-label={`下载原图 ${name}`}
           disabled={downloading}
@@ -279,7 +347,7 @@ export function ArtifactImage({
             ref={dialog}
             id={dialogId}
             className="artifact-image-dialog"
-            aria-labelledby={titleId}
+            aria-label={name}
             onCancel={(event) => {
               event.preventDefault();
               close();
@@ -294,34 +362,23 @@ export function ArtifactImage({
               if (event.target === event.currentTarget) close();
             }}
           >
-            <header className="artifact-image-dialog-header">
-              <button
-                className="artifact-image-dialog-action"
-                type="button"
-                aria-label="关闭图片预览"
-                onClick={close}
-              >
-                <CloseIcon />
-              </button>
-              <strong id={titleId} title={name}>
-                {name}
-              </strong>
-              <button
-                className="artifact-image-dialog-action"
-                type="button"
-                aria-label={`下载原图 ${name}`}
-                disabled={!available || downloading}
-                onClick={() => void saveFile()}
-              >
-                <DownloadIcon />
-              </button>
-            </header>
-            <div className="artifact-image-dialog-stage">
+            <div
+              className="artifact-image-dialog-stage"
+              onClick={(event) => {
+                if (event.target === event.currentTarget) close();
+              }}
+            >
               {source ? (
                 <img
                   src={source}
                   alt={name}
                   decoding="async"
+                  style={
+                    imageSize
+                      ? { width: `${imageSize.width * scale}px` }
+                      : undefined
+                  }
+                  onLoad={(event) => rememberSize(event.currentTarget)}
                   onError={decodeFailed}
                 />
               ) : (
@@ -333,26 +390,82 @@ export function ArtifactImage({
                 </span>
               )}
             </div>
-            <footer className="artifact-image-dialog-footer">
-              <span>{sizeLabel(bytes)}</span>
-              {downloadError && (
-                <span className="error" role="alert">
-                  {downloadError}
-                </span>
-              )}
-              <span>1 / 1</span>
-            </footer>
+            <div className="artifact-image-viewer-actions">
+              <button
+                className="artifact-image-dialog-action"
+                type="button"
+                aria-label={`下载原图 ${name}`}
+                title="下载原图"
+                disabled={!available || downloading}
+                onClick={() => void saveFile()}
+              >
+                <DownloadIcon />
+              </button>
+              <button
+                className="artifact-image-dialog-action"
+                type="button"
+                aria-label="关闭图片预览"
+                title="关闭"
+                onClick={close}
+              >
+                <CloseIcon />
+              </button>
+            </div>
+            {downloadError && (
+              <span className="artifact-image-viewer-error" role="alert">
+                {downloadError}
+              </span>
+            )}
+            <div
+              className="artifact-image-zoom artifact-image-viewer-zoom"
+              role="group"
+              aria-label="图片缩放"
+            >
+              <button
+                type="button"
+                aria-label="缩小图片"
+                title="缩小"
+                disabled={atMinimum}
+                onClick={() => zoomBy(1 / 1.5)}
+              >
+                −
+              </button>
+              <div className="artifact-image-zoom-value" aria-live="polite">
+                {Math.round(scale * 100)}%
+              </div>
+              <button
+                type="button"
+                aria-label="放大图片"
+                title="放大"
+                disabled={atMaximum}
+                onClick={() => zoomBy(1.5)}
+              >
+                +
+              </button>
+              <button
+                className="artifact-image-fit"
+                type="button"
+                aria-label="适合视口"
+                aria-pressed={manualScale === undefined}
+                onClick={() => setManualScale(undefined)}
+              >
+                适合
+              </button>
+            </div>
           </dialog>,
           document.body,
         );
 
   return inline ? (
-    <span className="artifact-image artifact-image-inline">
+    <span
+      className="artifact-image artifact-image-inline"
+      data-artifact-id={id}
+    >
       {content}
       {dialogNode}
     </span>
   ) : (
-    <figure className="artifact-image">
+    <figure className="artifact-image" data-artifact-id={id}>
       {content}
       {dialogNode}
     </figure>
