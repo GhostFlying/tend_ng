@@ -237,14 +237,23 @@ def test_tree(args):
             query = f"range=today&time_zone={zone.key}&as_of={cutoff}"
             assert dated == get(f"{overview_path}?{query}"), "CLI and HTTP use the same cutoff and contract"
             assert dated["window"]["starts_at"] >= int(calendar_start.timestamp() * 1000)
-            [dated_root] = [row for row in dated["issues"] if row["issue_id"] == parent]
+            [dated_root] = dated["issues"]
+            assert dated_root["issue_id"] == parent and dated_root["has_children"]
+            assert dated["next_before"] is None
+            assert [row["source"] for row in dated["sources"]] == ["runner"]
             assert dated_root["direct"]["total_tokens"]["tokens"] == "16400", dated_root
             assert dated_root["subtree"]["total_tokens"]["tokens"] == "102400", dated_root
             assert dated["total"]["total_tokens"]["tokens"] == "102400"
             dated_children = get(f"{overview_path}?{query}&parent={parent}")
             assert dated_children["window"] == dated["window"]
-            assert next(row["direct"] for row in dated_children["issues"]
-                        if row["issue_id"] == metered)["total_tokens"]["tokens"] == "86000"
+            assert dated_children == cli("token-usage", "overview", "--parent", f"#{number}",
+                                         "--range", "today", "--time-zone", zone.key, "--as-of", str(cutoff))
+            [dated_leaf] = dated_children["issues"]
+            assert dated_leaf["issue_id"] == metered and not dated_leaf["has_children"]
+            assert dated_leaf["direct"]["total_tokens"]["tokens"] == "86000"
+            blank = get(f"{overview_path}?range=today&time_zone={zone.key}&as_of={int(calendar_start.timestamp() * 1000)}")
+            assert blank["issues"] == blank["sources"] == [] and blank["next_before"] is None
+            assert blank["total"]["reported_requests"] == 0
             assert get(f"{overview_path}?parent={metered}")["issues"] == []
             get(f"{overview_path}?parent=missing-fixture", 404)
             get(f"{overview_path}?before=invalid", 400)
@@ -269,6 +278,10 @@ def test_tree(args):
             assert {row["issue_id"] for row in first["issues"]}.isdisjoint(
                 row["issue_id"] for row in second["issues"])
             assert second["next_before"] is None and first["total"] == second["total"] == subtree
+
+            # The same 32 newly inserted zero-request roots must not consume a finite page.
+            dated_after = get(f"{overview_path}?{query}")
+            assert dated_after == dated
 
             if args.web:
                 [empty_node] = usage(empty)["nodes"]

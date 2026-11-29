@@ -329,22 +329,31 @@ fn overlapping_keys_keep_issue_ownership_and_one_effective_time() -> Result<()> 
                 );
                 assert_eq!(total["estimate"]["usd"].is_string(), selected, "{overview}");
                 assert_eq!(total["estimate"]["unpriced_requests"], 0);
+                let branch = page(&store, range, end, Some("root"));
                 if selected {
                     assert_eq!(total["total_tokens"]["tokens"], "11");
                     assert_eq!(total["models"][0]["model"], "gpt-6.2-sol");
+                    let [runner] = overview["sources"].as_array().unwrap().as_slice() else {
+                        panic!("the shadowed source must not appear: {overview}");
+                    };
+                    assert_eq!(runner["source"], "runner");
+                    assert_eq!(&runner["usage"], total);
+                    let root = row(&overview, "issues", "issue_id", "root");
+                    assert_eq!(root["direct"]["reported_requests"], 0);
+                    assert_eq!(&root["subtree"], total);
+                    assert_eq!(&branch["issues"][0]["direct"], total);
+                    assert_eq!(&branch["issues"][0]["subtree"], total);
+                } else {
+                    assert_eq!(overview["issues"], serde_json::json!([]));
+                    assert_eq!(overview["sources"], serde_json::json!([]));
+                    assert_eq!(branch["issues"], serde_json::json!([]));
                 }
-                let runner = row(&overview, "sources", "source", "runner");
-                let router = row(&overview, "sources", "source", "router");
-                assert_eq!(&runner["usage"], total);
-                assert_eq!(router["usage"]["reported_requests"], 0);
-                let shared = selected || (!compatible && index == 0);
-                assert_eq!(router["shared_issue_responses"], i64::from(shared));
-                let root = row(&overview, "issues", "issue_id", "root");
-                assert_eq!(root["direct"]["reported_requests"], 0);
-                assert_eq!(&root["subtree"], total);
-                let branch = page(&store, range, end, Some("root"));
-                assert_eq!(&branch["issues"][0]["direct"], total);
-                assert_eq!(&branch["issues"][0]["subtree"], total);
+                let slice = Window::new(range, chrono_tz::UTC, end).unwrap().slice();
+                let projected = root_issues(&store.db, None, &slice)?;
+                assert_eq!(
+                    projected.shared.get("router").copied(),
+                    selected.then_some(1)
+                );
             }
             let pinned = page(&store, TokenRange::All, boundary, Some("root"));
             assert_eq!(
@@ -353,6 +362,9 @@ fn overlapping_keys_keep_issue_ownership_and_one_effective_time() -> Result<()> 
             );
             let all = page(&store, TokenRange::All, boundary + 1_000, None);
             assert_eq!(all["total"]["total_tokens"]["tokens"], "11");
+            let router = row(&all, "sources", "source", "router");
+            assert_eq!(router["usage"]["reported_requests"], 0);
+            assert_eq!(router["shared_issue_responses"], 1);
             store.rebuild_token_usage(&TokenUsageScope::All)?;
             assert_eq!(page(&store, TokenRange::All, boundary + 1_000, None), all);
         }
@@ -413,14 +425,14 @@ fn branch_agent_time_cache_migrates_and_tracks_both_ledgers() -> Result<()> {
             |row| row.get(0),
         )?)
     };
-    let branch_count = |store: &Store| -> Result<Value> {
+    let branch_count = |store: &Store| -> Result<Option<i64>> {
         let window = Window::new(TokenRange::Today, chrono_tz::UTC, milli + 1).unwrap();
         let page = to_value(
             store
                 .token_overview_at(Some("root"), None, window)?
                 .unwrap(),
         )?;
-        Ok(page["issues"][0]["direct"]["reported_requests"].clone())
+        Ok(page["issues"][0]["direct"]["reported_requests"].as_i64())
     };
     let mut copy = observation(&run, 1, Some(11));
     system::launch(
@@ -462,7 +474,7 @@ fn branch_agent_time_cache_migrates_and_tracks_both_ledgers() -> Result<()> {
         std::slice::from_ref(&copy),
     )?;
     assert_eq!(borrowed(&store)?, Some(milli));
-    assert_eq!(branch_count(&store)?, 1);
+    assert_eq!(branch_count(&store)?, Some(1));
 
     // Preserve the original schema-61 ledger and amputate only the new
     // cache schema, as a preexisting candidate DB would appear to migration.
@@ -478,27 +490,27 @@ fn branch_agent_time_cache_migrates_and_tracks_both_ledgers() -> Result<()> {
     drop(store);
     let mut store = Store::initialize(&fixture.file())?;
     assert_eq!(borrowed(&store)?, Some(milli));
-    assert_eq!(branch_count(&store)?, 1);
+    assert_eq!(branch_count(&store)?, Some(1));
     agent(&store, 11, milli + 86_400_000, true);
     assert_eq!(borrowed(&store)?, Some(milli + 86_400_000));
-    assert_eq!(branch_count(&store)?, 0);
+    assert_eq!(branch_count(&store)?, None);
     agent(&store, 12, milli, true);
     assert_eq!(borrowed(&store)?, None);
-    assert_eq!(branch_count(&store)?, 0);
+    assert_eq!(branch_count(&store)?, None);
 
     store
         .db
         .execute("UPDATE token_agent_requests SET conflict=NULL", [])?;
     assert_eq!(borrowed(&store)?, Some(milli));
-    assert_eq!(branch_count(&store)?, 1);
+    assert_eq!(branch_count(&store)?, Some(1));
     store.db.execute("DELETE FROM token_requests", [])?;
     copy.event_id = "replacement-copy".into();
     sync(&mut store, "runner", &[], &[copy])?;
     assert_eq!(borrowed(&store)?, Some(milli));
-    assert_eq!(branch_count(&store)?, 1);
+    assert_eq!(branch_count(&store)?, Some(1));
     store.db.execute("DELETE FROM token_agent_requests", [])?;
     assert_eq!(borrowed(&store)?, None);
-    assert_eq!(branch_count(&store)?, 0);
+    assert_eq!(branch_count(&store)?, None);
     Ok(())
 }
 

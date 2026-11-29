@@ -185,63 +185,91 @@ pub(super) struct IssueTallies {
 
 #[derive(Default)]
 pub(super) struct IssueSlice {
-    pub page: BTreeMap<String, IssueTallies>,
+    pub roots: BTreeMap<String, IssueTallies>,
     pub total: Tally,
     pub shared: BTreeMap<String, i64>,
 }
 
-pub(super) fn issues(
+pub(super) fn root_issues(
     db: &Connection,
-    roots: bool,
-    page: &[&str],
+    page: Option<&[&str]>,
     slice: &Slice,
 ) -> Result<IssueSlice> {
     let mut result = IssueSlice::default();
-    if roots {
-        let mut direct = HashMap::<String, Tally>::new();
-        let mut query = db.prepare_cached(ROOT_REQUESTS)?;
-        let mut rows = query.query([slice.start, slice.end])?;
-        while let Some(row) = rows.next()? {
-            let issue = row.get_ref(0)?.as_str()?;
-            let (meter, corroborated) = projected_meter(row, 1)?;
-            if !slice.contains(meter.occurrence) {
-                continue;
-            }
-            if corroborated && let Some(source) = row.get_ref(3)?.as_str_or_null()? {
-                *result.shared.entry(source.to_owned()).or_default() += 1;
-            }
-            if let Some(tally) = direct.get_mut(issue) {
-                tally.count(&meter, 1);
-            } else {
-                let mut tally = Tally::default();
-                tally.count(&meter, 1);
-                direct.insert(issue.to_owned(), tally);
-            }
+    let mut direct = HashMap::<String, Tally>::new();
+    let mut query = db.prepare_cached(ROOT_REQUESTS)?;
+    let mut rows = query.query([slice.start, slice.end])?;
+    while let Some(row) = rows.next()? {
+        let issue = row.get_ref(0)?.as_str()?;
+        let (meter, corroborated) = projected_meter(row, 1)?;
+        if !slice.contains(meter.occurrence) {
+            continue;
         }
-        for tally in direct.values() {
-            result.total.merge(tally, 1);
+        if corroborated && let Some(source) = row.get_ref(3)?.as_str_or_null()? {
+            *result.shared.entry(source.to_owned()).or_default() += 1;
         }
-        if !direct.is_empty() && !page.is_empty() {
-            let mut query = db.prepare_cached(
-                "SELECT tree.ancestor, tree.descendant
-                 FROM json_each(?1) ids
-                 CROSS JOIN token_issue_tree tree ON tree.ancestor = ids.value",
-            )?;
-            let mut rows = query.query([serde_json::to_string(page)?])?;
-            while let Some(row) = rows.next()? {
-                let descendant = row.get_ref(1)?.as_str()?;
-                if let Some(tally) = direct.get(descendant) {
-                    let ancestor: String = row.get(0)?;
-                    let is_direct = ancestor == descendant;
-                    let totals = result.page.entry(ancestor).or_default();
-                    if is_direct {
-                        totals.direct.merge(tally, 1);
-                    }
-                    totals.subtree.merge(tally, 1);
-                }
+        if let Some(tally) = direct.get_mut(issue) {
+            tally.count(&meter, 1);
+        } else {
+            let mut tally = Tally::default();
+            tally.count(&meter, 1);
+            direct.insert(issue.to_owned(), tally);
+        }
+    }
+    for tally in direct.values() {
+        result.total.merge(tally, 1);
+    }
+    if direct.is_empty() || page.is_some_and(|ids| ids.is_empty()) {
+        return Ok(result);
+    }
+
+    let (projection, ids) = if let Some(page) = page {
+        // All-time pagination selects its metadata page first. Only
+        // project its roots when subtracting requests after the cutoff.
+        (
+            "SELECT tree.ancestor, tree.descendant
+             FROM json_each(?1) ids
+             CROSS JOIN token_issue_tree tree ON tree.ancestor = ids.value",
+            serde_json::to_string(page)?,
+        )
+    } else {
+        // A finite root page already walks the indexed time slice for its
+        // global total. Find the roots of matching requests via the reverse
+        // closure; do not walk the metadata or Runs of empty trees.
+        (
+            "SELECT tree.ancestor, tree.descendant
+             FROM json_each(?1) ids
+             CROSS JOIN token_issue_tree tree INDEXED BY token_issue_ancestors
+                 ON tree.descendant = ids.value
+             CROSS JOIN issues i ON i.id = tree.ancestor
+             WHERE i.parent_issue_id IS NULL",
+            serde_json::to_string(&direct.keys().collect::<Vec<_>>())?,
+        )
+    };
+    let mut query = db.prepare_cached(projection)?;
+    let mut rows = query.query([ids])?;
+    while let Some(row) = rows.next()? {
+        let descendant = row.get_ref(1)?.as_str()?;
+        if let Some(tally) = direct.get(descendant) {
+            let ancestor: String = row.get(0)?;
+            let is_direct = ancestor == descendant;
+            let totals = result.roots.entry(ancestor).or_default();
+            if is_direct {
+                totals.direct.merge(tally, 1);
             }
+            totals.subtree.merge(tally, 1);
         }
-    } else if !page.is_empty() && (slice.sign > 0 || has_requests_after(db, slice.start)?) {
+    }
+    Ok(result)
+}
+
+pub(super) fn branch_issues(
+    db: &Connection,
+    page: &[&str],
+    slice: &Slice,
+) -> Result<BTreeMap<String, IssueTallies>> {
+    let mut result = BTreeMap::<String, IssueTallies>::new();
+    if !page.is_empty() && (slice.sign > 0 || has_requests_after(db, slice.start)?) {
         let mut query = db.prepare_cached(PAGE_REQUESTS)?;
         let mut rows = query.query(params![
             slice.start,
@@ -255,7 +283,7 @@ pub(super) fn issues(
             if !slice.contains(meter.occurrence) {
                 continue;
             }
-            let totals = result.page.entry(ancestor).or_default();
+            let totals = result.entry(ancestor).or_default();
             if is_direct {
                 totals.direct.count(&meter, 1);
             }

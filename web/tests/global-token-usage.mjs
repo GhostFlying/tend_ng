@@ -365,27 +365,35 @@ try {
         .count(),
       0,
     );
+    assert.equal(await tree.locator(":scope > li").count(), 1);
+    assert.equal(await emptyRow.count(), 0);
+    const sources = page.getByRole("region", { name: "按调用来源" });
+    assert.deepEqual(
+      await sources.locator(".usage-source-name strong").allTextContents(),
+      ["Issue Agent"],
+    );
     await noOverflow(page, width);
-    if (images) {
-      await page.screenshot({
-        path: join(images, `token-usage-today-${width}.png`),
-      });
-    }
     await rootRow.getByRole("button", { name: `展开 #${root} 的子级` }).click();
     await meteredLink.waitFor();
     const todayCutoff = queries.at(-1).as_of;
     assert.equal(queries.at(-1).range, "today");
     assert.equal(queries.at(-1).parent, parent);
     assert.match(todayCutoff, /^\d+$/);
-    await page.getByRole("button", { name: "加载更多" }).click();
-    await page.waitForFunction(
-      () =>
-        document.querySelectorAll(
-          '.usage-tree-list[aria-label="顶层 Issue"] > li',
-        ).length === 34,
+    assert.equal(queries.at(-1).time_zone, timeZone);
+    assert.equal(await children.locator(":scope > li").count(), 1);
+    assert.equal(await missingRow.count(), 0);
+    assert.equal(
+      await page.getByRole("button", { name: "加载更多" }).count(),
+      0,
     );
-    assert.equal(queries.at(-1).as_of, todayCutoff);
-    assert.equal(queries.at(-1).range, "today");
+    if (images) {
+      await page
+        .getByRole("heading", { name: "Issue 树" })
+        .evaluate((node) => node.scrollIntoView({ block: "start" }));
+      await page.screenshot({
+        path: join(images, `token-usage-today-${width}.png`),
+      });
+    }
     await page.getByRole("radio", { name: "最近 7d", exact: true }).check();
     await expectTotal("127,200");
     assert.equal(queries.at(-1).range, "7d");
@@ -393,6 +401,45 @@ try {
     await page.getByRole("radio", { name: "全部", exact: true }).check();
     await expectTotal("127,200");
     await rootRow.locator(".usage-tree-coverage").first().waitFor();
+    assert.equal(await tree.locator(":scope > li").count(), 30);
+    await emptyRow.waitFor();
+    assert.equal(await sources.locator(".usage-source-name strong").count(), 6);
+
+    // Ask the real Server for an empty window with a cutoff before the fixture.
+    const emptyRange = (request) =>
+      request.pathname === endpoint &&
+      request.searchParams.get("range") === "today";
+    await page.route(
+      emptyRange,
+      (route) => {
+        const pinned = new URL(route.request().url());
+        pinned.searchParams.set("as_of", "946684800000");
+        return route.continue({ url: pinned.href });
+      },
+      { times: 1 },
+    );
+    await page.getByRole("radio", { name: "今天", exact: true }).check();
+    const notice = page.getByText("所选时段内没有已记录请求。", {
+      exact: true,
+    });
+    await notice.waitFor();
+    assert.equal(await notice.getAttribute("role"), "status");
+    assert.equal(await page.locator(".usage-overview").count(), 0);
+    assert.equal(await sources.count(), 0);
+    assert.equal(
+      await page.getByRole("heading", { name: "Issue 树" }).count(),
+      0,
+    );
+    assert.equal(
+      await page.getByRole("button", { name: "加载更多" }).count(),
+      0,
+    );
+    await noOverflow(page, width);
+    if (images)
+      await page.screenshot({
+        path: join(images, `token-usage-empty-${width}.png`),
+      });
+
     assert.deepEqual(errors, [], `console and script errors at ${width}px`);
     assert.equal(injected, 1);
     await page.close();

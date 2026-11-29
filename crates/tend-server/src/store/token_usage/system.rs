@@ -729,6 +729,9 @@ pub(super) fn read_overview(
             conflicts: stats.conflicts,
         });
     }
+    if slice.sign > 0 {
+        rows.retain(|row| row.usage.reported_requests > 0);
+    }
     // Keep the global run fields backward-compatible: they describe the Issue
     // Runs only. Each server source has its own native turn denominator.
     Ok((Summary { tally, ..issue }.into(), rows))

@@ -328,6 +328,13 @@ function UsageLevel({
   }
 
   const { status, page } = state;
+  if (!parent && filtered && page?.total?.reported_requests === 0) {
+    return (
+      <p className="detail-muted usage-window-note" role="status">
+        所选时段内没有已记录请求。
+      </p>
+    );
+  }
   return (
     <>
       {!parent && filtered && (
@@ -353,8 +360,10 @@ function UsageLevel({
           <TokenModelUsage usage={page.total} label="模型明细" />
         </section>
       )}
-      {page?.sources && <SourceRows rows={page.sources} filtered={filtered} />}
-      {page && !parent && (
+      {page?.sources && page.sources.length > 0 && (
+        <SourceRows rows={page.sources} filtered={filtered} />
+      )}
+      {page && !parent && (!filtered || page.issues.length > 0) && (
         <div className="usage-tree-heading">
           <h2>Issue 树</h2>
           <p className="detail-muted">
@@ -363,6 +372,7 @@ function UsageLevel({
         </div>
       )}
       {page &&
+        (!filtered || parent || page.issues.length > 0) &&
         (page.issues.length ? (
           <ul className="usage-tree-list" aria-label={label}>
             {page.issues.map((issue) => (
@@ -376,7 +386,11 @@ function UsageLevel({
           </ul>
         ) : (
           <p className="detail-muted">
-            {parent ? "没有直接子级。" : "还没有顶层 Issue。"}
+            {filtered
+              ? "所选时段内没有子级请求。"
+              : parent
+                ? "没有直接子级。"
+                : "还没有顶层 Issue。"}
           </p>
         ))}
       {status === "loading" && !page && (
