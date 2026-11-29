@@ -11,6 +11,7 @@ import {
 } from "./api";
 import { PullAssociation, pullSectionTitle } from "./PullAssociation";
 import type {
+  Artifact,
   IssueDelivery,
   IssueDeliveryReport,
   IssueOverviewData,
@@ -18,6 +19,7 @@ import type {
   ProposalVersion,
 } from "./api";
 import { AgentName } from "./AgentName";
+import { ArtifactImage, isImageArtifactName } from "./ArtifactImage";
 import { Chat } from "./Chat";
 import { IssueAttention } from "./IssueAttention";
 import { IssueTitleTimeline } from "./IssueTitleTimeline";
@@ -44,15 +46,18 @@ function Objective({ text }: { text: string }) {
 function Delivery({
   file,
   proposal,
+  referenceArtifacts,
 }: {
   file: IssueDelivery;
   proposal?: boolean;
+  referenceArtifacts?: readonly Artifact[];
 }) {
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState("");
   const [opened, setOpened] = useState(false);
   const [body, setBody] = useState<{ text: string } | { error: string }>();
   const { id } = file;
+  const image = isImageArtifactName(file.name);
   const html = /\.html?$/i.test(file.name);
   const markdown = /\.(md|markdown)$/i.test(file.name);
   const canPreview =
@@ -104,9 +109,10 @@ function Delivery({
           </span>
         )}
         <span className="delivery-kind">
-          {html ? "HTML 原件" : markdown ? "Markdown" : "附件"}
+          {image ? "图片" : html ? "HTML 原件" : markdown ? "Markdown" : "附件"}
         </span>
       </div>
+      {image && <ArtifactImage file={file} caption={false} />}
       <div className="delivery-file-actions">
         <button
           className="download"
@@ -118,9 +124,11 @@ function Delivery({
             ? "原件正在同步"
             : downloading
               ? "正在下载…"
-              : html
-                ? "打开原件（下载 HTML）"
-                : "下载原件"}
+              : image
+                ? "下载原图"
+                : html
+                  ? "打开原件（下载 HTML）"
+                  : "下载原件"}
         </button>
         {source ? (
           <a href={issueLink(source.issue.id, source.issue.short_number)}>
@@ -169,7 +177,7 @@ function Delivery({
               {body.error}。可下载原件。
             </p>
           ) : (
-            <Markdown text={body.text} />
+            <Markdown text={body.text} artifacts={referenceArtifacts} />
           )}
         </details>
       )}
@@ -206,9 +214,20 @@ function CandidateReport({
           key={candidate.artifact.id}
           file={candidate.artifact}
           proposal
+          referenceArtifacts={[
+            candidate.artifact,
+            ...candidate.other_artifacts,
+          ]}
         />
         {candidate.other_artifacts.map((file) => (
-          <Delivery key={file.id} file={file} />
+          <Delivery
+            key={file.id}
+            file={file}
+            referenceArtifacts={[
+              candidate.artifact,
+              ...candidate.other_artifacts,
+            ]}
+          />
         ))}
       </ul>
       {candidate.message_id && (
@@ -289,10 +308,14 @@ function ReportArticle({
         <span>来自原 Chat 的交付报告</span>
         <a href={chatLink(chat, report.message_id)}>查看原报告消息</a>
       </div>
-      <Markdown text={report.text} />
+      <Markdown text={report.text} artifacts={report.artifacts} />
       <ul className="delivery-files" aria-label="报告附件">
         {report.artifacts.map((file) => (
-          <Delivery key={file.id} file={file} />
+          <Delivery
+            key={file.id}
+            file={file}
+            referenceArtifacts={report.artifacts}
+          />
         ))}
       </ul>
       {history.length > 0 && (
@@ -486,7 +509,7 @@ function WorkDeliveries({ data }: { data: IssueOverviewData }) {
       </p>
       <ul className="delivery-files" aria-label="其他工作交付">
         {files.map((file) => (
-          <Delivery key={file.id} file={file} />
+          <Delivery key={file.id} file={file} referenceArtifacts={[file]} />
         ))}
       </ul>
     </details>

@@ -69,6 +69,8 @@ pub struct IssueMessage {
     pub author: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_link: Option<AgentDefinitionLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<crate::Artifact>,
     pub text: String,
     pub reply_to: Option<String>,
     pub run_id: Option<String>,

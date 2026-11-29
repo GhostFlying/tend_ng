@@ -345,6 +345,242 @@ a {
   text-underline-offset: 3px;
 }
 
+.artifact-images {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 240px));
+  gap: 8px;
+  max-width: 100%;
+  align-self: stretch;
+}
+
+.artifact-image {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--input);
+}
+
+.artifact-image-frame {
+  display: block;
+  min-height: 112px;
+  background: var(--bubble);
+}
+
+.artifact-image-trigger {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: zoom-in;
+}
+
+.artifact-image-trigger img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  background: var(--bubble);
+}
+
+.artifact-image-trigger:hover img {
+  opacity: 0.94;
+}
+
+.artifact-image-status {
+  display: grid;
+  place-items: center;
+  min-height: 112px;
+  padding: 16px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: center;
+}
+
+.artifact-image-caption {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+}
+
+.artifact-image-name {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.artifact-image-download {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  padding: 3px 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.artifact-image-download:hover:not(:disabled) {
+  background: var(--active);
+  color: var(--label);
+}
+
+.artifact-image-download svg {
+  width: 17px;
+  height: 17px;
+}
+
+.artifact-image-error {
+  padding: 0 10px 8px;
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.artifact-image-inline {
+  display: inline-flex;
+  max-width: min(220px, 100%);
+  margin: 4px 2px;
+  vertical-align: middle;
+}
+
+.artifact-image-inline .artifact-image-frame {
+  min-height: 0;
+  width: min(180px, 100%);
+}
+
+.artifact-image-inline .artifact-image-trigger img {
+  aspect-ratio: 16 / 10;
+}
+
+.artifact-image-inline-download {
+  margin: 0 6px;
+  align-self: center;
+  color: var(--warning);
+}
+
+.artifact-linked-image {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.artifact-linked-image > a {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.artifact-image-dialog {
+  width: min(960px, calc(100vw - 48px));
+  max-width: none;
+  height: min(90dvh, 900px);
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 16px;
+  background: #121214;
+  color: #f5f5f7;
+  box-shadow: 0 24px 80px rgb(0 0 0 / 55%);
+}
+
+.artifact-image-dialog::backdrop {
+  background: rgb(0 0 0 / 72%);
+  backdrop-filter: blur(2px);
+}
+
+.artifact-image-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.artifact-image-dialog-header {
+  display: grid;
+  flex: none;
+  grid-template-columns: 40px minmax(0, 1fr) 40px;
+  align-items: center;
+  gap: 8px;
+  min-height: 56px;
+  padding: 0 12px;
+  border-bottom: 1px solid rgb(255 255 255 / 12%);
+}
+
+.artifact-image-dialog-header strong {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.artifact-image-dialog-action {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+}
+
+.artifact-image-dialog-action:hover:not(:disabled) {
+  background: rgb(255 255 255 / 10%);
+}
+
+.artifact-image-dialog-action svg {
+  width: 22px;
+  height: 22px;
+}
+
+.artifact-image-dialog-stage {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  place-items: center;
+  padding: 20px;
+  overflow: auto;
+}
+
+.artifact-image-dialog-stage img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.artifact-image-dialog-footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 44px;
+  padding: 0 20px;
+  color: rgb(245 245 247 / 58%);
+  font-size: 12px;
+}
+
 .dock {
   padding: 0 12px max(16px, env(safe-area-inset-bottom));
   flex: none;
@@ -547,6 +783,22 @@ a {
   .send {
     width: 44px;
     height: 44px;
+  }
+  .artifact-images {
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  }
+  .artifact-image-dialog {
+    width: 100vw;
+    height: 100dvh;
+    max-height: none;
+    border-radius: 0;
+  }
+  .artifact-image-dialog-header {
+    min-height: 60px;
+    padding-inline: 8px;
+  }
+  .artifact-image-dialog-stage {
+    padding: 12px;
   }
 }
 

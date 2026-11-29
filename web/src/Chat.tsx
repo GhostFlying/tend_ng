@@ -29,6 +29,7 @@ import type {
   PendingMessage,
 } from "./api";
 import { AgentName } from "./AgentName";
+import { ArtifactImage, isImageArtifactName } from "./ArtifactImage";
 import { ChatProposal, DecisionTime } from "./ProposalApproval";
 import { discussionLink } from "./discussionApi";
 import { DiscussionProgress } from "./DiscussionProgress";
@@ -304,6 +305,10 @@ function MessageRow({
     discussion && user && message.discussion_progress?.length
       ? message.discussion_progress
       : undefined;
+  const imageFiles =
+    message.artifacts?.filter((file) => isImageArtifactName(file.name)) ?? [];
+  const otherFiles =
+    message.artifacts?.filter((file) => !isImageArtifactName(file.name)) ?? [];
 
   async function saveFile(file: Artifact) {
     setError("");
@@ -370,13 +375,18 @@ function MessageRow({
           text={message.text}
           variant="chat"
           maintenanceLinks={message.author === "maintenance"}
+          artifacts={message.artifacts}
         />
       ) : (
         (message.text !== message.attention.proposal.question ||
           message.attention.proposal.decision) && (
           <details className="proposal-original-question">
             <summary>原提问</summary>
-            <Markdown text={message.text} variant="chat" />
+            <Markdown
+              text={message.text}
+              variant="chat"
+              artifacts={message.artifacts}
+            />
           </details>
         )
       )}
@@ -448,7 +458,14 @@ function MessageRow({
       {message.router_error && (
         <span className="message-state error">{message.router_error}</span>
       )}
-      {message.artifacts?.map((file) => (
+      {imageFiles.length > 0 && (
+        <div className="artifact-images" role="group" aria-label="图片附件">
+          {imageFiles.map((file) => (
+            <ArtifactImage key={file.id} file={file} />
+          ))}
+        </div>
+      )}
+      {otherFiles.map((file) => (
         <button
           className="download"
           key={file.id}
@@ -969,6 +986,7 @@ export function Chat({
           key={message.id}
           message={detail}
           nativeReply={detail.native_reply}
+          artifacts={message.artifacts}
           descendant={descendant}
           messagesById={byId}
           onReply={reply && (() => reply(message))}

@@ -279,6 +279,7 @@ export type IssueMessage = {
   kind: "user" | "agent" | "dispatch" | "relay" | "run" | "takeover";
   author: string;
   agent_link?: AgentDefinitionLink;
+  artifacts?: Artifact[];
   text: string;
   reply_to: string | null;
   run_id: string | null;
@@ -466,6 +467,7 @@ export async function readMessages(
           reply_to: message.reply_to,
           router_state: null,
           router_error: null,
+          artifacts: message.artifacts,
           issue: message,
         },
       ]),
@@ -810,6 +812,65 @@ function readArtifact(id: string, signal?: AbortSignal) {
   return request(`/api/v1/artifacts/${encodeURIComponent(id)}`, {
     signal,
   });
+}
+
+const imageMimeTypes = [
+  [".png", "image/png"],
+  [".jpg", "image/jpeg"],
+  [".jpeg", "image/jpeg"],
+  [".gif", "image/gif"],
+  [".webp", "image/webp"],
+  [".avif", "image/avif"],
+] as const;
+
+export function artifactImageMime(name: string) {
+  const lower = name.toLowerCase();
+  return imageMimeTypes.find(([extension]) => lower.endsWith(extension))?.[1];
+}
+
+function startsWith(bytes: Uint8Array, signature: readonly number[]) {
+  return (
+    bytes.length >= signature.length &&
+    signature.every((value, index) => bytes[index] === value)
+  );
+}
+
+function ascii(bytes: Uint8Array, start: number, length: number) {
+  return String.fromCharCode(...bytes.subarray(start, start + length));
+}
+
+function matchesImageSignature(bytes: Uint8Array, mime: string) {
+  switch (mime) {
+    case "image/png":
+      return startsWith(
+        bytes,
+        [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+      );
+    case "image/jpeg":
+      return startsWith(bytes, [0xff, 0xd8, 0xff]);
+    case "image/gif":
+      return ascii(bytes, 0, 6) === "GIF87a" || ascii(bytes, 0, 6) === "GIF89a";
+    case "image/webp":
+      return ascii(bytes, 0, 4) === "RIFF" && ascii(bytes, 8, 4) === "WEBP";
+    case "image/avif":
+      return (
+        ascii(bytes, 4, 4) === "ftyp" &&
+        ["avif", "avis"].includes(ascii(bytes, 8, 4))
+      );
+    default:
+      return false;
+  }
+}
+
+export async function readArtifactImage(file: Artifact, signal: AbortSignal) {
+  const response = await readArtifact(file.id, signal);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (bytes.byteLength !== file.bytes)
+    throw new Error("原件长度与登记不符，暂时无法预览");
+  const mime = artifactImageMime(file.name);
+  if (!mime || !matchesImageSignature(bytes, mime))
+    throw new Error("原件不是可识别的图片，暂时无法预览");
+  return URL.createObjectURL(new Blob([bytes], { type: mime }));
 }
 
 export const markdownPreviewLimit = 1024 * 1024;

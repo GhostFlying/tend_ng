@@ -448,7 +448,7 @@ pub enum IssueInputCause {
     },
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Artifact {
     pub id: String,
     pub name: String,

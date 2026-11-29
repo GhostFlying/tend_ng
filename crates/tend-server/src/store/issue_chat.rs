@@ -119,6 +119,7 @@ fn read_message(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Issu
         kind,
         author: row.get(offset + 4)?,
         agent_link: None,
+        artifacts: Vec::new(),
         text: row.get(offset + 5)?,
         reply_to: row.get(offset + 6)?,
         run_id: row.get(offset + 7)?,

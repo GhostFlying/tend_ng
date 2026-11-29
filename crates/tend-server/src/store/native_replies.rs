@@ -1,6 +1,6 @@
 use anyhow::Result;
 use protocol::{
-    IssueMessage, IssueMessageKind, IssueNativeReply, IssueReplyPrimary, RunObservation,
+    Artifact, IssueMessage, IssueMessageKind, IssueNativeReply, IssueReplyPrimary, RunObservation,
     RunOutcome, RunPhase,
 };
 use rusqlite::{Connection, params};
@@ -170,6 +170,58 @@ pub(super) fn enrich_page(db: &Connection, page: &mut [(i64, IssueMessage)]) -> 
             source_id,
             user_message_ids: serde_json::from_str(&row.get::<_, String>(1)?)?,
         });
+    }
+    drop(by_id);
+    project_report_artifacts(db, page)?;
+    Ok(())
+}
+
+fn project_report_artifacts(db: &Connection, page: &mut [(i64, IssueMessage)]) -> Result<()> {
+    let reports: std::collections::HashSet<_> = page
+        .iter()
+        .filter_map(|(_, message)| {
+            let reply = message.native_reply.as_ref()?;
+            (reply.primary == IssueReplyPrimary::Report)
+                .then_some(reply.source_id.as_deref())
+                .flatten()
+                .map(str::to_owned)
+        })
+        .collect();
+    if reports.is_empty() {
+        return Ok(());
+    }
+    let mut files = HashMap::<String, Vec<Artifact>>::new();
+    let mut statement = db.prepare(
+        "SELECT link.report_id, a.id, a.name, a.bytes, a.available
+         FROM json_each(?1) reports
+         JOIN report_artifacts link ON link.report_id = reports.value
+         JOIN artifacts a ON a.id = link.artifact_id
+         ORDER BY link.rowid",
+    )?;
+    for row in statement.query_map([serde_json::to_string(&reports)?], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            Artifact {
+                id: row.get(1)?,
+                name: row.get(2)?,
+                bytes: row.get(3)?,
+                available: row.get(4)?,
+            },
+        ))
+    })? {
+        let (report, artifact) = row?;
+        files.entry(report).or_default().push(artifact);
+    }
+    for (_, message) in page {
+        let Some(reply) = message.native_reply.as_mut() else {
+            continue;
+        };
+        if reply.primary != IssueReplyPrimary::Report {
+            continue;
+        }
+        if let Some(report) = reply.source_id.as_ref() {
+            message.artifacts = files.remove(report).unwrap_or_default();
+        }
     }
     Ok(())
 }
@@ -385,6 +437,67 @@ mod tests {
         let native = report.native_reply.unwrap();
         assert_eq!(native.primary, IssueReplyPrimary::Report);
         assert_eq!(native.original_text.as_deref(), Some("Full final"));
+        Ok(())
+    }
+
+    #[test]
+    fn report_primary_projects_only_its_exact_registered_files() -> Result<()> {
+        let store = fixture()?;
+        let db = &store.db;
+        db.execute_batch(
+            r#"
+            INSERT INTO runner_operations(id,runner_id,operation) VALUES
+                ('report','runner','{}'), ('first','runner','{}'),
+                ('second','runner','{}'), ('unrelated','runner','{}');
+            INSERT INTO issue_reports(id,issue_id,summary)
+                VALUES('report','child','Published result');
+            INSERT INTO artifacts
+                (id,issue_id,task_id,runner_id,name,bytes,published,available) VALUES
+                ('first','child','task','runner','first.png',1,1,1),
+                ('second','child','task','runner','second.png',2,1,1),
+                ('unrelated','child','task','runner','other.png',3,1,1);
+            INSERT INTO report_artifacts(report_id,artifact_id)
+                VALUES('report','first'), ('report','second');
+        "#,
+        )?;
+        let message = |id: &str, report: Option<&str>| IssueMessage {
+            id: id.into(),
+            issue_id: "child".into(),
+            short_number: None,
+            issue_title: "Child".into(),
+            kind: IssueMessageKind::Agent,
+            author: "Laurel".into(),
+            agent_link: None,
+            artifacts: Vec::new(),
+            text: "Published result".into(),
+            reply_to: None,
+            run_id: None,
+            source_message_id: None,
+            forwarded_from: None,
+            dispatch_provenance: None,
+            native_reply: Some(IssueNativeReply {
+                primary: IssueReplyPrimary::Report,
+                original_text: None,
+                source_id: report.map(str::to_owned),
+                user_message_ids: Vec::new(),
+            }),
+            created_at: None,
+        };
+        let mut page = vec![
+            (1, message("report", Some("report"))),
+            (2, message("missing", Some("missing"))),
+        ];
+        project_report_artifacts(db, &mut page)?;
+        assert_eq!(
+            page[0]
+                .1
+                .artifacts
+                .iter()
+                .map(|artifact| artifact.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert!(page[1].1.artifacts.is_empty());
         Ok(())
     }
 }

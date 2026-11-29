@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
-import { Markdown, markdownLink } from "./Markdown";
+import { describe, expect, it, vi } from "vitest";
+import { Markdown, artifactReferenceId, markdownLink } from "./Markdown";
 
 describe("shared Markdown", () => {
   it("renders headings, lists, tables, code and safe links", () => {
@@ -113,5 +113,99 @@ echo hello
     expect(renderToStaticMarkup(<Markdown text={text} />)).not.toContain(
       "href=",
     );
+  });
+
+  it("only promotes registered artifact image references", () => {
+    const artifact = {
+      id: "preview-image",
+      name: "preview.png",
+      bytes: 1024,
+      available: true,
+    };
+    const html = renderToStaticMarkup(
+      <Markdown
+        text={`![预览](/api/v1/artifacts/preview-image)
+
+[另一张](/api/v1/artifacts/unknown-image)
+
+![外部](https://example.test/remote.png)`}
+        artifacts={[artifact]}
+      />,
+    );
+    expect(html).toContain("artifact-image-inline");
+    expect(html).toContain("正在加载图片…");
+    expect(html).toContain("<span>另一张</span>");
+    expect(html).toContain("<span>外部</span>");
+    expect(html).not.toContain("src=");
+  });
+
+  it("separates a preview from a navigable outer link", () => {
+    const artifact = {
+      id: "preview-image",
+      name: "preview.png",
+      bytes: 1024,
+      available: true,
+    };
+    const html = renderToStaticMarkup(
+      <Markdown
+        text={
+          "[![预览](/api/v1/artifacts/preview-image)](https://example.test/issues/1)"
+        }
+        artifacts={[artifact]}
+      />,
+    );
+    const preview = html.indexOf(
+      'class="artifact-image artifact-image-inline"',
+    );
+    const link = html.indexOf('href="https://example.test/issues/1"');
+    expect(preview).toBeGreaterThanOrEqual(0);
+    expect(link).toBeGreaterThan(preview);
+    expect(html).toContain("打开链接");
+  });
+
+  it("accepts only exact formal artifact paths", () => {
+    expect(artifactReferenceId("/api/v1/artifacts/preview-image")).toBe(
+      "preview-image",
+    );
+    expect(
+      artifactReferenceId("/api/v1/artifacts/preview-image?download=1"),
+    ).toBe(undefined);
+    expect(
+      artifactReferenceId("https://example.test/artifacts/preview-image"),
+    ).toBe(undefined);
+    expect(artifactReferenceId("/tmp/preview.png")).toBeUndefined();
+  });
+
+  it("uses one canonical address rule for relative and same-origin paths", () => {
+    vi.stubGlobal("window", { location: { origin: "https://tend.test" } });
+    try {
+      expect(artifactReferenceId("/api/v1/artifacts/preview-image")).toBe(
+        "preview-image",
+      );
+      expect(
+        artifactReferenceId("https://tend.test/api/v1/artifacts/preview-image"),
+      ).toBe("preview-image");
+      expect(
+        artifactReferenceId(
+          "https://tend.test/api/v1/artifacts/preview-image?download=1",
+        ),
+      ).toBeUndefined();
+      expect(
+        artifactReferenceId("/API/v1/ARTIFACTS/preview-image"),
+      ).toBeUndefined();
+      expect(
+        artifactReferenceId("https://tend.test/API/v1/ARTIFACTS/preview-image"),
+      ).toBeUndefined();
+      expect(
+        artifactReferenceId(
+          "https://tend.test/api/v1/artifacts/./preview-image",
+        ),
+      ).toBeUndefined();
+      expect(
+        artifactReferenceId("/api/v1/artifacts/preview-image?download=1"),
+      ).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

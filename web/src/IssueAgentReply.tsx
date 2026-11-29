@@ -1,6 +1,12 @@
 import { AgentName } from "./AgentName";
 import { useState } from "react";
-import { issueLink, issueTitle, type IssueMessage, type Message } from "./api";
+import {
+  issueLink,
+  issueTitle,
+  type Artifact,
+  type IssueMessage,
+  type Message,
+} from "./api";
 import { Markdown } from "./Markdown";
 
 type NativeReply = NonNullable<IssueMessage["native_reply"]>;
@@ -12,7 +18,13 @@ const primaryLabels: Record<NativeReply["primary"], string> = {
   review: "评审结论",
 };
 
-function OriginalReply({ text }: { text: string }) {
+function OriginalReply({
+  text,
+  artifacts,
+}: {
+  text: string;
+  artifacts?: Artifact[];
+}) {
   const [open, setOpen] = useState(false);
   return (
     <details
@@ -20,7 +32,7 @@ function OriginalReply({ text }: { text: string }) {
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <summary>Agent 原答复</summary>
-      {open && <Markdown text={text} variant="chat" />}
+      {open && <Markdown text={text} variant="chat" artifacts={artifacts} />}
     </details>
   );
 }
@@ -28,12 +40,14 @@ function OriginalReply({ text }: { text: string }) {
 export function IssueAgentReply({
   message,
   nativeReply,
+  artifacts,
   descendant,
   messagesById,
   onReply,
 }: {
   message: IssueMessage;
   nativeReply: NativeReply;
+  artifacts?: Artifact[];
   descendant: boolean;
   messagesById: ReadonlyMap<string, Message>;
   onReply?: () => void;
@@ -59,9 +73,9 @@ export function IssueAgentReply({
             (questionIds.size > 1 ? `查看原问题 ${i + 1}` : "查看原问题")}
         </a>
       ))}
-      <Markdown text={message.text} variant="chat" />
+      <Markdown text={message.text} variant="chat" artifacts={artifacts} />
       {nativeReply.original_text && (
-        <OriginalReply text={nativeReply.original_text} />
+        <OriginalReply text={nativeReply.original_text} artifacts={artifacts} />
       )}
       {onReply && (
         <button type="button" className="text-button" onClick={onReply}>

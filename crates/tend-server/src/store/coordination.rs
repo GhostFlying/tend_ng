@@ -1257,6 +1257,7 @@ mod tests {
                 kind,
                 author: "sender".into(),
                 agent_link: None,
+                artifacts: Vec::new(),
                 text: "message".into(),
                 reply_to: None,
                 run_id: None,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { issueLink, issueTitle, mergeMessages } from "./api";
+import { artifactImageMime, issueLink, issueTitle, mergeMessages } from "./api";
 import type { Message } from "./api";
 
 function message(id: string): Message {
@@ -97,5 +97,21 @@ describe("Issue references", () => {
   it("uses the original link and title when an older response has no number", () => {
     expect(issueLink("original-id")).toBe("/issues/original-id");
     expect(issueTitle("Example")).toBe("Example");
+  });
+});
+
+describe("artifact image names", () => {
+  it("recognizes supported raster extensions case-insensitively", () => {
+    expect(artifactImageMime("preview.PNG")).toBe("image/png");
+    expect(artifactImageMime("photo.jpeg")).toBe("image/jpeg");
+    expect(artifactImageMime("animation.gif")).toBe("image/gif");
+    expect(artifactImageMime("wide.webp")).toBe("image/webp");
+    expect(artifactImageMime("still.avif")).toBe("image/avif");
+  });
+
+  it("leaves documents and active formats on the download path", () => {
+    expect(artifactImageMime("report.md")).toBeUndefined();
+    expect(artifactImageMime("preview.html")).toBeUndefined();
+    expect(artifactImageMime("vector.svg")).toBeUndefined();
   });
 });
