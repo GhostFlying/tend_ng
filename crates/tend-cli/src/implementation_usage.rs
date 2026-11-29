@@ -6,7 +6,7 @@ const USAGE: &str = "Usage: tend agent implementation-usage [--range last_7_days
 
 The default returns summary counts and shares per source for the last 7 days.
 Specify both source and category for a page of Issues. For a stable view, reuse
-window.as_of and window.through from the summary or first page, and pass
+window.range, window.as_of and window.through from the summary or first page, and pass
 next_before for each later page. Dispatch timestamps use Asia/Shanghai in Web.";
 
 pub fn run(args: &[String]) -> Result<()> {

@@ -1,7 +1,7 @@
 use super::Store;
 use anyhow::Result;
 use rusqlite::{Connection, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 // Only these two dispatch paths supply provenance. An Issue's inherited
@@ -85,10 +85,11 @@ pub(crate) const TIME_ZONE: &str = "Asia/Shanghai";
 const SEVEN_DAYS: i64 = 7 * 86_400;
 const PAGE_SIZE: usize = 30;
 
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub(crate) enum Range {
+    #[serde(rename = "last_7_days")]
     Last7Days,
+    #[serde(rename = "all")]
     All,
 }
 

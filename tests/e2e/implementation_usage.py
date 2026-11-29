@@ -167,7 +167,17 @@ def exercise(server_bin, cli_bin, root, screenshots):
         assert counts(overview) == {REGULAR: (24, 45), ECONOMY: (1, 1), COMPLEX: (0, 0)}, overview
         assert [overview["tiers"][0][source]["share"] for source in ("router", "owner")] == [24 / 25, 45 / 46]
         assert overview["window"]["time_zone"] == "Asia/Shanghai"
-        recent = get(range="last_7_days", as_of=now)
+        recent = get(as_of=now)
+        recent_window = recent["window"]
+        recent_query = {key: recent_window[key] for key in ("range", "as_of", "through")}
+        recent_issues = get(**recent_query, source="router", category=REGULAR)
+        assert recent_window["range"] == "last_7_days"
+        assert recent_issues["window"] == recent_window
+        assert {issue["issue_id"] for issue in recent_issues["issues"]} == {f"router-{n}" for n in range(12)}
+        assert recent_issues["next_before"] is None
+        assert recent == get(range="last_7_days", as_of=now) == cli("--as-of", str(now))
+        assert recent_issues == cli("--range", recent_query["range"], "--source", "router", "--category", REGULAR,
+                                    "--as-of", str(recent_query["as_of"]), "--through", str(recent_query["through"]))
         assert recent["window"]["starts_at"] == now - 7 * DAY
         assert counts(recent) == {REGULAR: (12, 18), ECONOMY: (1, 1), COMPLEX: (0, 0)}, recent
         edge = get(range="last_7_days", as_of=now - 2 * DAY)
@@ -218,6 +228,8 @@ def exercise(server_bin, cli_bin, root, screenshots):
         pinned = get(**query)
         assert pinned["issues"][0]["title"] == "最新 Issue 标题"
         assert pinned["issues"][0]["issue_id"] == first["issues"][0]["issue_id"]
+        assert len(get(**recent_query, source="owner", category=REGULAR)["issues"]) == 18
+        assert counts(get(range="last_7_days"))[REGULAR] == (12, 19)
         assert counts(get(range="all"))[REGULAR] == (24, 46)
     with server(server_bin, root, env, listen=address):
         assert counts(get(range="all"))[REGULAR] == (24, 46)

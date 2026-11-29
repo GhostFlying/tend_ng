@@ -12,6 +12,7 @@ const {
 assert(url && token && output && edge);
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch({ args: ["--no-proxy-server"] });
+const usagePath = "/api/v1/agents/implementation-usage";
 try {
   for (const width of [1440, 390, 320]) {
     const mobile = width < 760;
@@ -26,7 +27,16 @@ try {
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(url + "/agents");
     await page.getByLabel("访问令牌").fill(token);
-    await page.getByRole("button", { name: "连接", exact: true }).click();
+    const [overviewResponse] = await Promise.all([
+      page.waitForResponse((response) => {
+        const request = new URL(response.url());
+        return (
+          request.pathname === usagePath &&
+          request.search === "?range=last_7_days"
+        );
+      }),
+      page.getByRole("button", { name: "连接", exact: true }).click(),
+    ]);
     const usage = page.getByRole("region", { name: "实施档位选用" });
     const row = (category) =>
       usage.getByRole("row").filter({
@@ -80,12 +90,52 @@ try {
     await page.screenshot({
       path: join(output, `agents-implementation-${suffix}.png`),
     });
+    const drill = page.locator("#implementation-issues");
+    const [recentResponse] = await Promise.all([
+      page.waitForResponse((response) => {
+        const request = new URL(response.url());
+        return (
+          request.pathname === usagePath &&
+          request.searchParams.get("source") === "router" &&
+          request.searchParams.get("category") === "implementation"
+        );
+      }),
+      regular.getByRole("button", { name: /Router.*12 个 Issue/ }).click(),
+    ]);
+    assert.equal(recentResponse.status(), 200, recentResponse.url());
+    const { window: recentWindow } = await overviewResponse.json();
+    const recentParams = new URL(recentResponse.url()).searchParams;
+    assert.equal(recentWindow.range, "last_7_days");
+    for (const key of ["range", "as_of", "through"]) {
+      assert.equal(recentParams.get(key), String(recentWindow[key]));
+    }
+    const recent = await recentResponse.json();
+    assert.deepEqual(recent.window, recentWindow);
+    assert.equal(recent.issues.length, 12);
+    assert.deepEqual(
+      recent.issues.map(({ issue_id }) => issue_id).sort(),
+      Array.from({ length: 12 }, (_, index) => `router-${index}`).sort(),
+    );
+    await drill.getByRole("link").nth(11).waitFor();
+    assert.equal(await drill.getByRole("link").count(), 12);
+    await drill.getByText("近 7 天 · 12 个 Issue", { exact: false }).waitFor();
+    await page.screenshot({
+      path: join(output, `agents-implementation-recent-${suffix}.png`),
+    });
+    const recentLink = drill.getByRole("link").first();
+    const recentHref = await recentLink.getAttribute("href");
+    await recentLink.click();
+    await page.waitForURL(`**${recentHref}`);
+    await page.getByRole("heading", { name: /#\d+ / }).first().waitFor();
+    await page.goBack();
+    await drill.getByRole("link").nth(11).waitFor();
+    await drill.getByRole("button", { name: "收起" }).click();
+
     await usage.getByRole("button", { name: "全部", exact: true }).click();
     const routerCount = regular.getByRole("button", {
       name: /Router.*24 个 Issue/,
     });
     await routerCount.click();
-    const drill = page.locator("#implementation-issues");
     await drill.getByRole("link").first().waitFor();
     assert.equal(await drill.getByRole("link").count(), 24);
     assert.match(await drill.locator("time").first().textContent(), /月.*日/);

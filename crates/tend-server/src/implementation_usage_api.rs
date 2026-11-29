@@ -3,6 +3,7 @@ use crate::{
     store::{Store, implementation_usage::Range},
 };
 use anyhow::Result;
+use serde::{Deserialize, de::value};
 use serde_json::Value;
 use tiny_http::Method;
 
@@ -17,11 +18,11 @@ pub fn read(store: &Store, method: &Method, query: &str) -> Result<(u16, Value)>
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
         match key.as_ref() {
             "range" if range.is_none() => {
-                range = match value.as_ref() {
-                    "last_7_days" => Some(Range::Last7Days),
-                    "all" => Some(Range::All),
-                    _ => return Ok(invalid()),
-                };
+                range =
+                    match Range::deserialize(value::StrDeserializer::<value::Error>::new(&value)) {
+                        Ok(value) => Some(value),
+                        _ => return Ok(invalid()),
+                    };
             }
             "source" if source.is_none() && matches!(value.as_ref(), "router" | "owner") => {
                 source = Some(value)
