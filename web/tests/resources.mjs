@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright";
@@ -9,6 +9,7 @@ const {
   TEND_TOKEN: token,
   TEND_SCREENSHOTS: output,
   TEND_RESOURCES_DB: fixtureDb,
+  TEND_RESOURCES_CATEGORY_CONFIG: categoryConfig,
 } = process.env;
 async function capture(page, name) {
   if (output) {
@@ -17,6 +18,161 @@ async function capture(page, name) {
   }
 }
 assert(url && token);
+const custom = "implementation-specialized-fixture";
+const label = "Specialized build";
+
+async function exerciseCategories(page, width) {
+  const categoryTab = page.getByRole("tab", {
+    name: "Categories",
+    exact: true,
+  });
+  const agentsTab = page.getByRole("tab", { name: "Agents", exact: true });
+  const category = page.getByLabel("类别筛选");
+  const runnerFilter = page.getByLabel("运行位置或方式筛选");
+  const selectedOption = category.locator(`option[value="${custom}"]`);
+  const categoryRow = (id) =>
+    page.locator(".agent-category-row").filter({
+      has: page.getByText(id, { exact: true }),
+    });
+  const visibleAgents = page.locator(".agent-row .agent-identity strong");
+  const refresh = page.getByRole("button", { name: "重新读取", exact: true });
+
+  await agentsTab.click();
+  await runnerFilter.selectOption("");
+  assert.equal(await selectedOption.textContent(), label);
+  assert.equal(
+    await category.locator('option[value="retired-category-fixture"]').count(),
+    0,
+  );
+  assert.equal(
+    await category.locator('option[value="catalogue-lag-fixture"]').count(),
+    1,
+  );
+  await category.selectOption({ label });
+  assert.equal(await category.inputValue(), custom);
+  assert.deepEqual((await visibleAgents.allTextContents()).sort(), [
+    "Aspen",
+    "Rowan",
+  ]);
+  await capture(page, `agents-runtime-filter-${width}.png`);
+
+  await categoryTab.click();
+  await page.getByRole("searchbox", { name: "搜索类别" }).fill(label);
+  const published = categoryRow(custom);
+  await published.getByText(label, { exact: true }).waitFor();
+  await published.getByText("仅子 Issue", { exact: true }).waitFor();
+  await published.getByText("启用", { exact: true }).waitFor();
+  assert.equal(await published.getByRole("link").count(), 2);
+  await capture(page, `agents-runtime-categories-${width}.png`);
+
+  if (width !== 1440 || !categoryConfig || !fixtureDb) return;
+  const directoryRoute = "**/api/v1/agents";
+  await agentsTab.click();
+  await category.selectOption("review");
+  await page.route(directoryRoute, async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    delete json.categories;
+    await route.fulfill({ response, json });
+  });
+  await refresh.click();
+  await page.waitForFunction(
+    (id) => document.querySelector(`option[value="${id}"]`)?.textContent === id,
+    custom,
+  );
+  assert.equal(await category.inputValue(), "");
+  assert.equal(new URL(page.url()).searchParams.get("category"), "review");
+  await category.selectOption(custom);
+  assert.equal(await category.inputValue(), custom);
+  assert.deepEqual((await visibleAgents.allTextContents()).sort(), [
+    "Aspen",
+    "Rowan",
+  ]);
+  assert.equal(await category.locator('option[value="review"]').count(), 0);
+  await categoryTab.click();
+  await published.getByText("目录未确认", { exact: true }).waitFor();
+  assert.equal(
+    await published.getByText("范围未知", { exact: true }).count(),
+    1,
+  );
+  await page.unroute(directoryRoute);
+
+  const original = JSON.parse(await readFile(categoryConfig, "utf8"));
+  const [declaration] = original;
+  const next = {
+    ...declaration,
+    id: "unallocated-work-fixture",
+    display_name: "Review-ready build",
+    top_level: true,
+    delegated: false,
+  };
+  async function publish(categories) {
+    const pending = `${categoryConfig}.pending`;
+    await writeFile(pending, JSON.stringify(categories));
+    await rename(pending, categoryConfig);
+  }
+  const db = new DatabaseSync(fixtureDb);
+  const profiles = db
+    .prepare(
+      "SELECT id, profile FROM runners WHERE id IN ('current-runner','idle-runner')",
+    )
+    .all();
+  try {
+    await publish([
+      { ...declaration, display_name: "Specialized delivery", enabled: false },
+      next,
+    ]);
+    await refresh.click();
+    await published
+      .getByText("Specialized delivery", { exact: true })
+      .waitFor();
+    await published.getByText("已停用", { exact: true }).waitFor();
+    await categoryRow(next.id)
+      .getByText("仅顶层 Issue", { exact: true })
+      .waitFor();
+    await agentsTab.click();
+    assert.equal(await category.inputValue(), custom);
+    assert.equal(
+      await selectedOption.textContent(),
+      "Specialized delivery（已停用）",
+    );
+    assert.deepEqual((await visibleAgents.allTextContents()).sort(), [
+      "Aspen",
+      "Rowan",
+    ]);
+    await category.selectOption(next.id);
+    assert.equal(await visibleAgents.count(), 0);
+    await category.selectOption(custom);
+
+    // A removed declaration keeps its disabled catalogue record. Once the
+    // Runner profiles stop advertising it, there is no filterable option.
+    await publish([next]);
+    const update = db.prepare("UPDATE runners SET profile=? WHERE id=?");
+    for (const { id, profile } of profiles) {
+      const current = JSON.parse(profile);
+      current.agents = current.agents.filter(
+        (agent) => agent.category !== custom,
+      );
+      update.run(JSON.stringify(current), id);
+    }
+    await refresh.click();
+    await selectedOption.waitFor({ state: "detached" });
+    await page.waitForURL((current) => !current.searchParams.has("category"));
+    assert.equal(await category.inputValue(), "");
+    assert.ok(!(await visibleAgents.allTextContents()).includes("Aspen"));
+    await categoryTab.click();
+    await published.getByText("已停用", { exact: true }).waitFor();
+    assert.equal(await published.getByRole("link").count(), 0);
+  } finally {
+    const restore = db.prepare("UPDATE runners SET profile=? WHERE id=?");
+    for (const { id, profile } of profiles) restore.run(profile, id);
+    db.close();
+    await publish(original);
+  }
+  await refresh.click();
+  await published.getByText(label, { exact: true }).waitFor();
+}
+
 const browser = await chromium.launch({ args: ["--no-proxy-server"] });
 try {
   for (const width of [1440, 390]) {
@@ -75,7 +231,7 @@ try {
     const category = page.getByLabel("类别筛选");
     assert.equal(
       await category.locator('option[value="implementation"]').textContent(),
-      "implementation",
+      "Implementation",
     );
     await category.selectOption("implementation");
     await search.fill("worker");
@@ -103,11 +259,10 @@ try {
     await page.getByRole("tab", { name: "Categories", exact: true }).click();
     await page
       .getByRole("tabpanel", { name: "Categories" })
-      .locator("strong")
-      .filter({ hasText: /^implementation-economy$/ })
+      .getByText("implementation-economy", { exact: true })
       .waitFor();
     assert.equal(
-      await page.getByRole("button", { name: /retired-runner/ }).count(),
+      await page.getByRole("link", { name: /retired-runner/ }).count(),
       0,
     );
     assert.equal(
@@ -115,6 +270,20 @@ try {
       width,
     );
 
+    await exerciseCategories(page, width);
+
+    if (fixtureDb) {
+      // The controlled category reload above can outlast the fixture's
+      // one-shot heartbeats. Refresh them before testing live host activity.
+      const db = new DatabaseSync(fixtureDb);
+      try {
+        db.exec(
+          "UPDATE runners SET last_seen=unixepoch() WHERE id IN ('current-runner','previous-runner','idle-runner')",
+        );
+      } finally {
+        db.close();
+      }
+    }
     if (width === 390) await page.getByRole("link", { name: "更多" }).click();
     await page.getByRole("link", { name: "主机", exact: true }).click();
     await page.waitForURL(`${url}/hosts`);
@@ -209,5 +378,5 @@ try {
   await browser.close();
 }
 console.log(
-  "PASS desktop and mobile Agent filtering and keyboard/touch Runner activity, including retirement and unknown starts",
+  "PASS desktop and mobile dynamic category filters, live catalogue updates and keyboard/touch Runner activity",
 );

@@ -1,0 +1,207 @@
+.implementation-usage {
+  --implementation-link: #2354a2;
+  background: var(--sidebar);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  margin: 8px 0 18px;
+  padding: 14px 16px 8px;
+  color: var(--label);
+}
+
+.implementation-heading,
+.implementation-issues header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.implementation-heading h2,
+.implementation-issues h3 {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.4;
+}
+
+.implementation-ranges {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+
+.implementation-ranges button {
+  min-height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--resource-secondary);
+  background: transparent;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.implementation-ranges button[aria-pressed="true"] {
+  color: var(--label);
+  background: var(--active);
+  font-weight: 600;
+}
+
+.implementation-note {
+  margin: 8px 0;
+  color: var(--resource-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.implementation-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  text-align: left;
+  font-size: 13px;
+}
+
+.implementation-table thead th {
+  padding-block: 8px;
+  color: var(--resource-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.implementation-table th:not(:first-child) {
+  width: 26%;
+}
+
+.implementation-table th:not(:first-child),
+.implementation-table td {
+  text-align: center;
+}
+
+.implementation-table tbody tr {
+  border-top: 1px solid var(--border);
+}
+
+.implementation-table tbody th {
+  padding: 6px 4px 6px 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.implementation-table tbody th small {
+  display: block;
+  color: var(--resource-secondary);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.implementation-count {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 48px;
+  min-height: 44px;
+  align-content: center;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--implementation-link);
+  background: transparent;
+  font: inherit;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.implementation-count small {
+  color: var(--resource-secondary);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.implementation-count:hover,
+.implementation-count[aria-expanded="true"] {
+  background: var(--active);
+}
+
+.implementation-issues {
+  margin: 4px 0 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+
+.implementation-issues header button {
+  flex-shrink: 0;
+  min-height: 34px;
+}
+
+.implementation-issues h3 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.implementation-issues ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.implementation-issues li a {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 3px 8px;
+  align-items: baseline;
+  padding-block: 10px;
+  border-top: 1px solid var(--border);
+  color: var(--label);
+  font-size: 13px;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.implementation-issues li a:hover span:nth-child(2) {
+  text-decoration: underline;
+}
+
+.implementation-number {
+  color: var(--implementation-link);
+  font-variant-numeric: tabular-nums;
+}
+
+.implementation-issues time {
+  color: var(--resource-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.implementation-more {
+  min-height: 40px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .implementation-usage {
+    --implementation-link: #9ebfff;
+  }
+}
+
+@media (max-width: 760px) {
+  .implementation-usage {
+    padding-inline: 10px;
+  }
+
+  .implementation-count {
+    gap: 1px 5px;
+  }
+
+  .implementation-issues li a {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .implementation-issues time {
+    grid-column: 2;
+  }
+}

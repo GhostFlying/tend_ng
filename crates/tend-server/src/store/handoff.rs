@@ -548,6 +548,7 @@ impl Store {
     pub fn agent_directory(&self, router: &Value, assignment: Option<&str>) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
         let runners = self.runner_instances()?;
+        let categories = super::categories::read(&tx)?;
         let activity = {
             let mut query = tx.prepare(
                 "SELECT a.runner_id, json_extract(a.contract, '$.placement.agent.id'),
@@ -561,7 +562,9 @@ impl Store {
                           "revision": row.get::<_, String>(2)?, "running": row.get::<_, u32>(3)?}))
             })?.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut directory = json!({"router": router, "runners": runners, "activity": activity});
+        let mut directory = json!({
+            "router": router, "runners": runners, "activity": activity, "categories": categories
+        });
         if let Some(id) = assignment
             && let Some(source) = super::agent_links::assignment(&tx, id)?
         {

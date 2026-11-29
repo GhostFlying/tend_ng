@@ -883,6 +883,7 @@ impl Store {
                 )? == 1, "delivered assignment changed before receipt");
                 if state == "accepted" {
                     super::issue_chat::record_takeover(&tx, &receipt.assignment_id)?;
+                    super::implementation_usage::record_claim(&tx, &task, &receipt.assignment_id)?;
                     super::codebase_comments::reattach_stopped(&tx, &task)?;
                 } else if status == "cancelled" {
                     super::control::settle_proven_stops(

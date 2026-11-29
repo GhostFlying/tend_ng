@@ -83,3 +83,13 @@ Server 对同一任务的同一等待原因合并反馈。心跳、普通排队�
 ## Web 定义链接
 
 署名仅凭原领取、Run 或操作回执定位到同一 Host 与 Runner 的具名 ID。后来的配置版本可以打开同一现行定义，但面板另列来源分配快照，不将现行配置说成历史实际配置。未登记、已退役或无法确认来源的署名保留原样，不跳到同名配置或后继 Runner。Server 的具名 Router 只从明确记录的主会话派发署名链接到该单例定义。
+
+## Agents 页实施档位选用
+
+Agents 页以主 Chat Router 首派顶层 Issue 和上级 Owner 新委派子 Issue 分列，列内仅以实际选用的实施档位为分母。持久领取证实实际选用，统计归属及时间来自该 Issue 的原始派发。仅记录待安排且没有原始派发的 Issue、未获领取的试派、后来接替的 Owner、Task 或 Run 不产生额外统计。调查、普通协调和审阅不进入两列分母。
+
+本统计将目录中 Work 角色的 `implementation` 和 `implementation-*` 识别为实施档位。这是 Server 读侧的统计约定，不影响运行期类别声明、匹配、权限和 Runner 协议。启用的零使用档位仍可见，停用时保留其已有历史。下钻沿同一时间窗口读取原始 Issue，可以打开 Issue 自行判断，不产生建议、阈值、调度或唤醒。 [实施档位统计计划](plans/implementation-selection-usage.md)
+
+默认显示近 7 天，也可以切换到全部。命令行用 `tend agent implementation-usage --help` 查看同一 API 的汇总和下钻用法。
+
+Agents 页由 `GET /api/v1/agents` 同时读取目录和实际 Agent。筛选使用稳定类别 ID，并保留仍有登记 Agent 可以查看的停用或尚未纳入目录的类别。Categories 页显示目录的启停和派发范围，单凭 Runner 登记不能确认两者。旧响应缺少目录时仍可按该响应中的实际 Agent 类别筛选。

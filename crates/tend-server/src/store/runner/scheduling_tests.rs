@@ -581,6 +581,7 @@ fn direct_root_keeps_recorded_intent_and_requires_a_compatible_named_profile() -
 
 #[test]
 fn category_disable_preserves_reserved_issued_and_same_host_handoff() -> Result<()> {
+    const TIER: &str = "implementation-variant";
     let mut store = fixture(Path::new(":memory:"))?;
     let mut catalogue = protocol::default_agent_categories();
     let mut custom = catalogue
@@ -588,7 +589,7 @@ fn category_disable_preserves_reserved_issued_and_same_host_handoff() -> Result<
         .find(|entry| entry.id == "implementation")
         .unwrap()
         .clone();
-    custom.id = "variant".to_owned();
+    custom.id = TIER.to_owned();
     catalogue.push(custom);
 
     fn publish(store: &Store, catalogue: &[protocol::AgentCategory]) -> Result<()> {
@@ -602,14 +603,14 @@ fn category_disable_preserves_reserved_issued_and_same_host_handoff() -> Result<
 
     publish(&store, &catalogue)?;
     let mut old = runner("old", 4, 4);
-    old.agents[1].category = "variant".into();
+    old.agents[1].category = TIER.into();
     assert!(
         beat(&mut store, old.clone(), 2, vec![])?
             .agent_categories
             .is_none()
     );
     let IssueDetail::Dispatched(pending) =
-        dispatch_category(&mut store, "variant", &work(), false, Some("variant"))?
+        dispatch_category(&mut store, "variant", &work(), false, Some(TIER))?
     else {
         panic!("expected a dispatched Issue");
     };
@@ -636,7 +637,7 @@ fn category_disable_preserves_reserved_issued_and_same_host_handoff() -> Result<
     assert_eq!(issued.len(), 1);
     assert_eq!(issued[0].placement.assignment_id, first);
     assert_eq!(issued[0].placement.agent, original);
-    assert!(dispatch_category(&mut store, "denied", &work(), false, Some("variant")).is_err());
+    assert!(dispatch_category(&mut store, "denied", &work(), false, Some(TIER)).is_err());
     store.db.execute(
         "UPDATE runner_assignments SET expires_at=0 WHERE id=?1",
         [&first],
@@ -658,6 +659,14 @@ fn category_disable_preserves_reserved_issued_and_same_host_handoff() -> Result<
         )?;
         assert_eq!(reply.confirmed_receipts, [first.clone()]);
     }
+    // The frozen Work claim for a runtime category still counts after
+    // disablement, and replaying that claim does not add a second fact.
+    let fact: (String, String, i64) = store.db.query_row(
+        "SELECT source, category, count(*) FROM implementation_selections WHERE issue_id = ?1",
+        [&pending.issue_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(fact, ("router".to_owned(), TIER.to_owned(), 1));
     let mut successor = current.clone();
     successor.runner_id = "successor".into();
     successor.standby = true;

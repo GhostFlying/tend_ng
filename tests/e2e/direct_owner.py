@@ -260,6 +260,25 @@ def exercise(server_bin, cli_bin, runner_bin, root, legacy_bin):
             done = state(stage, "completed")
             assert done["task_id"] == stage_wait["task_id"]
             report(stage_message, "The delivered plan was confirmed.")
+            usage = cli("agent", "implementation-usage", "--range", "all")
+            tiers = {row["category"]: row for row in usage["tiers"]}
+            assert usage["totals"] == {"router": {"count": 2, "share": 1.0},
+                                       "owner": {"count": 2, "share": 1.0}}, usage
+            assert tiers["implementation"]["router"] == {"count": 1, "share": 0.5}
+            assert tiers["implementation-economy"]["router"] == {"count": 1, "share": 0.5}
+            assert tiers["implementation"]["owner"] == {"count": 2, "share": 1.0}
+            for source, tier, expected in (
+                ("router", "implementation", {merge}),
+                ("router", "implementation-economy", {ci}),
+                ("owner", "implementation", {row[0] for row in sql(
+                    "server", "SELECT id FROM issues WHERE parent_issue_id=?", multi)}),
+            ):
+                drill = cli("agent", "implementation-usage", "--range", "all",
+                            "--source", source, "--category", tier,
+                            "--as-of", str(usage["window"]["as_of"]),
+                            "--through", str(usage["window"]["through"]))
+                assert drill["window"] == usage["window"]
+                assert {row["issue_id"] for row in drill["issues"]} == expected, drill
         except BaseException:
             for name, _ in processes:
                 print((root / f"{name}.log").read_text(), file=sys.stderr, end="")
@@ -281,6 +300,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="tend-direct-owner-") as directory:
         exercise(args.server, args.cli, args.runner, Path(directory), args.legacy_runner)
     print("PASS root ownership, merge-only delivery, exact-SHA CI, reopen after handoff, "
-          "coordination, original-author review, and gated stage Attention")
+          "coordination, original-author review, gated stage Attention, and first implementation selections")
     if args.legacy_runner:
         print("PASS real mixed protocol-2 Runners, legacy dispatch, and incompatible successor refusal")

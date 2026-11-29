@@ -281,9 +281,10 @@ try {
 
     // A previously copied URL is still informative after the Runner is gone,
     // and never opens the successor or the other host's same-name definition.
-    await page.goto(
-      `${base}/agents?selected=runner-retired%3APine&assignment=claim-old-pine`,
-    );
+    const staleLink = `${base}/agents?selected=runner-retired%3APine&assignment=claim-old-pine`;
+    await page.goto(`${staleLink}&category=withdrawn-demo-tier`);
+    // Clearing an invalid filter must not remove an independent source link.
+    await page.waitForURL(staleLink);
     const stale = await definition(page, width, "Pine");
     await stale.getByText("目录中已无这份 Agent 的现行定义。").waitFor();
     await facts(stale, "来源分配快照", "runner-retired", "fixture-work-v1");

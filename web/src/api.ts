@@ -53,7 +53,18 @@ export type RunnerInstance = {
   retired_at: number | null;
 };
 
+export type AgentCategory = {
+  id: string;
+  display_name: string;
+  description: string;
+  role: "coordinator" | "work" | "review" | "router" | "feishu";
+  top_level: boolean;
+  delegated: boolean;
+  enabled: boolean;
+};
+
 export type AgentDirectory = {
+  categories?: AgentCategory[];
   router: Pick<AgentProfile, "id" | "model" | "reasoning_effort"> & {
     name?: string;
   };
@@ -699,6 +710,68 @@ export async function readAgents(signal: AbortSignal, assignment: string) {
   return (
     await request(`/api/v1/agents${query}`, { signal })
   ).json() as Promise<AgentDirectory>;
+}
+
+export type ImplementationRange = "last_7_days" | "all";
+export type ImplementationSource = "router" | "owner";
+export type ImplementationWindow = {
+  range: ImplementationRange;
+  time_zone: string;
+  as_of: number;
+  starts_at: number | null;
+  through: number;
+};
+export type ImplementationCell = { count: number; share: number | null };
+type ImplementationCounts = Record<ImplementationSource, ImplementationCell>;
+export type ImplementationOverview = {
+  window: ImplementationWindow;
+  tiers: (ImplementationCounts & {
+    category: string;
+    display_name: string;
+    enabled: boolean;
+  })[];
+  totals: ImplementationCounts;
+};
+export type ImplementationIssues = {
+  window: ImplementationWindow;
+  issues: {
+    issue_id: string;
+    short_number: number;
+    title: string;
+    dispatched_at: number;
+  }[];
+  next_before: string | null;
+};
+
+const implementationUsagePath = "/api/v1/agents/implementation-usage";
+
+export async function readImplementationOverview(
+  range: ImplementationRange,
+  signal: AbortSignal,
+) {
+  return (
+    await request(`${implementationUsagePath}?range=${range}`, { signal })
+  ).json() as Promise<ImplementationOverview>;
+}
+
+export async function readImplementationIssues(
+  window: ImplementationWindow,
+  source: ImplementationSource,
+  category: string,
+  before: string | undefined,
+  signal: AbortSignal,
+) {
+  const query = new URLSearchParams({
+    range: window.range,
+    as_of: String(window.as_of),
+    through: String(window.through),
+    source,
+    category,
+  });
+  if (before) query.set("before", before);
+  return (
+    await request(`${implementationUsagePath}?${query}`, { signal })
+  ).json() as Promise<ImplementationIssues>;
 }
 
 export async function sendMessage(

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { issueLink, readAgents, readExecutionHosts } from "./api";
 import type {
+  AgentCategory,
   AgentDirectory,
   AgentAssignmentSnapshot,
   AgentProfile,
@@ -12,6 +13,7 @@ import type {
 } from "./api";
 import { AgentName, agentKey } from "./AgentName";
 import { replacePageQuery, usePageURL } from "./navigation";
+import { ImplementationUsage } from "./ImplementationUsage";
 import "./resources.css";
 import "./execution-hosts.css";
 
@@ -50,28 +52,13 @@ function useResource<T>(
     };
   }, [onReachable, read, revision]);
 
-  return { data, failed, refresh: () => setRevision((value) => value + 1) };
+  return {
+    data,
+    failed,
+    revision,
+    refresh: () => setRevision((value) => value + 1),
+  };
 }
-
-const categories = [
-  {
-    id: "issue-router",
-    description: "拆分、委派并汇总顶层 Issue。",
-  },
-  {
-    id: "implementation",
-    description: "实现并验证工作子 Issue。",
-  },
-  {
-    id: "implementation-economy",
-    description: "实施范围和验收已明确的任务。",
-  },
-  {
-    id: "investigation",
-    description: "查证问题、影响范围和运行事实。",
-  },
-  { id: "review", description: "对指定交付进行独立审阅。" },
-] as const;
 
 type Entry = {
   key: string;
@@ -103,6 +90,38 @@ function entries(data: AgentDirectory): Entry[] {
   const busy = (entry: Entry) =>
     Number(!!entry.runner?.online && (entry.running ?? 0) > 0);
   return all.sort((a, b) => busy(b) - busy(a));
+}
+
+type CategoryRow = {
+  id: string;
+  declared?: AgentCategory;
+  agents: Entry[];
+};
+
+function directoryCategories(
+  declared: AgentCategory[] | undefined,
+  agents: Entry[],
+) {
+  const rows = new Map<string, CategoryRow>();
+  for (const category of declared ?? []) {
+    rows.set(category.id, { id: category.id, declared: category, agents: [] });
+  }
+  for (const entry of agents) {
+    const id = entry.agent.category;
+    if (!id) continue;
+    const row = rows.get(id);
+    if (row) row.agents.push(entry);
+    else rows.set(id, { id, agents: [entry] });
+  }
+  return [...rows.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
+function categoryScope(category: AgentCategory | undefined) {
+  if (!category) return "范围未知";
+  if (category.top_level && category.delegated) return "顶层 · 子 Issue";
+  if (category.top_level) return "仅顶层 Issue";
+  if (category.delegated) return "仅子 Issue";
+  return "服务端 · 不参与派发";
 }
 
 function entryName(entry: Entry) {
@@ -305,7 +324,7 @@ export function Agents(props: Props) {
   const { searchParams } = usePageURL();
   const categoryTab = searchParams.get("tab") === "categories";
   const search = searchParams.get("q") ?? "";
-  const category = searchParams.get("category") ?? "";
+  const requestedCategory = searchParams.get("category") ?? "";
   const location = searchParams.get("location") ?? "";
   const selectedKey = searchParams.get("selected") ?? "";
   const assignment = searchParams.get("assignment") ?? "";
@@ -319,13 +338,28 @@ export function Agents(props: Props) {
     }),
     [sourceId],
   );
-  const { data: latest, failed, refresh } = useResource(props, read);
+  const { data: latest, failed, revision, refresh } = useResource(props, read);
   const data = latest?.directory;
   const scroller = useRef<HTMLElement>(null);
   const inspector = useRef<HTMLElement>(null);
   const detail = useRef<HTMLElement>(null);
   const restore = useRef<{ row: HTMLButtonElement; top: number } | null>(null);
   const all = data ? entries(data) : [];
+  const categories = directoryCategories(data?.categories, all);
+  const filterCategories = categories.filter(
+    ({ agents, declared }) =>
+      agents.length > 0 ||
+      (declared?.enabled && (declared.top_level || declared.delegated)),
+  );
+  const category = filterCategories.some(({ id }) => id === requestedCategory)
+    ? requestedCategory
+    : "";
+  const categoryLabels = new Map<string, number>();
+  for (const { id, declared } of filterCategories) {
+    const label = declared?.display_name ?? id;
+    categoryLabels.set(label, (categoryLabels.get(label) ?? 0) + 1);
+  }
+
   const snapshot = data?.source_assignment;
   const source =
     !categoryTab &&
@@ -361,6 +395,11 @@ export function Agents(props: Props) {
   ];
   const methods = [...new Set(all.map((entry) => runtimeName(entry.agent)))];
   const query = search.trim().toLowerCase();
+  const matchingCategories = categories.filter(({ id, declared }) =>
+    `${id} ${declared?.display_name ?? ""} ${declared?.description ?? ""}`
+      .toLowerCase()
+      .includes(query),
+  );
   const visible = all.filter((entry) => {
     const host = entry.runner?.profile.host_id ?? "服务端";
     return (
@@ -373,6 +412,26 @@ export function Agents(props: Props) {
         .includes(query)
     );
   });
+
+  // A complete snapshot can retire an option. Keep the deep link during an
+  // older/partial response so a later authoritative refresh can restore it.
+  const catalogueKnown = Array.isArray(data?.categories);
+  useEffect(() => {
+    if (!failed && catalogueKnown && requestedCategory && !category) {
+      replacePageQuery({
+        category: "",
+        // Exact source links are independent of a directory filter.
+        ...(!assignment && routerName === null ? clearSelection : {}),
+      });
+    }
+  }, [
+    failed,
+    catalogueKnown,
+    requestedCategory,
+    category,
+    assignment,
+    routerName,
+  ]);
 
   useEffect(() => {
     if (panelKey) {
@@ -417,6 +476,7 @@ export function Agents(props: Props) {
         </p>
       )}
       <div className="agent-catalog" data-detail={showDetails}>
+        <ImplementationUsage revision={revision} />
         <div
           className="agent-tabs"
           role="tablist"
@@ -482,11 +542,16 @@ export function Agents(props: Props) {
                     }
                   >
                     <option value="">全部类别</option>
-                    {categories.map(({ id }) => (
-                      <option key={id} value={id}>
-                        {id}
-                      </option>
-                    ))}
+                    {filterCategories.map(({ id, declared }) => {
+                      const label = declared?.display_name ?? id;
+                      return (
+                        <option key={id} value={id}>
+                          {label}
+                          {(categoryLabels.get(label) ?? 0) > 1 && ` · ${id}`}
+                          {declared?.enabled === false && "（已停用）"}
+                        </option>
+                      );
+                    })}
                   </select>
                   <select
                     aria-label="运行位置或方式筛选"
@@ -523,36 +588,54 @@ export function Agents(props: Props) {
                 <div className="agent-category-row agent-table-head">
                   <span>类别</span>
                   <span>说明</span>
-                  <span>状态</span>
+                  <span>状态与范围</span>
                   <span>已登记 Agent</span>
                 </div>
-                {categories
-                  .filter((item) =>
-                    `${item.id} ${item.description}`
-                      .toLowerCase()
-                      .includes(query),
-                  )
-                  .map((item) => (
-                    <div className="agent-category-row" key={item.id}>
-                      <strong>{item.id}</strong>
-                      <span>{item.description}</span>
-                      <span>启用</span>
-                      <div className="agent-category-names">
-                        {all
-                          .filter((entry) => entry.agent.category === item.id)
-                          .map((entry) => (
-                            <a
-                              className="agent-name-link"
-                              key={entry.key}
-                              href={`/agents?${new URLSearchParams({ category: item.id, selected: entry.key })}`}
-                            >
-                              {entry.agent.id} ·{" "}
-                              {entry.runner?.profile.runner_id}
-                            </a>
-                          ))}
-                      </div>
+                {!data && <p className="resource-empty">正在读取类别…</p>}
+                {data && !catalogueKnown && (
+                  <p className="resource-empty">
+                    目录暂不可用，仅显示已登记的类别。
+                  </p>
+                )}
+                {data && matchingCategories.length === 0 && (
+                  <p className="resource-empty">
+                    {query ? "没有符合搜索条件的类别。" : "暂无可显示的类别。"}
+                  </p>
+                )}
+                {matchingCategories.map(({ id, declared, agents }) => (
+                  <div className="agent-category-row" key={id}>
+                    <div className="agent-category-label">
+                      <strong>{declared?.display_name ?? id}</strong>
+                      {declared && declared.display_name !== id && (
+                        <small>{id}</small>
+                      )}
                     </div>
-                  ))}
+                    <span>
+                      {declared?.description ?? "仅来自 Runner 登记。"}
+                    </span>
+                    <div className="agent-category-state">
+                      <span>
+                        {declared
+                          ? declared.enabled
+                            ? "启用"
+                            : "已停用"
+                          : "目录未确认"}
+                      </span>
+                      <small>{categoryScope(declared)}</small>
+                    </div>
+                    <div className="agent-category-names">
+                      {agents.map((entry) => (
+                        <a
+                          className="agent-name-link"
+                          key={entry.key}
+                          href={`/agents?${new URLSearchParams({ category: id, selected: entry.key })}`}
+                        >
+                          {entry.agent.id} · {entry.runner?.profile.runner_id}
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                ))}
               </div>
             ) : (
               <div role="tabpanel" aria-label="Agents">

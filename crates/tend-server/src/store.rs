@@ -14,6 +14,7 @@ mod external;
 pub(crate) mod external_routing;
 pub mod feishu;
 mod handoff;
+pub(crate) mod implementation_usage;
 mod issue_chat;
 mod issue_title;
 pub(crate) mod maintenance;
@@ -109,7 +110,8 @@ const FEISHU_CHAT_RULES_SCHEMA: i64 = 60;
 const TOKEN_TIME_RANGES_SCHEMA: i64 = 61;
 const TOKEN_BRANCH_OCCURRENCE_SCHEMA: i64 = 62;
 const TOKEN_REQUEST_START_SCHEMA: i64 = 63;
-pub(crate) const SCHEMA_VERSION: i64 = TOKEN_REQUEST_START_SCHEMA;
+const IMPLEMENTATION_USAGE_SCHEMA: i64 = 64;
+pub(crate) const SCHEMA_VERSION: i64 = IMPLEMENTATION_USAGE_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -430,6 +432,9 @@ impl Store {
         }
         if version < TOKEN_REQUEST_START_SCHEMA {
             agent_metering::migrate_request_start(&tx)?;
+        }
+        if version < IMPLEMENTATION_USAGE_SCHEMA {
+            implementation_usage::migrate(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

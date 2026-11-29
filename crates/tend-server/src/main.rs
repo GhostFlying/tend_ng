@@ -4,6 +4,7 @@ mod codebase_comments;
 mod discussion;
 mod feishu;
 mod github;
+mod implementation_usage_api;
 mod inspect;
 mod maintenance;
 mod pull_worker;
@@ -544,6 +545,9 @@ fn handle(
     }
     if path == protocol::EXECUTION_HOSTS_PATH && request.method() == &Method::Get {
         return Ok((200, serde_json::to_value(store.execution_hosts()?)?));
+    }
+    if path == protocol::IMPLEMENTATION_USAGE_PATH {
+        return implementation_usage_api::read(store, request.method(), query);
     }
     if path == protocol::TOKEN_OVERVIEW_PATH {
         return token_usage_api::overview(store, request.method(), query);

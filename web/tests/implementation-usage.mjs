@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { chromium } from "playwright";
+
+const {
+  TEND_URL: url,
+  TEND_TOKEN: token,
+  TEND_SCREENSHOTS: output,
+  TEND_USAGE_EDGE: edge,
+} = process.env;
+assert(url && token && output && edge);
+await mkdir(output, { recursive: true });
+const browser = await chromium.launch({ args: ["--no-proxy-server"] });
+try {
+  for (const width of [1440, 390, 320]) {
+    const mobile = width < 760;
+    const page = await browser.newPage({
+      viewport: { width, height: mobile ? 844 : 900 },
+      hasTouch: mobile,
+      isMobile: mobile,
+      timezoneId: "America/Los_Angeles",
+      colorScheme: "light",
+    });
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto(url + "/agents");
+    await page.getByLabel("访问令牌").fill(token);
+    await page.getByRole("button", { name: "连接", exact: true }).click();
+    const usage = page.getByRole("region", { name: "实施档位选用" });
+    const row = (category) =>
+      usage.getByRole("row").filter({
+        has: page.getByRole("rowheader").filter({
+          has: page.getByText(category, { exact: true }),
+        }),
+      });
+    const regular = row("implementation");
+    const economy = row("implementation-economy");
+    const complex = row("implementation-complex");
+    await regular
+      .getByRole("button", { name: /Router.*12 个 Issue/ })
+      .waitFor();
+    assert.equal(
+      (await regular.locator("button small").allTextContents()) + "",
+      "92.3%,94.7%",
+    );
+    assert.equal(
+      (await economy.locator("button span").allTextContents()) + "",
+      "1,1",
+    );
+    assert.equal(
+      (await complex.locator("button span").allTextContents()) + "",
+      "0,0",
+    );
+    assert.equal(
+      await usage
+        .getByRole("button", { name: "近 7 天" })
+        .getAttribute("aria-pressed"),
+      "true",
+    );
+    const geometry = await usage.evaluate((element) => {
+      const table = element.querySelector("table");
+      const cell = table.querySelector("tbody button");
+      return {
+        viewport: document.documentElement.clientWidth,
+        page: document.documentElement.scrollWidth,
+        card: element.clientWidth,
+        contents: element.scrollWidth,
+        touchHeight: cell.getBoundingClientRect().height,
+      };
+    });
+    assert(geometry.page <= geometry.viewport, JSON.stringify(geometry));
+    assert(geometry.contents <= geometry.card, JSON.stringify(geometry));
+    assert(geometry.touchHeight >= 44, JSON.stringify(geometry));
+    if (width === 320) {
+      await page.close();
+      continue;
+    }
+    const suffix = mobile ? "phone" : "desktop";
+    await page.screenshot({
+      path: join(output, `agents-implementation-${suffix}.png`),
+    });
+    await usage.getByRole("button", { name: "全部", exact: true }).click();
+    const routerCount = regular.getByRole("button", {
+      name: /Router.*24 个 Issue/,
+    });
+    await routerCount.click();
+    const drill = page.locator("#implementation-issues");
+    await drill.getByRole("link").first().waitFor();
+    assert.equal(await drill.getByRole("link").count(), 24);
+    assert.match(await drill.locator("time").first().textContent(), /月.*日/);
+    const routerLink = drill.getByRole("link").first();
+    const routerHref = await routerLink.getAttribute("href");
+    await routerLink.click();
+    await page.waitForURL(`**${routerHref}`);
+    await page.getByRole("heading", { name: /#\d+ / }).first().waitFor();
+    await page.goBack();
+    await drill.getByRole("link").first().waitFor();
+    await drill.getByRole("button", { name: "收起" }).click();
+
+    // Show the short list in the screenshots so the matching Issues and both
+    // count columns remain visible together, including on the phone.
+    const economyOwner = economy.getByRole("button", {
+      name: /Owner.*1 个 Issue/,
+    });
+    await economyOwner.click();
+    await drill
+      .getByRole("link", { name: /整理 Agents 页说明与提示/ })
+      .waitFor();
+    await page.screenshot({
+      path: join(output, `agents-implementation-drill-${suffix}.png`),
+    });
+    await drill.getByRole("button", { name: "收起" }).click();
+    assert(await economyOwner.evaluate((e) => e === document.activeElement));
+    const ownerCount = regular.getByRole("button", {
+      name: /Owner.*45 个 Issue/,
+    });
+    await ownerCount.click();
+    const loadMore = drill.getByRole("button", { name: "查看更多 Issue" });
+    await loadMore.waitFor();
+    assert.equal(await drill.getByRole("link").count(), 30);
+    await loadMore.click();
+    await drill.getByRole("link").nth(44).waitFor();
+    assert.equal(await drill.getByRole("link").count(), 45);
+    const hrefs = await drill
+      .getByRole("link")
+      .evaluateAll((links) => links.map((a) => a.getAttribute("href")));
+    assert.equal(new Set(hrefs).size, 45);
+    await complex.getByRole("button", { name: /Router.*0 个 Issue/ }).click();
+    await drill
+      .getByText("这段时间没有对应的 Issue。", { exact: true })
+      .waitFor();
+    await usage.getByRole("button", { name: "近 7 天" }).click();
+    assert.equal(await drill.count(), 0);
+    if (!mobile) {
+      // Pin the real API to the fixture date with no Owner selections.
+      await page.route(
+        "**/api/v1/agents/implementation-usage?range=last_7_days",
+        (route) =>
+          route.continue({ url: `${route.request().url()}&as_of=${edge}` }),
+      );
+      await page.getByRole("button", { name: "重新读取", exact: true }).click();
+      const zero = regular.getByRole("button", { name: /Owner.*0 个 Issue/ });
+      await zero.waitFor();
+      assert.equal(await zero.textContent(), "0");
+      assert.deepEqual(
+        await regular.locator("button small").allTextContents(),
+        ["100%"],
+      );
+    }
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+} finally {
+  await browser.close();
+}
+console.log(
+  "PASS real Agents render, ranges, keyboard focus, two-source drill-down, pagination, Issue navigation and mobile geometry",
+);

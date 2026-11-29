@@ -14,6 +14,25 @@ from chat import server
 from issue_chat import free_port, prepare, WEB
 
 
+DYNAMIC_CATEGORY = dict(
+    id="implementation-specialized-fixture", display_name="Specialized build",
+    description="Validation fixture for narrowly scoped implementation tasks.",
+    role="work", top_level=False, delegated=True, enabled=True,
+)
+
+
+def seed_runner_categories(ledger):
+    for runner, name, category in [
+        ("current-runner", "Aspen", DYNAMIC_CATEGORY["id"]),
+        ("idle-runner", "Rowan", DYNAMIC_CATEGORY["id"]),
+        ("previous-runner", "Juniper", "catalogue-lag-fixture"),
+        ("retired-runner", "Excluded", "retired-category-fixture"),
+    ]:
+        agent = {"id": name, "category": category, "revision": "1", "model": "fixture-specialized"}
+        ledger.execute("UPDATE runners SET profile=json_insert(profile,'$.agents[#]',json(?)) WHERE id=?",
+                       (json.dumps(agent), runner))
+
+
 def seed_activity(ledger):
     """Fixed projection fixture. Native start/stop is exercised by runner_upgrade.py."""
     ledger.execute("INSERT INTO chat_messages(id,chat_id,text) VALUES ('fixture-message','main','fixture')")
@@ -64,12 +83,18 @@ def main():
     for executable in ("server", "cli", "runner"):
         parser.add_argument(executable, type=lambda value: Path(value).resolve())
     parser.add_argument("--web", action="store_true")
+    parser.add_argument("--screenshots", type=lambda p: Path(p).resolve())
     args = parser.parse_args()
+    if args.screenshots:
+        args.web = True
     with tempfile.TemporaryDirectory(prefix="tend-resources-") as temp:
         root = Path(temp)
         prepare(root, free_port())
         address = free_port()
-        env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": "resources-fixture", "TEND_URL": f"http://{address}"}
+        env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": "resources-fixture",
+               "TEND_URL": f"http://{address}", "TEND_AGENT_CONFIG_RELOAD_SECONDS": "1"}
+        categories = root / "server.agent-categories.json"
+        categories.write_text(json.dumps([DYNAMIC_CATEGORY]))
 
         def cli(*words):
             return json.loads(subprocess.check_output([args.cli, *words], env=env, timeout=6))
@@ -114,10 +139,13 @@ def main():
             directory = cli("agent", "list")
             assert directory["router"] == {"id": "router", "model": None, "reasoning_effort": None}
             assert directory["runners"] == roster and directory["activity"] == []
+            assert directory["categories"] == cli("agent", "categories")["categories"]
+            assert next(row for row in directory["categories"] if row["id"] == DYNAMIC_CATEGORY["id"]) == DYNAMIC_CATEGORY
             assert instances["retired-runner"]["retired_at"] is not None
             assert instances["previous-runner"]["successor"] == "current-runner"
             with sqlite3.connect(root / "server.sqlite") as ledger:
                 seed_activity(ledger)
+                seed_runner_categories(ledger)
             snapshot = cli("runner", "activity")
             devbox, smallbox = snapshot["hosts"]
             assert (devbox["host_id"], devbox["running_slots"], devbox["slot_limit"]) == ("devbox", 3, 6)
@@ -130,8 +158,10 @@ def main():
             assert previous["runs"][0]["started_at"] is None
             assert 258 <= snapshot["observed_at"] - current["runs"][0]["started_at"] < 270
             if args.web:
-                subprocess.run(["node", WEB / "tests/resources.mjs"], check=True, timeout=48,
-                               env={**env, "TEND_RESOURCES_DB": str(root / "server.sqlite")})
+                subprocess.run(["node", WEB / "tests/resources.mjs"], check=True, timeout=60,
+                               env={**env, "TEND_RESOURCES_DB": str(root / "server.sqlite"),
+                                    "TEND_RESOURCES_CATEGORY_CONFIG": str(categories),
+                                    **({"TEND_SCREENSHOTS": str(args.screenshots)} if args.screenshots else {})})
             with sqlite3.connect(root / "server.sqlite") as ledger:
                 ledger.execute("UPDATE runners SET last_seen = unixepoch() - 60 WHERE id = 'current-runner'")
             offline = cli("runner", "activity")["hosts"][0]["runners"][0]
