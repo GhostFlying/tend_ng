@@ -1045,7 +1045,7 @@ impl Store {
             return Ok(());
         }
         if answers.is_empty() {
-            reports::publish_stage_fallback(&tx, seq)?;
+            reports::publish_fallback(&tx, seq)?;
         }
         for (index, answer) in answers.iter().enumerate() {
             let id = protocol::new_id();

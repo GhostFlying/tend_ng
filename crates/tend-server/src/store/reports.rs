@@ -144,10 +144,10 @@ pub fn context(
     ))
 }
 
-// A report-bound question needs the authored stage result even when Router
-// has exhausted recovery or emitted no answer. Publish once via the normal
-// report mapping and attachment path, without changing the Router outcome.
-pub(super) fn publish_stage_fallback(db: &Connection, input: i64) -> Result<()> {
+// A new original or a report-bound question needs the authored result even
+// when Router exhausted recovery or emitted no answer. Use the normal report
+// mapping and attachment path, without changing the Router outcome.
+pub(super) fn publish_fallback(db: &Connection, input: i64) -> Result<()> {
     let id = protocol::new_id();
     if db.execute(
         "INSERT INTO chat_messages (id, chat_id, text, reply_to)
@@ -159,7 +159,14 @@ pub(super) fn publish_stage_fallback(db: &Connection, input: i64) -> Result<()> 
          FROM router_inputs i JOIN issue_reports r ON r.id = i.report_id
          JOIN chat_messages source ON source.seq = i.message_seq
          WHERE i.seq = ?1 AND i.outcome IS NOT NULL
-           AND EXISTS (SELECT 1 FROM attention_report_dependencies d WHERE d.report_id = r.id)
+           AND (EXISTS (SELECT 1 FROM attention_report_dependencies d WHERE d.report_id = r.id)
+                OR EXISTS (
+                  SELECT 1 FROM report_artifacts f WHERE f.report_id = r.id
+                  AND NOT EXISTS (
+                    SELECT 1 FROM chat_artifacts c JOIN chat_messages m ON m.id = c.message_id
+                    WHERE c.artifact_id = f.artifact_id AND m.reply_to = source.id
+                  )
+                ))
            AND NOT EXISTS (SELECT 1 FROM issue_report_publications p WHERE p.report_id = r.id)
            AND NOT EXISTS (SELECT 1 FROM report_artifacts link JOIN artifacts a ON a.id = link.artifact_id
                            WHERE link.report_id = r.id AND a.published = 0)",

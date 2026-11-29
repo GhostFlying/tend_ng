@@ -483,7 +483,7 @@ pub fn apply(
                     "SELECT seq FROM router_inputs WHERE report_id = ?1 AND outcome IS NOT NULL",
                     [report_id], |row| row.get::<_, i64>(0),
                 ).optional()? {
-                    super::reports::publish_stage_fallback(db, input)?;
+                    super::reports::publish_fallback(db, input)?;
                 }
             }
         }
