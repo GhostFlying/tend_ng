@@ -1028,11 +1028,13 @@ p.issue-objective {
 
 .child-agent-reply {
   width: 100%;
+  container-type: inline-size;
 }
 
 .child-agent-heading {
   display: flex;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 0 8px;
   align-items: center;
   color: var(--muted);
   font-size: 13px;
@@ -1052,7 +1054,29 @@ p.issue-objective {
   text-overflow: ellipsis;
 }
 .child-agent-source {
+  flex: none;
   max-width: 30%;
+}
+.child-agent-heading > strong {
+  flex: none;
+  max-width: 100%;
+  white-space: nowrap;
+}
+.child-agent-heading > strong > a,
+.child-agent-heading > strong:not(:has(a)) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.child-agent-preview {
+  flex: 1 1 12ch;
+  min-width: 0;
+}
+@container (max-width: 32rem) {
+  .child-agent-preview {
+    flex-basis: 100%;
+    padding-inline-start: 28px;
+  }
 }
 .child-agent-reply strong {
   color: var(--label);

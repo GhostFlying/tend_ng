@@ -1,5 +1,5 @@
 import { AgentName } from "./AgentName";
-import { useState, type ReactNode } from "react";
+import { memo, useState, type ReactNode } from "react";
 import {
   issueLink,
   issueTitle,
@@ -8,6 +8,7 @@ import {
   type Message,
 } from "./api";
 import { Markdown } from "./Markdown";
+import { markdownPreview } from "./markdownPreview";
 
 type NativeReply = NonNullable<IssueMessage["native_reply"]>;
 
@@ -17,6 +18,14 @@ const primaryLabels: Record<NativeReply["primary"], string> = {
   report: "交付报告",
   review: "评审结论",
 };
+
+const ChildReplyPreview = memo(function ChildReplyPreview({
+  text,
+}: {
+  text: string;
+}) {
+  return <span className="child-agent-preview">{markdownPreview(text)}</span>;
+});
 
 function OriginalReply({
   text,
@@ -88,7 +97,6 @@ export function IssueAgentReply({
   );
 
   if (descendant && nativeReply.primary !== "message") {
-    const firstLine = message.text.trimStart().split("\n", 1)[0];
     return (
       <li className="message" id={`message-${message.id}`}>
         <div className="child-agent-reply">
@@ -115,7 +123,7 @@ export function IssueAgentReply({
                 preview={message.agent_preview}
               />
             </strong>
-            <span className="child-agent-preview">{firstLine}</span>
+            <ChildReplyPreview text={message.text} />
           </div>
           <div id={`child-reply-${message.id}`} hidden={!open}>
             {open && (
