@@ -60,9 +60,17 @@ elif path == "/open-apis/im/v1/chats" and method == "POST":
         sys.exit(1)
     rowid = db.execute("SELECT rowid FROM creations WHERE key=?", (params["uuid"],)).fetchone()[0]
     data = {"chat_id": f"oc_group{rowid + 1}"}
-elif path == "/open-apis/im/v1/chats/oc_group":
+elif path.rsplit("/", 1)[0] == "/open-apis/im/v1/chats" and path.rsplit("/", 1)[1] in chats:
     assert identity == "user" and method == "GET"
     data = {"chat_mode": "group", "chat_type": "private"}
+    if (root / "group-counts.json").exists():
+        counts = json.loads((root / "group-counts.json").read_text())
+        if counts is None:
+            sys.exit(1)
+        data.update(counts)
+elif path == "/open-apis/bot/v3/info":
+    assert identity == "bot" and method == "GET"
+    data = {"open_id": "ou_tend"}  # lark-cli unwraps the native bot object.
 elif path.endswith("/members/is_in_chat"):
     assert any(path.startswith(f"/open-apis/im/v1/chats/{chat}/") for chat in chats) and method == "GET"
     data = {"is_in_chat": True}
@@ -114,7 +122,7 @@ elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1
         rows = [db.execute("SELECT * FROM messages WHERE id=?", (i,)).fetchone() for i in ids]
     else:
         chat = params["container_id"]
-        assert chat in chats and params["container_id_type"] == "chat"
+        assert chat in chats and params["container_id_type"] == "chat" and params["with_sender_name"]
         # The threaded response is deliberately absent from chat history.
         rows = db.execute("SELECT * FROM messages WHERE chat=? AND parent IS NULL AND created>=? AND created<? ORDER BY created",
                           (chat, int(params["start_time"]) * 1000, int(params["end_time"]) * 1000)).fetchall()
@@ -126,6 +134,9 @@ elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1
                 "body": {"content": json.dumps({"text": row["text"]})}}
         if row["parent"]:
             item.update(parent_id=row["parent"], thread_id="omt_discussion")
+        extra = db.execute("SELECT fields FROM message_meta WHERE id=?", (row["id"],)).fetchone()
+        if extra:
+            item.update(json.loads(extra[0]))
         items.append(item)
     data = {"has_more": False, "items": items}
 else:

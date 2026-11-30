@@ -29,6 +29,7 @@ cases[PINNED_REVIEW] = {"dispatch": True}
 BOARD_WAITING = "顺带准备另一个仓库的发布记录。"
 cases[BOARD_WAITING] = {"dispatch": True}
 RECORD_ISSUE = "先记下稍后整理发布说明。"
+RECORD_FEISHU_QUEUE = "Record the Feishu Queue fixture without starting it."
 START_ISSUE = "开始刚才记下的发布说明。"
 PARK_ISSUE = "Park fixture Issue "
 PARK_FOREIGN_ISSUE = "Reject parking foreign fixture Issue "
@@ -42,6 +43,8 @@ DIRECT_CASES = {
     "Deliver an example plan, then wait for my decision.": ("stage", "investigation"),
     "Dispatch legacy example work.": ("legacy", "issue-router"),
     "Check stage support across a Server upgrade.": ("stage-compat", "issue-router"),
+    "请设计任务摘要导出，等我批准对应版本后再实现。飞书 Queue fixture。": ("Feishu Queue fixture", "implementation"),
+    "Hold the only slot for the Feishu Queue fixture.": ("Feishu Queue blocker", "implementation"),
 }
 DIRECT_REVIEW_REPLY = "Review the example candidate."
 DIRECT_STAGE_REPLY = "Close the delivered example plan."
@@ -54,6 +57,7 @@ for prompt in DIRECT_CASES:
     cases[prompt] = {"answer": "Assigned the requested work."}
 
 cases[RECORD_ISSUE] = {"answer": "已记下，稍后再做。"}
+cases[RECORD_FEISHU_QUEUE] = {"answer": "Recorded without a Task."}
 cases[START_ISSUE] = {"answer": "已经安排原 Issue 开工。"}
 cases[REGISTERED_REVIEW] = {"answer": "I’ve queued the read-only review."}
 cases["Is UnregisteredRepo in the list?"] = {"answer": "No, that repository is not registered."}
@@ -511,8 +515,11 @@ for line in sys.stdin:
                         sys.exit(0)
                     assert receipt["question_message_id"] == saved.read_text()
                 answer = case["answer"]
-            elif text == RECORD_ISSUE:
-                arguments = {"title": "稍后整理发布说明", "objective": text, "repo_ids": ["release-notes"]}
+            elif text in (RECORD_ISSUE, RECORD_FEISHU_QUEUE):
+                arguments = ({"title": "稍后整理发布说明", "objective": text, "repo_ids": ["release-notes"]}
+                             if text == RECORD_ISSUE else
+                             {"title": "Feishu Queue backlog fixture", "objective": text,
+                              "repo_ids": ["example"], "category": "implementation"})
                 token = params["clientUserMessageId"]
                 receipt = decision_tool("tend_record_issue", arguments, thread_id, turn_id, token)
                 assert receipt == decision_tool("tend_record_issue", arguments, thread_id, turn_id, token)

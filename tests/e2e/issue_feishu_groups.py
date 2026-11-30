@@ -34,9 +34,7 @@ def running_runner(binary, root, env):
             runner.wait(timeout=8)
 
 
-def run(args, root):
-    address = free_port()
-    prepare(root, free_port())
+def setup_provider(root, address):
     home = root / "codex"
     home.mkdir()
     env = {**os.environ, "TEND_TOKEN": "fixture-group-only", "TEND_URL": f"http://{address}",
@@ -46,6 +44,7 @@ def run(args, root):
         db.executescript("""
             CREATE TABLE calls(method,path,identity);
             CREATE TABLE messages(id PRIMARY KEY,created,author_type,author,name,text,parent,chat);
+            CREATE TABLE message_meta(id PRIMARY KEY, fields);
             CREATE TABLE creations(key PRIMARY KEY,owner,type,avatar);
             CREATE TABLE attempts(key,text);
         """)
@@ -54,6 +53,13 @@ def run(args, root):
     lark.chmod(0o700)
     config = root / "feishu.json"
     config.write_text(json.dumps({"owner_open_id": "ou_owner", "profile": "fixture-user", "cli": "./fixture-lark"}))
+    return env, provider, config
+
+
+def run(args, root):
+    address = free_port()
+    prepare(root, free_port())
+    env, provider, config = setup_provider(root, address)
 
     def start():
         return server(args.server, root, env, listen=address, web_origin="https://tend.example",

@@ -142,6 +142,7 @@ pub(crate) struct Incoming<'a> {
     pub author_id: &'a str,
     pub author_name: &'a str,
     pub owner: bool,
+    pub immediate: bool,
     pub time: i64,
     pub text: &'a str,
     pub parent: Option<&'a str>,
@@ -300,8 +301,7 @@ impl Store {
         let answered =
             m.owner && apply_quoted_answer(&tx, &binding.issue, &local, m.text, quote.as_ref())?;
         if !answered {
-            let urgent = m.owner && m.text.split_whitespace().next() == Some("/now");
-            let task = if urgent {
+            let task = if m.immediate {
                 coordination::target_task(&tx, &binding.issue)?
             } else {
                 coordination::latest_task(&tx, &binding.issue)?
@@ -328,13 +328,13 @@ impl Store {
                 |r| r.get(0),
             )?;
             if let Some(task) = task {
-                deliver_discussion(&tx, &task, &local, summary, urgent, now)?;
+                deliver_discussion(&tx, &task, &local, summary, m.immediate, now)?;
             } else {
-                // Backlog has no executable Task yet. The first claim picks up
+                // Backlog has no executable Task yet. The first Task picks up
                 // the original messages without using group chat as admission.
                 tx.execute(
                     "INSERT INTO issue_group_unassigned(local_id,issue_id,summary,urgent,received_ms) VALUES(?,?,?,?,?)",
-                    params![local,binding.issue,summary,urgent,now],
+                    params![local,binding.issue,summary,m.immediate,now],
                 )?;
             }
         }
@@ -503,7 +503,7 @@ fn deliver_discussion(
     task: &str,
     id: &str,
     summary: String,
-    urgent: bool,
+    immediate: bool,
     now: i64,
 ) -> Result<()> {
     let message = issue_chat::message(db, id)?;
@@ -514,28 +514,27 @@ fn deliver_discussion(
         summary,
         cause: IssueInputCause::IssueMessage { message },
     };
-    coordination::enqueue_with_window(db, task, input, now, !urgent)
+    coordination::enqueue_with_window(db, task, input, now, !immediate)
 }
 
-pub(super) fn deliver_unassigned(db: &Connection, assignment: &str) -> Result<()> {
+pub(super) fn deliver_unassigned(db: &Connection, task: &str) -> Result<()> {
     let mut stmt = db.prepare_cached(
-        "SELECT q.local_id,q.summary,q.urgent,q.received_ms,t.id FROM runner_assignments a
-        JOIN tasks t ON t.id=a.task_id JOIN issue_group_unassigned q ON q.issue_id=t.issue_id
-        JOIN issue_messages m ON m.id=q.local_id WHERE a.id=? ORDER BY m.seq",
+        "SELECT q.local_id,q.summary,q.urgent,q.received_ms FROM tasks t
+        JOIN issue_group_unassigned q ON q.issue_id=t.issue_id
+        JOIN issue_messages m ON m.id=q.local_id WHERE t.id=? ORDER BY m.seq",
     )?;
     let pending = stmt
-        .query_map([assignment], |row| {
+        .query_map([task], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, bool>(2)?,
                 row.get::<_, i64>(3)?,
-                row.get::<_, String>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, summary, urgent, received, task) in pending {
-        deliver_discussion(db, &task, &id, summary, urgent, received)?;
+    for (id, summary, immediate, received) in pending {
+        deliver_discussion(db, task, &id, summary, immediate, received)?;
         db.execute("DELETE FROM issue_group_unassigned WHERE local_id=?", [id])?;
     }
     Ok(())

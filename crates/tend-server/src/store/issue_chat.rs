@@ -311,7 +311,7 @@ pub fn record_takeover(db: &Connection, assignment: &str) -> Result<()> {
         )? == 1,
         "takeover needs an accepted assignment"
     );
-    super::feishu_groups::deliver_unassigned(db, assignment)
+    Ok(())
 }
 
 pub fn record_run(db: &Connection, run: &str) -> Result<()> {

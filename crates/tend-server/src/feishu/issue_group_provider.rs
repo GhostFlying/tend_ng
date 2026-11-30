@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::{cell::OnceCell, collections::HashSet};
 
 pub(super) struct GroupMessage {
     pub(super) id: String,
@@ -16,10 +16,57 @@ pub(super) struct GroupMessage {
     pub(super) text: String,
     pub(super) parent: Option<String>,
     pub(super) thread: Option<String>,
+    pub(super) human: bool,
+    pub(super) mentions_tend: bool,
 }
 
 fn id_field<'a>(raw: &'a Value, field: &str, prefix: &str) -> Option<&'a str> {
     raw[field].as_str().filter(|id| provider_id(id, prefix))
+}
+
+#[derive(Default)]
+pub(super) struct GroupBot {
+    app_id: Option<String>,
+    open_id: Option<String>,
+}
+
+impl GroupBot {
+    fn mentioned(&self, raw: &Value) -> bool {
+        raw["mentions"].as_array().into_iter().flatten().any(|m| {
+            let (target, id) = match m["id_type"].as_str() {
+                Some("app_id") => (self.app_id.as_deref(), m["id"].as_str()),
+                Some("open_id") => (self.open_id.as_deref(), m["id"].as_str()),
+                None if m["id"].is_object() => {
+                    (self.open_id.as_deref(), m["id"]["open_id"].as_str())
+                }
+                _ => return false,
+            };
+            target.is_some() && id == target
+        })
+    }
+
+    fn is_other_bot(&self, sender: &Value) -> bool {
+        let app = id_field(sender, "id", "cli_");
+        let open = id_field(sender, "open_bot_id", "ou_")
+            .or_else(|| id_field(sender, "id", "ou_"))
+            .or_else(|| id_field(&sender["id"], "open_id", "ou_"));
+        // Suppress echoes even when the send receipt was lost, and do not
+        // ingest a bot row whose identity cannot be distinguished from ours.
+        let matches = |a: Option<&str>, b: Option<&str>| a.zip(b).map(|(a, b)| a == b);
+        let app = matches(app, self.app_id.as_deref());
+        let open = matches(open, self.open_id.as_deref());
+        app != Some(true) && open != Some(true) && (app == Some(false) || open == Some(false))
+    }
+}
+
+fn user_count(data: &Value) -> Option<u64> {
+    // The provider reports user_count and bot_count separately. Never infer a
+    // single human from a total, a missing field, or a membership read error.
+    let count = &data["user_count"];
+    count
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .or_else(|| count.as_u64())
 }
 
 fn request_key(key: &str) -> Result<String> {
@@ -132,19 +179,25 @@ impl Reader {
             .into())
     }
 
-    pub(super) fn group_check(&self, chat: &str) -> Result<()> {
+    fn group_details(&self, chat: &str) -> Result<Value> {
         ensure!(provider_id(chat, "oc_"), "invalid Feishu group ID");
+        self.access()
+            .message_api(&format!("/open-apis/im/v1/chats/{chat}"), json!({}))
+            .map_err(|_| anyhow!("Feishu group unavailable"))
+    }
+
+    pub(super) fn group_user_count(&self, chat: &str) -> Option<u64> {
+        user_count(&self.group_details(chat).ok()?)
+    }
+
+    pub(super) fn group_check(&self, chat: &str) -> Result<Option<u64>> {
         self.group_identity()?;
-        let path = format!("/open-apis/im/v1/chats/{chat}");
-        let data = self
-            .access()
-            .message_api(&path, json!({}))
-            .map_err(|_| anyhow!("Feishu group unavailable"))?;
+        let data = self.group_details(chat)?;
         ensure!(
             data["chat_mode"] == "group" && data["chat_type"] == "private",
             "expected a private Feishu group"
         );
-        let member = format!("{path}/members/is_in_chat");
+        let member = format!("/open-apis/im/v1/chats/{chat}/members/is_in_chat");
         let user = self
             .access()
             .message_api(&member, json!({}))
@@ -158,7 +211,36 @@ impl Reader {
             bot["is_in_chat"] == true,
             "Feishu bot is outside this group"
         );
-        Ok(())
+        Ok(user_count(&data))
+    }
+
+    fn group_bot(&self) -> GroupBot {
+        let Ok(identity) = self.access().read(&["whoami", "--as", "bot"]) else {
+            return GroupBot::default();
+        };
+        if identity["brand"] != "feishu"
+            || identity["identity"] != "bot"
+            || identity["available"] != true
+        {
+            return GroupBot::default();
+        }
+        let Some(app) = id_field(&identity, "appId", "cli_") else {
+            return GroupBot::default();
+        };
+        let open_id = self
+            .group_bot_api("GET", "/open-apis/bot/v3/info", None, None, false)
+            .ok()
+            .and_then(|data| {
+                // The native endpoint returns a top-level bot object. The
+                // CLI unwraps it into data when it is the only payload key.
+                id_field(&data["bot"], "open_id", "ou_")
+                    .or_else(|| id_field(&data, "open_id", "ou_"))
+                    .map(str::to_owned)
+            });
+        GroupBot {
+            app_id: Some(app.to_owned()),
+            open_id,
+        }
     }
 
     pub(super) fn group_messages(
@@ -167,6 +249,7 @@ impl Reader {
         start_seconds: i64,
         end_seconds: i64,
         page: Option<&str>,
+        bot: &OnceCell<GroupBot>,
     ) -> Result<(Vec<GroupMessage>, Option<String>)> {
         ensure!(
             provider_id(chat, "oc_") && start_seconds <= end_seconds,
@@ -182,10 +265,11 @@ impl Reader {
                 .context("invalid Feishu group cursor")?,
         };
         let access = self.access();
-        let (mut native, next) = match stage {
+        let (native, next) = match stage {
             "history" => {
                 let mut params = json!({"container_id_type":"chat","container_id":chat,"page_size":50,
-                    "sort_type":"ByCreateTimeAsc","start_time":start_seconds.to_string(),"end_time":end_seconds.to_string()});
+                    "sort_type":"ByCreateTimeAsc","start_time":start_seconds.to_string(),"end_time":end_seconds.to_string(),
+                    "with_sender_name":true});
                 if !token.is_empty() {
                     params["page_token"] = json!(token);
                 }
@@ -260,44 +344,26 @@ impl Reader {
             }
             _ => anyhow::bail!("invalid Feishu group cursor"),
         };
-        // A response can be lost after the bot successfully sent it. Suppress
-        // our own app on the provider identity even before a message receipt exists.
-        if native.iter().any(|r| r["sender"]["sender_type"] == "app") {
-            let identity = access
-                .read(&["whoami", "--as", "bot"])
-                .map_err(|_| anyhow!("Feishu bot identity unavailable"))?;
+        let mut messages = Vec::new();
+        for raw in native {
             ensure!(
-                identity["brand"] == "feishu"
-                    && identity["identity"] == "bot"
-                    && identity["available"] == true,
-                "Feishu bot unavailable"
+                raw["chat_id"].is_null() || raw["chat_id"] == chat,
+                "Feishu message belongs to another group"
             );
-            let app = id_field(&identity, "appId", "cli_").context("Feishu bot app ID missing")?;
-            let needs_open_id = native.iter().any(|r| {
-                r["sender"]["sender_type"] == "app"
-                    && sender_open_id(r).is_some_and(|id| provider_id(id, "ou_"))
-            });
-            let bot = if needs_open_id {
-                let data =
-                    self.group_bot_api("GET", "/open-apis/bot/v3/info", None, None, false)?;
-                Some(
-                    id_field(&data, "open_id", "ou_")
-                        .context("Feishu bot Open ID missing")?
-                        .to_owned(),
-                )
-            } else {
-                None
-            };
-            native.retain(|raw| {
-                let sender = sender_open_id(raw);
-                raw["sender"]["sender_type"] != "app"
-                    || !(sender == Some(app) || bot.as_deref().is_some_and(|id| sender == Some(id)))
-            });
+            if raw["msg_type"] == "system" || raw["sender"]["sender_type"] == "system" {
+                continue;
+            }
+            let is_bot = matches!(raw["sender"]["sender_type"].as_str(), Some("app" | "bot"));
+            let has_mentions = raw["mentions"].as_array().is_some_and(|m| !m.is_empty());
+            let identity = (is_bot || has_mentions).then(|| bot.get_or_init(|| self.group_bot()));
+            if is_bot && !identity.is_some_and(|ids| ids.is_other_bot(&raw["sender"])) {
+                continue;
+            }
+            let mut message = parse_group_message(chat, &raw)?;
+            message.mentions_tend =
+                message.human && identity.is_some_and(|ids| ids.mentioned(&raw));
+            messages.push(message);
         }
-        let messages = native
-            .iter()
-            .map(|raw| parse_group_message(chat, raw))
-            .collect::<Result<Vec<_>>>()?;
         Ok((messages, next))
     }
 
@@ -411,9 +477,13 @@ fn parse_group_message(chat: &str, raw: &Value) -> Result<GroupMessage> {
         });
     // An app sender may legitimately have an ou_ ID. Namespace it so it can
     // never match the configured user's identity when deciding an Attention.
-    let sender = sender_open_id(raw).unwrap_or_default();
-    let author_id = if raw["sender"]["sender_type"] == "user" && provider_id(sender, "ou_") {
-        sender.into()
+    let human = raw["sender"]["sender_type"] == "user";
+    let open_id = sender_open_id(raw).filter(|id| provider_id(id, "ou_"));
+    let sender = open_id
+        .or_else(|| raw["sender"]["id"].as_str())
+        .unwrap_or_default();
+    let author_id = if let (true, Some(open_id)) = (human, open_id) {
+        open_id.into()
     } else {
         format!(
             "feishu:{kind}:{sender}",
@@ -435,12 +505,57 @@ fn parse_group_message(chat: &str, raw: &Value) -> Result<GroupMessage> {
         text,
         parent: parent.filter(|p| *p != id).map(str::to_owned),
         thread: thread.map(str::to_owned),
+        human: human && raw["deleted"] != true,
+        mentions_tend: false,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_observed_user_count_establishes_a_single_human() {
+        assert_eq!(
+            user_count(&json!({"user_count":"1","bot_count":"8"})),
+            Some(1)
+        );
+        assert_eq!(user_count(&json!({"user_count":2})), Some(2));
+        for response in [
+            json!({"bot_count":"1"}),
+            json!({"user_count":-1}),
+            json!({"user_count":true}),
+            json!({"user_count":"unknown"}),
+        ] {
+            assert_eq!(user_count(&response), None);
+        }
+    }
+
+    #[test]
+    fn only_structured_ids_can_identify_the_current_application() {
+        let bot = GroupBot {
+            app_id: Some("cli_tend".into()),
+            open_id: Some("ou_tend".into()),
+        };
+        for mention in [
+            json!({"id":"cli_tend","id_type":"app_id"}),
+            json!({"id":"ou_tend","id_type":"open_id"}),
+            json!({"id":{"open_id":"ou_tend"}}),
+        ] {
+            assert!(bot.mentioned(&json!({"mentions":[mention]})));
+        }
+        assert!(!bot.mentioned(&json!({"mentions":[
+            {"id":"ou_tend","id_type":"user_id","name":"Tend"},
+            {"id":"ou_other","id_type":"open_id","name":"Tend"},
+            {"id":"all","id_type":"open_id"}
+        ],"body":{"content":"{\"text\":\"@Tend\"}"}})));
+        assert!(!GroupBot::default().mentioned(&json!({"mentions":[{"id_type":"open_id"}]})));
+        assert!(!bot.is_other_bot(&json!({"id":"ou_tend"})));
+        assert!(!bot.is_other_bot(&json!({"id":"cli_tend"})));
+        assert!(!bot.is_other_bot(&json!({"open_bot_id":"ou_tend"})));
+        assert!(bot.is_other_bot(&json!({"id":"cli_other"})));
+    }
+
     #[test]
     fn group_reply_retains_provider_identity_and_quote_without_a_mention() {
         let mut raw = json!({"chat_id":"oc_group","message_id":"om_child","msg_type":"text","thread_id":"omt_discuss","parent_id":"om_question","root_id":"om_root","create_time":"1795512345678","sender":{"sender_type":"user","id_type":"open_id","id":"ou_me","sender_name":"User"},"body":{"content":"{\"text\":\"agree\"}"}});

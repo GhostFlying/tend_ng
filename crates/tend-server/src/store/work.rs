@@ -378,6 +378,9 @@ fn start_first_task(
         "UPDATE router_dispatches SET task_id = ?2 WHERE operation_id = ?1",
         params![operation, task],
     )?;
+    // The first Task becomes a Queue target at commit, even without a
+    // Runner. Attach earlier group inputs before later inputs can flush it.
+    super::feishu_groups::deliver_unassigned(db, &task)?;
     super::runner::freeze_task_agents(db, &task)?;
     let issue = db.query_row(
         &format!("{DISPATCH_QUERY} WHERE t.id = ?1"),

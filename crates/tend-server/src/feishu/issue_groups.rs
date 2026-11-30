@@ -1,3 +1,4 @@
+use super::issue_group_provider::GroupBot;
 use super::{Reader, now};
 use crate::store::{
     Store,
@@ -5,6 +6,7 @@ use crate::store::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
+    cell::OnceCell,
     collections::{HashMap, HashSet},
     path::Path,
     thread,
@@ -42,15 +44,25 @@ fn cycle(store: &mut Store, reader: &Reader, origin: &str) -> Result<()> {
         }
         return Ok(());
     }
+    let bot = OnceCell::new();
     for mut g in groups {
-        if !g.active {
+        let user_count = if g.active {
+            g.chat
+                .as_deref()
+                .and_then(|chat| reader.group_user_count(chat))
+        } else {
             let linked = if let Some(chat) = &g.chat {
-                reader.group_check(chat).map(|()| chat.clone())
+                reader.group_check(chat).map(|count| (chat.clone(), count))
             } else {
-                reader.group_create(&g.id, &format!("Tend #{} · {}", g.number, g.title))
+                reader
+                    .group_create(&g.id, &format!("Tend #{} · {}", g.number, g.title))
+                    .map(|chat| {
+                        let count = reader.group_user_count(&chat);
+                        (chat, count)
+                    })
             };
-            let chat = match linked {
-                Ok(chat) => chat,
+            let (chat, count) = match linked {
+                Ok(linked) => linked,
                 Err(_) => {
                     store.group_error(&g.id, Some("group_setup_failed"))?;
                     continue;
@@ -60,7 +72,8 @@ fn cycle(store: &mut Store, reader: &Reader, origin: &str) -> Result<()> {
                 continue;
             }
             g.chat = Some(chat);
-        }
+            count
+        };
         let chat = g
             .chat
             .as_deref()
@@ -68,7 +81,7 @@ fn cycle(store: &mut Store, reader: &Reader, origin: &str) -> Result<()> {
         // Failures in a send or pin do not disable inbound discussions.
         let nav = sync_navigation(store, reader, origin, &g, chat);
         let send = sync_outbox(store, reader, origin, &g, chat);
-        let receive = sync_history(store, reader, &g, chat);
+        let receive = sync_history(store, reader, &g, chat, user_count == Some(1), &bot);
         let error = if receive.is_err() {
             Some("read_group_history_failed")
         } else if send.is_err() {
@@ -159,7 +172,14 @@ fn sync_outbox(
     Ok(())
 }
 
-fn sync_history(store: &mut Store, reader: &Reader, g: &Binding, chat: &str) -> Result<()> {
+fn sync_history(
+    store: &mut Store,
+    reader: &Reader,
+    g: &Binding,
+    chat: &str,
+    single_human: bool,
+    bot: &OnceCell<GroupBot>,
+) -> Result<()> {
     // Only commit a window once ordinary posts and thread search have both
     // completed. Search may surface the earlier side of an interleaved reply.
     let end = now();
@@ -178,7 +198,8 @@ fn sync_history(store: &mut Store, reader: &Reader, g: &Binding, chat: &str) -> 
             if !store.group_live(&g.id)? {
                 return Ok(());
             }
-            let (messages, next) = reader.group_messages(chat, start, until, page.as_deref())?;
+            let (messages, next) =
+                reader.group_messages(chat, start, until, page.as_deref(), bot)?;
             // Search mget may enrich a history entry with its sender name.
             window.extend(
                 messages
@@ -205,7 +226,8 @@ fn sync_history(store: &mut Store, reader: &Reader, g: &Binding, chat: &str) -> 
                     id: &message.id,
                     author_id: &message.author_id,
                     author_name: &message.author_name,
-                    owner: message.author_id == reader.owner_open_id,
+                    owner: message.human && message.author_id == reader.owner_open_id,
+                    immediate: message.human && (single_human || message.mentions_tend),
                     time: message.created_at,
                     text: &message.text,
                     parent: message.parent.as_deref(),

@@ -36,6 +36,7 @@ fn input<'a>(id: &'a str, owner: bool, text: &'a str, parent: Option<&'a str>) -
         author_id: if owner { "ou_owner" } else { "ou_member" },
         author_name: "Member",
         owner,
+        immediate: false,
         time: 42,
         text,
         parent,
@@ -47,7 +48,7 @@ fn count(db: &Connection, sql: &str) -> Result<i64> {
 }
 
 #[test]
-fn timeline_receipts_keep_the_child_deadline_and_owner_now_flushes_it() -> Result<()> {
+fn timeline_receipts_keep_the_child_deadline_when_group_input_flushes_it() -> Result<()> {
     use protocol::IssueInputReceiptState::{Delayed, Queued};
 
     let (mut store, binding) = setup()?;
@@ -117,11 +118,17 @@ fn timeline_receipts_keep_the_child_deadline_and_owner_now_flushes_it() -> Resul
     store.ingest_group_message(
         &binding,
         "oc_test",
-        input("om_2", true, "/now Please review", None),
+        Incoming {
+            immediate: true,
+            ..input("om_2", false, "@_user_1 Please review", None)
+        },
     )?;
     let flushed = store.issue_messages("issue", i64::MAX)?.unwrap();
     assert_eq!(flushed.messages.len(), 3);
-    assert_eq!(flushed.messages.last().unwrap().text, "/now Please review");
+    assert_eq!(
+        flushed.messages.last().unwrap().text,
+        "@_user_1 Please review"
+    );
     let [queued] = flushed.receipts.unwrap().batches.try_into().ok().unwrap();
     assert!(matches!(queued.state, Queued));
     assert_eq!(queued.batch_id, migrated.batch_id);
@@ -574,7 +581,7 @@ fn quoted_approval_cannot_change_version_or_speak_for_the_owner() -> Result<()> 
 }
 
 #[test]
-fn backlog_discussion_is_delivered_on_the_first_claim() -> Result<()> {
+fn backlog_discussion_can_attach_without_a_runner_claim() -> Result<()> {
     let (mut store, _) = setup()?;
     let status = store.change_group("child", "bind-child", "bind", Some("oc_child"))?;
     store.activate_group(status["binding_id"].as_str().unwrap(), "oc_child")?;
@@ -601,12 +608,10 @@ fn backlog_discussion_is_delivered_on_the_first_claim() -> Result<()> {
     );
     store.db.execute_batch(
         "INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
-        VALUES('new-task','child','implementation','accepted','[]','[]');
-        INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
-        VALUES('new-claim','new-task','runner','{}','accepted',0);",
+        VALUES('new-task','child','implementation','awaiting_assignment','[]','[]');",
     )?;
-    deliver_unassigned(&store.db, "new-claim")?;
-    deliver_unassigned(&store.db, "new-claim")?;
+    deliver_unassigned(&store.db, "new-task")?;
+    deliver_unassigned(&store.db, "new-task")?;
     assert_eq!(
         count(
             &store.db,
