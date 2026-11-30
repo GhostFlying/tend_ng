@@ -84,7 +84,8 @@ database.executescript("""
         client_id TEXT PRIMARY KEY,
         thread_id TEXT NOT NULL,
         input TEXT NOT NULL,
-        context TEXT
+        context TEXT,
+        routing_only INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS dispatch_receipts (input TEXT PRIMARY KEY, receipt TEXT NOT NULL);
 """)
@@ -379,8 +380,8 @@ for line in sys.stdin:
                 case = cases[text]
             with database:
                 database.execute(
-                    "INSERT INTO start_requests VALUES (?, ?, ?, ?)",
-                    (params["clientUserMessageId"], thread_id, text, context),
+                    "INSERT INTO start_requests VALUES (?, ?, ?, ?, ?)",
+                    (params["clientUserMessageId"], thread_id, text, context, routing_only),
                 )
             starts = database.execute(
                 "SELECT COUNT(*) FROM start_requests WHERE input = ?", (text,)
@@ -411,7 +412,6 @@ for line in sys.stdin:
                 if not case.get("dispatch"):
                     assert replay["committed_dispatches"] == [], replay
             if source := case.get("handoff_source"):
-                assert routing_only
                 page = source["source_history"]
                 assert source["href"] == f"/discussions?chat={source['discussion_chat_id']}"
                 assert all(m["href"] == f"{source['href']}#message-{m['id']}" for m in page["messages"])
@@ -426,6 +426,14 @@ for line in sys.stdin:
                     if m["role"] == "assistant":
                         fixture_call("tend_dispatch_issue", {**work, "source_message_ids": [m["id"]]}, success=False)
                         break
+                probe = release.with_suffix(".handoff-out-of-scope.json")
+                if probe.exists():
+                    pair = json.loads(probe.read_text())
+                    if source["discussion_chat_id"] == pair["chat"]:
+                        for invalid in pair["ids"]:
+                            denied = fixture_call("tend_dispatch_issue",
+                                                  {**work, "source_message_ids": [invalid]}, success=False)
+                            assert "in this Discussion before the handoff" in denied["error"]
                 assert fixture_call("tend_read_handoff_source", {"before": 2**63 - 1}) == page
                 answer = "Router 已收到讨论转交，可以在已授权范围内协助。"
                 if "Fixture final instruction for authorized handoff" in str(page):

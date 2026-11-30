@@ -484,11 +484,19 @@ def run(args, root, *, rule_races=False, provider_shutdown=None, design=False, c
         received = wait_for(lambda: cli("discussion", "handoff-status", existing, via),
                             lambda r: r["request"]["status"] == "sent")
         via_message_id = received["request"]["message_id"]
-        via_message = next(m for m in cli("chat", "read", "main")["messages"] if m["id"] == via_message_id)
+        messages = wait_for(lambda: cli("chat", "read", "main")["messages"],
+                            lambda rows: any(m["id"] == via_message_id and m["router_state"] == "completed" for m in rows))
+        [via_message] = [m for m in messages if m["id"] == via_message_id]
         assert "用户补充" in via_message["text"] and "不实施" in via_message["text"]
+        for message_id, expected in ((sent, 1), (via_message_id, 0)):
+            [(attempt,)] = sql(db, """SELECT a.id FROM router_attempts a
+                JOIN router_inputs i ON i.seq=a.seq JOIN chat_messages m ON m.seq=i.message_seq
+                WHERE m.id=?""", message_id)
+            assert sql(root / "app.sqlite", "SELECT routing_only FROM start_requests WHERE client_id=?", attempt) == [(expected,)]
         assert use("read", id)["handoffs"][0]["handoff"] == direct
         assert sql(db, "SELECT count(*) FROM router_dispatches") == [(0,)]
         print("PASS CLI and Web reference path, immutable revision, lost response, original Main Chat message, and #117 source authorization", flush=True)
+        print("PASS direct Feishu bridge retains restricted Router; user-clicked Discussion with attached Feishu evidence uses the normal Router", flush=True)
 
         # Consume a rich QA prompt with a child that acknowledges thread/start
         # then stops reading its 4 KiB stdin pipe. Queue another existing

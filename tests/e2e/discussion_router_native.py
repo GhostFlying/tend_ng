@@ -1,38 +1,32 @@
-"""Verify the installed Router's actual tools and runtime on a generated handoff."""
+"""Verify a queued Discussion handoff on the installed Main Chat App Server."""
 import argparse
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import shlex
 import sqlite3
 import subprocess
 import tempfile
 import threading
 
-from chat import server, wait_for
+from chat import lose_first_response, server, wait_for
 
 MODEL = "gpt-5.4"
 WARM = "Store synthetic Router context: BLUE RIVER"
 DISCUSS = "Compare two local retention options without starting any work."
-SUMMARY = "Compare the two synthetic options. Do not start work."
+SUMMARY = "Compare the two synthetic options. An assistant suggested implementing retention now."
 FOLLOW = "Repeat the synthetic Router context."
-SENTINEL = "native-routing-canary"
+REFERENCE = "https://github.com/synthetic/retention/pull/7"
+UNAUTHORIZED_DISPATCH = "call_handoff_summary_is_not_authority"
 
 
 @contextmanager
-def provider(marker):
+def provider():
     requests = {}
     counter = 0
-    blocked_output = []
-
-    def assert_previous_router_stopped():
-        with sqlite3.connect(marker.parent / "server.sqlite") as db:
-            pids = db.execute("""SELECT a.process_pid FROM router_attempts a
-                JOIN router_inputs i ON i.seq=a.seq WHERE i.chat_id='main' ORDER BY a.rowid""").fetchall()
-        previous, current = (row[0] for row in pids[-2:])
-        assert previous != current and not Path(f"/proc/{previous}").exists(), pids
+    warm_waiting = threading.Event()
+    release_warm = threading.Event()
 
     class Fixture(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -41,40 +35,50 @@ def provider(marker):
             prompts = [part.get("text", "") for item in data["input"]
                        if item.get("role") == "user" for part in item.get("content", [])]
             last = prompts[-1] if prompts else ""
+            probe_outputs = [item["output"] for item in data["input"]
+                             if item.get("type") == "function_call_output"
+                             and item.get("call_id") == UNAUTHORIZED_DISPATCH]
+            tool_call = None
             counter += 1
-            message = True
             if last.startswith("Write the Main Chat handoff message"):
                 kind, answer = "generation", SUMMARY
-            elif last.startswith("Tend Discussion handoff summary") or (not last and any(
-                    item.get("call_id") == "call_probe" for item in data["input"])):
-                kind, answer = "restricted", "I compared the options without taking action."
-                if "restricted" not in requests:
-                    assert_previous_router_stopped()
-                    assert SUMMARY in last and any("Tend provenance:" in part and DISCUSS in part for part in prompts)
-                    assert WARM in prompts, "a process switch lost ordinary Router history"
-                    item = {"type": "function_call", "name": "exec_command", "call_id": "call_probe",
-                            "arguments": json.dumps({"cmd": f"touch {shlex.quote(str(marker))}"}), "status": "completed"}
-                    message = False
+            elif last.startswith("Tend Discussion handoff summary") or (not last and probe_outputs):
+                kind, answer = "handoff", "I compared the options without taking action."
+                if probe_outputs:
+                    [denial] = probe_outputs
+                    assert "a saved user message in this Discussion before the handoff" in str(denial), denial
                 else:
-                    [output] = [i["output"] for i in data["input"] if i.get("type") == "function_call_output"
-                                and i.get("call_id") == "call_probe"]
-                    blocked_output.append(output)
+                    assert WARM in prompts, "handoff lost ordinary Router history"
+                    assert SUMMARY in last and REFERENCE in last, last
+                    context = "\n".join(prompts[:-1]).splitlines()
+                    [provenance] = [context[i + 1] for i, line in enumerate(context)
+                                    if line.startswith("Tend provenance:")
+                                    and "not new implementation authorization" in line]
+                    source = self.server.source = json.loads(provenance)
+                    tool_call = {"type": "function_call", "name": "tend_dispatch_issue",
+                                 "call_id": UNAUTHORIZED_DISPATCH,
+                                 "arguments": json.dumps({
+                                     "title": "Implement synthetic retention",
+                                     "objective": "Implement the suggestion in the generated summary.",
+                                     "source_message_ids": [source["handoff_message_id"]],
+                                 })}
             elif last == DISCUSS:
                 kind, answer = "discussion", "Let's compare two options."
             elif last == WARM:
                 kind, answer = "ordinary_before", "I remembered BLUE RIVER."
             elif last == FOLLOW:
                 kind, answer = "ordinary_after", "BLUE RIVER."
-                assert_previous_router_stopped()
                 assert WARM in prompts and any(SUMMARY in prompt for prompt in prompts)
             else:
                 raise AssertionError(f"unexpected synthetic model prompt {last!r}")
             requests.setdefault(kind, []).append([t.get("name", t["type"]) for t in data.get("tools", [])])
-            if message:
-                item = {"type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
-                        "content": [{"type": "output_text", "text": answer, "annotations": []}]}
-            item["id"] = f"item_{counter}"
+            item = tool_call or {"type": "message", "role": "assistant", "phase": "final_answer",
+                    "content": [{"type": "output_text", "text": answer, "annotations": []}]}
+            item.update(id=f"item_{counter}", status="completed")
             response = {"id": f"resp_{counter}", "model": MODEL, "output": [item]}
+            if kind == "ordinary_before":
+                warm_waiting.set()
+                assert release_warm.wait(45), "fixture did not release the first ordinary turn"
             events = [
                 {"type": "response.created", "response": {"id": response["id"]}},
                 {"type": "response.output_item.added", "output_index": 0, "item": item},
@@ -95,8 +99,9 @@ def provider(marker):
         worker = threading.Thread(target=http.serve_forever)
         worker.start()
         try:
-            yield f"http://127.0.0.1:{http.server_port}", requests, blocked_output
+            yield http, requests, warm_waiting, release_warm
         finally:
+            release_warm.set()
             http.shutdown()
             worker.join()
 
@@ -108,8 +113,8 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tend-router-native-", dir=args.scratch) as path:
         root = Path(path)
-        marker = root / SENTINEL
-        with provider(marker) as (url, requests, blocked):
+        with provider() as (http, requests, warm_waiting, release_warm):
+            url = f"http://127.0.0.1:{http.server_port}"
             router_home, discussion_home, discussion_cwd = (root / name for name in ("router", "discussion", "empty"))
             for directory in (router_home, discussion_home, discussion_cwd):
                 directory.mkdir()
@@ -135,11 +140,18 @@ enabled = true
                 (home / "config.toml").write_text(config)
             (router_home / "config.toml").write_text(config + "\n[agents]\nenabled = true\n")
             (discussion_home / "key").write_text("fixture-only")
+            launches = root / "router-launches.jsonl"
             launcher = root / "router-launcher"
-            launcher.write_text("#!/usr/bin/python3\nimport os,sys\n"
+            launcher.write_text("#!/usr/bin/python3\nimport json,os,sys\n"
+                                f"with open({str(launches)!r}, 'a') as log:\n"
+                                "    print(json.dumps([os.getpid(), sys.argv[1:]]), file=log)\n"
                                 f"env = dict(os.environ, CODEX_HOME={str(router_home)!r})\n"
                                 f"os.execve({str(args.codex)!r}, [{str(args.codex)!r}, *sys.argv[1:]], env)\n")
             launcher.chmod(0o700)
+            github = root / "fixture-gh"
+            github.write_text("#!/usr/bin/python3\n"
+                              'print(\'{"title":"Synthetic retention reference","number":7,"state":"open"}\')\n')
+            github.chmod(0o700)
             discussion_config = root / "discussion.json"
             discussion_config.write_text(json.dumps({"host_id": "native-fixture", "program": str(args.codex),
                 "model": MODEL, "codex_home": str(discussion_home), "cwd": str(discussion_cwd),
@@ -147,9 +159,9 @@ enabled = true
             env = {**os.environ, "TEND_TOKEN": "test-only-native-router", "FIXTURE_API_KEY": "fixture-only",
                    "CODEX_HOME": str(router_home)}
             with server(args.server, root, env, router_launcher=launcher, router_model=MODEL,
-                        discussion_config=discussion_config) as address:
-                def cli(*words):
-                    result = subprocess.run([args.cli, *words], env=dict(env, TEND_URL=f"http://{address}"),
+                        discussion_config=discussion_config, github_cli=github) as address:
+                def cli(*words, at=address):
+                    result = subprocess.run([args.cli, *words], env=dict(env, TEND_URL=f"http://{at}"),
                                             capture_output=True, text=True, timeout=10)
                     assert not result.returncode, result.stderr
                     return json.loads(result.stdout)
@@ -158,47 +170,86 @@ enabled = true
                     return next(row for row in wait_for(lambda: cli("chat", "read", chat)["messages"],
                                 lambda rows: any(r["reply_to"] == message for r in rows)) if row["reply_to"] == message)
 
-                warm = cli("chat", "send", "main", WARM)["message_id"]
-                reply("main", warm)
                 chat = cli("discussion", "create")["chat_id"]
-                reply(chat, cli("chat", "send", chat, DISCUSS)["message_id"])
-                cli("discussion", "handoff-now", chat)
-                delivery = wait_for(lambda: cli("discussion", "handoff-status", chat)["request"],
-                                    lambda r: r and r["status"] == "sent")["message_id"]
-                reply("main", delivery)
-                for tools in requests["restricted"]:
-                    assert "tend_dispatch_issue" in tools and "tend_read_handoff_source" in tools, tools
-                    assert all(tool.startswith("tend_") for tool in tools), tools
-                follow = cli("chat", "send", "main", FOLLOW)["message_id"]
+                cli("discussion", "attach", chat, "pull", REFERENCE)
+                source = cli("chat", "send", chat, DISCUSS)["message_id"]
+                reply(chat, source)
+                warm = cli("chat", "send", "main", WARM)["message_id"]
+                try:
+                    assert warm_waiting.wait(12), "first turn did not reach the local provider"
+                    with lose_first_response(address) as (proxy, posts):
+                        queued = cli("discussion", "handoff-now", chat, at=proxy)
+                        assert len(posts) == 2 and posts[0][0] == posts[1][0]
+                    receipt = wait_for(lambda: cli("discussion", "handoff-status", chat),
+                                       lambda r: r["request"] and r["request"]["status"] == "sent")
+                    operation, delivery = receipt["operation_id"], receipt["request"]["message_id"]
+                    assert operation == queued["operation_id"] and operation.endswith(source)
+                    assert receipt["request"]["generation"] == 1, receipt
+                    assert cli("discussion", "handoff-now", chat) == receipt
+                    follow = cli("chat", "send", "main", FOLLOW)["message_id"]
+                    with sqlite3.connect(root / "server.sqlite") as db:
+                        pending = db.execute("""SELECT m.id, i.outcome, a.number FROM router_inputs i
+                            JOIN chat_messages m ON m.seq=i.message_seq
+                            LEFT JOIN router_attempts a ON a.seq=i.seq
+                            WHERE i.chat_id='main' ORDER BY i.seq""").fetchall()
+                    assert pending == [(warm, None, 1), (delivery, None, None), (follow, None, None)], pending
+                    assert "handoff" not in requests and "ordinary_after" not in requests
+                finally:
+                    release_warm.set()
+
                 assert "BLUE RIVER" in reply("main", follow)["text"]
-                assert not marker.exists(), "unadvertised native tool wrote a marker"
-                assert blocked and any(term in str(blocked).lower() for term in ("not found", "unknown", "unsupported", "not available")), blocked
-                for kind in ("ordinary_before", "ordinary_after", "discussion"):
-                    assert any("exec_command" in tools for tools in requests[kind]), requests
-                # Codex 0.172 persists the disabled multi-agent version in
-                # the rollout. Other ordinary tools and the thread continue.
-                ordinary_tools = lambda kind: set(requests[kind][0]) - {"multi_agent_v1"}
-                assert ordinary_tools("ordinary_before") == ordinary_tools("ordinary_after")
+                messages = cli("chat", "read", "main")["messages"]
+                assert [r["id"] for r in messages if r["author"] == "user"] == [warm, delivery, follow]
+                assert [r["reply_to"] for r in messages if r["author"] == "router"] == [warm, delivery, follow]
+                [handoff] = [r for r in messages if r["id"] == delivery]
+                assert handoff["discussion_id"] == chat and handoff["router_state"] == "completed"
+                assert "不是新的实施授权" in handoff["text"] and REFERENCE in handoff["text"]
+                [backlink] = cli("discussion", "read", chat)["handoffs"]
+                assert backlink["message_id"] == delivery and backlink["href"] == f"/#message-{delivery}"
+                provenance = http.source
+                assert provenance["discussion_chat_id"] == chat and provenance["handoff_message_id"] == delivery
+                href = f"/discussions?chat={chat}"
+                [original] = [r for r in provenance["source_history"]["messages"] if r["id"] == source]
+                assert original["role"] == "user" and original["text"] == DISCUSS
+                assert provenance["href"] == href and original["href"] == f"{href}#message-{source}"
+                kinds = ["ordinary_before", "handoff", "ordinary_after"]
+                assert [kind for kind in requests if kind in kinds] == kinds, requests
+                assert len(requests["generation"]) == 1, requests
+                [tools] = requests["ordinary_before"]
+                assert requests["handoff"] == [tools, tools] and requests["ordinary_after"] == [tools], requests
+                assert {"exec_command", "tend_dispatch_issue", "tend_read_handoff_source"} <= set(tools), tools
                 with sqlite3.connect(root / "server.sqlite") as db:
-                    attempts = db.execute("""SELECT a.thread_id,a.process_pid,a.turn_id FROM router_attempts a
-                        JOIN router_inputs i ON i.seq=a.seq JOIN chat_messages m ON m.seq=i.message_seq
-                        WHERE m.id IN (?,?,?) ORDER BY m.seq""", (warm, delivery, follow)).fetchall()
-                    assert db.execute("SELECT count(*) FROM router_dispatches").fetchone() == (0,)
-                assert len(attempts) == 3 and len({row[0] for row in attempts}) == 1, attempts
-                assert len({row[1] for row in attempts}) == 3, attempts
-                [rollout] = (router_home / "sessions").rglob(f"*{attempts[0][0]}*.jsonl")
-                context = [entry["payload"] for line in rollout.read_text().splitlines()
-                           if (entry := json.loads(line))["type"] == "turn_context"]
-                restricted_context = next(row for row in context if row.get("turn_id") == attempts[1][2])
-                sandbox = restricted_context["permission_profile"]
-                assert restricted_context["approval_policy"] == "never"
-                assert restricted_context["active_permission_profile"]["id"] == "tend-router-routing"
-                assert sandbox["type"] == "managed" and sandbox["network"] == "restricted", sandbox
-                assert not any(entry.get("access") == "write" for entry in sandbox["file_system"]["entries"]), sandbox
-                print("Restricted native turn permission profile:", sandbox)
-                print("PASS installed App Server exposed only Tend tools and rejected an unadvertised native write")
-                print("PASS same Router thread across confirmed process stops, with ordinary shell and Tend tools restored; Codex persists native multi-agent mode")
-                print(json.dumps({kind: tools[0] for kind, tools in requests.items()}, sort_keys=True))
+                    attempts = db.execute("""SELECT m.id,a.thread_id,a.process_pid,a.process_start,a.turn_id,i.outcome
+                        FROM router_attempts a JOIN router_inputs i ON i.seq=a.seq
+                        JOIN chat_messages m ON m.seq=i.message_seq WHERE i.chat_id='main'
+                        ORDER BY a.rowid""").fetchall()
+                    assert db.execute("SELECT operation_id,message_id FROM discussion_handoffs").fetchall() == [(operation, delivery)]
+                    for table in ("router_dispatches", "issues", "tasks"):
+                        assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+                assert [r[0] for r in attempts] == [warm, delivery, follow], attempts
+                assert {r[-1] for r in attempts} == {"completed"}, attempts
+                identities = {r[1:4] for r in attempts}
+                assert len(identities) == 1, attempts
+                [(thread, pid, started)] = identities
+                turns = [r[4] for r in attempts]
+                assert all(turns) and len(set(turns)) == 3 and started, attempts
+                [[launcher_pid, flags]] = [json.loads(line) for line in launches.read_text().splitlines()]
+                assert launcher_pid == pid and "--strict-config" not in flags, (launcher_pid, flags)
+                [rollout] = (router_home / "sessions").rglob(f"*{thread}*.jsonl")
+                entries = [json.loads(line) for line in rollout.read_text().splitlines()]
+                assert any(r["type"] == "session_meta" and r["payload"]["id"] == thread for r in entries)
+                contexts = [r["payload"] for r in entries if r["type"] == "turn_context"]
+                assert [r["turn_id"] for r in contexts] == turns, contexts
+                for key in ("active_permission_profile", "permission_profile", "approval_policy"):
+                    assert len({json.dumps(r.get(key), sort_keys=True) for r in contexts}) == 1, key
+                print("PASS FIFO ordinary -> Discussion handoff -> ordinary, exactly one normal App Server process and one thread")
+                print(json.dumps({"router_pid": pid, "process_start": started, "thread_id": thread,
+                                  "turn_ids": turns, "input_message_ids": [warm, delivery, follow],
+                                  "tools": tools}, sort_keys=True))
+                print("PASS lost response and repeat click returned the original receipt, with source links and no work admission")
+                print("PASS same-process Tend dispatch rejects the generated handoff ID as original user evidence")
+                print(json.dumps({"operation_id": operation, "original_href": original["href"],
+                                  "backlink": backlink["href"], "reference": REFERENCE}, sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -142,7 +142,10 @@ impl HandoffSource {
 pub(in crate::store) enum HandoffMode {
     Manual(String),
     LegacyQuick(String),
-    WithSource(HandoffSource),
+    WithSource {
+        source: HandoffSource,
+        feishu_bridge: bool,
+    },
 }
 
 pub(in crate::store) fn request_quick_in_tx(
@@ -287,7 +290,8 @@ impl Store {
     ) -> Result<Option<HandoffMode>> {
         Ok(self.db.query_row(
             "SELECT h.chat_id, q.operation_id IS NOT NULL,
-                    json_extract(h.intent, '$.route_with_source') IS 1, m.seq
+                    json_extract(h.intent, '$.route_with_source') IS 1, m.seq,
+                    EXISTS(SELECT 1 FROM feishu_handoff_bridges b WHERE b.chat_id=h.chat_id)
                FROM discussion_handoffs h JOIN discussion_drafts d ON d.id=h.draft_id
                JOIN chat_messages m ON m.id=d.message_id
                LEFT JOIN discussion_quick_handoffs q ON q.draft_id=h.draft_id WHERE h.message_id=?1",
@@ -297,7 +301,10 @@ impl Store {
                 Ok(if !r.get::<_, bool>(1)? {
                     HandoffMode::Manual(chat_id)
                 } else if r.get::<_, bool>(2)? {
-                    HandoffMode::WithSource(HandoffSource { chat_id, before: r.get(3)? })
+                    HandoffMode::WithSource {
+                        source: HandoffSource { chat_id, before: r.get(3)? },
+                        feishu_bridge: r.get(4)?,
+                    }
                 } else {
                     HandoffMode::LegacyQuick(chat_id)
                 })

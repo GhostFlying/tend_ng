@@ -4,7 +4,7 @@ Tend 托管的每个新会话都向 Codex App Server 请求持久化的原生 th
 
 | 执行入口 | 原件归属 | 恢复规则 |
 | --- | --- | --- |
-| 主 Chat Router，含使用原用户证据的受限转交 | Server 的绝对 `CODEX_HOME` | 按原输入和 attempt 查原 thread、turn。已有正常 Router thread 的接续不换 home。 |
+| 主 Chat Router，含显式 Discussion 快转、飞书直转及转交背景事件 | Server 的绝对 `CODEX_HOME` | 按原输入和 attempt 查原 thread、turn。显式 Discussion 快转复用普通 Router 的进程、已加载的 thread、通常的工具和权限，不做快转专用原生隔离。飞书直转及转交背景事件沿用受限进程，均不换 home。 |
 | 普通讨论、草稿、快速转交总结、旧式隔离接收 | Discussion 配置的 `codex_home` | 普通讨论复用兼容 thread。总结使用登记的有界前沿或另起 thread。旧式隔离接收使用独立 thread，不写入普通 Router 的绑定。 |
 | 飞书研判 | 研判配置的 `home/.codex-ark` | 按实际建议 ID 保存兼容的隔离 thread。启动或恢复只在原绑定和只读研判 profile 下进行。本轮前沿不明时先核对原 attempt，本轮仅引用当前证据。 |
 | Runner 的 Issue、Work、Review Agent 和其原生子 Agent | 该 Run 的 launcher 使用的 `app_servers.<name>.codex_home` 或 Runner 的绝对 `CODEX_HOME` | 原 Run 恢复及按需读取使用原 launch 绑定。同 Task 的兼容且已停妥 thread 按原规则复用。同机替换继续保留原 home 与查找索引，有经验证的交接 binding 时按原 thread 续接。 |

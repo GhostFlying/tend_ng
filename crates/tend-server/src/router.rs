@@ -360,7 +360,9 @@ fn consume_inputs(
             config.discussion.receive_handoff(&mut store, &input)?;
             continue;
         }
-        let routing_only = input.handoff_source.is_some() || input.handoff_background;
+        // Source checks for a user-submitted Discussion handoff are per input
+        // in DispatchHandler. They do not require replacing the normal app.
+        let routing_only = input.feishu_handoff_bridge || input.handoff_background;
         if app.is_none() || app_routing_only != routing_only {
             // Close the previous process before reopening the same persisted
             // thread with a different native tool and sandbox configuration.

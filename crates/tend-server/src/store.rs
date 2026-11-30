@@ -143,6 +143,7 @@ fn label_handoff_origin(body: &mut serde_json::Value, provenance: Option<&serde_
 pub struct Input {
     pub legacy_quick_handoff: bool,
     pub handoff_source: Option<discussion::HandoffSource>,
+    pub feishu_handoff_bridge: bool,
     pub handoff_background: bool,
     pub seq: i64,
     pub message_seq: i64,
@@ -779,6 +780,7 @@ impl Store {
                         Input {
                             legacy_quick_handoff: false,
                             handoff_source: None,
+                            feishu_handoff_bridge: false,
                             handoff_background: false,
                             seq: row.get(0)?,
                             message_id: row.get(8)?,
@@ -831,7 +833,13 @@ impl Store {
         } else if let Some(mode) = self.discussion_handoff_source(&input.message_id)? {
             use discussion::HandoffMode::*;
             match mode {
-                WithSource(source) => input.handoff_source = Some(source),
+                WithSource {
+                    source,
+                    feishu_bridge,
+                } => {
+                    input.handoff_source = Some(source);
+                    input.feishu_handoff_bridge = feishu_bridge;
+                }
                 LegacyQuick(source_chat) => {
                     input.legacy_quick_handoff = true;
                     input.reply_context = Some(format!(

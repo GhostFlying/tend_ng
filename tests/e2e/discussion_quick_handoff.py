@@ -82,7 +82,7 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
 
         with server(args.server, root, env, listen=address):
             unconfigured = cli("discussion", "create")["chat_id"]
-            cli("chat", "send", unconfigured, "Compare a local CSV export. No implementation.")
+            foreign = cli("chat", "send", unconfigured, "Compare a local CSV export. No implementation.")["message_id"]
             first = cli("discussion", "handoff-now", unconfigured)
             failed = wait_state(unconfigured, "failed")
             assert failed["operation_id"] == first["operation_id"]
@@ -146,7 +146,8 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
             assert failure["request"]["generation"] == 1 and "valid handoff" in failure["request"]["error"]
             assert cli("discussion", "handoff-now", chat, operation) == failure
             assert not main_handoffs(chat)
-            say(chat, LATER)
+            later = say(chat, LATER)
+            (root / "app.handoff-out-of-scope.json").write_text(json.dumps({"chat": chat, "ids": [foreign, later]}))
             assert status(chat)["operation_id"] != operation
             assert cli("discussion", "read", chat)["title"] == expected
             bad.unlink()
@@ -175,6 +176,8 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
             [handoff] = cli("discussion", "read", chat)["handoffs"]
             assert handoff["href"] == f"/#message-{message_id}"
             assert sql(db, "SELECT count(*) FROM router_dispatches") == [(0,)]
+            (root / "app.handoff-out-of-scope.json").unlink()
+            print("PASS handoff Router rejects genuine user messages from another Discussion or after the click as authorization")
             runs = sql(db, """SELECT a.number,a.thread_id FROM discussion_quick_handoffs q
                 JOIN discussion_drafts d ON d.id=q.draft_id JOIN chat_messages m ON m.id=d.message_id
                 JOIN router_inputs i ON i.message_seq=m.seq JOIN router_attempts a ON a.seq=i.seq
@@ -428,17 +431,17 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
                 assert sql(db, "SELECT count(*) FROM issue_admission_operations WHERE actor='router' AND issue_id=? AND action=?", issue, action) == [(1,)]
                 print(f"PASS lost native {action} receipt: alias and new native call read original receipt after user {reverse}; no extra Task or stop")
 
-            mismatched = cli("discussion", "create")['chat_id']
-            say(mismatched, "Scope mismatch fixture must not reach a Router model turn.")
+            cold_chat = cli("discussion", "create")["chat_id"]
+            say(cold_chat, "Synthetic read-only cold handoff to the normal Router.")
             sql(db, "DELETE FROM router_threads WHERE chat_id='main'")
             (root / "app.routing-scope-mismatch").touch()
-            cli("discussion", "handoff-now", mismatched)
-            wait_state(mismatched, "sent")
-            [rejected] = wait_for(lambda: main_handoffs(mismatched), lambda rows: rows and rows[0]["router_state"] == "failed")
-            assert "restricted Router thread" in rejected["router_error"]
-            assert sql(db, "SELECT a.id FROM router_attempts a JOIN router_inputs i ON i.seq=a.seq JOIN chat_messages m ON m.seq=i.message_seq WHERE m.id=?", rejected["id"]) == []
+            cli("discussion", "handoff-now", cold_chat)
+            wait_state(cold_chat, "sent")
+            [routed] = wait_for(lambda: main_handoffs(cold_chat), lambda rows: rows and rows[0]["router_state"] == "completed")
+            [(attempt,)] = sql(db, "SELECT a.id FROM router_attempts a JOIN router_inputs i ON i.seq=a.seq JOIN chat_messages m ON m.seq=i.message_seq WHERE m.id=?", routed["id"])
+            assert sql(root / "app.sqlite", "SELECT routing_only FROM start_requests WHERE client_id=?", attempt) == [(0,)]
             (root / "app.routing-scope-mismatch").unlink()
-            print("PASS unverified receiving runtime fails closed without a native turn or ordinary fallback")
+            print("PASS cold Discussion handoff starts the ordinary Router without trying the restricted runtime")
             if args.screenshots:
                 args.screenshots.mkdir(parents=True, exist_ok=True)
                 subprocess.run([args.node, WEB / "tests/discussion-quick-handoff.mjs"],
