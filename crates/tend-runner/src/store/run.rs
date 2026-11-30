@@ -430,35 +430,32 @@ impl Store {
             .handoff
             .as_ref()
             .and_then(|handoff| handoff.native_thread.as_ref());
-        if binding.is_none() {
+        if binding.is_none() || self.has_earlier_run(run)? {
             return Ok(None);
         }
-        let earlier: bool = self.0.query_row(
+        Ok(binding)
+    }
+
+    fn has_earlier_run(&self, run: &LocalRun) -> Result<bool> {
+        Ok(self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM local_runs WHERE assignment_id = ?1 AND id != ?2)",
             params![run.assignment.placement.assignment_id, run.id],
             |row| row.get(0),
-        )?;
-        Ok(binding.filter(|_| !earlier))
+        )?)
     }
 
     /// An Owner follow-up starts with a new assignment but can extend a
     /// verified thread from this Issue. A later Run of this assignment uses
     /// the ordinary same-Task path, never a stale cross-Task snapshot.
-    pub fn followup_thread(
-        &self,
-        run: &LocalRun,
-        current: &protocol::NativeExecutionStamp,
-    ) -> Result<Option<protocol::NativeThreadBinding>> {
+    pub fn followup_threads(&self, run: &LocalRun) -> Result<Vec<protocol::NativeThreadBinding>> {
         let Some(followup) = &run.assignment.followup else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        let earlier: bool = self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM local_runs WHERE assignment_id = ?1 AND id != ?2)",
-            params![run.assignment.placement.assignment_id, run.id],
-            |row| row.get(0),
-        )?;
-        if earlier || run.assignment.review.is_some() {
-            return Ok(None);
+        if followup.native_candidates.is_empty()
+            || run.assignment.review.is_some()
+            || self.has_earlier_run(run)?
+        {
+            return Ok(Vec::new());
         }
         let mut local = self.0.prepare_cached(
             "SELECT r.native_execution FROM local_runs r
@@ -468,6 +465,7 @@ impl Store {
                AND json_extract(a.contract, '$.issue_id') = ?4
                AND json_extract(a.contract, '$.placement.agent.id') = ?5",
         )?;
+        let mut bindings = Vec::new();
         for candidate in &followup.native_candidates {
             let execution = match &candidate.execution {
                 Some(execution) => Some(execution.clone()),
@@ -490,16 +488,16 @@ impl Store {
                     raw.as_deref().map(serde_json::from_str).transpose()?
                 }
             };
-            if execution.as_ref() == Some(current) {
-                return Ok(Some(protocol::NativeThreadBinding {
+            if let Some(execution) = execution {
+                bindings.push(protocol::NativeThreadBinding {
                     run_id: candidate.run_id.clone(),
                     thread_id: candidate.thread_id.clone(),
                     turn_id: candidate.turn_id.clone(),
-                    execution: execution.expect("compatible execution"),
-                }));
+                    execution,
+                });
             }
         }
-        Ok(None)
+        Ok(bindings)
     }
 
     pub fn retry_native_turn(&self, run_id: &str) -> Result<()> {

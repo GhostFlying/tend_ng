@@ -365,6 +365,14 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
     let planned_cwd = workspace::directory(&runtime.root, run);
     let is_review = run.assignment.review.is_some();
     let handoff = store.incoming_thread(run)?;
+    let followup = if handoff.is_none() {
+        store.followup_threads(run)?
+    } else {
+        Vec::new()
+    };
+    // A preparation error cannot establish compatibility or loss. Preserve
+    // the original Run and pending input until we can compare a launch stamp.
+    let has_resume_candidate = handoff.is_some() || !followup.is_empty();
     let incoming = handoff.is_some() || run.assignment.followup.is_some();
     let started = (|| {
         let agent = &run.assignment.placement.agent;
@@ -399,8 +407,11 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             if let Some(thread) = &run.resume_guard {
                 return store.defer_active_resume(&run.id, thread);
             }
-            if handoff.is_some() {
-                eprintln!("Retry preparation for handed-off Run {}: {error:#}", run.id);
+            if has_resume_candidate {
+                eprintln!(
+                    "Retry workspace preparation for native Run {}: {error:#}",
+                    run.id
+                );
                 return store.retry_resume(&run.id);
             }
             return settle(store, run, &planned_cwd, Err(error), false);
@@ -423,7 +434,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
     let (launch, execution) = match launch {
         Ok(pair) => pair,
         Err(error)
-            if handoff.is_some()
+            if has_resume_candidate
                 || (is_review && local.is_some())
                 || run.resume_guard.is_some() =>
         {
@@ -434,11 +445,6 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             return store.retry_resume(&run.id);
         }
         Err(error) => return settle(store, run, &cwd, Err(error), false),
-    };
-    let followup = if handoff.is_none() && local.is_none() && !is_review {
-        store.followup_thread(run, &execution)?
-    } else {
-        None
     };
     let handoff = handoff
         .filter(|binding| {
@@ -451,7 +457,14 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
                 true
             }
         })
-        .or(followup.as_ref());
+        .or_else(|| {
+            if local.is_some() {
+                return None;
+            }
+            followup
+                .iter()
+                .find(|binding| binding.execution == execution)
+        });
     let previous = handoff.map(|binding| binding.thread_id.clone()).or(local);
     if let Some(guarded) = &run.resume_guard
         && previous.as_ref() != Some(guarded)

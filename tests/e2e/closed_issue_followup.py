@@ -40,7 +40,10 @@ def exercise(args, root):
     settings["workspace_root"] = str(root / "workspace")
     settings["agents"] = [{"id": "named", "category": "implementation-economy", "revision": "one",
                            "model": MODEL, "reasoning_effort": "low", "app_server": "native"}]
-    settings["app_servers"] = {"native": {"program": sys.executable,
+    launcher = root / "fixture-launcher"
+    if args.launcher_unavailable:
+        launcher.symlink_to(sys.executable)
+    settings["app_servers"] = {"native": {"program": str(launcher) if args.launcher_unavailable else sys.executable,
         "args": [str(PROXY), str(args.codex), str(root)], "codex_home": str(home)}}
     env = {"PATH": os.environ["PATH"], "HOME": str(os_home), "NO_PROXY": "127.0.0.1,localhost",
            "TEND_URL": f"http://{address}", "TEND_TOKEN": "closed-issue-fixture",
@@ -189,11 +192,28 @@ env_key = "TEND_FIXTURE_MODEL_KEY"
         block.touch()
         stack.callback(block.unlink, missing_ok=True)
         question = WAIT if args.wait else ASK
+        input_run = None
+        offline_launcher = root / "offline-launcher"
+        if args.launcher_unavailable:
+            launcher.rename(offline_launcher)
         paused.set()
         queued = cli("issue", "message", issue, question, "first-followup")
         assert view()["status"] in {"awaiting_assignment", "awaiting_receipt"}
         assert board("queued", "done", "closed", 0, render=False) == initial_entry
         paused.clear()
+        if args.launcher_unavailable:
+            [(input_run, assignment_id, thread, turn, pid)] = wait_for(
+                lambda: sql(generation, "SELECT id,assignment_id,thread_id,turn_id,process_pid FROM local_runs "
+                            "WHERE state='prepared' AND resume_retry_at > 0"),
+                bool)
+            assert thread is turn is pid is None
+            assert len(calls) == 4
+            assert sql(generation, "SELECT id FROM run_outbox WHERE assignment_id=?", assignment_id) == []
+            assert sql("server", "SELECT run_id FROM issue_inputs WHERE json_extract(payload,'$.message.id')=?",
+                       queued["message_id"]) == [(None,)]
+            assert wait_for(view, lambda x: x["status"] == "accepted").get("run") is None
+            assert board("preflight", "done", "closed", 0, render=False) == initial_entry
+            offline_launcher.rename(launcher)
         wait_for((root / "before-native-start").exists, bool, timeout=25)
         accepted = wait_for(view, lambda x: x["status"] == "accepted")
         assert accepted["task_id"] != previous_task and accepted["placement"]["runner_id"] == writer
@@ -217,6 +237,8 @@ env_key = "TEND_FIXTURE_MODEL_KEY"
         assert str(home) not in injected and "stopped_execution" not in injected and "native_candidates" not in injected
         assert this_run["run_id"] != original["run_id"] and this_run["turn_id"] != original["turn_id"]
         assert (this_run["thread_id"] == old_thread) == reused
+        if input_run:
+            assert this_run["run_id"] == input_run
         first_gate.set()
         latest = wait_for(view, lambda x: x["status"] == ("waiting" if args.wait else "completed"))
         assert latest["issue_state"] == "open" and latest["run"]["phase"]["state"] == "stopped"
@@ -279,7 +301,7 @@ env_key = "TEND_FIXTURE_MODEL_KEY"
             turns = {row["payload"]["turn_id"] for line in rollout.read_text().splitlines()
                      if (row := json.loads(line))["type"] == "turn_context"}
             assert {original["turn_id"], this_run["turn_id"]} <= turns
-        print(json.dumps({"mode": args.mode, "wait": args.wait, "issue": issue,
+        print(json.dumps({"mode": args.mode, "wait": args.wait, "issue": issue, "preflight_retry_run": input_run,
                           "old": [previous_task, original["run_id"], old_thread, original["turn_id"]],
                           "new": [accepted["task_id"], this_run["run_id"], this_run["thread_id"], this_run["turn_id"]],
                           "reused": reused, "report_fallback_verified": not reused, "events": trace}), flush=True)
@@ -292,9 +314,14 @@ def main():
     parser.add_argument("--mode", choices=("same-runner", "replacement", "home-changed", "missing"),
                         default="replacement")
     parser.add_argument("--wait", action="store_true")
+    parser.add_argument("--launcher-unavailable", action="store_true",
+                        help="hold one prepared Run while the successor's launcher is temporarily unavailable")
     parser.add_argument("--web", type=lambda path: Path(path).resolve())
     args = parser.parse_args()
-    assert not (args.wait and args.web)
+    if args.wait and args.web:
+        parser.error("--wait does not run the browser lifecycle")
+    if args.launcher_unavailable and args.mode != "replacement":
+        parser.error("--launcher-unavailable requires --mode replacement")
     with tempfile.TemporaryDirectory(prefix="tend-closed-followup-") as directory:
         root = Path(directory)
         try:
