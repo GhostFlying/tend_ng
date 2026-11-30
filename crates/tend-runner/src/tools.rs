@@ -1,6 +1,6 @@
 use crate::store::run::LocalRun;
 use anyhow::{Result, bail, ensure};
-use codex_app::ToolCall;
+use codex_app::{ToolCall, ToolOutput};
 use protocol::{AgentRole, AttentionRequest, DispatchIssue, WorkAction};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ const FORWARD: &str = "tend_forward_issue_message";
 const FIND_PULL: &str = "tend_find_pull_request";
 const LINK_PULL: &str = "tend_link_pull_request";
 const POST: &str = "tend_post_issue_message";
+pub const MOUNT_REPO: &str = "tend_mount_repo";
 
 pub fn catalogue(
     assignment: &protocol::TaskAssignment,
@@ -298,6 +299,14 @@ pub fn catalogue(
             }));
         }
     }
+    if can_mount_repo(assignment) {
+        catalogue.push(json!({
+            "type": "function", "name": MOUNT_REPO,
+            "description": "When source is needed for the current investigation, mount one repository registered on this Runner in the current workspace. Use its returned path and follow the repository AGENTS.md. Omit repo_id to list registered IDs without mounting. Reuses an existing worktree without changing it.",
+            "inputSchema": {"type":"object","properties":{"repo_id":{"type":"string"}},
+                            "additionalProperties":false}
+        }));
+    }
     let instructions = match role {
         Some(AgentRole::Coordinator) => include_str!("../../../docs/roles/issue-agent.md"),
         Some(AgentRole::Review) => include_str!("../../../docs/roles/review-agent.md"),
@@ -309,6 +318,65 @@ pub fn catalogue(
         _ => include_str!("../../../docs/roles/work-agent.md"),
     };
     (instructions, catalogue)
+}
+
+fn can_mount_repo(assignment: &protocol::TaskAssignment) -> bool {
+    assignment.review.is_none()
+        && (assignment.owns_root()
+            || (assignment.role() == Some(AgentRole::Work)
+                && assignment.placement.agent.category == "investigation"))
+}
+
+pub fn mount_repo(
+    run: &LocalRun,
+    call: ToolCall,
+    repos: &[crate::config::Repo],
+    proof: &protocol::WorkspaceStamp,
+    run_git: &mut crate::workspace::Git<'_>,
+) -> ToolOutput {
+    let error = |code, message: String| ToolOutput {
+        success: false,
+        body: json!({"code": code, "error": message}),
+    };
+    if call.namespace.is_some() || !can_mount_repo(&run.assignment) {
+        return error(
+            "unsupported",
+            "This Run cannot mount repositories".to_owned(),
+        );
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct MountRequest {
+        repo_id: Option<String>,
+    }
+    let Ok(request) = serde_json::from_value::<MountRequest>(call.arguments) else {
+        return error(
+            "invalid_request",
+            "Supply only a registered repo_id, or omit it to list IDs".to_owned(),
+        );
+    };
+    let Some(id) = request.repo_id else {
+        return ToolOutput {
+            success: true,
+            body: json!({"registered_repo_ids": repos.iter().map(|repo| &repo.id).collect::<Vec<_>>()}),
+        };
+    };
+    let Some(repo) = repos.iter().find(|repo| repo.id == id) else {
+        return error(
+            "not_registered",
+            format!("Repository {id:?} is not registered on this Runner"),
+        );
+    };
+    match crate::workspace::mount_repo(run, proof, repo, run_git) {
+        Ok((path, base)) => ToolOutput {
+            success: true,
+            body: json!({"repo_id": id, "path": path, "base": base}),
+        },
+        Err(cause) => error(
+            "unavailable",
+            format!("Repository {id:?} could not be mounted in the current workspace: {cause:#}"),
+        ),
+    }
 }
 
 #[derive(Deserialize)]

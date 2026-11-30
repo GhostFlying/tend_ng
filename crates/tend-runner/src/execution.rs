@@ -22,7 +22,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone)]
@@ -89,6 +89,11 @@ pub fn serve(mut store: Store, db: PathBuf, config: Arc<Config>, runtime: Runtim
 
 fn advance(mut store: Store, runtime: &Runtime, run: &LocalRun, config: &Config) -> Result<()> {
     let cwd = workspace::directory(&runtime.root, run);
+    if run.process.is_some() && !workspace::mount_command_stopped(&cwd)? {
+        // A Git supervisor can outlive a crashed Runner and its App Server.
+        // Do not release this Run or start its replacement until Git exits.
+        return Ok(());
+    }
     if run.process.is_none()
         && run.resume_guard.is_none()
         && store.has_stop(&run.assignment.placement.assignment_id)?
@@ -640,6 +645,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             store,
             run,
             cwd: &cwd,
+            workspace: &execution.workspace,
             artifacts: &runtime.artifacts.root,
             proposal_approval: &runtime.proposal_approval,
             stage_attention: &runtime.stage_attention,
@@ -755,6 +761,7 @@ struct Handler<'a> {
     store: &'a mut Store,
     run: &'a LocalRun,
     cwd: &'a Path,
+    workspace: &'a protocol::WorkspaceStamp,
     artifacts: &'a Path,
     proposal_approval: &'a AtomicBool,
     stage_attention: &'a AtomicBool,
@@ -765,6 +772,36 @@ struct Handler<'a> {
 }
 
 impl Handler<'_> {
+    fn control(
+        store: &mut Store,
+        run: &LocalRun,
+        client: &mut Client,
+        thread: &str,
+        turn: &str,
+    ) -> Result<()> {
+        let assignment = &run.assignment.placement.assignment_id;
+        if let Some(control) = store.next_control(assignment, &run.id)? {
+            store.sending_control(&control.id)?;
+            match &control.action {
+                ControlAction::Stop => {
+                    let _ = client.interrupt(thread, turn);
+                    return Err(StopRequested(Some(control.id)).into());
+                }
+                ControlAction::Steer { text } => {
+                    if let Ok(delivered) = client.steer(thread, turn, &control.id, text) {
+                        let state = if delivered {
+                            ControlState::Delivered
+                        } else {
+                            ControlState::Undelivered
+                        };
+                        store.finish_control(&control, state)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn flush_usage(&mut self, thread: &str) {
         let (Some(collector), Some(turn)) = (&mut self.collector, &self.usage_turn) else {
             return;
@@ -861,26 +898,7 @@ impl TurnHandler for Handler<'_> {
     }
 
     fn controls(&mut self, client: &mut Client, thread: &str, turn: &str) -> Result<()> {
-        let assignment = &self.run.assignment.placement.assignment_id;
-        if let Some(control) = self.store.next_control(assignment, &self.run.id)? {
-            self.store.sending_control(&control.id)?;
-            match &control.action {
-                ControlAction::Stop => {
-                    let _ = client.interrupt(thread, turn);
-                    return Err(StopRequested(Some(control.id)).into());
-                }
-                ControlAction::Steer { text } => {
-                    if let Ok(delivered) = client.steer(thread, turn, &control.id, text) {
-                        let state = if delivered {
-                            ControlState::Delivered
-                        } else {
-                            ControlState::Undelivered
-                        };
-                        self.store.finish_control(&control, state)?;
-                    }
-                }
-            }
-        }
+        Self::control(self.store, self.run, client, thread, turn)?;
         // Rollout writes can trail their App Server notice. Recheck only
         // pending observations at the existing active-turn control cadence.
         if self
@@ -891,6 +909,40 @@ impl TurnHandler for Handler<'_> {
             self.flush_usage(thread);
         }
         Ok(())
+    }
+
+    fn active_tool(&mut self, client: &mut Client, call: ToolCall) -> Result<ToolOutput> {
+        if call.tool != tools::MOUNT_REPO {
+            return self.tool(call);
+        }
+        let (thread, turn) = (call.thread_id.clone(), call.turn_id.clone());
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut next_control = Instant::now();
+        let mut control_error = None;
+        let mut poll = || {
+            anyhow::ensure!(control_error.is_none(), "native control ended the mount");
+            if Instant::now() >= next_control {
+                next_control = Instant::now() + Duration::from_millis(250);
+                if let Err(error) = Self::control(self.store, self.run, client, &thread, &turn) {
+                    control_error = Some(error);
+                    anyhow::bail!("native control ended the mount");
+                }
+            }
+            Ok(())
+        };
+        let output = tools::mount_repo(
+            self.run,
+            call,
+            &self.config.repos,
+            self.workspace,
+            &mut |cwd, args| {
+                workspace::git_during_turn(self.workspace, cwd, args, deadline, &mut poll)
+            },
+        );
+        match control_error {
+            Some(error) => Err(error),
+            None => Ok(output),
+        }
     }
 
     fn tool(&mut self, call: ToolCall) -> Result<ToolOutput> {

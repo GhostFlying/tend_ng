@@ -130,6 +130,14 @@ Reviewer 验证作者原目录和 Git 挂载，从对象库按完整 SHA 读取�
 
 **已确认。** 使用旧 Tend 的 Git workspace 布局。在同一 Runner 上，一个 workspace 的挂载清单可以包含一个或多个 repo。每个 repo 有自己的 worktree 子目录。Runner 按挂载项保存 repo 标识、相对路径、实际工作分支和起始提交。Work Agent 从 workspace 根启动。Runner 在根生成 `AGENTS.md`，列出各 worktree 及其起点，引导 Agent 读取并遵循对应仓库自己的说明。单仓使用只有一个挂载项的同一布局。 [旧 Git 布局](https://github.com/GhostFlying/tend/blob/83bc15ae/internal/runner/gitws/gitws.go#L127-L138) · [角色 Skill 与仓库约定](agent-tools.md#角色-skill-与仓库约定)
 
+### 调查中加挂仓库
+
+从飞书建议、群线索等材料开始的调查无需预先指定 repo。当前顶层 Owner 或 investigation Work Agent 只有在确需源码时才调用 `tend_mount_repo`。Runner 在该 Run 已独占的实际目录内使用自己的仓库登记，复用 `repos/<id>` worktree、`mounts.json` 和外层 `AGENTS.md`。新挂载按正常 Git 准备方式 fetch 并使用登记主干。有已登记的同源 worktree 时不刷新、不切换、不覆盖已有工作，并保留已记录的起点。不认领未经登记的现有路径，即使它和目标指向同一个 Git 缓存。
+
+新 worktree 在 checkout 前记录已占位目录的身份，checkout 成功且核实后才成为可用的挂载。准备失败仍沿原目录保存可核对的尝试，安全的干净半成品可按既有回收流程清理。调查回合中的 Git 受两分钟预算约束，等待期间原回合仍处理 Steer。Stop 或 Runner 退出使监管进程关闭 Git 进程组。Runner 恢复结算和回收都要等待该组停妥并归还 workspace 目录锁。
+
+挂载对当前原生回合立即可见，仍沿原 workspace 和 session 接续，不派发新 Task、不改原派发的 repo 要求，也不把仅供调查的挂载转成 PR / CI 工作分支。工具不接受任意 URL、磁盘路径、分支或工作目录。材料足够时不必挂载。既有调查权限和飞书转交授权不变。 [工具调用](agent-tools.md#调用接口)
+
 ### 新 worktree 的起点
 
 旧 Tend 的 Git 后端在创建 worktree 前刷新远端，按显式分支或提交、已配置候选、远端默认分支等顺序解析起点，并报告实际提交。旧用例已覆盖有本地 clone、但 Git 远端暂时不可达时返回准备失败。 [旧分支选择](https://github.com/GhostFlying/tend/blob/83bc15ae/internal/runner/gitws/base.go#L27-L65) · [旧刷新失败用例](https://github.com/GhostFlying/tend/blob/83bc15ae/internal/runner/gitws/gitws_test.go#L403-L418)
@@ -153,6 +161,8 @@ PR #185 还处理过一条启动前检查。旧版会提交 Git 改动的任务�
 **已确认。** 顶层 Issue 结案后保留托管 workspace。一期只通过 CLI 显式发起回收，Server 将请求持久投递给所属 Runner。
 
 Runner 核实目标是自己管理的目录，相关 Task 已结束、目录占用已释放，且相关执行已停妥后才回收。回收和同一目录的新占用互斥，结果沿原操作 ID 保存与回传。尚有占用时，记录具体原因供 CLI 查询。
+
+根 Owner 的 Task fallback 目录 `tasks/<task_id>` 只有存在受管 repo 挂载记录时才进入相同回收流程，未挂载的 fallback 目录不受影响。按原 Issue/Task 绑定查找这些目录。路径或 Git 归属不符，外层 `AGENTS.md` 含自有内容，目录内有额外工作，或 worktree 中有未提交、未跟踪或 ignored 文件时，不删除该目录。
 
 普通 Attention 撤回以可选的 `attention_withdrawal` 回执能力协商。新 Runner 在本地持久受理，使用独立的 `withdraw_attention` 工作操作。Server 只用已领取的原 Run 和 Assignment 核对当前 Owner。在同一事务写入原操作和撤回历史，并从 `confirmed_operations` 中在 `applied_attention_withdrawals` 单独确认实际解除等待的操作。已答、已撤回、结构化或其他不适用的目标保留原事实，确认操作收件但不解除等待。丢响应时重传原操作，得到同一结果。接替时不再转交已经确认撤回的等待。来自 Task 全量对账的旧响应不会覆盖后继已收到的同一输入。Runner 按已领取 Assignment 的本地收件顺序，只向后续 Assignment 转移尚未消费的同一输入，不改写已记录的消费 Run。
 

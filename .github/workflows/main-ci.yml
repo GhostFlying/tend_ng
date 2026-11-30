@@ -36,6 +36,8 @@ jobs:
           python3 -B tests/e2e/proposal_approval.py target/release/tend-server target/release/tend target/release/tend-runner --multiple-proposals
       - name: Check direct Issue ownership and delivery endpoints
         run: python3 -B tests/e2e/direct_owner.py target/release/tend-server target/release/tend target/release/tend-runner
+      - name: Check repository mounting during a no-repo investigation
+        run: python3 -B tests/e2e/investigation_repo_mount.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check implementation selection history and drill-down
         run: python3 -B tests/e2e/implementation_usage.py target/release/tend-server target/release/tend
       - name: Check Issue title changes and Runner replay

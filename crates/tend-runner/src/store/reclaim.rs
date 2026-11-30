@@ -29,10 +29,35 @@ impl Store {
                  WHERE (a.execution_state IN ('queued','active','waiting','waiting_external') OR a.retains_workspace = 1)
                    AND a.path IN (
                      SELECT 'workspaces/' || value FROM json_each(c.command, '$.keys')
+                     UNION ALL
+                     SELECT 'tasks/' || value FROM json_each(c.command, '$.task_keys')
+                     UNION ALL
+                     SELECT p.own_path FROM local_workspace_paths p
+                     JOIN received_assignments original ON original.id = p.id
+                     WHERE p.own_path GLOB 'tasks/*'
+                       AND json_extract(original.contract, '$.issue_id') = json_extract(c.command, '$.issue_id')
                    )
             ) ORDER BY c.rowid LIMIT 1", [], |row| row.get(0),
         ).optional()?;
-        raw.map(|raw| Ok(serde_json::from_str(&raw)?)).transpose()
+        raw.map(|raw| {
+            let mut request: WorkspaceReclaim = serde_json::from_str(&raw)?;
+            // An older Server does not send fallback keys. Recover any
+            // matching Task bindings already held on this Runner.
+            let local = self
+                .0
+                .prepare(
+                    "SELECT DISTINCT p.task_id FROM local_workspace_paths p
+                 JOIN received_assignments a ON a.id = p.id
+                 WHERE p.own_path GLOB 'tasks/*' AND json_extract(a.contract, '$.issue_id') = ?1",
+                )?
+                .query_map([&request.issue_id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            request.task_keys.extend(local);
+            request.task_keys.sort_unstable();
+            request.task_keys.dedup();
+            Ok(request)
+        })
+        .transpose()
     }
 
     pub fn save_reclaim(&self, result: WorkspaceReclaimReceipt) -> Result<()> {

@@ -18,19 +18,28 @@ pub fn migrate(db: &Connection) -> Result<()> {
 
 pub fn pending(db: &Connection, runner: &str) -> Result<Vec<WorkspaceReclaim>> {
     let mut statement = db.prepare(
-        "SELECT id, issue_id, keys FROM workspace_reclaims
-                                 WHERE runner_id = ?1 AND receipt IS NULL ORDER BY rowid LIMIT ?2",
+        "SELECT w.id, w.issue_id, w.keys, (
+            SELECT json_group_array(t.id) FROM tasks t
+            WHERE t.issue_id = w.issue_id AND t.workspace_key IS NULL
+         ) FROM workspace_reclaims w
+         WHERE w.runner_id = ?1 AND w.receipt IS NULL ORDER BY w.rowid LIMIT ?2",
     )?;
     statement
         .query_map(params![runner, protocol::RUNNER_SYNC_BATCH], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
         })?
         .map(|row| {
-            let (id, issue_id, raw) = row?;
+            let (id, issue_id, raw, task_keys) = row?;
             Ok(WorkspaceReclaim {
                 id,
                 issue_id,
                 keys: serde_json::from_str(&raw)?,
+                task_keys: serde_json::from_str(&task_keys)?,
             })
         })
         .collect()

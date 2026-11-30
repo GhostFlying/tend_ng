@@ -5,6 +5,8 @@ pub mod usage;
 use anyhow::{Context, Result, ensure};
 pub use home::{prepare_home, rollout_home, validate_home};
 pub use process::ProcessIdentity;
+#[cfg(unix)]
+pub use process::{supervise_command, supervised_output};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -202,6 +204,9 @@ pub trait TurnHandler {
     }
     fn started(&mut self, turn_id: &str) -> Result<()>;
     fn tool(&mut self, call: ToolCall) -> Result<ToolOutput>;
+    fn active_tool(&mut self, _client: &mut Client, call: ToolCall) -> Result<ToolOutput> {
+        self.tool(call)
+    }
 }
 
 #[derive(Debug)]
@@ -1070,7 +1075,20 @@ impl Client {
                     self.reject_request(id)?;
                     continue;
                 }
-                let output = handler.tool(call)?;
+                let output = match handler.active_tool(self, call) {
+                    Ok(output) => output,
+                    Err(error) => {
+                        // A tool servicing an in-flight control RPC can
+                        // receive usage before that RPC ends the turn.
+                        for event in self.notifications.drain(..) {
+                            observe_response(&event, thread_id, turn_id, handler, &mut child_turns);
+                            if let Some(usage) = live_usage(&event, thread_id, turn_id) {
+                                let _ = handler.usage(thread_id, turn_id, usage);
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
                 let frame = tool_result_frame(id, output);
                 handler.send_turn_frame(|permit| match permit {
                     TurnFramePermit::Default => self.write(&frame),

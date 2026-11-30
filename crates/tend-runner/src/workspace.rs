@@ -2,17 +2,58 @@ use crate::{config::Repo, store::run::LocalRun};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsString,
     fs,
+    io::{self, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
 };
+
+const WORKSPACE_GUIDE: &str = "# Tend workspace\n\nFollow each repository's own AGENTS.md.\n\n";
 
 #[derive(Deserialize, Serialize)]
 struct Mount {
     repo_id: String,
     path: PathBuf,
     base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory: Option<DirectoryIdentity>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    preparing: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct DirectoryIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl DirectoryIdentity {
+    fn read(path: &Path) -> Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(metadata.is_dir(), "expected a real workspace directory");
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
+impl Mount {
+    fn verify_directory(&self, path: &Path) -> Result<()> {
+        if let Some(identity) = &self.directory {
+            ensure!(
+                &DirectoryIdentity::read(path)? == identity,
+                "workspace mount directory was replaced"
+            );
+        }
+        Ok(())
+    }
 }
 
 pub fn directory(root: &Path, run: &LocalRun) -> PathBuf {
@@ -41,50 +82,226 @@ pub fn prepare(root: &Path, run: &LocalRun) -> Result<PathBuf> {
     let Some(issue) = workspace_key(run) else {
         return Ok(path);
     };
-    let manifest = path.join("mounts.json");
-    let mut mounts: Vec<Mount> = if manifest.is_file() {
-        serde_json::from_slice(&fs::read(&manifest)?)?
-    } else {
-        Vec::new()
-    };
-    fs::create_dir_all(path.join("repos"))?;
+    let mut mounts = read_mounts(&path)?;
+    prepare_mount_directory(&path)?;
     for repo in &run.repos {
-        let relative = PathBuf::from("repos").join(component(&repo.id));
-        let target = path.join(&relative);
-        let base = prepare_repository(
-            repo,
-            &target,
+        add_mount(
+            &path,
             issue,
+            &mut mounts,
+            repo,
             run.assignment
                 .work
                 .base_refs
                 .get(&repo.id)
                 .map(String::as_str),
+            &mut git,
         )?;
-        if !mounts.iter().any(|mount| mount.repo_id == repo.id) {
-            mounts.push(Mount {
-                repo_id: repo.id.clone(),
-                path: relative,
-                base,
-            });
+    }
+    record_mounts(&path, &mounts)?;
+    Ok(path)
+}
+
+/// Add to the workspace already held by this Run, without changing its
+/// assignment, native thread, or recorded set of work branches.
+pub fn mount_repo(
+    run: &LocalRun,
+    proof: &protocol::WorkspaceStamp,
+    repo: &Repo,
+    run_git: &mut Git<'_>,
+) -> Result<(PathBuf, String)> {
+    let path = &proof.path;
+    ensure!(
+        path.canonicalize()? == *path && stamp(path)? == *proof,
+        "current Run workspace was replaced"
+    );
+    let mut mounts = read_mounts(path)?;
+    prepare_mount_directory(path)?;
+    let key = workspace_key(run).unwrap_or(&run.assignment.task_id);
+    let mount = add_mount(path, key, &mut mounts, repo, None, run_git)?;
+    let result = (path.join(&mount.path), mount.base.clone());
+    record_mounts(path, &mounts)?;
+    Ok(result)
+}
+
+fn read_workspace_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file(),
+                "{} is not a regular file",
+                path.display()
+            );
+            Ok(Some(fs::read(path)?))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn read_mounts(path: &Path) -> Result<Vec<Mount>> {
+    read_workspace_file(&path.join("mounts.json"))?
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()
+        .context("read workspace mount manifest")
+        .map(Option::unwrap_or_default)
+}
+
+fn prepare_mount_directory(path: &Path) -> Result<()> {
+    let repos = path.join("repos");
+    fs::create_dir_all(&repos)?;
+    ensure!(
+        repos.canonicalize()? == repos,
+        "workspace repos path changed"
+    );
+    Ok(())
+}
+
+pub type Git<'a> = dyn FnMut(&Path, &[&str]) -> Result<String> + 'a;
+
+fn add_mount<'a>(
+    path: &Path,
+    key: &str,
+    mounts: &'a mut Vec<Mount>,
+    repo: &Repo,
+    reference: Option<&str>,
+    run_git: &mut Git<'_>,
+) -> Result<&'a Mount> {
+    let relative = PathBuf::from("repos").join(component(&repo.id));
+    let target = path.join(&relative);
+    let existing = mounts.iter().position(|mount| mount.repo_id == repo.id);
+    if let Some(index) = existing {
+        ensure!(
+            mounts[index].path == relative,
+            "workspace mount path changed"
+        );
+    }
+    match fs::symlink_metadata(&target) {
+        Ok(_) => {
+            let index = existing
+                .context("workspace path is occupied by an unregistered worktree or directory")?;
+            let mount = &mounts[index];
+            mount.verify_directory(&target)?;
+            ensure!(
+                !mount.preparing,
+                "a previous worktree checkout did not complete; the workspace still holds that attempt"
+            );
+            verify_worktree(repo, &target, run_git)?;
+            return Ok(mount);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+
+    let workspace = DirectoryIdentity::read(path)?;
+    let (name, branch_exists, base) = worktree_start(repo, key, reference, run_git)?;
+    ensure!(
+        DirectoryIdentity::read(path)? == workspace,
+        "current Run workspace was replaced"
+    );
+    prepare_mount_directory(path)?;
+    // Reserve an empty directory ourselves. Record its identity before Git
+    // can write anything, so a failed checkout stays attributable without
+    // adopting an arbitrary linked worktree at the same path.
+    fs::create_dir(&target).context("reserve the new workspace worktree directory")?;
+    let pending = Mount {
+        repo_id: repo.id.clone(),
+        path: relative,
+        base,
+        directory: Some(DirectoryIdentity::read(&target)?),
+        preparing: true,
+    };
+    let index = existing.unwrap_or(mounts.len());
+    if index == mounts.len() {
+        mounts.push(pending);
+    } else {
+        mounts[index] = pending;
+    }
+    if let Err(error) = write_mounts(path, mounts) {
+        let _ = fs::remove_dir(&target);
+        return Err(error);
+    }
+    let target_path = target.to_str().context("workspace path must be UTF-8")?;
+    if branch_exists {
+        run_git(&repo.path, &["worktree", "add", target_path, &name])?;
+    } else {
+        run_git(
+            &repo.path,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &name,
+                target_path,
+                &mounts[index].base,
+            ],
+        )?;
+    }
+    mounts[index].verify_directory(&target)?;
+    verify_worktree(repo, &target, run_git)?;
+    mounts[index].base = run_git(&target, &["rev-parse", "HEAD"])?;
+    mounts[index].preparing = false;
+    write_mounts(path, mounts)?;
+    Ok(&mounts[index])
+}
+
+fn write_mounts(path: &Path, mounts: &[Mount]) -> Result<()> {
+    write_if_changed(
+        &path.join("mounts.json"),
+        &serde_json::to_vec_pretty(mounts)?,
+    )
+}
+
+fn record_mounts(path: &Path, mounts: &[Mount]) -> Result<()> {
+    write_mounts(path, mounts)?;
+    let guide = path.join("AGENTS.md");
+    let old = read_workspace_file(&guide)?;
+    let mut instructions = match &old {
+        Some(content) => String::from_utf8(content.clone())?,
+        None => WORKSPACE_GUIDE.to_owned(),
+    };
+    for mount in mounts.iter().filter(|mount| !mount.preparing) {
+        let line = mount_guide_line(mount);
+        if !instructions.lines().any(|existing| existing == line) {
+            if !instructions.ends_with('\n') {
+                instructions.push('\n');
+            }
+            instructions.push_str(&line);
+            instructions.push('\n');
         }
     }
-    let staged = path.join("mounts.tmp");
-    fs::write(&staged, serde_json::to_vec_pretty(&mounts)?)?;
-    fs::rename(staged, manifest)?;
-
-    let mut instructions =
-        String::from("# Tend workspace\n\nFollow each repository's own AGENTS.md.\n\n");
-    for mount in mounts {
-        instructions.push_str(&format!(
-            "- Repository `{}` is at `{}` and started at `{}`.\n",
-            mount.repo_id,
-            mount.path.display(),
-            mount.base,
-        ));
+    if old.as_deref() != Some(instructions.as_bytes()) {
+        replace_file(&guide, instructions.as_bytes())?;
     }
-    fs::write(path.join("AGENTS.md"), instructions)?;
-    Ok(path)
+    Ok(())
+}
+
+fn mount_guide_line(mount: &Mount) -> String {
+    format!(
+        "- Repository `{}` is at `{}` and started at `{}`.",
+        mount.repo_id,
+        mount.path.display(),
+        mount.base,
+    )
+}
+
+fn write_if_changed(path: &Path, contents: &[u8]) -> Result<()> {
+    if read_workspace_file(path)?.as_deref() != Some(contents) {
+        replace_file(path, contents)?;
+    }
+    Ok(())
+}
+
+fn replace_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let staging = path.with_extension(format!("tend-{}.tmp", protocol::new_id()));
+    let mut file = fs::File::create_new(&staging)?;
+    let result = file
+        .write_all(contents)
+        .and_then(|()| fs::rename(&staging, path));
+    if result.is_err() {
+        let _ = fs::remove_file(staging);
+    }
+    result.context("publish workspace metadata")
 }
 
 pub fn stamp(path: &Path) -> Result<protocol::WorkspaceStamp> {
@@ -150,22 +367,13 @@ pub fn verify_review(root: &Path, run: &LocalRun, repos: &[Repo]) -> Result<Path
                 .find(|repo| &repo.id == id)
                 .context("original Git registration is unavailable")?;
             let relative = PathBuf::from("repos").join(component(id));
-            ensure!(
-                mounts
-                    .iter()
-                    .any(|mount| &mount.repo_id == id && mount.path == relative),
-                "original author worktree for {id} is not mounted"
-            );
+            let mount = mounts
+                .iter()
+                .find(|mount| &mount.repo_id == id && mount.path == relative && !mount.preparing)
+                .with_context(|| format!("original author worktree for {id} is not mounted"))?;
             let target = path.join(relative);
-            ensure!(
-                target.canonicalize()? == target && target.join(".git").is_file(),
-                "original author worktree path for {id} changed"
-            );
+            mount.verify_directory(&target)?;
             verify_registration(repo, &target)?;
-            ensure!(
-                Path::new(&git(&target, &["rev-parse", "--show-toplevel"])?) == target,
-                "original Git worktree root for {id} changed"
-            );
             let object = format!("{sha}^{{commit}}");
             let commit = git_command(
                 &target,
@@ -247,26 +455,22 @@ fn codebase_push_repository(path: &Path, remote: &str) -> Option<String> {
         .then_some(first)
 }
 
-fn prepare_repository(
+fn worktree_start(
     repo: &Repo,
-    target: &Path,
     issue: &str,
     reference: Option<&str>,
-) -> Result<String> {
-    if target.exists() {
-        verify_registration(repo, target)?;
-        return git(target, &["rev-parse", "HEAD"]);
-    }
-    git(&repo.path, &["fetch", "origin"])?;
+    run_git: &mut Git<'_>,
+) -> Result<(String, bool, String)> {
+    run_git(&repo.path, &["fetch", "origin"])?;
     let base = if let Some(reference) = reference {
         let fetched = format!("refs/remotes/origin/{reference}^{{commit}}");
         let explicit = format!("{reference}^{{commit}}");
-        git(
+        run_git(
             &repo.path,
             &["rev-parse", "--verify", "--end-of-options", &fetched],
         )
         .or_else(|_| {
-            git(
+            run_git(
                 &repo.path,
                 &["rev-parse", "--verify", "--end-of-options", &explicit],
             )
@@ -281,7 +485,7 @@ fn prepare_repository(
         branches
             .into_iter()
             .find_map(|branch| {
-                git(
+                run_git(
                     &repo.path,
                     &[
                         "rev-parse",
@@ -294,34 +498,41 @@ fn prepare_repository(
             })
             .with_context(|| format!("resolve fetched default branch for {}", repo.id))?
     };
-    let target_path = target.to_str().context("workspace path must be UTF-8")?;
     let name = format!("tend/{issue}/{}", component(&repo.id));
-    if git(
+    let existing_branch = run_git(
         &repo.path,
         &[
-            "show-ref",
+            "rev-parse",
             "--verify",
-            "--quiet",
-            &format!("refs/heads/{name}"),
+            "--end-of-options",
+            &format!("refs/heads/{name}^{{commit}}"),
         ],
     )
-    .is_ok()
-    {
-        git(&repo.path, &["worktree", "add", target_path, &name])?;
-        return git(target, &["rev-parse", "HEAD"]);
-    }
-    git(
-        &repo.path,
-        &["worktree", "add", "-b", &name, target_path, &base],
-    )?;
-    Ok(base)
+    .ok();
+    Ok((
+        name,
+        existing_branch.is_some(),
+        existing_branch.unwrap_or(base),
+    ))
 }
 
 fn verify_registration(repo: &Repo, target: &Path) -> Result<()> {
+    verify_worktree(repo, target, &mut git)
+}
+
+fn verify_worktree(repo: &Repo, target: &Path, run_git: &mut Git<'_>) -> Result<()> {
+    ensure!(
+        target.canonicalize()? == target,
+        "workspace worktree path changed"
+    );
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     ensure!(
-        git(&repo.path, &args)? == git(target, &args)? && target.join(".git").is_file(),
+        target.join(".git").is_file() && run_git(&repo.path, &args)? == run_git(target, &args)?,
         "workspace has a different Git registration"
+    );
+    ensure!(
+        Path::new(&run_git(target, &["rev-parse", "--show-toplevel"])?) == target,
+        "workspace Git worktree root changed"
     );
     Ok(())
 }
@@ -342,6 +553,64 @@ fn git(cwd: &Path, arguments: &[&str]) -> Result<String> {
     git_command(cwd, arguments, false)
 }
 
+pub fn git_during_turn(
+    proof: &protocol::WorkspaceStamp,
+    cwd: &Path,
+    arguments: &[&str],
+    deadline: std::time::Instant,
+    poll: &mut impl FnMut() -> Result<()>,
+) -> Result<String> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg("--run-mount-git")
+        .arg(serde_json::to_string(proof)?)
+        .args(arguments)
+        .current_dir(cwd)
+        .env_remove(protocol::TOKEN_ENV);
+    let output = codex_app::supervised_output(&mut command, deadline, poll)
+        .with_context(|| format!("run Git {} for the Tend workspace", arguments[0]))?;
+    git_result(arguments, output)
+}
+
+fn try_mount_fence(path: &Path) -> Result<Option<fs::File>> {
+    let file = fs::File::open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+pub fn mount_command_stopped(path: &Path) -> Result<bool> {
+    match path.metadata() {
+        Ok(metadata) if metadata.is_dir() => Ok(try_mount_fence(path)?.is_some()),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn run_mount_git(
+    proof: &protocol::WorkspaceStamp,
+    arguments: impl Iterator<Item = OsString>,
+) -> Result<std::process::ExitStatus> {
+    let fence =
+        try_mount_fence(&proof.path)?.context("workspace already has a supervised Git command")?;
+    let metadata = fence.metadata()?;
+    ensure!(
+        metadata.is_dir()
+            && metadata.dev() == proof.device
+            && metadata.ino() == proof.inode
+            && proof.path.canonicalize()? == proof.path,
+        "mount workspace identity changed"
+    );
+    codex_app::supervise_command(
+        Command::new("git")
+            .args(arguments)
+            .env("GIT_TERMINAL_PROMPT", "0"),
+    )
+}
+
 fn git_command(cwd: &Path, arguments: &[&str], review: bool) -> Result<String> {
     let mut git = Command::new("git");
     if review {
@@ -353,6 +622,10 @@ fn git_command(cwd: &Path, arguments: &[&str], review: bool) -> Result<String> {
         .current_dir(cwd)
         .output()
         .context("run Git for the Tend workspace")?;
+    git_result(arguments, output)
+}
+
+fn git_result(arguments: &[&str], output: std::process::Output) -> Result<String> {
     if !output.status.success() {
         bail!(
             "git {} failed: {}",
@@ -375,7 +648,13 @@ pub fn serve_reclaims(
                     let result = request
                         .keys
                         .iter()
-                        .try_for_each(|key| reclaim_one(&root, key, &config.repos));
+                        .try_for_each(|key| reclaim_one(&root, "workspaces", key, &config.repos))
+                        .and_then(|()| {
+                            request
+                                .task_keys
+                                .iter()
+                                .try_for_each(|key| reclaim_one(&root, "tasks", key, &config.repos))
+                        });
                     store.save_reclaim(protocol::WorkspaceReclaimReceipt {
                         id: request.id,
                         error: result.err().map(|error| format!("{error:#}")),
@@ -391,9 +670,9 @@ pub fn serve_reclaims(
     });
 }
 
-fn reclaim_one(root: &Path, key: &str, repos: &[Repo]) -> Result<()> {
+fn reclaim_one(root: &Path, namespace: &str, key: &str, repos: &[Repo]) -> Result<()> {
     ensure!(protocol::valid_id(key), "invalid workspace key");
-    let workspaces = root.join("workspaces");
+    let workspaces = root.join(namespace);
     let directory = workspaces.join(key);
     if !directory.try_exists()? {
         return Ok(());
@@ -403,13 +682,39 @@ fn reclaim_one(root: &Path, key: &str, repos: &[Repo]) -> Result<()> {
         path == workspaces.canonicalize()?.join(key),
         "workspace path changed"
     );
+    let _fence = try_mount_fence(&path)?.context("workspace mount command has not stopped")?;
     let manifest = path.join("mounts.json");
-    if !manifest.try_exists()? && fs::read_dir(&path)?.next().is_none() {
-        fs::remove_dir(path)?;
+    if fs::symlink_metadata(&manifest).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        if namespace == "tasks" {
+            // Fallback Tasks may hold other work. Only repo mount metadata
+            // opts one of these directories into workspace reclaim.
+            return Ok(());
+        }
+        if fs::read_dir(&path)?.next().is_none() {
+            fs::remove_dir(path)?;
+            return Ok(());
+        }
+        bail!("workspace is missing its ownership manifest");
+    }
+    let mounts = read_mounts(&path)?;
+    if namespace == "tasks"
+        && (mounts.is_empty() || mounts.iter().any(|mount| mount.directory.is_none()))
+    {
         return Ok(());
     }
-    let mounts: Vec<Mount> =
-        serde_json::from_slice(&fs::read(&manifest).context("read workspace ownership manifest")?)?;
+    let instructions = path.join("AGENTS.md");
+    let old_guide = read_workspace_file(&instructions)?;
+    if let Some(old_guide) = old_guide.as_deref() {
+        let mut generated = WORKSPACE_GUIDE.to_owned();
+        for mount in mounts.iter().filter(|mount| !mount.preparing) {
+            generated.push_str(&mount_guide_line(mount));
+            generated.push('\n');
+        }
+        ensure!(
+            old_guide == generated.as_bytes(),
+            "workspace AGENTS.md contains existing or modified content"
+        );
+    }
     for entry in fs::read_dir(&path)? {
         let entry = entry?;
         ensure!(
@@ -432,31 +737,39 @@ fn reclaim_one(root: &Path, key: &str, repos: &[Repo]) -> Result<()> {
             mount.path == PathBuf::from("repos").join(component(&repo.id)),
             "workspace mount path changed"
         );
-        if !target.try_exists()? {
+        match fs::symlink_metadata(&target) {
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+        mount.verify_directory(&target)?;
+        if mount.preparing && fs::read_dir(&target)?.next().is_none() {
+            targets.push((None, target));
             continue;
         }
+        verify_registration(repo, &target)?;
+        if mount.preparing {
+            ensure!(
+                git(&target, &["symbolic-ref", "HEAD"])?
+                    == format!("refs/heads/tend/{key}/{}", component(&repo.id)),
+                "incomplete checkout does not have the reserved worktree branch"
+            );
+        }
         ensure!(
-            target.canonicalize()? == target && target.join(".git").is_file(),
-            "workspace mount identity changed"
-        );
-        let expected = git(
-            &repo.path,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        let actual = git(
-            &target,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        ensure!(
-            expected == actual,
-            "workspace mount belongs to a different repository"
-        );
-        ensure!(
-            git(&target, &["status", "--porcelain"])?.is_empty(),
+            git(
+                &target,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--ignored=matching",
+                    "--untracked-files=all"
+                ]
+            )?
+            .is_empty(),
             "workspace has uncommitted changes in {}",
             repo.id
         );
-        targets.push((repo, target));
+        targets.push((Some(repo), target));
     }
     if mounts_root.try_exists()? {
         for entry in fs::read_dir(&mounts_root)? {
@@ -468,15 +781,18 @@ fn reclaim_one(root: &Path, key: &str, repos: &[Repo]) -> Result<()> {
         }
     }
     for (repo, target) in targets {
-        let target = target.to_str().context("workspace path must be UTF-8")?;
-        git(&repo.path, &["worktree", "remove", target])
-            .context("remove clean managed Git worktree")?;
+        if let Some(repo) = repo {
+            let target = target.to_str().context("workspace path must be UTF-8")?;
+            git(&repo.path, &["worktree", "remove", target])
+                .context("remove clean managed Git worktree")?;
+        } else {
+            fs::remove_dir(target)?;
+        }
     }
     if mounts_root.try_exists()? {
         fs::remove_dir(mounts_root)?;
     }
-    let instructions = path.join("AGENTS.md");
-    if instructions.try_exists()? {
+    if old_guide.is_some() {
         fs::remove_file(instructions)?;
     }
     fs::remove_file(manifest)?;
@@ -515,14 +831,15 @@ pub fn discussion_mounts(
     let mut found = Vec::new();
     for repo in repos.iter().filter(|repo| repo_ids.contains(&repo.id)) {
         let relative = PathBuf::from("repos").join(component(&repo.id));
-        if !mounts
+        let Some(mount) = mounts
             .iter()
-            .any(|mount| mount.repo_id == repo.id && mount.path == relative)
-        {
+            .find(|mount| mount.repo_id == repo.id && mount.path == relative && !mount.preparing)
+        else {
             continue;
-        }
+        };
         let target = expected.join(relative);
         if target.canonicalize().ok().as_ref() != Some(&target)
+            || mount.verify_directory(&target).is_err()
             || verify_registration(repo, &target).is_err()
             || git(&target, &["rev-parse", "--show-toplevel"])
                 .ok()

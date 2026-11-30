@@ -1,6 +1,176 @@
 use anyhow::{Context, Result, bail};
 use std::process::Command;
 
+/// Drive a supervisor while servicing the caller's controls. Closing its
+/// stdin cancels the command and the supervisor retains its resource fence
+/// until the command group exits. File-backed capture cannot hold up exit.
+#[cfg(unix)]
+pub fn supervised_output(
+    command: &mut Command,
+    deadline: std::time::Instant,
+    mut poll: impl FnMut() -> Result<()>,
+) -> Result<std::process::Output> {
+    use std::fs::{self, File};
+    use std::io::{Read, Seek};
+    use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
+    use std::process::{Output, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn capture() -> Result<File> {
+        let path = std::env::temp_dir().join(format!("tend-command-{}", protocol::new_id()));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        fs::remove_file(path)?;
+        Ok(file)
+    }
+
+    fn check(deadline: Instant, poll: &mut impl FnMut() -> Result<()>) -> Result<()> {
+        poll()?;
+        anyhow::ensure!(Instant::now() < deadline, "local command deadline exceeded");
+        Ok(())
+    }
+
+    let (mut stdout, mut stderr) = (capture()?, capture()?);
+    check(deadline, &mut poll)?;
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
+    let status = loop {
+        let progress = check(deadline, &mut poll).and_then(|()| Ok(child.try_wait()?));
+        match progress {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => {
+                drop(child.stdin.take());
+                child.wait().context("reap interrupted command")?;
+                return Err(error);
+            }
+        }
+    };
+    fn read(file: &mut File) -> Result<Vec<u8>> {
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.take(128 * 1024).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+    Ok(Output {
+        status,
+        stdout: read(&mut stdout)?,
+        stderr: read(&mut stderr)?,
+    })
+}
+
+/// Run a command in a new group, with stdin reserved for the owner's
+/// lifetime signal. Call while holding the resource fence the command uses.
+#[cfg(unix)]
+pub fn supervise_command(command: &mut Command) -> Result<std::process::ExitStatus> {
+    use std::io;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    fn owner_gone(timeout: i32) -> io::Result<bool> {
+        let mut input = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: input describes our own stdin and lives through poll.
+            let ready = unsafe { libc::poll(&mut input, 1, timeout) };
+            if ready >= 0 {
+                return Ok(ready != 0);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    fn leader_exited(pid: u32) -> io::Result<bool> {
+        // SAFETY: Zero is a valid initial siginfo_t. waitid writes its result
+        // into this live struct and leaves the child unreaped (WNOWAIT).
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        // SAFETY: waitid either filled the child status or left a zero PID.
+        Ok(unsafe { info.si_pid() } != 0)
+    }
+
+    fn group_active(pid: u32) -> Result<bool> {
+        let output = Command::new("ps")
+            .args(["-ax", "-o", "pgid=", "-o", "stat="])
+            .env("LC_ALL", "C")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "cannot confirm supervised process group stopped"
+        );
+        for line in std::str::from_utf8(&output.stdout)?.lines() {
+            let mut columns = line.split_whitespace();
+            let group: u32 = columns.next().context("missing process group")?.parse()?;
+            let state = columns.next().context("missing process state")?;
+            if group == pid && !exited(state) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // Check synchronously after acquiring the fence. If recovery acquired
+    // and released it before this supervisor ran, the closed pipe forbids
+    // a late command from touching the recovered workspace.
+    anyhow::ensure!(
+        !owner_gone(0)?,
+        "supervised command owner exited before start"
+    );
+    let mut child = command.process_group(0).stdin(Stdio::null()).spawn()?;
+    let pid = child.id();
+    let result = (|| -> Result<()> {
+        loop {
+            anyhow::ensure!(!owner_gone(50)?, "supervised command owner hung up");
+            if leader_exited(pid)? {
+                return Ok(());
+            }
+        }
+    })();
+    // Keep the leader unreaped so a reused numeric PID cannot identify
+    // another group while we signal and inspect the original group.
+    kill_group(pid);
+    loop {
+        match group_active(pid) {
+            Ok(false) => break,
+            Ok(true) => (),
+            Err(error) => eprintln!("Supervised command still fenced: {error:#}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let status = child.wait().context("reap supervised command")?;
+    result?;
+    Ok(status)
+}
+
 #[derive(Debug)]
 pub struct ProcessIdentity {
     pub pid: u32,
@@ -122,7 +292,7 @@ impl ProcessDeadline {
             if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
                 stopped.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
             {
-                Self::kill_group(pid);
+                kill_group(pid);
             }
         });
         Self {
@@ -135,13 +305,32 @@ impl ProcessDeadline {
     pub(crate) fn stop(self) {
         let _ = self.cancel.send(());
         let _ = self.worker.join();
-        Self::kill_group(self.pid);
+        kill_group(self.pid);
     }
+}
 
-    fn kill_group(pid: u32) {
-        // SAFETY: Command was spawned as a new process group with group ID
-        // equal to this child PID. The Client is its sole reaper and doesn't
-        // release that PID while a watchdog or this call can signal it.
-        unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    // SAFETY: Callers spawn a new group and retain the unreaped group leader
+    // until all potential callers of this function have stopped.
+    unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_blocked_command_finishes_at_its_deadline() {
+        let start = Instant::now();
+        let error = supervised_output(
+            Command::new("sh").args(["-c", "read -r line"]),
+            start + Duration::from_millis(100),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("deadline exceeded"));
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 }

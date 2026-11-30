@@ -74,6 +74,13 @@ fn canonical_database(path: &Path) -> Result<PathBuf> {
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "--run-mount-git").is_some() {
+        let proof = args.next().context("missing mount workspace identity")?;
+        let proof =
+            serde_json::from_str(proof.to_str().context("invalid mount workspace identity")?)?;
+        let status = workspace::run_mount_git(&proof, args)?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
     if args
         .next_if(|arg| arg == "--default-workspace-root")
         .is_some()

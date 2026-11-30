@@ -181,6 +181,15 @@ impl<H: crate::TurnHandler> crate::TurnHandler for MeteredTurn<'_, H> {
         self.flush(&call.thread_id);
         self.inner.tool(call)
     }
+
+    fn active_tool(
+        &mut self,
+        client: &mut crate::Client,
+        call: crate::ToolCall,
+    ) -> anyhow::Result<crate::ToolOutput> {
+        self.flush(&call.thread_id);
+        self.inner.active_tool(client, call)
+    }
 }
 
 pub type Rollouts = std::collections::HashMap<String, Option<PathBuf>>;
