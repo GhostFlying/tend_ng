@@ -69,7 +69,7 @@ fn user_count(data: &Value) -> Option<u64> {
         .or_else(|| count.as_u64())
 }
 
-fn request_key(key: &str) -> Result<String> {
+pub(crate) fn request_key(key: &str) -> Result<String> {
     ensure!(!key.is_empty(), "missing Feishu operation key");
     // The provider accepts at most 50 characters for a send UUID.
     Ok(format!("{:x}", Sha256::digest(key.as_bytes()))[..48].to_owned())
@@ -435,14 +435,17 @@ impl Reader {
     }
 }
 
-fn page_rows<'a>(page: &'a Value, previous: &str) -> Result<(&'a [Value], Option<&'a str>)> {
+pub(crate) fn page_rows<'a>(
+    page: &'a Value,
+    previous: &str,
+) -> Result<(&'a [Value], Option<&'a str>)> {
     let more = page["has_more"]
         .as_bool()
         .context("missing Feishu pagination status")?;
     let rows = match page["items"].as_array() {
         Some(rows) => rows.as_slice(),
         None if !more && page["items"].is_null() => &[],
-        _ => anyhow::bail!("missing Feishu group messages"),
+        _ => anyhow::bail!("missing Feishu messages"),
     };
     if !more {
         return Ok((rows, None));

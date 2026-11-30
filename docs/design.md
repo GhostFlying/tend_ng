@@ -36,7 +36,7 @@ Chat、Issue 和独立讨论的图片预览区分单图与多图。单图和正�
 
 「维护建议」独立展示有运行证据的异常，不替代看板或通知。观察不到异常与有证据确认恢复分别记录。用户可忽略所见版本，或把证据说明手动带入讨论、转给原主 Chat。这些操作不派发、唤醒或改变原工作。 [首期来源及边界](plans/maintenance-suggestions.md)
 
-首期聊天渠道为 Web，使用普通 API 定期刷新。对话、消息、回复关系和 Attention 使用 Tend 的身份，未来渠道在收件和投递处接入。从 App Server 到页面的实时 SSE 链路留给后续全屏 Agent 干预。 [Chat 路由与回报](chat-routing.md) · [后续实时流](server-runner.md#后续实时流)
+主 Chat 的 Web 使用普通 API 定期刷新，可选的 Telegram 和飞书个人私聊在 Server 收件和投递处接入。对话、消息、回复关系和 Attention 共用 Tend 的身份。从 App Server 到页面的实时 SSE 链路留给后续全屏 Agent 干预。 [Chat 路由与回报](chat-routing.md) · [后续实时流](server-runner.md#后续实时流)
 
 ## 2. 工作对象与结算
 

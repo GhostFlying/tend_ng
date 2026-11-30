@@ -300,6 +300,10 @@ a {
 .message-user > .message-heading {
   justify-content: flex-end;
 }
+.message-user > .message-heading > .chat-line-time {
+  order: -1;
+  margin-inline: 0 auto;
+}
 .message-state {
   color: var(--muted);
   font-size: 12px;
@@ -1700,4 +1704,52 @@ a.agent-name-link:focus-visible {
   .board-pages {
     padding: 16px 0 0;
   }
+}
+
+.composer-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  padding: 0;
+  margin: 0 0 0.45rem;
+  list-style: none;
+}
+.composer-files li {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  gap: 0.4rem;
+  padding: 0.15rem 0.4rem;
+  border: 1px solid var(--line, #ddd);
+  border-radius: 6px;
+  font-size: 0.8rem;
+}
+.composer-files li span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.composer-files button,
+.compose-actions .attach-file {
+  display: inline-grid;
+  place-items: center;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  padding: 0.25rem;
+  cursor: pointer;
+}
+.compose-actions .attach-file {
+  width: 32px;
+  height: 32px;
+}
+.attach-file svg {
+  width: 19px;
+  height: 19px;
+}
+.compose-actions:has(.attach-file) {
+  gap: 0.5rem;
+}
+.compose-actions:has(.attach-file) .send {
+  margin-left: auto;
 }

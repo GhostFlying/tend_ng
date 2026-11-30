@@ -114,6 +114,7 @@ pub struct Answer<'a> {
 }
 
 pub struct TurnInput<'a> {
+    pub image_paths: &'a [PathBuf],
     pub thread_id: &'a str,
     pub client_id: &'a str,
     pub text: &'a str,
@@ -956,6 +957,7 @@ impl Client {
         handler: &mut impl TurnHandler,
     ) -> Result<Turn> {
         let TurnInput {
+            image_paths,
             thread_id,
             client_id,
             text,
@@ -966,6 +968,9 @@ impl Client {
         let mut items = Vec::new();
         if let Some(context) = context {
             items.push(json!({ "type": "text", "text": context, "text_elements": [] }));
+        }
+        for path in image_paths {
+            items.push(json!({ "type": "localImage", "path": path }));
         }
         items.push(json!({ "type": "text", "text": text, "text_elements": [] }));
         let mut params = json!({

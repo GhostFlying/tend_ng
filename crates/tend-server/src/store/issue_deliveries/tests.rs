@@ -41,6 +41,7 @@ fn scoped_facts_merge_without_inventing_receipts_and_late_receipt_preserves_posi
     let posted = store.post_issue_message(
         "leaf",
         &SendMessage {
+            attachment_ids: Vec::new(),
             operation_id: "write".into(),
             text: "Verify before release".into(),
             reply_to: None,

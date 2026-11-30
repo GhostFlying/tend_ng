@@ -156,6 +156,7 @@ fn reentry_moves_the_card_but_messages_attention_and_pr_ci_do_not() -> Result<()
             .post_issue_message(
                 "z",
                 &SendMessage {
+                    attachment_ids: Vec::new(),
                     operation_id: "message".into(),
                     text: "Same stage".into(),
                     reply_to: None,

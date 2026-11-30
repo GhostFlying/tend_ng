@@ -473,6 +473,7 @@ impl Service {
         )?;
         let turn = client.run_metered_turn(
             TurnInput {
+                image_paths: &[],
                 thread_id: &thread,
                 client_id: &attempt_id,
                 text: &input.text,
@@ -564,6 +565,7 @@ impl Service {
         )?;
         let turn = client.run_metered_turn(
             TurnInput {
+                image_paths: &[],
                 thread_id: &thread,
                 client_id: &attempt,
                 text: &input.text,

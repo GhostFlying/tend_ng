@@ -4,6 +4,7 @@ mod api;
 mod context;
 pub(crate) mod evidence;
 mod issue_group_provider;
+pub(crate) use issue_group_provider::{page_rows, request_key};
 mod issue_groups;
 pub(crate) mod locator;
 pub(crate) mod provider_process;
@@ -994,4 +995,9 @@ fn minute_label(value: &Value) -> bool {
                 .is_some_and(|b| matches!(b, b' ' | b'T'))
             && label.as_bytes().get(13) == Some(&b':')
     })
+}
+
+/// The single chat bridge and group reader consume the same native message body.
+pub(crate) fn visible_message_text(raw: &Value) -> Option<String> {
+    message_text(raw).map(|message| message.text)
 }

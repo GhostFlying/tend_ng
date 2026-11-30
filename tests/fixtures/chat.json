@@ -1,4 +1,5 @@
 {
+  "请看看这份设计稿和验收说明。": {"answer": "收到设计稿和验收说明。"},
   "Hello, Tend.": {"answer": "Hello from the Router."},
   "Recover this reply.": {"answer": "This is the original reply.", "drop_start_response": true},
   "Hold this turn.": {"answer": "The held turn finished.", "wait": true},

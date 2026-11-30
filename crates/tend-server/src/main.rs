@@ -1,4 +1,5 @@
 mod artifacts;
+mod chat_uploads;
 mod codebase;
 mod codebase_comments;
 mod discussion;
@@ -6,6 +7,7 @@ mod feishu;
 mod github;
 mod implementation_usage_api;
 mod inspect;
+mod main_channels;
 mod maintenance;
 mod pull_worker;
 mod router;
@@ -30,7 +32,7 @@ use std::{
 use store::{Accepted, Store};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--router-cwd <dir>] [--router-name <name>] [--router-model <model>] [--router-effort <effort>] [--web-dir <dist-dir>] [--web-origin <https-origin>] [--github-cli <program>] [--codebase-cli <program>] [--agent-categories <json-file>] [--discussion-config <json-file>] [--feishu-suggestions-config <json-file>] [--app-server <program> <args>...]\n       tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]\n\nTEND_TOKEN authenticates users of the API.";
+const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--router-cwd <dir>] [--router-name <name>] [--router-model <model>] [--router-effort <effort>] [--web-dir <dist-dir>] [--web-origin <https-origin>] [--github-cli <program>] [--codebase-cli <program>] [--agent-categories <json-file>] [--main-channels-config <json-file>] [--discussion-config <json-file>] [--feishu-suggestions-config <json-file>] [--app-server <program> <args>...]\n       tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]\n\nTEND_TOKEN authenticates users of the API.";
 const MAX_REQUEST_BYTES: u64 = protocol::MAX_REQUEST_BYTES as u64;
 
 fn main() -> Result<()> {
@@ -58,6 +60,7 @@ fn main() -> Result<()> {
     let mut router_name = None;
     let mut discussion_config = None;
     let mut category_config = None;
+    let mut main_channels_config = None;
     let mut feishu_config = None;
     let mut router_model = None;
     let mut program = OsString::from("codex");
@@ -122,6 +125,12 @@ fn main() -> Result<()> {
                         .map_err(|_| anyhow!("invalid --web-origin"))?,
                 );
             }
+            Some("--main-channels-config") => {
+                main_channels_config = Some(PathBuf::from(
+                    args.next()
+                        .context("--main-channels-config needs a JSON file")?,
+                ));
+            }
             Some("--agent-categories") => {
                 category_config = Some(PathBuf::from(
                     args.next()
@@ -185,6 +194,8 @@ fn main() -> Result<()> {
     sessions.prepare(&store)?;
     let placement = Store::open(&db)?;
     let artifact_root = db.with_extension("artifacts");
+    let start_main_channels =
+        main_channels::prepare(&db, main_channels_config.as_deref(), web_origin.as_deref())?;
     let transfers = artifacts::serve(&db)?;
     let inspections = inspect::serve(Store::open(&db)?, auth.clone());
     let synchronization = runner_api::serve(&db, codebase_cli.clone())?;
@@ -252,6 +263,7 @@ fn main() -> Result<()> {
         discussion,
     });
     eprintln!("Tend Server listening on {}", server.server_addr());
+    start_main_channels()?;
 
     for mut request in server.incoming_requests() {
         if let Some(root) = &web_dir
@@ -505,6 +517,32 @@ fn handle(
             }
             _ => Ok(api_error(405, "method not allowed")),
         };
+    }
+    if path == "/api/v1/chats/main/channels" && request.method() == &Method::Get {
+        return Ok((200, store.main_channel_status()?));
+    }
+    if let Some(seq) = path
+        .strip_prefix("/api/v1/chats/main/channels/deliveries/")
+        .and_then(|n| n.parse::<i64>().ok())
+        && request.method() == &Method::Post
+    {
+        let Some(bytes) = request_bytes(request)? else {
+            return Ok(api_error(413, "request too large"));
+        };
+        let Ok(action) = serde_json::from_slice::<main_channels::ResolveDelivery>(&bytes) else {
+            return Ok(api_error(
+                400,
+                "expected retry or received with provider_id",
+            ));
+        };
+        return Ok(if store.resolve_channel_delivery(seq, action)? {
+            (200, json!({"resolved":true}))
+        } else {
+            api_error(
+                409,
+                "delivery is not awaiting reconciliation or receipt does not match",
+            )
+        });
     }
     if path == protocol::REPORT_REVISIONS_PATH {
         if request.method() != &Method::Post {
@@ -1228,7 +1266,9 @@ fn handle(
             let Ok(message) = serde_json::from_slice::<SendMessage>(&bytes) else {
                 return Ok(api_error(400, "expected operation_id and text"));
             };
-            if !protocol::valid_id(&message.operation_id) || message.text.trim().is_empty() {
+            if !protocol::valid_id(&message.operation_id)
+                || (message.text.trim().is_empty() && message.attachment_ids.is_empty())
+            {
                 return Ok(api_error(
                     400,
                     "valid operation ID and message text required",
@@ -1241,13 +1281,21 @@ fn handle(
             {
                 return Ok(api_error(400, "valid reply message ID required"));
             }
+            if !message.attachment_ids.is_empty() && (issue || id != "main") {
+                return Ok(api_error(400, "File uploads require the main Chat"));
+            }
             let accepted = if issue {
                 let Some(accepted) = store.post_issue_message(&id, &message)? else {
                     return Ok(api_error(404, "Issue or assigned Task not found"));
                 };
                 accepted
             } else {
-                store.accept(&id, &message)?
+                let client = request
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("X-Tend-Chat-Client"))
+                    .map(|h| h.value.as_str());
+                store.accept_from_client(&id, &message, client)?
             };
             match accepted {
                 Accepted::Received(receipt) => Ok((200, serde_json::to_value(receipt)?)),
@@ -1255,6 +1303,9 @@ fn handle(
                     409,
                     "operation ID is already used for a different message",
                 )),
+                Accepted::InvalidAttachment => {
+                    Ok(api_error(400, "Unknown or duplicate Chat attachment"))
+                }
                 Accepted::InvalidReply => Ok(api_error(
                     404,
                     "Quoted message not found in this conversation",

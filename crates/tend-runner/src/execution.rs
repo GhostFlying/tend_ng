@@ -709,6 +709,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         };
         let result = app.run_turn(
             TurnInput {
+                image_paths: &[],
                 thread_id: &thread_id,
                 client_id: &run.id,
                 text,

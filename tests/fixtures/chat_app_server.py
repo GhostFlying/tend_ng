@@ -373,6 +373,12 @@ for line in sys.stdin:
                     assert json.loads(text.splitlines()[1])["generated_handoff_text"].startswith("讨论转交 · 上下文摘要。")
                     line = next(line for line in context.splitlines() if line.startswith("Tend provenance:"))
                     case["handoff_source"] = json.loads(context.split(line + "\n", 1)[1].splitlines()[0])
+            elif context and "Files attached to this message" in context and (not text or text.startswith("Storage measurement ")):
+                attached = json.loads(context.split("Files attached to this message or its quoted message. Use the local originals when needed.\n", 1)[1].splitlines()[0])
+                images = [entry["path"] for entry in params["input"] if entry["type"] == "localImage"]
+                assert all(Path(file["path"]).stat().st_size == file["bytes"] for file in attached)
+                assert images == [file["path"] for file in attached if file["name"].endswith((".png", ".jpg"))], images
+                case = {"answer": "Read the attached originals."}
             elif text.startswith("Storage measurement "):
                 case = {"answer": "Accepted."}
             elif text.startswith(CROSS_CHAT_LOOKUP):

@@ -16,7 +16,7 @@ pub(crate) const MODE: &str = "--internal-feishu-provider";
 const STARTED: u8 = 1;
 pub(super) const EDIT_ERROR_CODE: &str = "--tend-feishu-edit-error-code";
 
-pub(super) fn command(cli: &Path, limit: Duration, grace: Duration) -> io::Result<Command> {
+pub(crate) fn command(cli: &Path, limit: Duration, grace: Duration) -> io::Result<Command> {
     // On Linux, use the running image even if its installed path was replaced.
     let current = if cfg!(target_os = "linux") {
         PathBuf::from("/proc/self/exe")
@@ -71,12 +71,12 @@ fn executable(path: &Path) -> bool {
             == 0
 }
 
-pub(super) struct Supervised {
+pub(crate) struct Supervised {
     child: Child,
     started: io::Result<()>,
 }
 
-pub(super) fn start(mut command: Command) -> io::Result<Supervised> {
+pub(crate) fn start(mut command: Command) -> io::Result<Supervised> {
     let mut child = command.spawn()?;
     let mut prefix = [0];
     let started = child
@@ -95,7 +95,7 @@ pub(super) fn start(mut command: Command) -> io::Result<Supervised> {
 }
 
 impl Supervised {
-    pub(super) fn output(mut self, input: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    pub(crate) fn output(mut self, input: Option<&[u8]>) -> io::Result<Vec<u8>> {
         // Reap the supervisor outside the rule gate even if start failed.
         let written = input.map(|bytes| {
             self.child

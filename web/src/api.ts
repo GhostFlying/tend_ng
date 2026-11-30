@@ -275,6 +275,7 @@ export type NotificationPage = {
 };
 
 export type Message = {
+  channel_origin?: string | null;
   id: string;
   text: string;
   author: "user" | "router" | "discussion" | "maintenance";
@@ -509,6 +510,8 @@ function messagePath(issue?: string, chat = "main") {
     : `/api/v1/chats/${encodeURIComponent(chat)}/messages`;
 }
 export type PendingMessage = {
+  attachment_ids?: string[];
+  attachment_names?: string[];
   operation_id: string;
   text: string;
   reply_to?: string;
@@ -1008,6 +1011,21 @@ export async function readImplementationIssues(
   ).json() as Promise<ImplementationIssues>;
 }
 
+export async function uploadChatFile(
+  key: string,
+  file: File,
+): Promise<Artifact> {
+  const query = new URLSearchParams({ name: file.name });
+  const response = await request(
+    `/api/v1/chats/main/uploads/${encodeURIComponent(key)}?${query}`,
+    {
+      method: "PUT",
+      body: file,
+    },
+  );
+  return response.json() as Promise<Artifact>;
+}
+
 export async function sendMessage(
   message: PendingMessage,
   issue?: string,
@@ -1015,8 +1033,13 @@ export async function sendMessage(
 ) {
   const response = await request(messagePath(issue, chat), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(message),
+    headers: { "Content-Type": "application/json", "X-Tend-Chat-Client": "web" },
+    body: JSON.stringify({
+      operation_id: message.operation_id,
+      text: message.text,
+      reply_to: message.reply_to,
+      attachment_ids: message.attachment_ids,
+    }),
   });
   // Finish reading the receipt before clearing the saved retry.
   await response.json();

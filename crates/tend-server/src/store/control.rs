@@ -444,6 +444,7 @@ impl Store {
             |row| row.get(0),
         )?;
         let message = SendMessage {
+            attachment_ids: Vec::new(),
             operation_id: format!("steer-{id}"),
             text,
             reply_to: None,

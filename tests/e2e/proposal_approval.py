@@ -1,6 +1,7 @@
 """Use real Server, CLI and Runner processes to verify version-bound proposal decisions."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from http.client import HTTPConnection, RemoteDisconnected
 import json
 import os
@@ -30,6 +31,7 @@ def main():
     scenario.add_argument("--ambiguous", action="store_true")
     scenario.add_argument("--prestart-failure", action="store_true")
     scenario.add_argument("--stop-before-delivery", action="store_true")
+    parser.add_argument("--channels", choices=["telegram", "feishu"], help="approve from a bound personal IM")
     parser.add_argument("--archived-origin", action="store_true")
     scenario.add_argument("--multiple-proposals", action="store_true")
     args = parser.parse_args()
@@ -39,7 +41,7 @@ def main():
         parser.error("--archived-origin runs either the standard case or --multiple-proposals")
     chat = "legacy-proposal" if args.archived_origin else "main"
 
-    with tempfile.TemporaryDirectory(prefix="tend-proposal-") as directory:
+    with tempfile.TemporaryDirectory(prefix="tend-proposal-") as directory, ExitStack() as resources:
         root = Path(directory)
         address = free_port()
         prepare(root, free_port(), "A fixed repository.\n")
@@ -90,7 +92,12 @@ def main():
             ], env=env)
 
         daemons = []
-        with server(args.server, root, env, listen=address, web_dir=WEB / "dist" if args.web else None):
+        channels = None
+        if args.channels:
+            from main_chat_channels import Channels, eventually, telegram
+            channels = Channels(root, resources.enter_context(telegram()))
+        with server(args.server, root, env, listen=address, web_dir=WEB / "dist" if args.web else None,
+                    main_channels_config=channels.file if channels else None):
             try:
                 runner = start_runner(args.runner, "runner")
                 daemons.append(runner)
@@ -128,6 +135,11 @@ def main():
                 initial_op = json.loads((root / "proposal-v1.json").read_text())
                 assert approval_id == initial_op["id"] and initial_op["task_id"] == task
                 wait_for(lambda: read("issue", "read", issue), lambda result: result["status"] == "waiting")
+
+                if channels:
+                    old_tg, _ = eventually(lambda: channels.telegram_text("方案 v1 ·"))
+                    first_dm = eventually(lambda: channels.feishu_text("方案 v1 ·"))
+                    assert "/approve" in first_dm["body"]["content"]
 
                 read("issue", "message", issue, REVISION)
                 current = wait_for(proposal, lambda value: value.get("status", {}).get("version") == 2)
@@ -275,7 +287,22 @@ def main():
                                    if op["action"]["kind"] == "ask_attention"]
                     assert operation["operation_id"] == approval_id and "proposal" not in operation["action"]
 
-                if args.web:
+                if channels:
+                    tg_v2, visible = eventually(lambda: channels.telegram_text("方案 v2 ·"))
+                    [action] = visible["reply_markup"]["inline_keyboard"][0]
+                    assert action["callback_data"] == "tend:approve:2"
+                    dm_v2 = eventually(lambda: channels.feishu_text("方案 v2 ·"))
+                    channels.tg.approve(old_tg, 1)
+                    eventually(lambda: channels.telegram_text("该版本已不能批准"))
+                    assert sql("server", "SELECT count(*) FROM proposal_decisions") == [(0,)]
+                    if args.channels == "telegram":
+                        channels.tg.approve(tg_v2, 2)
+                    else:
+                        channels.feishu_input("om_decision", {"text": "/approve"}, parent=dm_v2["message_id"])
+                    stored = eventually(lambda: proposal()["status"].get("decision"))
+                    eventually(lambda: channels.telegram_text("已批准方案 v2"))
+                    eventually(lambda: channels.feishu_text("已批准方案 v2"))
+                elif args.web:
                     subprocess.run(["node", WEB / "tests/proposal-approval.mjs"], cwd=WEB,
                                    env={**env, "TEND_ISSUE": issue, "TEND_QUESTION_ID": question}, check=True)
                     stored = proposal()["status"]["decision"]

@@ -330,6 +330,7 @@ fn web_route(method: &Method, url: &str) -> bool {
                 .is_some_and(|n| protocol::parse_issue_number(n).is_some())
     };
     match (method, segments.as_slice()) {
+        (Method::Put, ["chats", "main", "uploads", key]) => valid(key),
         (Method::Get, ["maintenance-suggestions"]) => true,
         (Method::Get, ["maintenance-suggestions", id])
         | (

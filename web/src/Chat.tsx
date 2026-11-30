@@ -20,6 +20,7 @@ import {
   readIssueDeliveryAnchor,
   readRollout,
   sendMessage,
+  uploadChatFile,
 } from "./api";
 import type {
   Artifact,
@@ -326,7 +327,13 @@ function MessageHeading({
       ) : (
         <span className="author">
           {user ? (
-            "你"
+            message.channel_origin === "telegram" ? (
+              "你 · 来自 Telegram"
+            ) : message.channel_origin === "feishu" ? (
+              "你 · 来自飞书"
+            ) : (
+              "你"
+            )
           ) : detail ? (
             <AgentName
               name={detail.author}
@@ -418,7 +425,7 @@ function MessageRow({
   const detail = message.issue;
   // A scoped Issue reply retains the exact ID even when its original or alias
   // is outside the page preview. The hash handler resolves it on navigation.
-  const referenceId = source?.id ?? (detail ? message.reply_to : null);
+  const referenceId = source?.id ?? message.reply_to;
   const timestamp = message.created_at ?? detail?.created_at;
   const timeRowId = `message:${message.id}`;
   const timeRow = useTimeRow(timeRowId);
@@ -460,7 +467,7 @@ function MessageRow({
       />
       {referenceId && showReference && (
         <a className="reference" href={`#message-${referenceId}`}>
-          {source?.text ?? "查看原消息"}
+          {source?.text || source?.artifacts?.[0]?.name || "查看原消息"}
         </a>
       )}
       {!message.attention?.proposal ? (
@@ -508,20 +515,6 @@ function MessageRow({
           原对话
         </a>
       )}
-      {onReply &&
-      !message.attention &&
-      (detail ||
-        message.author === "maintenance" ||
-        message.issue_ids?.length ||
-        source?.issue_ids?.length) ? (
-        <button
-          className="text-button"
-          type="button"
-          onClick={() => onReply(message)}
-        >
-          回复
-        </button>
-      ) : null}
       {message.attention?.proposal ? (
         <ChatProposal
           historical={historical}
@@ -588,6 +581,21 @@ function MessageRow({
           {error}
         </span>
       )}
+      {onReply &&
+      !message.attention &&
+      (detail ||
+        (!discussion && sourceChat === "main") ||
+        message.author === "maintenance" ||
+        message.issue_ids?.length ||
+        source?.issue_ids?.length) ? (
+        <button
+          className="text-button"
+          type="button"
+          onClick={() => onReply(message)}
+        >
+          回复
+        </button>
+      ) : null}
       {receipts}
     </li>
   );
@@ -688,7 +696,32 @@ function Composer({
     const record = unconfirmedSends.get(key);
     return record && "receipt" in record ? record : undefined;
   });
-  const sending = delivery !== undefined;
+  const acceptsFiles = !issue && !standalone && chatId === "main";
+  const filePicker = useRef<HTMLInputElement>(null);
+  const uploadingNow = useRef(false);
+  const [uploading, setUploading] = useState(false);
+  const [files, setFiles] = useState<
+    { key: string; name: string; file?: File; id?: string }[]
+  >(() =>
+    (pending?.attachment_ids ?? []).map((id, i) => ({
+      key: id,
+      id,
+      name: pending?.attachment_names?.[i] ?? id,
+    })),
+  );
+  const sending = delivery !== undefined || uploading;
+
+  function selectFiles(selected: File[]) {
+    if (!selected.length || sending) return;
+    setFiles((old) => [
+      ...old,
+      ...selected.map((file) => ({
+        key: operationId(),
+        name: file.name,
+        file,
+      })),
+    ]);
+  }
   const [error, setError] = useState(() => {
     const record = unconfirmedSends.get(key);
     return record && "failure" in record ? retryMessage(record.failure) : "";
@@ -700,6 +733,7 @@ function Composer({
     (outcome: SendOutcome, sent: PendingMessage) => {
       if (outcome === "received") {
         attempt.current = null;
+        setFiles([]);
         setText("");
         onSent(sent.reply_to ?? null);
       } else {
@@ -720,19 +754,59 @@ function Composer({
     };
   }, [delivery]);
 
-  function submit(event: FormEvent<HTMLFormElement>) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const value = text.trim();
     const record = unconfirmedSends.get(key);
-    if (!value || sending || (record && "receipt" in record)) return;
-    const quote = replyId ?? undefined;
-    const message =
-      attempt.current?.text === value && attempt.current.reply_to === quote
-        ? attempt.current
-        : { operation_id: operationId(), text: value, reply_to: quote };
-    attempt.current = message;
+    if (
+      (!value && !files.length) ||
+      uploadingNow.current ||
+      sending ||
+      (record && "receipt" in record)
+    )
+      return;
+    uploadingNow.current = true;
+    setUploading(true);
     setError("");
-    setDelivery(startMessageSend(key, message, issue, chatId));
+    try {
+      const attachmentIds: string[] = [];
+      for (const item of files) {
+        const id = item.id ?? (await uploadChatFile(item.key, item.file!)).id;
+        attachmentIds.push(id);
+        if (!item.id)
+          setFiles((current) =>
+            current.map((entry) =>
+              entry.key === item.key ? { ...entry, id } : entry,
+            ),
+          );
+      }
+      const quote = replyId ?? undefined;
+      const previous = attempt.current;
+      const message: PendingMessage =
+        previous?.text === value &&
+        previous.reply_to === quote &&
+        JSON.stringify(previous.attachment_ids ?? []) ===
+          JSON.stringify(attachmentIds)
+          ? previous
+          : {
+              operation_id: operationId(),
+              text: value,
+              reply_to: quote,
+              ...(attachmentIds.length
+                ? {
+                    attachment_ids: attachmentIds,
+                    attachment_names: files.map((file) => file.name),
+                  }
+                : {}),
+            };
+      attempt.current = message;
+      setDelivery(startMessageSend(key, message, issue, chatId));
+    } catch (reason) {
+      setError(`附件尚未发送：${errorText(reason)}`);
+    } finally {
+      uploadingNow.current = false;
+      setUploading(false);
+    }
   }
 
   const editor = (
@@ -756,6 +830,17 @@ function Composer({
       rows={2}
       readOnly={sending}
       onChange={(event) => setText(event.target.value)}
+      onPaste={
+        acceptsFiles
+          ? (event) => {
+              const pasted = Array.from(event.clipboardData.files);
+              if (pasted.length) {
+                event.preventDefault();
+                selectFiles(pasted);
+              }
+            }
+          : undefined
+      }
       onKeyDown={(event) => {
         if (
           event.key === "Enter" &&
@@ -791,6 +876,27 @@ function Composer({
               </button>
             </div>
           )}
+          {files.length > 0 && (
+            <ul className="composer-files" aria-label="待发送附件">
+              {files.map((item) => (
+                <li key={item.key}>
+                  <span>{item.name}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除 ${item.name}`}
+                    disabled={sending}
+                    onClick={() =>
+                      setFiles((items) =>
+                        items.filter((file) => file.key !== item.key),
+                      )
+                    }
+                  >
+                    ×
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           {standalone ? (
             <div className="discussion-composer-input">
               {editor}
@@ -809,12 +915,50 @@ function Composer({
               textarea.current?.focus();
             })}
           <div className="compose-actions">
-            <span>Enter 发送 · Shift+Enter 换行</span>
+            {acceptsFiles && (
+              <>
+                <input
+                  ref={filePicker}
+                  type="file"
+                  multiple
+                  hidden
+                  aria-label="选择附件"
+                  onChange={(event) => {
+                    selectFiles(Array.from(event.target.files ?? []));
+                    event.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  className="attach-file"
+                  aria-label="添加图片或文件"
+                  title="添加图片或文件"
+                  disabled={sending}
+                  onClick={() => filePicker.current?.click()}
+                >
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.7"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="m8 13 7.8-7.8a3.5 3.5 0 0 1 5 5l-10 10a5.5 5.5 0 0 1-7.8-7.8l10-10" />
+                    <path d="m8 13 7-7a1.6 1.6 0 0 1 2.3 2.3l-7 7a1.6 1.6 0 0 1-2.3-2.3Z" />
+                  </svg>
+                </button>
+              </>
+            )}
+            <span>
+              {uploading ? "正在上传附件…" : "Enter 发送 · Shift+Enter 换行"}
+            </span>
             <button
               type="submit"
               className="send"
               aria-label="发送"
-              disabled={sending || !text.trim()}
+              disabled={sending || (!text.trim() && !files.length)}
             >
               <svg
                 aria-hidden="true"
@@ -1404,7 +1548,12 @@ export function Chat({
           issue={canonicalIssue ?? issue}
           chatId={chatId}
           replyId={replyId}
-          replyText={replyId ? byId.get(replyId)?.text : undefined}
+          replyText={
+            replyId
+              ? byId.get(replyId)?.text ||
+                byId.get(replyId)?.artifacts?.[0]?.name
+              : undefined
+          }
           textarea={textarea}
           standalone={standalone}
           onCancelReply={() => setReplyId(null)}

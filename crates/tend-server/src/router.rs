@@ -480,6 +480,32 @@ fn consume_inputs(
             committed_dispatches = store.dispatches_for_input(input.seq)?;
             context.push(replay_context(&input, number, &committed_dispatches));
         }
+        let mut image_paths = Vec::new();
+        if ordinary_input && chat == "main" {
+            let files = store.router_input_files(&input.message_id)?;
+            if !files.is_empty() {
+                let root = config.db.with_extension("artifacts").canonicalize()?;
+                let mut items = Vec::new();
+                for file in files {
+                    let path = root.join(&file.id);
+                    if file.available && path.is_file() {
+                        let name = file.name.to_ascii_lowercase();
+                        if [".png", ".jpeg", ".jpg", ".gif", ".webp"]
+                            .iter()
+                            .any(|suffix| name.ends_with(suffix))
+                        {
+                            image_paths.push(path.clone());
+                        }
+                        items.push(json!({"name":file.name, "path":path,"artifact_id":file.id,"bytes":file.bytes}));
+                    } else {
+                        items.push(
+                            json!({"name":file.name, "artifact_id":file.id,"available":false}),
+                        );
+                    }
+                }
+                context.push(format!("Files attached to this message or its quoted message. Use the local originals when needed.\n{}", serde_json::to_string(&items)?));
+            }
+        }
         let context = (!context.is_empty()).then(|| context.join("\n\n"));
         let handoff_text = input.handoff_source.as_ref().map(|_| {
             format!(
@@ -498,6 +524,7 @@ fn consume_inputs(
         )?;
         let turn = client.run_metered_turn(
             TurnInput {
+                image_paths: &image_paths,
                 thread_id: &thread_id,
                 client_id: &attempt_id,
                 text: handoff_text.as_deref().unwrap_or(&input.text),

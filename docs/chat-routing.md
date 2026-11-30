@@ -26,6 +26,14 @@ Router 的个人助理职责、主 Chat 与 Issue Chat 的对话边界、Attenti
 
 一期的回复和回报以完整消息进入各自的对话。Router 在 Server 写入主 Chat 的回复和回报。工作 Agent 的 Issue 留言在 Runner 落盘后即可进入下一批同步。 [Server 与 Runner 契约](server-runner.md)
 
+### 主 Chat 的个人消息渠道
+
+Web、Telegram 和飞书单聊共用一个 `main`、同一条用户时间线和同一个 Router。Server 只接收绑定的本人私聊。原生引用解析为原 Tend 消息，无需按渠道再选择 Issue 或发起新会话。首回合、后续回合、正式报告、派发回执、进展和待决定问题随主 Chat 公开消息同步到两个已启用的私聊。各端自己的原话保留一份，在另一个私聊用 Tend 机器人署名并标明本人和来源。Web/CLI 的新输入记录渠道，未记录来源的输入标为来自 Tend。讨论、Issue 关联群和内部执行细节沿原入口呈现。
+
+用户可以在主 Chat 发送图片及普通文件。Server 保存原件并关联原消息，Router 可读文件并接收支持的图片输入。Web 和外端共用附件身份；向外端投递时按目的平台支持的消息类型发送，超过其上传限制时附上已配置 Web 地址下的鉴权原件链接。平台作为照片压缩的图片按平台提供的字节保存。
+
+普通引用回复继续由 Router 处理。Telegram 方案按钮及飞书引用方案消息回复 `/approve` 提交同一 Attention 的精确版本。接收端验证发件人、原消息对应关系及仍可批准的版本。回答、撤回、换版、批准通过原问题的状态更新投递，原 Task 只接收一次正式决定。绑定后开始同步新活动，断线从各自的收发记录接续。 [配置与验收](plans/main-chat-channels.md)
+
 ## Router 托管与恢复
 
 **已确认。** Server 使用本机 Codex App Server 托管绑定主 Chat 的 Router。主 Chat 输入、各 Issue 上报及归属未定的事实在 Server 本地入队，由 Router 按需消费。工作 Runner 全部离线时，Router 仍可查阅已同步的工作事实、答复用户和提交委派。原委派可以在合格 Runner 恢复时继续分配。

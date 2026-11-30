@@ -12,7 +12,7 @@ use protocol::{
 };
 use std::{env, io, time::Duration};
 
-const USAGE: &str = "Usage:\n  tend chat send <chat-id> <text> [operation-id] [--reply-to <message-id>]\n  tend chat read <chat-id> [before]\n  tend chat list --archived\n  tend discussion --help\n  tend maintenance-suggestions --help\n  tend feishu-suggestions --help\n  tend attention list <chat-id>\n  tend attention read <chat-id> <attention-id>\n  tend attention approve <chat-id> <attention-id> <version> [--from-issue]\n  tend notification list <chat-id> [before]\n  tend issue list\n  tend issue list --scope=all|--scope=roots [board-cursor]\n  tend issue list <chat-id> [board-cursor]\n  tend issue read <issue-id|#number>\n  tend issue feishu-group <issue-id|#number> [create|bind <oc_chat_id>|stop] [operation-id]\n  tend issue rename <issue-id|#number> <title> [operation-id]\n  tend issue title-history <issue-id|#number> [before]\n  tend report backfill <old-report-id> <new-report-id> [operation-id] [--old-message <message-id>] [--new-message <message-id>]\n  tend issue start <issue-id|#number> [operation-id]\n  tend issue backlog <issue-id|#number> [operation-id]\n  tend issue answer <issue-id|#number> <attention-id> <text> [operation-id]\n  tend issue attention-replies <issue-id|#number> [before]\n  tend issue reviews <issue-id|#number>\n  tend issue token-usage <issue-id|#number>\n  tend token-usage --help\n  tend issue cancel <issue-id|#number> <reason> [operation-id]\n  tend issue reopen <issue-id|#number> <reason> [operation-id]\n  tend pr link <issue-id|#number> <url> [operation-id]\n  tend pr list <issue-id|#number>\n  tend pr watches <issue-id|#number>\n  tend pr require <message-id> <condition-json> [operation-id]\n  tend pr find <issue-id|#number> <task-id> [operation-id]\n  tend pr discoveries <issue-id|#number> [operation-id]\n  tend issue messages <issue-id|#number> [before]\n  tend issue message <issue-id|#number> <text> [operation-id] [--reply-to <message-id>]\n  tend agent list\n  tend agent categories\n  tend agent implementation-usage --help\n  tend agent candidates <category> [requirements-json]\n  tend runner list\n  tend runner activity\n  tend runner replace <predecessor-id> <successor-id> [--predecessor-workspace-root <absolute-path>]\n  tend runner retire <runner-id>\n  tend runner retirement <runner-id>\n  tend server upgrade-check <target-protocol>\n  tend workspace reclaim <issue-id|#number> [operation-id]\n  tend workspace status <operation-id>\n  tend task stop <task-id> [operation-id]\n  tend run steer <run-id> <text> [operation-id]\n  tend control read <operation-id>\n  tend control queue <operation-id>\n  tend run rollout <run-id>\n  tend artifact download <file-id>\n\nTEND_URL sets the Server address. TEND_TOKEN authenticates the request.";
+const USAGE: &str = "Usage:\n  tend chat send <chat-id> <text> [operation-id] [--reply-to <message-id>] [--attachment <upload-id>]...\n  tend chat upload main <file> [upload-operation-id]\n  tend chat read <chat-id> [before]\n  tend chat channels main [delivery-id retry|received <provider-message-id>]\n  tend chat list --archived\n  tend discussion --help\n  tend maintenance-suggestions --help\n  tend feishu-suggestions --help\n  tend attention list <chat-id>\n  tend attention read <chat-id> <attention-id>\n  tend attention approve <chat-id> <attention-id> <version> [--from-issue]\n  tend notification list <chat-id> [before]\n  tend issue list\n  tend issue list --scope=all|--scope=roots [board-cursor]\n  tend issue list <chat-id> [board-cursor]\n  tend issue read <issue-id|#number>\n  tend issue feishu-group <issue-id|#number> [create|bind <oc_chat_id>|stop] [operation-id]\n  tend issue rename <issue-id|#number> <title> [operation-id]\n  tend issue title-history <issue-id|#number> [before]\n  tend report backfill <old-report-id> <new-report-id> [operation-id] [--old-message <message-id>] [--new-message <message-id>]\n  tend issue start <issue-id|#number> [operation-id]\n  tend issue backlog <issue-id|#number> [operation-id]\n  tend issue answer <issue-id|#number> <attention-id> <text> [operation-id]\n  tend issue attention-replies <issue-id|#number> [before]\n  tend issue reviews <issue-id|#number>\n  tend issue token-usage <issue-id|#number>\n  tend token-usage --help\n  tend issue cancel <issue-id|#number> <reason> [operation-id]\n  tend issue reopen <issue-id|#number> <reason> [operation-id]\n  tend pr link <issue-id|#number> <url> [operation-id]\n  tend pr list <issue-id|#number>\n  tend pr watches <issue-id|#number>\n  tend pr require <message-id> <condition-json> [operation-id]\n  tend pr find <issue-id|#number> <task-id> [operation-id]\n  tend pr discoveries <issue-id|#number> [operation-id]\n  tend issue messages <issue-id|#number> [before]\n  tend issue message <issue-id|#number> <text> [operation-id] [--reply-to <message-id>]\n  tend agent list\n  tend agent categories\n  tend agent implementation-usage --help\n  tend agent candidates <category> [requirements-json]\n  tend runner list\n  tend runner activity\n  tend runner replace <predecessor-id> <successor-id> [--predecessor-workspace-root <absolute-path>]\n  tend runner retire <runner-id>\n  tend runner retirement <runner-id>\n  tend server upgrade-check <target-protocol>\n  tend workspace reclaim <issue-id|#number> [operation-id]\n  tend workspace status <operation-id>\n  tend task stop <task-id> [operation-id]\n  tend run steer <run-id> <text> [operation-id]\n  tend control read <operation-id>\n  tend control queue <operation-id>\n  tend run rollout <run-id>\n  tend artifact download <file-id>\n\nTEND_URL sets the Server address. TEND_TOKEN authenticates the request.";
 
 fn main() -> Result<()> {
     let mut args: Vec<_> = env::args().skip(1).collect();
@@ -90,6 +90,7 @@ fn main() -> Result<()> {
     let base = env::var("TEND_URL").unwrap_or_else(|_| format!("http://{DEFAULT_LISTEN}"));
     let endpoint = match (namespace.as_str(), command.as_str()) {
         ("chat", "list") if archived_chats => protocol::ARCHIVED_CHATS_PATH.to_owned(),
+        ("chat", "channels") if id == "main" => "/api/v1/chats/main/channels".to_owned(),
         ("chat", _) => protocol::messages_path(id),
         ("issue", "rename") => protocol::issue_title_path(id),
         ("issue", "feishu-group") => format!("/api/v1/issues/{id}/feishu-group"),
@@ -154,28 +155,84 @@ fn main() -> Result<()> {
 
     match (namespace.as_str(), command.as_str(), rest) {
         ("chat", "send", [text, arguments @ ..]) | ("issue", "message", [text, arguments @ ..]) => {
-            let (operation, reply) = match arguments {
-                [] => (None, None),
-                [operation] => (Some(operation), None),
-                [flag, reply] if flag == "--reply-to" => (None, Some(reply)),
-                [operation, flag, reply] if flag == "--reply-to" => (Some(operation), Some(reply)),
-                _ => bail!("{USAGE}"),
+            let mut flags = arguments.iter().peekable();
+            let operation_id = if flags.peek().is_some_and(|v| !v.starts_with("--")) {
+                flags.next().unwrap().clone()
+            } else {
+                protocol::new_id()
             };
-            let operation_id = operation.cloned().unwrap_or_else(protocol::new_id);
             ensure!(protocol::valid_id(&operation_id), "invalid operation ID");
-            ensure!(
-                reply.is_none_or(|id| protocol::valid_id(id)),
-                "invalid reply message ID"
-            );
+            let mut reply_to = None;
+            let mut attachment_ids = Vec::new();
+            while let Some(flag) = flags.next() {
+                let value = flags
+                    .next()
+                    .filter(|v| protocol::valid_id(v))
+                    .context("option requires a valid ID")?
+                    .clone();
+                match flag.as_str() {
+                    "--reply-to" if reply_to.is_none() => reply_to = Some(value),
+                    "--attachment" if namespace == "chat" && id == "main" => {
+                        attachment_ids.push(value)
+                    }
+                    _ => bail!("{USAGE}"),
+                }
+            }
             let request = SendMessage {
+                attachment_ids,
                 operation_id,
                 text: text.clone(),
-                reply_to: reply.cloned(),
+                reply_to,
             };
             let receipt: Receipt = send(&http, &path, &auth, &serde_json::to_value(&request)?)
                 .and_then(|response| Ok(response.into_json()?))
                 .with_context(|| format!("send operation {}", request.operation_id))?;
             println!("{}", serde_json::to_string(&receipt)?);
+        }
+        ("chat", "upload", [file] | [file, _]) if id == "main" => {
+            let key = rest.get(1).cloned().unwrap_or_else(protocol::new_id);
+            ensure!(
+                protocol::valid_id(&key) && key.len() <= 120,
+                "invalid upload operation ID"
+            );
+            let file = std::path::Path::new(file);
+            let name = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("a UTF-8 filename is required")?;
+            let address = format!(
+                "{}/api/v1/chats/main/uploads/{key}",
+                base.trim_end_matches('/')
+            );
+            let original = std::fs::File::open(file)?;
+            let result = checked(
+                http.put(&address)
+                    .query("name", name)
+                    .set("Authorization", &auth)
+                    .set("Content-Length", &original.metadata()?.len().to_string())
+                    .send(original),
+            )?;
+            println!("{}", result.into_string()?);
+        }
+        ("chat", "channels", []) if id == "main" => {
+            println!(
+                "{}",
+                checked(http.get(&path).set("Authorization", &auth).call())?.into_string()?
+            );
+        }
+        ("chat", "channels", [seq, command, args @ ..]) if id == "main" => {
+            let seq: i64 = seq.parse().context("invalid delivery ID")?;
+            let action = match (command.as_str(), args) {
+                ("retry", []) => serde_json::json!({"action":"retry"}),
+                ("received", [provider]) => {
+                    serde_json::json!({"action":"received","provider_id":provider})
+                }
+                _ => bail!("{USAGE}"),
+            };
+            println!(
+                "{}",
+                send(&http, &format!("{path}/deliveries/{seq}"), &auth, &action)?.into_string()?
+            );
         }
         ("chat", "read", [] | [_])
         | ("issue", "messages" | "list" | "attention-replies" | "title-history", [] | [_])
@@ -503,7 +560,12 @@ fn send(
     auth: &str,
     body: &serde_json::Value,
 ) -> Result<ureq::Response> {
-    let post = || http.post(path).set("Authorization", auth).send_json(body);
+    let post = || {
+        http.post(path)
+            .set("Authorization", auth)
+            .set("X-Tend-Chat-Client", "cli")
+            .send_json(body)
+    };
     checked(match post() {
         Err(ureq::Error::Transport(_)) => post(),
         result => result,

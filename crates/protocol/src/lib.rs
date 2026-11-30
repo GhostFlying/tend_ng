@@ -43,6 +43,8 @@ pub const TOKEN_ENV: &str = "TEND_TOKEN";
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SendMessage {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
     pub operation_id: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +78,8 @@ pub enum RouterState {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_origin: Option<String>,
     pub id: String,
     pub author: Author,
     pub text: String,

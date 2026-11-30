@@ -352,6 +352,7 @@ fn assess(
         .context("register Feishu attempt before requesting a model turn")?;
     let turn = client.run_metered_turn(
         TurnInput {
+            image_paths: &[],
             thread_id: &thread,
             client_id: &attempt,
             text: ASSESSMENT_PROMPT,

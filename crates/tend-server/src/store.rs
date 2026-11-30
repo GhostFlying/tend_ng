@@ -23,6 +23,7 @@ mod issue_deliveries;
 mod issue_receipts;
 mod issue_review_receipts;
 mod issue_title;
+mod main_channels;
 pub(crate) mod maintenance;
 mod native_replies;
 mod notification;
@@ -132,7 +133,8 @@ const ISSUE_INPUT_RECEIPTS_SCHEMA: i64 = 73;
 const ISSUE_GROUP_REPORT_PARTS_SCHEMA: i64 = 74;
 const ISSUE_REVIEW_COMMENT_RECEIPTS_SCHEMA: i64 = 75;
 const ISSUE_BUSINESS_DELIVERY_SCHEMA: i64 = 76;
-pub(crate) const SCHEMA_VERSION: i64 = ISSUE_BUSINESS_DELIVERY_SCHEMA;
+const MAIN_CHAT_CHANNELS_SCHEMA: i64 = 77;
+pub(crate) const SCHEMA_VERSION: i64 = MAIN_CHAT_CHANNELS_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -175,6 +177,7 @@ pub enum Accepted {
     Received(Receipt),
     Conflict,
     InvalidReply,
+    InvalidAttachment,
     UnknownChat,
     ArchivedChat,
 }
@@ -492,6 +495,10 @@ impl Store {
             issue_review_receipts::migrate(&tx)?;
         }
         issue_deliveries::initialize(&tx, version < ISSUE_BUSINESS_DELIVERY_SCHEMA)?;
+        if version < MAIN_CHAT_CHANNELS_SCHEMA {
+            tx.execute_batch(include_str!("store/main_channels.sql"))?;
+            crate::chat_uploads::create_tables(&tx)?;
+        }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -574,9 +581,40 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    #[cfg(test)]
     pub fn accept(&mut self, chat_id: &str, request: &SendMessage) -> Result<Accepted> {
+        self.accept_from_client(chat_id, request, None)
+    }
+
+    pub fn accept_from_client(
+        &mut self,
+        chat_id: &str,
+        request: &SendMessage,
+        client: Option<&str>,
+    ) -> Result<Accepted> {
         let (tx, timing) = timing::begin(&mut self.db, "chat_accept")?;
-        let Some(kind) = Self::chat_kind(&tx, chat_id)? else {
+        let changes_before = tx.total_changes();
+        let accepted = Self::accept_in_transaction(&tx, chat_id, request)?;
+        if chat_id == "main"
+            && tx.total_changes() > changes_before
+            && let (Some(client @ ("web" | "cli")), Accepted::Received(receipt)) =
+                (client, &accepted)
+        {
+            tx.execute(
+                "INSERT INTO main_chat_client_origins VALUES(?1,?2)",
+                params![receipt.message_id, client],
+            )?;
+        }
+        timing::commit(tx, timing)?;
+        Ok(accepted)
+    }
+
+    pub(crate) fn accept_in_transaction(
+        tx: &Connection,
+        chat_id: &str,
+        request: &SendMessage,
+    ) -> Result<Accepted> {
+        let Some(kind) = Self::chat_kind(tx, chat_id)? else {
             return Ok(Accepted::UnknownChat);
         };
         let existing: Option<(String, String, String, Option<String>)> = tx
@@ -588,10 +626,11 @@ impl Store {
             .optional()?;
         if let Some((message_id, original_chat, original_text, original_reply)) = existing {
             return Ok(
-                if !Self::reserved_chat_operation(&tx, &request.operation_id)?
+                if !Self::reserved_chat_operation(tx, &request.operation_id)?
                     && original_chat == chat_id
                     && original_text == request.text
                     && original_reply == request.reply_to
+                    && crate::chat_uploads::ids(tx, &message_id)? == request.attachment_ids
                 {
                     Accepted::Received(Receipt { message_id })
                 } else if kind == ChatKind::Archived {
@@ -604,7 +643,7 @@ impl Store {
         if kind == ChatKind::Archived {
             return Ok(Accepted::ArchivedChat);
         }
-        if Self::reserved_chat_operation(&tx, &request.operation_id)? {
+        if Self::reserved_chat_operation(tx, &request.operation_id)? {
             return Ok(Accepted::Conflict);
         }
         if let Some(reply) = &request.reply_to {
@@ -618,13 +657,27 @@ impl Store {
             }
         }
 
-        let receipt = insert_chat_input(&tx, chat_id, request)?;
-        discussion::accept_title(&tx, chat_id, &request.text)?;
-        timing::commit(tx, timing)?;
+        if !request.attachment_ids.is_empty()
+            && (kind != ChatKind::Main || !crate::chat_uploads::ready(tx, &request.attachment_ids)?)
+        {
+            return Ok(Accepted::InvalidAttachment);
+        }
+        let receipt = insert_chat_input(tx, chat_id, request)?;
+        discussion::accept_title(tx, chat_id, &request.text)?;
+
         Ok(Accepted::Received(receipt))
     }
 
     pub fn messages(&self, chat_id: &str, before: i64) -> Result<Option<MessagePage>> {
+        self.message_window(chat_id, before, PAGE_SIZE + 1)
+    }
+
+    fn message_window(
+        &self,
+        chat_id: &str,
+        before: i64,
+        limit: usize,
+    ) -> Result<Option<MessagePage>> {
         let Some(kind) = Self::chat_kind(&self.db, chat_id)? else {
             return Ok(None);
         };
@@ -644,7 +697,7 @@ impl Store {
                 AND NOT EXISTS(SELECT 1 FROM discussion_drafts d WHERE d.message_id=m.id)
               ORDER BY m.seq DESC LIMIT ?3",
         )?;
-        let rows = statement.query_map(params![chat_id, before, PAGE_SIZE + 1], |row| {
+        let rows = statement.query_map(params![chat_id, before, limit], |row| {
             let user = row.get::<_, Option<i64>>(5)?.is_some();
             let router_state = if user {
                 let outcome: Option<String> = row.get(6)?;
@@ -661,6 +714,7 @@ impl Store {
             Ok((
                 row.get::<_, i64>(0)?,
                 Message {
+                    channel_origin: None,
                     id: row.get(1)?,
                     author: if row.get::<_, bool>(12)? {
                         Author::Maintenance
@@ -709,13 +763,16 @@ impl Store {
                 issues.entry(seq).or_default().push(issue);
             }
             let mut files = reports::chat_artifacts(&self.db, chat_id, *oldest, before)?;
+            crate::chat_uploads::on_page(&self.db, chat_id, *oldest, before, &mut files)?;
             let mut attentions = attention::on_page(&self.db, chat_id, *oldest, before)?;
             let mut progress = if discussion {
                 self.discussion_progress_on_page(chat_id, *oldest, before)?
             } else {
                 HashMap::new()
             };
+            let mut origins = main_channels::origins_on_page(&self.db, chat_id, *oldest, before)?;
             for (seq, message) in &mut page {
+                message.channel_origin = origins.remove(seq);
                 if let Some(related) = issues.remove(seq) {
                     (message.issue_ids, message.issue_numbers) = related.into_iter().unzip();
                 }
@@ -1134,9 +1191,11 @@ fn insert_chat_input(db: &Connection, chat_id: &str, request: &SendMessage) -> R
             request.reply_to
         ],
     )?;
+    let message_seq = db.last_insert_rowid();
+    crate::chat_uploads::attach(db, message_seq, &request.attachment_ids)?;
     db.execute(
         "INSERT INTO router_inputs (message_seq, chat_id) VALUES (?1, ?2)",
-        params![db.last_insert_rowid(), chat_id],
+        params![message_seq, chat_id],
     )?;
     Ok(Receipt { message_id })
 }

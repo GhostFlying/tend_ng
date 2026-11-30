@@ -753,6 +753,7 @@ fn insert_draft_input(
         db,
         chat,
         &SendMessage {
+            attachment_ids: Vec::new(),
             operation_id: id.to_owned(),
             text: prompt.to_owned(),
             reply_to: None,
@@ -834,6 +835,7 @@ fn record_handoff(
         db,
         "main",
         &SendMessage {
+            attachment_ids: Vec::new(),
             operation_id: operation_id.to_owned(),
             text,
             reply_to: None,
@@ -905,6 +907,7 @@ mod tests {
         let super::super::Accepted::Received(receipt) = store.accept(
             chat,
             &SendMessage {
+                attachment_ids: Vec::new(),
                 operation_id: operation.to_owned(),
                 text: text.to_owned(),
                 reply_to: None,

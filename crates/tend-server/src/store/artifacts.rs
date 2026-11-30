@@ -65,6 +65,35 @@ pub(super) fn artifact(row: &rusqlite::Row<'_>) -> rusqlite::Result<Artifact> {
 }
 
 impl Store {
+    pub fn receive_chat_upload(
+        &self,
+        root: &std::path::Path,
+        key: &str,
+        name: &str,
+        input: &mut dyn std::io::Read,
+        expected: Option<usize>,
+    ) -> Result<Artifact> {
+        crate::chat_uploads::write(&self.db, root, key, name, input, expected)
+    }
+
+    pub fn router_input_files(&self, message: &str) -> Result<Vec<Artifact>> {
+        // A quoted older message can carry original files as well as text.
+        let mut select = self.db.prepare(
+            "WITH selected AS (
+                 SELECT seq, id FROM chat_messages WHERE id=?1 OR id=(SELECT reply_to FROM chat_messages WHERE id=?1)
+             ), files AS (
+                 SELECT s.seq,u.position,a.id,a.name,a.bytes,1 AS available
+                 FROM selected s JOIN chat_message_uploads u ON u.message_seq=s.seq
+                 JOIN chat_uploads a ON a.id=u.upload_id
+                 UNION ALL
+                 SELECT s.seq,c.rowid,a.id,a.name,a.bytes,a.available FROM selected s
+                 JOIN chat_artifacts c ON c.message_id=s.id JOIN artifacts a ON a.id=c.artifact_id
+             ) SELECT id,name,bytes,available FROM files ORDER BY seq,position")?;
+        Ok(select
+            .query_map([message], artifact)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(super) fn has_repairable_artifacts(&self, task: &str, runner: &str) -> Result<bool> {
         Ok(self.db.query_row(
             &format!(
@@ -143,7 +172,7 @@ impl Store {
         Ok(self
             .db
             .query_row(
-                "SELECT id, name, bytes, available FROM artifacts WHERE id = ?1",
+                "SELECT id, name, bytes, available FROM artifacts WHERE id = ?1 UNION ALL SELECT id, name, bytes, 1 FROM chat_uploads WHERE id = ?1",
                 [id],
                 artifact,
             )

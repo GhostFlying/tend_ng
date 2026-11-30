@@ -48,6 +48,11 @@ jobs:
         run: python3 -B tests/e2e/attention_withdrawal.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check live main Chat routing feedback
         run: python3 -B tests/e2e/router_feedback.py target/release/tend-server target/release/tend
+      - name: Check private main Chat channels and exact approvals
+        run: |
+          python3 -B tests/e2e/main_chat_channels.py target/release/tend-server
+          python3 -B tests/e2e/proposal_approval.py target/release/tend-server target/release/tend target/release/tend-runner --channels telegram
+          python3 -B tests/e2e/proposal_approval.py target/release/tend-server target/release/tend target/release/tend-runner --channels feishu
       - name: Check Main Chat original file and design delivery
         run: python3 -B tests/e2e/file_delivery.py target/release/tend-server target/release/tend-runner
       - name: Check isolated Feishu suggestions and recovery

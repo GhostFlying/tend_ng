@@ -16,11 +16,23 @@ use tiny_http::{Header, Method, Request, Response, ResponseBox};
 
 pub enum Endpoint {
     Download(String),
+    ChatUpload { key: String, name: String },
     Upload { runner: String, id: String },
 }
 
 impl Endpoint {
     pub fn parse(path: &str) -> Option<Self> {
+        if let Some(rest) = path.strip_prefix("/api/v1/chats/main/uploads/") {
+            let (key, query) = rest.split_once('?')?;
+            let name = url::form_urlencoded::parse(query.as_bytes())
+                .find(|(k, _)| k == "name")?
+                .1
+                .into_owned();
+            return Some(Self::ChatUpload {
+                key: key.to_owned(),
+                name,
+            });
+        }
         if let Some(id) = path
             .strip_prefix("/api/v1/artifacts/")
             .filter(|id| protocol::valid_id(id))
@@ -123,6 +135,23 @@ fn handle(
                     Ok(error_response(409, "Delivery file is pending restoration"))
                 }
                 Err(error) => Err(error.into()),
+            }
+        }
+        Endpoint::ChatUpload { key, name } if request.method() == &Method::Put => {
+            if !protocol::valid_id(&key)
+                || key.len() > 120
+                || !crate::chat_uploads::valid_name(&name)
+            {
+                return Ok(error_response(400, "Invalid upload key or filename"));
+            }
+            let expected = request.body_length();
+            match store.receive_chat_upload(root, &key, &name, request.as_reader(), expected) {
+                Ok(file) => Ok(json_response(200, &serde_json::to_value(file)?)?.boxed()),
+                Err(e) if e.is::<crate::chat_uploads::Conflict>() => Ok(error_response(
+                    409,
+                    "Upload operation conflicts with an existing file",
+                )),
+                Err(e) => Err(e),
             }
         }
         Endpoint::Upload { runner, id } if request.method() == &Method::Put => {

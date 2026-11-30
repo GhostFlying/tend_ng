@@ -169,6 +169,31 @@ done
 
 自定义启动器在参数末尾加 `--app-server <program> <arg> ...`。已退出且确由前驱独占的用户 unit，可在该选项前加 `--unit <name>.service`。补传尚未完成时，运行中的后继会从已发布的共享目录继续补传，随后用相同路径重试。准备及清理都需要 Server 可达，单机 `adopt` 保留原库和旧副本。
 
+## Optional personal chat channels
+
+Start Server with `--main-channels-config /path/to/channels.json` and `--web-origin https://your-tend-host`. Both keys are optional; enable only the private conversations you intend to bind. A normal Server restart loads a configuration change. Each private conversation receives main Chat messages published while its binding is enabled. Existing Issue groups use their separate configuration.
+
+```json
+{
+  "telegram": {
+    "token_file": "/run/credentials/tend-server/telegram-token",
+    "user_id": 123456789,
+    "chat_id": 123456789
+  },
+  "feishu": {
+    "cli": "/path/to/lark-cli",
+    "profile": "tend",
+    "app_id": "cli_example",
+    "owner_open_id": "ou_example",
+    "chat_id": "oc_example"
+  }
+}
+```
+
+Keep the Telegram bot token in a private file readable by Server and start the dedicated bot in your personal DM. Use your numeric Telegram identity and its private chat, and a bot without a competing webhook or updates consumer. Use the Feishu bot profile that has access to this user's P2P history, messaging and file APIs. The open ID belongs to this app; use the bot/user P2P chat ID. Files, delayed reports, quotes and proposal approvals follow the same canonical main conversation.
+
+`tend chat channels main` shows each channel's backlog and unconfirmed sends. When a provider has accepted a delivery but its receipt was lost, inspect the destination chat first. If the message exists, use `tend chat channels main <delivery-id> received <provider-message-id>` to restore its exact reply mapping. If it is absent, use `tend chat channels main <delivery-id> retry`. Other messages can be delivered while the original receipt is pending. [Channel contract and platform limits](docs/plans/main-chat-channels.md)
+
 ## Web sign-in over HTTPS
 
 To use Web remotely or enable **Remember this browser (30 days)**, put a trusted TLS endpoint in front of the Server. Give the Web instance a dedicated hostname and configure its exact public origin. For example:
