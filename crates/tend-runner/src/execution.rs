@@ -28,6 +28,7 @@ use std::{
 #[derive(Clone)]
 pub struct Runtime {
     pub(crate) server: Arc<crate::Server>,
+    pub(crate) originals: crate::owner_input::Originals,
     pub proposal_approval: Arc<AtomicBool>,
     pub stage_attention: Arc<AtomicBool>,
     pub root: PathBuf,
@@ -39,8 +40,13 @@ pub struct Runtime {
 
 pub fn serve(mut store: Store, db: PathBuf, config: Arc<Config>, runtime: Runtime) {
     let mut workers: HashMap<String, JoinHandle<()>> = HashMap::new();
+    let mut next_original_cleanup = std::time::Instant::now();
     loop {
         workers.retain(|_, worker| !worker.is_finished());
+        if std::time::Instant::now() >= next_original_cleanup {
+            runtime.originals.clean_stopped(&store);
+            next_original_cleanup = std::time::Instant::now() + Duration::from_secs(2);
+        }
         let result = (|| {
             let active = store.active_runs()?;
             let mut candidates = Vec::new();
@@ -130,7 +136,15 @@ fn advance(mut store: Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         }
         settle(&mut store, run, &cwd, result, true)?;
     } else {
+        // The process receipt precedes turn/start. This prepared Run can
+        // only have left a copy before a native turn was submitted.
+        if run.assignment.uses_owner_input() {
+            runtime.originals.remove_own(&run.id);
+        }
         launch(&mut store, runtime, run, config)?;
+    }
+    if run.assignment.uses_owner_input() {
+        runtime.originals.clean_run_if_stopped(&store, &run.id);
     }
     Ok(())
 }
@@ -584,7 +598,6 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
     };
     let mut may_have_started = false;
     let mut empty_thread_process = None;
-    let mut owner_history = crate::owner_input::History::default();
     let result = (|| {
         if store.has_stop(&run.assignment.placement.assignment_id)? {
             return Err(StopRequested(None).into());
@@ -639,7 +652,13 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             followup.remove("latest_report");
         }
         let input = serde_json::to_string(&input)?;
-        owner_history = crate::owner_input::History::prepare(store, run, reused, &runtime.server)?;
+        let owner_history = crate::owner_input::History::prepare(
+            store,
+            run,
+            reused,
+            &runtime.server,
+            &runtime.originals,
+        )?;
         let context =
             store.coordination_context(run, reused, artifact.as_deref(), &owner_history)?;
         let (text, context) = match (owner, context.as_deref()) {

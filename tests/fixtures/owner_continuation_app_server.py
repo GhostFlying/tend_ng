@@ -68,6 +68,11 @@ def worker():
     app.reply(app.receive("initialize"), {})
     app.receive("initialized")
     req = app.receive()
+    if req["method"] == "thread/turns/list":
+        thread = req["params"]["threadId"]
+        path = app.root / f"history-{thread}.json"
+        app.reply(req, {"data": [json.loads(path.read_text())] if path.exists() else [], "nextCursor": None})
+        return
     if req["method"] == "thread/resume":
         app.thread = req["params"]["threadId"]
         exists = (app.root / f"history-{app.thread}.json").exists()
@@ -93,6 +98,12 @@ def worker():
     app.turn = str(uuid.uuid4())
     params = req["params"]
     assert params["threadId"] == app.thread
+    context = work_context(params["input"])
+    if (app.root / "hold-legacy-reply").exists() and any(
+        item.get("message", {}).get("text") == CANDIDATE for item in context.get("child_inputs", [])
+    ):
+        app.save("held-legacy-run.json", params["clientUserMessageId"])
+        app.wait("submit-legacy-run")
     app.reply(req, {"turn": {"id": app.turn, "status": "inProgress", "items": []}})
     assignment = work_assignment(params["input"])
     title = assignment["work"]["title"]
@@ -106,7 +117,7 @@ def worker():
     else:
         assert title == TITLE
         frame = {"attempt": attempt, "turn": app.turn, "rpc": req}
-        reference = work_context(params["input"]).get("original_owner_message", {})
+        reference = context.get("original_owner_message", {})
         if "read_only_file" in reference:
             path = Path(reference["read_only_file"])
             assert stat.S_IMODE(path.stat().st_mode) == 0o400
@@ -116,6 +127,11 @@ def worker():
             frame["original_read"] = {"input_id": reference["input_id"],
                                       "bytes": len(body), "sha256": sha256(body).hexdigest()}
         app.save(f"owner-{params['clientUserMessageId']}.json", frame)
+        if "read_only_file" in reference and (app.root / "crash-original").exists():
+            app.save("held-original-run.json", params["clientUserMessageId"])
+            app.wait("finish-held-original")
+            assert path.read_bytes() == body
+            app.save("read-after-restart.json", frame["original_read"])
         if len(params["input"]) == 1:
             if "handoff" in assignment:
                 raise AssertionError("handoff lost its continuation input")

@@ -1,6 +1,7 @@
 """Deterministic Router and Work Agent for a synthetic Feishu investigation."""
 
 import json
+from work_turn_input import assignment as work_assignment, context as work_context
 from pathlib import Path
 import subprocess
 import sys
@@ -101,7 +102,7 @@ def git(repo, *args):
 
 def investigate(items, request):
     cwd = Path.cwd()
-    assignment = json.loads(items[-1]["text"])
+    assignment = work_assignment(items)
     task, issue = assignment["task_id"], assignment["issue_id"]
     scenario = assignment["work"]["title"]
     records = root / f"{issue}.jsonl"
@@ -156,7 +157,7 @@ def investigate(items, request):
         result = ENOUGH
     elif old:
         assert resumed and old["task"] == task and old["thread"] == thread, (old, evidence)
-        [decision] = json.loads(items[0]["text"].split("\n", 1)[1])["child_inputs"]
+        [decision] = work_context(items)["child_inputs"]
         assert decision["kind"] == "attention_answered" and decision["answer"] == ANSWER
         repo = Path(old["mount"]["path"])
         assert (repo / "scratch.txt").read_text() == "local notes\n"

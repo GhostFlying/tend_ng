@@ -55,7 +55,61 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
 }
 
 impl Store {
-    pub(crate) fn owner_message_history(
+    pub(crate) fn owner_history_context(
+        &self,
+        run: &LocalRun,
+        verified: Option<&OwnerHistorySnapshot>,
+    ) -> Result<(
+        Vec<OwnerMessageHistory>,
+        Vec<crate::owner_input::UnverifiedHistoryReference>,
+    )> {
+        // A concurrent sync can fill a previously unknown source. Use one
+        // snapshot so it cannot disappear from both the known and unknown set.
+        let tx = self.0.unchecked_transaction()?;
+        let history = self.owner_message_history(run, verified)?;
+        let gaps = self.unverified_owner_tail(run, verified)?;
+        tx.commit()?;
+        Ok((history, gaps))
+    }
+
+    fn unverified_owner_tail(
+        &self,
+        run: &LocalRun,
+        verified: Option<&OwnerHistorySnapshot>,
+    ) -> Result<Vec<crate::owner_input::UnverifiedHistoryReference>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT i.id, i.payload->'message'->>'id', r.id
+             FROM local_runs r JOIN local_issue_inputs i ON i.run_id=r.id
+             WHERE r.assignment_id=?1 AND r.id!=?2 AND r.turn_id IS NOT NULL
+               AND r.rowid > coalesce((SELECT rowid FROM local_runs WHERE id=?4 AND assignment_id=?1), 0)
+               AND i.child_issue_id=?3 AND i.payload->>'kind'='issue_message'
+               AND i.payload->'message'->>'owner_source' IS NULL
+               AND (i.payload->'message'->>'kind'='relay'
+                    OR (i.payload->'message'->>'kind'='user' AND i.payload->'message'->>'author'!='user'))
+             ORDER BY i.rowid DESC LIMIT 8",
+        )?;
+        let mut refs = query
+            .query_map(
+                params![
+                    run.assignment.placement.assignment_id,
+                    run.id,
+                    run.assignment.issue_id,
+                    verified.and_then(|snapshot| snapshot.frontier_run_id.as_deref()),
+                ],
+                |row| {
+                    Ok(crate::owner_input::UnverifiedHistoryReference {
+                        input_id: row.get(0)?,
+                        issue_message_id: row.get(1)?,
+                        run_id: row.get(2)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        refs.reverse();
+        Ok(refs)
+    }
+
+    fn owner_message_history(
         &self,
         run: &LocalRun,
         verified: Option<&OwnerHistorySnapshot>,
@@ -195,7 +249,11 @@ impl Store {
                         Ok((!history
                             .messages
                             .iter()
-                            .any(|item| item.input_id == input.input_id))
+                            .any(|item| item.input_id == input.input_id)
+                            && !history
+                                .unverified
+                                .iter()
+                                .any(|item| item.input_id == input.input_id))
                         .then_some(input))
                     })()
                     .transpose()
@@ -268,6 +326,7 @@ impl Store {
             && recovery.is_none()
             && review_artifact.is_none()
             && history.messages.is_empty()
+            && history.unverified.is_empty()
             && history.coverage != Some("local_only")
         {
             return Ok(None);
@@ -299,6 +358,8 @@ impl Store {
                 original_owner_message: Option<serde_json::Value>,
                 #[serde(skip_serializing_if = "<[OwnerMessageHistory]>::is_empty")]
                 prior_owner_messages: &'a [OwnerMessageHistory],
+                #[serde(skip_serializing_if = "<[_]>::is_empty")]
+                unverified_local_history: &'a [crate::owner_input::UnverifiedHistoryReference],
                 current_inputs: &'a [IssueInput],
             }
             serde_json::to_string(&OwnerContext {
@@ -306,6 +367,7 @@ impl Store {
                 owner_history_coverage: history.coverage,
                 original_owner_message: history.original_reference(),
                 prior_owner_messages: &history.messages,
+                unverified_local_history: &history.unverified,
                 current_inputs: &run.inputs,
             })?
         } else {

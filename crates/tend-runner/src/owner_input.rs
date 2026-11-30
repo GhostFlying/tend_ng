@@ -4,12 +4,12 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use protocol::{IssueInputCause, OwnerHistorySnapshot, OwnerMessageHistory, owner_history_path};
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     fs::{self, DirBuilder, OpenOptions},
-    io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -18,7 +18,15 @@ use std::{
 pub(crate) struct History {
     pub messages: Vec<OwnerMessageHistory>,
     pub coverage: Option<&'static str>,
-    original: Option<(String, Option<OriginalFile>)>,
+    pub unverified: Vec<UnverifiedHistoryReference>,
+    original: Option<(String, Option<PathBuf>)>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct UnverifiedHistoryReference {
+    pub input_id: String,
+    pub issue_message_id: String,
+    pub run_id: String,
 }
 
 impl History {
@@ -27,6 +35,7 @@ impl History {
         run: &LocalRun,
         reused: bool,
         server: &Server,
+        originals: &Originals,
     ) -> Result<Self> {
         if !run.assignment.uses_owner_input()
             || reused
@@ -48,57 +57,59 @@ impl History {
             &run.assignment.placement.assignment_id,
         );
         let snapshot: Option<OwnerHistorySnapshot> = server.read_owner_input(&path);
-        let mut messages = store.owner_message_history(run, snapshot.as_ref())?;
+        let (mut messages, unverified) = store.owner_history_context(run, snapshot.as_ref())?;
         if reused {
             // Reuse the thread, but do not depend on historic words surviving
             // compaction when a new turn only carries a fact or decision.
             messages = messages.pop().into_iter().collect();
         }
-        let original = if let Some(selected) =
-            messages.last().filter(|record| record.text.is_none())
-        {
-            let record = store.owner_original(run, selected)?.or_else(|| {
-                server
-                    .read_owner_input::<OwnerMessageHistory>(&format!(
-                        "{path}/{}",
-                        selected.input_id
-                    ))
-                    .filter(|original| {
-                        original.input_id == selected.input_id
-                            && original.issue_message_id == selected.issue_message_id
-                            && original.source == selected.source
-                    })
-            });
-            let file = record.and_then(|record| record.text).and_then(|text| {
-                match OriginalFile::open(&text) {
-                    Ok(file) => Some(file),
-                    Err(error) => {
-                        eprintln!(
-                            "Cannot materialize original Owner input {}: {error:#}",
+        let original =
+            if let Some(selected) = messages.last().filter(|record| record.text.is_none()) {
+                let record = store.owner_original(run, selected)?.or_else(|| {
+                    server
+                        .read_owner_input::<OwnerMessageHistory>(&format!(
+                            "{path}/{}",
                             selected.input_id
-                        );
-                        None
+                        ))
+                        .filter(|original| {
+                            original.input_id == selected.input_id
+                                && original.issue_message_id == selected.issue_message_id
+                                && original.source == selected.source
+                        })
+                });
+                let file = record.and_then(|record| record.text).and_then(|text| {
+                    match originals.write(&run.id, &text) {
+                        Ok(file) => Some(file),
+                        Err(error) => {
+                            eprintln!(
+                                "Cannot materialize original Owner input {}: {error:#}",
+                                selected.input_id
+                            );
+                            None
+                        }
                     }
-                }
-            });
-            Some((selected.input_id.clone(), file))
-        } else {
-            None
-        };
+                });
+                Some((selected.input_id.clone(), file))
+            } else {
+                None
+            };
         Ok(Self {
             messages,
-            coverage: Some(if snapshot.is_some() {
+            coverage: Some(if !unverified.is_empty() {
+                "unverified_local_tail"
+            } else if snapshot.is_some() {
                 "verified_with_server"
             } else {
                 "local_only"
             }),
+            unverified,
             original,
         })
     }
 
     pub(crate) fn original_reference(&self) -> Option<Value> {
         self.original.as_ref().map(|(input, file)| match file {
-            Some(file) => json!({"input_id": input, "read_only_file": file.path()}),
+            Some(file) => json!({"input_id": input, "read_only_file": file}),
             None => json!({"input_id": input, "status": "original_unavailable"}),
         })
     }
@@ -147,37 +158,121 @@ impl Server {
     }
 }
 
-struct OriginalFile {
+#[derive(Clone)]
+pub(crate) struct Originals {
+    root: PathBuf,
     directory: PathBuf,
-    path: PathBuf,
+    runner: String,
 }
 
-impl OriginalFile {
-    fn open(text: &str) -> Result<Self> {
-        let directory =
-            std::env::temp_dir().join(format!("tend-owner-original-{}", protocol::new_id()));
-        DirBuilder::new().mode(0o700).create(&directory)?;
-        let original = Self {
-            path: directory.join("original.txt"),
+impl Originals {
+    pub(crate) fn new(database: &Path, runner: &str) -> Self {
+        let mut root = database.as_os_str().to_owned();
+        root.push(".owner-originals");
+        let root = PathBuf::from(root);
+        let directory = root.join(runner);
+        Self {
+            root,
             directory,
-        };
+            runner: runner.to_owned(),
+        }
+    }
+
+    fn write(&self, run: &str, text: &str) -> Result<PathBuf> {
+        ensure!(protocol::valid_id(run), "invalid Owner original Run ID");
+        private_directory(&self.root, true)?;
+        private_directory(&self.directory, true)?;
+        let directory = self.directory.join(run);
+        private_directory(&directory, true)?;
+        let path = directory.join("original.txt");
         OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o400)
-            .open(&original.path)?
+            .open(&path)?
             .write_all(text.as_bytes())?;
-        Ok(original)
+        Ok(path)
     }
 
-    fn path(&self) -> &Path {
-        &self.path
+    fn remove(&self, run: &str) -> io::Result<()> {
+        if !protocol::valid_id(run) {
+            return Ok(());
+        }
+        let directory = self.directory.join(run);
+        for path in [&self.root, &self.directory, &directory] {
+            if !private_directory(path, false)? {
+                return Ok(());
+            }
+        }
+        ignore_missing(fs::remove_file(directory.join("original.txt")))?;
+        ignore_missing(fs::remove_dir(directory))
+    }
+
+    pub(crate) fn remove_own(&self, run: &str) {
+        if let Err(error) = self.remove(run) {
+            eprintln!("Cannot clear temporary Owner original for Run {run}: {error}");
+        }
+    }
+
+    pub(crate) fn clean_run_if_stopped(&self, store: &Store, run: &str) {
+        if !self.directory.join(run).exists() {
+            return;
+        }
+        match store.owner_original_stopped(&self.runner, run) {
+            Ok(true) => self.remove_own(run),
+            Ok(false) => {}
+            Err(error) => eprintln!("Cannot check stop for Owner original of Run {run}: {error:#}"),
+        }
+    }
+
+    pub(crate) fn clean_stopped(&self, store: &Store) {
+        let result = (|| -> io::Result<()> {
+            if !private_directory(&self.root, false)? || !private_directory(&self.directory, false)?
+            {
+                return Ok(());
+            }
+            for entry in fs::read_dir(&self.directory)? {
+                let entry = entry?;
+                if let Some(run) = entry
+                    .file_name()
+                    .to_str()
+                    .filter(|id| protocol::valid_id(id))
+                {
+                    self.clean_run_if_stopped(store, run);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!(
+                "Cannot scan stopped Owner originals for Runner {}: {error}",
+                self.runner
+            );
+        }
     }
 }
 
-impl Drop for OriginalFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-        let _ = fs::remove_dir(&self.directory);
+fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn private_directory(path: &Path, create: bool) -> io::Result<bool> {
+    if create {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() && meta.permissions().mode() & 0o077 == 0 => Ok(true),
+        Ok(_) => Err(io::Error::other(
+            "Owner original directory is not a private directory",
+        )),
+        Err(error) if !create && error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }

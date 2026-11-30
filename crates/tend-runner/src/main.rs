@@ -245,8 +245,10 @@ fn main() -> Result<()> {
         Store::open(&database, &config)?,
         Arc::clone(&server),
     );
+    let originals = owner_input::Originals::new(&database, &config.runner_id);
     let runtime = execution::Runtime {
         server: Arc::clone(&server),
+        originals: originals.clone(),
         proposal_approval: Arc::clone(&server.proposal_approval),
         stage_attention: Arc::clone(&server.stage_attention),
         root: workspace_root,
@@ -291,6 +293,7 @@ fn main() -> Result<()> {
                     && files.is_empty()
                     && store.drain_finished(!server.legacy_token_server.load(Ordering::Relaxed))?
                 {
+                    originals.clean_stopped(&store);
                     eprintln!("Runner {} drained and acknowledged", config.runner_id);
                     return Ok(());
                 }

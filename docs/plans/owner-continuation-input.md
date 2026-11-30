@@ -25,3 +25,8 @@ Runner 目前把协调输入放在本轮第一个 text item，原 Task 派单放
 2. 新 Runner 在需要恢复历史时优先向 Server 通过 Runner 自己的认证读取当前已领取 assignment 的已送入原话。Server 沿实际 Run 核实来源并给出该 assignment 已确认的 Run 前沿，Runner 补入前沿之后的本地已送入记录。未投递消息、其他 Issue、Review Agent 与其他 assignment 的访问不能进入这项读取。Server 不可达或旧版无此接口时沿本机及已持久派单恢复，不把来源未核实的旧转发冒充用户。读取不是重投递或新的唤醒。
 3. 对超出 64 KiB 的最新历史原话保持内联引用。优先从本机已收记录取全文，清洁接替或旧数据缺失时经已领取身份向 Server 定向查原 input ID。只为需要恢复的原话制作临时只读文件，并在发出的引用中附可由 Owner 原生工具读取的路径。文件不改变 native tool catalogue、原消息、收件队列、workspace 文件或审批。全文不可读时明示该限制，不把更早原话当成最新。结束后清理临时文件，不向模型泄露 Runner 凭据。
 4. 在既有实际 turn/start fixture 上增补原 Issue Attention、真实旧版本 Runner 已消费且保留原 assignment 的复用/替换，以及干净后继通过引用读回超限原话的测试。记录新旧 Server 不可达时的范围，并沿同一 Review Task 复审。
+
+## 第二轮复审修订
+
+1. 从同一原 assignment 的本地 Run 记录区分已核实历史、Server 前沿之后已确认送入但无真实来源标记的旧转发或飞书记录，以及未实际启动的记录。对已知未核实后缀只带有界身份引用，不把其正文升格，也不把更早的已核实原话表述为最新。成功 GET 只证明已确认前沿，不掩盖本地缺口。回执同步后沿原 ID 正常恢复原话，不重投。用真实旧 Runner 在原 Run 回执延迟的 fixture 中钉住 Server 前沿，覆盖实际 turn/start 和回执补齐后的原话恢复。
+2. 超限原件置于原 Runner 数据库旁的私有目录，以 Runner ID 与原 Run ID 定位。只清理当前 Runner 的已停妥 Run，沿本地持久 Run 结算查证。尚无提交可能的预备 Run 在重试前移除自己的残留，运行、待查及不认识的 Run 不清理。定向 fixture 强制结束 Runner 进程，在同身份用原库重启，核对仍活着的 App Server 能读同一原件，原 Run 停妥后原件清除，其他 Runner 的文件不受影响。

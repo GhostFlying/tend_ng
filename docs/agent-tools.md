@@ -80,6 +80,8 @@ Runner 上负责 Issue 的 Coordinator 和 Work Agent（包括直接拥有顶层
 
 替换 session 最多前置 8 条已送达的用户原话（合计不超过 64 KiB 序列化正文）。若复用原 session 但本轮没有新的用户指令，仅前置最近一条。Runner 经当前已领取的 assignment 读取 Server 核实的原 Issue 已送达记录，并补上 Server 前沿之后已在本机送入的消息。Server 不可达或不支持时沿已有本机记录恢复，已失去来源证据的旧转达不冒充用户。超限的最新原话以内联引用保留原身份，并在原件可读时提供本轮专用临时只读文件。当前批次不截断。其他背景附录各自最多 32 条及 64 KiB，原讨论、交付和回执仍沿已有入口按需查阅。此投影不修改原消息、队列、审批或线程复用规则。 [Owner 续跑实施与验收](plans/owner-continuation-input.md)
 
+Server 前沿之后如果存在本地已送入但来源仍未核实的旧转达，输入会单列身份引用，早期已核实正文不被当成最新指令。临时只读原件按 Runner 和原 Run 存放在本机数据库旁。重启仍能查找原 Run 的停妥记录，清理不越过原 Runner 或未停妥的 Run。
+
 新 session 按需查询完整讨论、交付文件、操作回执和执行原件。旧 Tend 的 Issue 上下文曾内联历史工具结果，连续调用时会把上次查询结果再次包入正文。后来修复为保留原件引用及按 ID 读取完整正文。 [旧 Tend 故障记录](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/plans/native-event-ingress-and-context-projection.md#L3-L8) · [修复及回归用例](https://github.com/GhostFlying/tend/blob/83bc15ae/internal/app/context_tool_originals_test.go#L12-L59)
 
 这条边界沿用首个产品切片的断线 fixture 验证。Work Agent 持久领取后切断 Runner 与 Server 的通信，使用新 session 接续。Fixture 核对新回合收到原目标和约束，实际工作目录与原 Task 一致，原本地操作回执仍可查。完成后沿原 Task 对账并下载交付。 [首个产品切片](plans/first-product-slice.md#最少验收)

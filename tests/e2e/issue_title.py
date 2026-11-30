@@ -48,12 +48,13 @@ class Fixture:
                 "--app-server", sys.executable, self.app_fixture, self.root]
 
     @contextmanager
-    def run(self, proxy=None, binary=None, instance="runner"):
+    def run(self, proxy=None, binary=None, instance="runner", ready=None):
         env = {**self.env, "TEND_URL": f"http://{proxy or self.address}"}
+        flags = () if ready is None else ("--ready-file", ready)
         with (self.root / f"{instance}.log").open("w+") as log:
-            child = subprocess.Popen(self.command(binary=binary, instance=instance), env=env, stderr=log)
+            child = subprocess.Popen(self.command(*flags, binary=binary, instance=instance), env=env, stderr=log)
             try:
-                yield
+                yield child
             except BaseException:
                 log.seek(0)
                 print(log.read(), file=sys.stderr)

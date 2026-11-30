@@ -221,6 +221,14 @@ fn ready_assignment(db: &Connection) -> Result<Option<String>> {
 }
 
 impl Store {
+    pub(crate) fn owner_original_stopped(&self, runner: &str, run: &str) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_runs r JOIN received_assignments a ON a.id=r.assignment_id
+               WHERE r.id=?1 AND r.state='stopped' AND a.contract->'placement'->>'runner_id'=?2)",
+            params![run, runner], |row| row.get(0),
+        )?)
+    }
+
     pub fn native_turn(&self, run: &str) -> Result<Option<(String, String, Option<AppServer>)>> {
         self.0
             .query_row(
