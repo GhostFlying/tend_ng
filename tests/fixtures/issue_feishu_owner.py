@@ -47,6 +47,27 @@ def read_history(request):
     return {"data": [json.loads(path.read_text())] if path.exists() else [], "nextCursor": None}
 
 
+def native_reply(question):
+    def complete(item):
+        send(method="item/completed", params={"threadId": thread, "turnId": turn, "item": item})
+
+    progress = {"id": "progress", "type": "agentMessage", "phase": None, "text": "Checking the fixture."}
+    answer = {"id": "answer", "type": "agentMessage", "phase": None,
+              "text": f"Final for {question}\n\nThe complete fixture answer."}
+    complete(progress)
+    group_question = question == "OWNER-ANSWER group question"
+    if group_question:
+        call("tend_close_issue", {"summary": "Fixture Issue closed."})
+    complete(answer)
+    items = [progress, answer]
+    if group_question:
+        blank = {"id": "blank", "type": "agentMessage", "phase": None, "text": " \n"}
+        complete(blank)
+        items.append(blank)
+    # The completion summary retains the last non-blank answer, not the whole turn.
+    return {"itemsView": "summary", "items": [answer]}, items
+
+
 respond(read(), {})
 assert read()["method"] == "initialized"
 start = read()
@@ -69,6 +90,8 @@ items = request["params"]["input"]
 assignment = work_assignment(items)
 inputs = work_context(items)["child_inputs"] if len(items) > 1 else []
 messages = [i for i in inputs if i["kind"] == "issue_message"]
+terminal = {}
+native_items = []
 if (root / "queue-mode").exists():
     task = assignment["task_id"]
     issue = assignment["issue_id"]
@@ -91,13 +114,14 @@ if (root / "queue-mode").exists():
 elif messages:
     with (root / "owner-inputs.jsonl").open("a") as output:
         output.write(json.dumps({"issue": assignment["issue_id"], "inputs": messages}) + "\n")
-    call = str(uuid.uuid4())
-    send(id=call, method="item/tool/call", params={"threadId": thread, "turnId": turn, "callId": call,
-         "tool": "tend_post_issue_message", "arguments": {"text": "OWNER-ANSWER", "reply_to": messages[-1]["message"]["id"]}})
-    assert read()["result"]["success"]
+    if (root / "native-reply-mode").exists():
+        [message] = messages
+        terminal, native_items = native_reply(message["message"]["text"])
+    else:
+        call("tend_post_issue_message", {"text": "OWNER-ANSWER", "reply_to": messages[-1]["message"]["id"]})
 else:
     (root / "owner-ready").touch()
 finished = {"id": turn, "status": "completed",
-            "items": [{"type": "userMessage", "clientId": request["params"]["clientUserMessageId"]}]}
+            "items": [{"type": "userMessage", "clientId": request["params"]["clientUserMessageId"]}, *native_items]}
 (root / f"queue-history-{thread}.json").write_text(json.dumps(finished))
-send(method="turn/completed", params={"threadId": thread, "turn": finished})
+send(method="turn/completed", params={"threadId": thread, "turn": {**finished, **terminal}})

@@ -10,7 +10,7 @@ pub use process::{supervise_command, supervised_output};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque, hash_map::Entry},
     fmt,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -257,11 +257,63 @@ pub fn rejected_turn_start(error: &anyhow::Error) -> bool {
 }
 
 impl Turn {
+    fn merge_completed_messages(&mut self, messages: Vec<Value>) {
+        if messages.is_empty() {
+            return;
+        }
+
+        // A completion snapshot may be just the last answer. Keep the position
+        // from item/completed and the content from turn/completed for shared IDs.
+        let mut positions: HashMap<String, Option<usize>> = HashMap::with_capacity(messages.len());
+        let mut ordered: Vec<(Vec<Value>, Value)> = Vec::with_capacity(messages.len());
+        for message in messages {
+            if let Some(id) = message["id"].as_str() {
+                match positions.entry(id.to_owned()) {
+                    Entry::Occupied(entry) => {
+                        ordered[entry.get().unwrap()].1 = message;
+                        continue;
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(Some(ordered.len()));
+                    }
+                }
+            }
+            ordered.push((Vec::new(), message));
+        }
+
+        let mut pending = Vec::new();
+        for item in std::mem::take(&mut self.items) {
+            if let Some(id) = item["id"].as_str() {
+                if let Some(position) = positions.get_mut(id) {
+                    if let Some(index) = position.take() {
+                        ordered[index] = (std::mem::take(&mut pending), item);
+                    }
+                    continue;
+                }
+                positions.insert(id.to_owned(), None);
+            }
+            pending.push(item);
+        }
+
+        // Insert snapshot-only items before their next shared anchor. With
+        // no later anchor, keep them at the tail (including an unseen summary).
+        for (prefix, item) in ordered {
+            self.items.extend(prefix);
+            self.items.push(item);
+        }
+        self.items.extend(pending);
+    }
+
     fn answer_items(&self) -> Vec<&Value> {
         let mut finals = Vec::new();
         let mut legacy = None;
         for item in &self.items {
-            if item["type"] == "agentMessage" {
+            // Blank completions must not hide an earlier substantive answer.
+            if item["type"] == "agentMessage"
+                && !item["text"]
+                    .as_str()
+                    .is_some_and(|text| text.trim().is_empty())
+            {
                 match item["phase"].as_str() {
                     Some("final_answer") => finals.push(item),
                     None if item["phase"].is_null() => legacy = Some(item),
@@ -298,7 +350,6 @@ impl Turn {
             .answer_items()
             .into_iter()
             .filter_map(|item| item["text"].as_str())
-            .filter(|text| !text.trim().is_empty())
             .collect();
         (!blocks.is_empty()).then(|| blocks.join("\n\n"))
     }
@@ -1149,11 +1200,7 @@ impl Client {
                             handler.native_item(thread_id, turn_id, item)?;
                         }
                     }
-                    for message in messages {
-                        if !turn.items.iter().any(|item| item["id"] == message["id"]) {
-                            turn.items.push(message);
-                        }
-                    }
+                    turn.merge_completed_messages(messages);
                     return Ok(turn);
                 }
                 _ => {}
@@ -1415,6 +1462,97 @@ impl Client {
 #[cfg(test)]
 mod answer_tests {
     use super::*;
+
+    fn completed_turn(items: Vec<Value>) -> Turn {
+        Turn {
+            id: "turn".into(),
+            status: TurnStatus::Completed,
+            items,
+            error: None,
+        }
+    }
+
+    fn message(id: &str, phase: Option<&str>, text: &str) -> Value {
+        json!({"id":id, "type":"agentMessage", "phase":phase, "text":text})
+    }
+
+    #[test]
+    fn completion_summary_does_not_move_earlier_legacy_message_after_answer() {
+        let progress = message("progress", None, "Checking.");
+        let answer = message("answer", None, "Full answer.");
+        // The summary can repair a missed stream item or provide the same ID.
+        for stream in [
+            vec![progress.clone()],
+            vec![progress.clone(), answer.clone()],
+        ] {
+            let mut turn = completed_turn(vec![answer.clone()]);
+            turn.merge_completed_messages(stream);
+            assert_eq!(turn.items, [progress.clone(), answer.clone()]);
+            assert_eq!(turn.final_reply().as_deref(), Some("Full answer."));
+        }
+    }
+
+    #[test]
+    fn blank_completions_do_not_replace_the_last_nonempty_answer() -> Result<()> {
+        let answer = message("answer", None, "Full answer.");
+        let mut turn = completed_turn(vec![answer.clone()]);
+        turn.merge_completed_messages(vec![
+            message("progress", None, "Checking."),
+            answer,
+            message("blank-legacy", None, " \n"),
+        ]);
+        assert_eq!(turn.final_reply().as_deref(), Some("Full answer."));
+        turn.items
+            .push(message("blank-final", Some("final_answer"), "\t"));
+        assert_eq!(turn.final_reply().as_deref(), Some("Full answer."));
+        let answers = turn.answers()?;
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].item_id, "answer");
+        Ok(())
+    }
+
+    #[test]
+    fn completion_subset_merges_missing_items_without_duplicating_final_blocks() {
+        let first = message("first", Some("final_answer"), "First block.");
+        let second = message("second", Some("final_answer"), "Same text.");
+        let third = message("third", Some("final_answer"), "Same text.");
+        let progress = message("progress", Some("commentary"), "Checking.");
+        let reasoning = json!({"id":"reasoning", "type":"reasoning", "text":"Reasoning."});
+        let tool = json!({"id":"tool", "type":"dynamicToolCall", "text":"Tool result."});
+        let mut turn = completed_turn(vec![reasoning.clone(), second.clone(), tool.clone()]);
+        turn.merge_completed_messages(vec![
+            progress.clone(),
+            first.clone(),
+            message("second", Some("final_answer"), "Partial second block."),
+            message(
+                "second",
+                Some("final_answer"),
+                "Still partial second block.",
+            ),
+            third.clone(),
+        ]);
+        assert_eq!(
+            turn.items,
+            [progress, first, reasoning, second, third, tool]
+        );
+        assert_eq!(
+            turn.final_reply().as_deref(),
+            Some("First block.\n\nSame text.\n\nSame text.")
+        );
+    }
+
+    #[test]
+    fn empty_completion_keeps_stream_order_and_uses_item_id_for_deduplication() {
+        let first = message("first", Some("final_answer"), "Part one.");
+        let second = message("second", Some("final_answer"), "Part two.");
+        let mut turn = completed_turn(vec![]);
+        turn.merge_completed_messages(vec![
+            message("first", Some("final_answer"), "Initial text."),
+            second.clone(),
+            first.clone(),
+        ]);
+        assert_eq!(turn.items, [first, second]);
+    }
 
     #[test]
     fn issue_reply_keeps_only_completed_final_text_in_order() {
