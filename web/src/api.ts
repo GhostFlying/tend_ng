@@ -1033,7 +1033,10 @@ export async function sendMessage(
 ) {
   const response = await request(messagePath(issue, chat), {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Tend-Chat-Client": "web" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Tend-Chat-Client": "web",
+    },
     body: JSON.stringify({
       operation_id: message.operation_id,
       text: message.text,
