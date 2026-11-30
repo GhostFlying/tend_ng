@@ -19,6 +19,7 @@ import type {
   ProposalVersion,
 } from "./api";
 import { AgentName } from "./AgentName";
+import { ArtifactGallery } from "./ArtifactGallery";
 import { ArtifactImage, isImageArtifactName } from "./ArtifactImage";
 import { Chat } from "./Chat";
 import { IssueAttention } from "./IssueAttention";
@@ -302,6 +303,13 @@ function ReportArticle({
   chat: string;
 }) {
   const history = report.history ?? [];
+  const imageArtifacts = report.artifacts.filter((file) =>
+    isImageArtifactName(file.name),
+  );
+  const gallery = imageArtifacts.length > 1;
+  const listedArtifacts = gallery
+    ? report.artifacts.filter((file) => !isImageArtifactName(file.name))
+    : report.artifacts;
   return (
     <article id={`message-${report.message_id}`} className="delivery-report">
       <div className="delivery-report-heading">
@@ -309,15 +317,26 @@ function ReportArticle({
         <a href={chatLink(chat, report.message_id)}>查看原报告消息</a>
       </div>
       <Markdown text={report.text} artifacts={report.artifacts} />
-      <ul className="delivery-files" aria-label="报告附件">
-        {report.artifacts.map((file) => (
-          <Delivery
-            key={file.id}
-            file={file}
-            referenceArtifacts={report.artifacts}
+      {gallery && (
+        <div className="report-image-gallery">
+          <ArtifactGallery
+            items={imageArtifacts.map((file) => ({ file }))}
+            anchors={false}
+            label="报告图片"
           />
-        ))}
-      </ul>
+        </div>
+      )}
+      {listedArtifacts.length > 0 && (
+        <ul className="delivery-files" aria-label="报告附件">
+          {listedArtifacts.map((file) => (
+            <Delivery
+              key={file.id}
+              file={file}
+              referenceArtifacts={report.artifacts}
+            />
+          ))}
+        </ul>
+      )}
       {history.length > 0 && (
         <details className="delivery-history">
           <summary>版本历史 ({history.length})</summary>

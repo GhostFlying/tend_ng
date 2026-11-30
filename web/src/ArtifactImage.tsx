@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { artifactImageMime, download, readArtifactImage } from "./api";
 import type { Artifact } from "./api";
 
-type CachedImage = {
+export type CachedImage = {
   controller: AbortController;
   promise: Promise<string>;
   refs: number;
@@ -24,7 +24,7 @@ const MAX_ZOOM = 4;
 
 const imageCache = new Map<string, CachedImage>();
 
-function acquireImage(file: Artifact) {
+export function acquireImage(file: Artifact) {
   const key = `${file.id}\0${file.name}\0${file.bytes}`;
   const existing = imageCache.get(key);
   if (existing) {
@@ -41,7 +41,7 @@ function acquireImage(file: Artifact) {
   return { key, image };
 }
 
-function releaseImage(key: string, image: CachedImage) {
+export function releaseImage(key: string, image: CachedImage) {
   image.refs -= 1;
   if (image.refs > 0) return;
   imageCache.delete(key);
@@ -56,7 +56,7 @@ export function isImageArtifactName(name: string) {
   return artifactImageMime(name) !== undefined;
 }
 
-function DownloadIcon() {
+export function DownloadIcon() {
   return (
     <svg
       aria-hidden="true"
@@ -72,7 +72,7 @@ function DownloadIcon() {
   );
 }
 
-function CloseIcon() {
+export function CloseIcon() {
   return (
     <svg
       aria-hidden="true"

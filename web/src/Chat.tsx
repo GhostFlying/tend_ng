@@ -29,10 +29,13 @@ import type {
   PendingMessage,
 } from "./api";
 import { AgentName } from "./AgentName";
+import { ArtifactGallery } from "./ArtifactGallery";
 import { ArtifactImage, isImageArtifactName } from "./ArtifactImage";
 import { ChatProposal, DecisionTime } from "./ProposalApproval";
 import { discussionLink } from "./discussionApi";
 import { DiscussionProgress } from "./DiscussionProgress";
+import { groupImageMessages } from "./imageMessageGroups";
+import type { ImageMessageGroup } from "./imageMessageGroups";
 import { DispatchAuthor, IssueTakeoverEvent } from "./IssueTimelineEvent";
 import { Markdown } from "./Markdown";
 import { IssueAgentReply } from "./IssueAgentReply";
@@ -271,6 +274,57 @@ function RunRow({
   );
 }
 
+function MessageHeading({
+  message,
+  descendant,
+}: {
+  message: Message;
+  descendant: boolean;
+}) {
+  const user = message.author === "user";
+  const detail = message.issue;
+  return (
+    <div className="message-heading">
+      {detail?.kind === "dispatch" ? (
+        <DispatchAuthor
+          provenance={detail.dispatch_provenance}
+          link={detail.agent_link}
+        />
+      ) : (
+        <span className="author">
+          {user ? (
+            "你"
+          ) : detail ? (
+            <AgentName name={detail.author} link={detail.agent_link} />
+          ) : message.author === "discussion" ? (
+            "讨论助手"
+          ) : message.author === "maintenance" ? (
+            "维护建议"
+          ) : (
+            "Tend"
+          )}
+        </span>
+      )}
+      {descendant && detail && (
+        <a
+          className="issue-link"
+          href={issueLink(detail.issue_id, detail.short_number)}
+        >
+          {issueTitle(detail.issue_title, detail.short_number)}
+        </a>
+      )}
+      {detail?.kind === "dispatch" && (
+        <span className="message-state">派发</span>
+      )}
+      {detail?.kind === "relay" && (
+        <span className="message-state">
+          {detail.forwarded_from ? "转达" : "来自主对话"}
+        </span>
+      )}
+    </div>
+  );
+}
+
 function MessageRow({
   message,
   source,
@@ -327,44 +381,7 @@ function MessageRow({
       className={user ? "message message-user" : "message"}
       id={`message-${message.id}`}
     >
-      <div className="message-heading">
-        {detail?.kind === "dispatch" ? (
-          <DispatchAuthor
-            provenance={detail.dispatch_provenance}
-            link={detail.agent_link}
-          />
-        ) : (
-          <span className="author">
-            {user ? (
-              "你"
-            ) : detail ? (
-              <AgentName name={detail.author} link={detail.agent_link} />
-            ) : message.author === "discussion" ? (
-              "讨论助手"
-            ) : message.author === "maintenance" ? (
-              "维护建议"
-            ) : (
-              "Tend"
-            )}
-          </span>
-        )}
-        {descendant && detail && (
-          <a
-            className="issue-link"
-            href={issueLink(detail.issue_id, detail.short_number)}
-          >
-            {issueTitle(detail.issue_title, detail.short_number)}
-          </a>
-        )}
-        {detail?.kind === "dispatch" && (
-          <span className="message-state">派发</span>
-        )}
-        {detail?.kind === "relay" && (
-          <span className="message-state">
-            {detail.forwarded_from ? "转达" : "来自主对话"}
-          </span>
-        )}
-      </div>
+      <MessageHeading message={message} descendant={descendant} />
       {source && showReference && (
         <a className="reference" href={`#message-${source.id}`}>
           {source.text}
@@ -458,12 +475,19 @@ function MessageRow({
       {message.router_error && (
         <span className="message-state error">{message.router_error}</span>
       )}
-      {imageFiles.length > 0 && (
-        <div className="artifact-images" role="group" aria-label="图片附件">
-          {imageFiles.map((file) => (
-            <ArtifactImage key={file.id} file={file} />
-          ))}
+      {imageFiles.length === 1 && imageFiles[0] && (
+        <div className="message-single-image">
+          <ArtifactImage file={imageFiles[0]} />
         </div>
+      )}
+      {imageFiles.length > 1 && (
+        <ArtifactGallery
+          items={imageFiles.map((file) => ({
+            file,
+            messageId: message.id,
+          }))}
+          anchors={false}
+        />
       )}
       {otherFiles.map((file) => (
         <button
@@ -484,6 +508,52 @@ function MessageRow({
         <span role="alert" className="error">
           {error}
         </span>
+      )}
+    </li>
+  );
+}
+
+function ImageGalleryRow({
+  group,
+  descendant,
+  onReply,
+}: {
+  group: ImageMessageGroup;
+  descendant: boolean;
+  onReply?: () => void;
+}) {
+  const first = group.messages[0];
+  if (!first) return null;
+  const references: { key: string; href: string; text: string }[] = [];
+  const seen = new Set<string>();
+  for (const [index, reference] of group.references.entries()) {
+    if (!reference.showReference) continue;
+    const message = group.messages[index];
+    const target = reference.source?.id ?? message?.reply_to;
+    if (!target || seen.has(target)) continue;
+    seen.add(target);
+    references.push({
+      key: target,
+      href: `#message-${target}`,
+      text: reference.source?.text || "查看原消息",
+    });
+  }
+  return (
+    <li className="message message-image-gallery" data-message={first.id}>
+      <MessageHeading message={first} descendant={descendant} />
+      {references.map((reference) => (
+        <a className="reference" href={reference.href} key={reference.key}>
+          {reference.text}
+        </a>
+      ))}
+      <ArtifactGallery
+        items={group.images}
+        label={`连续 ${group.messages.length} 次图片交付`}
+      />
+      {onReply && (
+        <button className="text-button" type="button" onClick={onReply}>
+          回复
+        </button>
       )}
     </li>
   );
@@ -921,8 +991,34 @@ export function Chat({
       linkedReplies.set(message.reply_to, linked);
     }
   }
+  const imageGrouping = groupImageMessages(messages, byId);
+  const groupsByFirst = new Map(
+    imageGrouping.groups.map((group) => [group.messages[0]?.id, group]),
+  );
   let lastUser: string | null = null;
   const rows = messages.map((message) => {
+    const reply = canCompose
+      ? (question: Message) => {
+          setReplyId(question.id);
+          textarea.current?.focus({ preventScroll: true });
+        }
+      : undefined;
+    const imageGroup = groupsByFirst.get(message.id);
+    if (imageGroup) {
+      const first = imageGroup.messages[0];
+      const detail = first?.issue;
+      const descendant =
+        !!detail && detail.issue_id !== (canonicalIssue ?? issue);
+      return (
+        <ImageGalleryRow
+          key={`gallery-${message.id}`}
+          group={imageGroup}
+          descendant={descendant}
+          onReply={detail && first && reply ? () => reply(first) : undefined}
+        />
+      );
+    }
+    if (imageGrouping.groupedIds.has(message.id)) return null;
     if (message.approval) {
       const { decision, issue_id, report_title } = message.approval;
       return (
@@ -974,12 +1070,6 @@ export function Chat({
     const source = message.reply_to ? byId.get(message.reply_to) : undefined;
     const showReference = Boolean(issue) || message.reply_to !== lastUser;
     if (message.author === "user") lastUser = message.id;
-    const reply = canCompose
-      ? (question: Message) => {
-          setReplyId(question.id);
-          textarea.current?.focus({ preventScroll: true });
-        }
-      : undefined;
     if (detail?.native_reply) {
       return (
         <IssueAgentReply

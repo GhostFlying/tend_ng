@@ -8,8 +8,10 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import struct
 import subprocess
 import tempfile
+import zlib
 
 from chat import server
 
@@ -38,6 +40,7 @@ ACCEPTANCE_IMAGE = (
     / "artifact-preview-lightbox-390.png"
 )
 ACCEPTANCE_IMAGE_NAME = "artifact-preview-lightbox-390.png"
+WIDE_IMAGE = ROOT / "docs" / "plans" / "images" / "artifact-preview-chat-1440.png"
 WORK_IMAGE_NAME = "chat-png-preview-work.png"
 NOTES_NAME = "verification.txt"
 CORRUPT_NAME = "corrupt.png"
@@ -64,11 +67,34 @@ REPORT_TEXT = f"""已找回并交付 #183 的同一份 Chat PNG 缩略图设计�
 """
 
 
+def solid_png(width: int, height: int, color: tuple[int, int, int]) -> bytes:
+    row = b"\x00" + bytes(color) * width
+    raw = row * height
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+        )
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
 def seed(root: Path, address: str) -> None:
     design = DESIGN.read_bytes()
     assert hashlib.sha256(design).hexdigest() == DESIGN_SHA256
     small = SMALL_IMAGE.read_bytes()
     acceptance = ACCEPTANCE_IMAGE.read_bytes()
+    wide = WIDE_IMAGE.read_bytes()
+    tiny = solid_png(48, 32, (80, 126, 196))
     notes = "图片附件保持下载，普通文本不进入图片预览。\n".encode()
     report_text = (
         REPORT_TEXT
@@ -93,6 +119,18 @@ def seed(root: Path, address: str) -> None:
         "corrupt-image": (CORRUPT_NAME, CORRUPT_PNG),
         "work-notes": ("work-notes.md", WORK_NOTES),
     }
+    gallery_files = {
+        "gallery-wide-a": ("gallery-wide-a.png", design),
+        "gallery-tall-a": ("gallery-tall-a.png", small),
+        "gallery-wide-b": ("gallery-wide-b.png", wide),
+        "gallery-tall-b": ("gallery-tall-b.png", acceptance),
+        "gallery-wide-c": ("gallery-wide-c.png", wide),
+        "gallery-small": ("gallery-small.png", tiny),
+        "single-first-1440": ("single-wide-1440.png", design),
+        "single-second-1440": ("single-tall-1440.png", small),
+        "single-first-390": ("single-wide-390.png", design),
+        "single-second-390": ("single-tall-390.png", small),
+    }
     with sqlite3.connect(root / "server.sqlite") as db:
         db.execute("PRAGMA foreign_keys = ON")
         db.execute(
@@ -108,6 +146,16 @@ def seed(root: Path, address: str) -> None:
         db.execute(
             "INSERT INTO tasks (id, issue_id, category, status, repo_ids, "
             "required_capabilities) VALUES ('design-task', 'design-issue', "
+            "'implementation', 'completed', '[]', '[]')"
+        )
+        db.execute(
+            "INSERT INTO issues (id, source_seq, title, objective, state) "
+            "VALUES ('gallery-issue', 1, 'Chat 多图交付验证', "
+            "'验证手机与桌面多图缩略图带。', 'closed')"
+        )
+        db.execute(
+            "INSERT INTO tasks (id, issue_id, category, status, repo_ids, "
+            "required_capabilities) VALUES ('gallery-task', 'gallery-issue', "
             "'implementation', 'completed', '[]', '[]')"
         )
         db.execute(
@@ -153,6 +201,20 @@ def seed(root: Path, address: str) -> None:
             )
             (root / "server.artifacts" / artifact).write_bytes(contents)
 
+        for artifact, (_, contents) in gallery_files.items():
+            db.execute(
+                "INSERT INTO runner_operations (id, runner_id, operation) "
+                "VALUES (?, 'fixture-runner', '{}')",
+                (artifact,),
+            )
+            db.execute(
+                "INSERT INTO artifacts (id, issue_id, task_id, runner_id, name, "
+                "bytes, published, available) VALUES "
+                "(?, 'gallery-issue', 'gallery-task', 'fixture-runner', ?, ?, 1, 1)",
+                (artifact, gallery_files[artifact][0], len(contents)),
+            )
+            (root / "server.artifacts" / artifact).write_bytes(contents)
+
         for index in range(HISTORY_IMAGES):
             artifact = f"history-image-{index:02d}"
             message = f"history-message-{index:02d}"
@@ -194,6 +256,63 @@ def seed(root: Path, address: str) -> None:
             "VALUES (?, 'design-report', 'main', 'design-source', ?)",
             (HISTORY_IMAGES + 3, report_text),
         )
+        gallery_messages = [
+            (
+                HISTORY_IMAGES + 11,
+                "gallery-one-a",
+                ["gallery-wide-a"],
+            ),
+            (
+                HISTORY_IMAGES + 12,
+                "gallery-one-b",
+                ["gallery-tall-a", "gallery-wide-b"],
+            ),
+            (
+                HISTORY_IMAGES + 14,
+                "gallery-two-a",
+                ["gallery-tall-b", "gallery-wide-c"],
+            ),
+            (
+                HISTORY_IMAGES + 15,
+                "gallery-two-b",
+                ["gallery-small"],
+            ),
+        ]
+        for seq, message, artifacts in gallery_messages:
+            db.execute(
+                "INSERT INTO chat_messages (seq, id, chat_id, reply_to, text) "
+                "VALUES (?, ?, 'main', 'design-source', '')",
+                (seq, message),
+            )
+            for artifact in artifacts:
+                db.execute(
+                    "INSERT INTO chat_artifacts VALUES (?, ?)",
+                    (message, artifact),
+                )
+        db.execute(
+            "INSERT INTO chat_messages (seq, id, chat_id, text) "
+            "VALUES (?, 'gallery-note', 'main', ?)",
+            (
+                HISTORY_IMAGES + 13,
+                "第一组是横竖混合图，下面继续发手机截图和一张小图。",
+            ),
+        )
+        for offset, suffix in ((16, "1440"), (17, "390")):
+            message = f"single-message-{suffix}"
+            artifact = f"single-first-{suffix}"
+            db.execute(
+                "INSERT INTO chat_messages (seq, id, chat_id, reply_to, text) "
+                "VALUES (?, ?, 'main', 'design-source', ?)",
+                (
+                    HISTORY_IMAGES + offset,
+                    message,
+                    "先收到一张横版设计稿。",
+                ),
+            )
+            db.execute(
+                "INSERT INTO chat_artifacts VALUES (?, ?)",
+                (message, artifact),
+            )
         db.execute(
             "INSERT INTO router_inputs (chat_id, message_seq, report_id, outcome) "
             "VALUES ('main', 1, 'design-report-op', 'completed')"
@@ -291,7 +410,7 @@ def main():
             subprocess.run(
                 ["node", WEB / "tests/artifact-preview.mjs"],
                 check=True,
-                timeout=90,
+                timeout=240,
                 env={
                     **env,
                     "TEND_URL": f"http://{address}",
@@ -301,6 +420,7 @@ def main():
                     "TEND_CORRUPT_IMAGE": str(
                         root / "server.artifacts" / "corrupt-image"
                     ),
+                    "TEND_SERVER_DB": str(root / "server.sqlite"),
                 },
             )
     print("PASS Chat, Issue and Discussion image thumbnails, lightbox, downloads and safety")

@@ -345,13 +345,162 @@ a {
   text-underline-offset: 3px;
 }
 
-.artifact-images {
+.artifact-gallery {
+  --artifact-gallery-height: 120px;
+  --artifact-gallery-width: 168px;
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  align-self: stretch;
+}
+
+.message-single-image {
+  --artifact-single-max-height: 320px;
+  display: flex;
   max-width: 100%;
   align-self: stretch;
+}
+
+.message-single-image .artifact-image-trigger img {
+  max-height: var(--artifact-single-max-height);
+}
+
+.artifact-gallery-strip {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  padding: 2px 0 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-inline: contain;
+  scroll-snap-type: x proximity;
+  scrollbar-color: var(--border) transparent;
+  scrollbar-width: thin;
+}
+
+.artifact-gallery-strip::-webkit-scrollbar {
+  height: 6px;
+}
+
+.artifact-gallery-strip::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: var(--border);
+}
+
+.artifact-gallery-item {
+  position: relative;
+  display: grid;
+  flex: 0 0 var(--artifact-gallery-width);
+  width: var(--artifact-gallery-width);
+  height: var(--artifact-gallery-height);
+  place-items: center;
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--input);
+  scroll-margin-block: 16px;
+  scroll-snap-align: start;
+}
+
+.artifact-gallery-trigger {
+  display: grid;
+  width: 100%;
+  height: 100%;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: zoom-in;
+}
+
+.artifact-gallery .artifact-gallery-trigger img {
+  display: block;
+  width: auto;
+  max-width: var(--artifact-gallery-width);
+  height: auto;
+  max-height: var(--artifact-gallery-height);
+  object-fit: contain;
+  object-position: center;
+}
+
+.artifact-gallery-trigger:hover img {
+  opacity: 0.94;
+}
+
+.artifact-gallery-placeholder {
+  width: 100%;
+  height: 100%;
+  background: linear-gradient(
+    100deg,
+    var(--input) 20%,
+    var(--active) 45%,
+    var(--input) 70%
+  );
+  background-size: 240% 100%;
+  animation: artifact-gallery-loading 1.4s ease-in-out infinite;
+}
+
+.artifact-gallery-status {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 12px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+  text-align: center;
+}
+
+.artifact-gallery-status.error {
+  color: var(--warning);
+}
+
+.artifact-gallery-download {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(28 28 31 / 72%);
+  color: #fff;
+}
+
+.artifact-gallery-download svg {
+  width: 18px;
+  height: 18px;
+}
+
+.artifact-gallery-download-error {
+  position: absolute;
+  inset: auto 4px 4px;
+  color: var(--warning);
+  font-size: 10px;
+  line-height: 12px;
+  text-align: center;
+}
+
+@keyframes artifact-gallery-loading {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .artifact-gallery-placeholder {
+    animation: none;
+  }
 }
 
 .artifact-image {
@@ -479,6 +628,10 @@ a {
   min-height: 0;
 }
 
+.artifact-image-inline .artifact-image-trigger img {
+  max-height: 320px;
+}
+
 .artifact-image-error-download {
   margin: 6px 0 0;
   padding: 3px 0;
@@ -573,6 +726,32 @@ a {
   margin: auto;
   object-fit: contain;
   border-radius: 0;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.artifact-image-nav {
+  position: fixed;
+  z-index: 2;
+  top: 50%;
+  width: 44px;
+  height: 44px;
+  font-size: 30px;
+  line-height: 1;
+  transform: translateY(-50%);
+}
+
+.artifact-image-nav-prev {
+  left: max(12px, env(safe-area-inset-left));
+}
+
+.artifact-image-nav-next {
+  right: max(12px, env(safe-area-inset-right));
+}
+
+.artifact-image-nav:disabled {
+  opacity: 0.2;
+  pointer-events: none;
 }
 
 .artifact-image-viewer-zoom {
@@ -589,6 +768,15 @@ a {
   backdrop-filter: blur(10px);
   box-shadow: 0 2px 12px rgb(0 0 0 / 24%);
   transform: translateX(-50%);
+}
+
+.artifact-image-counter {
+  margin-right: 4px;
+  padding: 0 8px 0 4px;
+  border-right: 1px solid rgb(255 255 255 / 18%);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .artifact-image-viewer-error {
@@ -819,6 +1007,19 @@ a {
   line-height: 18px;
 }
 
+@media (min-width: 761px) {
+  .artifact-gallery {
+    --artifact-gallery-height: 144px;
+    --artifact-gallery-width: 216px;
+  }
+  .message-single-image {
+    --artifact-single-max-height: 430px;
+  }
+  .artifact-image-inline .artifact-image-trigger img {
+    max-height: 430px;
+  }
+}
+
 @media (min-width: 761px) and (max-width: 1023px) {
   :root {
     --sidebar-width: 64px;
@@ -866,6 +1067,17 @@ a {
   .artifact-image-viewer-actions {
     top: max(8px, env(safe-area-inset-top));
     right: max(8px, env(safe-area-inset-right));
+  }
+  .artifact-image-nav {
+    width: 38px;
+    height: 38px;
+    font-size: 26px;
+  }
+  .artifact-image-nav-prev {
+    left: max(6px, env(safe-area-inset-left));
+  }
+  .artifact-image-nav-next {
+    right: max(6px, env(safe-area-inset-right));
   }
   .artifact-image-viewer-zoom {
     bottom: max(12px, env(safe-area-inset-bottom));
