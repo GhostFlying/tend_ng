@@ -1,5 +1,6 @@
 """An Issue Owner that replies once to a batch of ordinary group messages."""
 import json
+from work_turn_input import assignment as work_assignment, context as work_context
 from pathlib import Path
 import sys
 import uuid
@@ -35,8 +36,8 @@ assert request["method"] == "turn/start", request
 turn = str(uuid.uuid4())
 respond(request, {"turn": {"id": turn, "status": "inProgress", "items": []}})
 items = request["params"]["input"]
-assignment = json.loads(items[-1]["text"])
-inputs = json.loads(items[0]["text"].split("\n", 1)[1])["child_inputs"] if len(items) > 1 else []
+assignment = work_assignment(items)
+inputs = work_context(items)["child_inputs"] if len(items) > 1 else []
 messages = [i for i in inputs if i["kind"] == "issue_message"]
 if messages:
     with (root / "owner-inputs.jsonl").open("a") as output:

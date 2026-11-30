@@ -1,5 +1,6 @@
 """Synthetic App Server that invokes withdrawal through the actual Owner tool."""
 import json
+from work_turn_input import assignment as work_assignment, context as work_context
 import os
 import sys
 from pathlib import Path
@@ -208,9 +209,9 @@ def turn(router_session):
         app.send(method="item/started", params={"threadId": app.thread, "turnId": app.turn, "item": incoming})
         router()
     else:
-        context = json.loads(texts[0].split("\n", 1)[1]) if len(texts) > 1 else {}
+        context = work_context(params["input"])
         inputs = context.get("child_inputs", [])
-        final = owner(json.loads(texts[-1]), inputs, context.get("recovery"))
+        final = owner(work_assignment(params["input"]), inputs, context.get("recovery"))
         failed = (app.root / "failed-stop").exists() and any(
             item.get("message", {}).get("text") == STOP_NOTE for item in inputs)
         if final:

@@ -108,6 +108,15 @@ def run(args, root):
             assert [i["message"]["id"] for i in received["inputs"]] == [colleague["id"], owner["id"]]
             assert "group participant" in received["inputs"][0]["summary"]
             assert "deployment owner" in received["inputs"][1]["summary"]
+            for item, message, origin, provider_id, author_id in (
+                (received["inputs"][0], colleague, "feishu_participant", "om_colleague", "ou_colleague"),
+                (received["inputs"][1], owner, "feishu_owner", "om_owner", "ou_owner"),
+            ):
+                assert item["message"]["text"] == message["text"]
+                assert item["message"]["owner_source"] == {
+                    "origin": origin, "message_id": provider_id, "conversation_id": "oc_group",
+                    "author": message["author"], "author_id": author_id, "created_at": message["created_at"],
+                }
 
         # The bot sends, the provider persists the write, but its first receipt is lost.
         with start():

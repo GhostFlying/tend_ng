@@ -1,6 +1,7 @@
 """Hold one native turn for steer and stop, then accept the explicitly queued text."""
 
 import json
+from work_turn_input import assignment as work_assignment, context as work_context
 from pathlib import Path
 import sys
 
@@ -32,12 +33,12 @@ request = read("turn/start")
 respond(request, {"turn": {"id": turn, "status": "inProgress", "items": []}})
 
 if secondary:
-    payload = json.loads(request["params"]["input"][0]["text"].split("\n", 1)[1])
+    payload = work_context(request["params"]["input"])
     [message] = payload["child_inputs"]
     assert message["message"]["text"] == "Queue the unsent correction."
     (root / "queued-message.json").write_text(json.dumps(message))
 elif agent_stop:
-    assignment = json.loads(request["params"]["input"][-1]["text"])
+    assignment = work_assignment(request["params"]["input"])
     send({"id": "stop-self", "method": "item/tool/call", "params": {
         "threadId": thread, "turnId": turn, "callId": "stop-self", "tool": "tend_stop_task",
         "arguments": {"task_id": assignment["task_id"]}}})

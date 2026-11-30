@@ -528,6 +528,7 @@ mod tests {
             issue_title: "Child".into(),
             kind: IssueMessageKind::Agent,
             author: "Laurel".into(),
+            owner_source: None,
             agent_link: None,
             agent_preview: None,
             artifacts: Vec::new(),

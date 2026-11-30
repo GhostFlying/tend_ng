@@ -1,5 +1,6 @@
 """Fixed Router, coordinator and worker turns for the isolated Issue rename test."""
 import json
+from work_turn_input import assignment as work_assignment
 from pathlib import Path
 import sys
 import time
@@ -209,7 +210,7 @@ def run_turn(router):
         send(method="item/started", params={"threadId": thread, "turnId": turn, "item": incoming})
         serve_router()
     else:
-        serve_worker(json.loads(text))
+        serve_worker(work_assignment(params["input"]))
     send(method="turn/completed", params={"threadId": thread, "turn": {
         "id": turn, "status": "completed",
         "items": [{"type": "userMessage", "clientId": params["clientUserMessageId"]}],

@@ -138,6 +138,8 @@ pub struct TaskAssignment {
     pub review: Option<crate::TendReview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_history: Vec<IssueInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_message_history: Vec<crate::OwnerMessageHistory>,
     pub work: DispatchIssue,
 }
 
@@ -147,8 +149,11 @@ impl TaskAssignment {
     }
 
     pub fn owns_root(&self) -> bool {
-        self.parent_issue_id.is_none()
-            && matches!(self.role(), Some(AgentRole::Coordinator | AgentRole::Work))
+        self.parent_issue_id.is_none() && self.uses_owner_input()
+    }
+
+    pub fn uses_owner_input(&self) -> bool {
+        matches!(self.role(), Some(AgentRole::Coordinator | AgentRole::Work))
     }
 
     pub fn workspace_path(&self) -> String {
@@ -451,6 +456,10 @@ pub enum IssueInputCause {
         user_message_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_source: Option<crate::OwnerMessageSource>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<crate::OwnerApprovalInput>,
     },
     ArtifactAvailable {
         artifact: Artifact,

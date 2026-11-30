@@ -1,6 +1,7 @@
 """Fixed dynamic-tool calls issued from original Router and Work sessions."""
 
 import json
+from work_turn_input import assignment as work_assignment, context as work_context
 import os
 import select
 from pathlib import Path
@@ -160,7 +161,7 @@ def execute(assignment, items):
         write("owner-waiting.json", result)
         return
     if name == "owner":
-        context = json.loads(items[0]["text"].split("\n", 1)[1])
+        context = work_context(items)
         assert any(item["kind"] == "attention_answered" for item in context["child_inputs"]), context
         result["catalogue"] = tool("tend_agent_candidates", {})["categories"]
         tool("tend_close_issue", {"summary": "Original Owner resumed"})
@@ -218,7 +219,7 @@ for raw in sys.stdin:
                     tool("tend_publish_attention", {"attention_id": fact["attention_id"],
                                                      "text": fact["request"]["question"]})
             else:
-                execute(json.loads(items[-1]["text"]), items)
+                execute(work_assignment(items), items)
             history = {"id": turn, "status": "completed", "items": [
                 {"type": "userMessage", "clientId": client_id},
                 {"type": "agentMessage", "id": f"{turn}-answer", "phase": "final_answer",

@@ -598,12 +598,36 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             app.start_thread(&cwd, instructions, &tools, agent.model.as_deref())?
         };
         let mut input = serde_json::to_value(&run.assignment)?;
+        let owner = run.assignment.uses_owner_input();
+        if owner {
+            input["work_objective_kind"] = json!("initial_dispatch");
+            input
+                .as_object_mut()
+                .expect("assignment object")
+                .remove("owner_message_history");
+            if let Some(history) = input
+                .get_mut("review_history")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                *history = crate::store::bounded_background(history.drain(..).map(Ok))?;
+            }
+        }
         // Native provenance authorizes execution, not a model-facing action.
         if let Some(handoff) = input
             .get_mut("handoff")
             .and_then(serde_json::Value::as_object_mut)
         {
             handoff.remove("native_thread");
+            if owner
+                && let Some(history) = handoff
+                    .get_mut("operations")
+                    .and_then(serde_json::Value::as_array_mut)
+            {
+                let mut bounded =
+                    crate::store::bounded_background(history.drain(..).rev().map(Ok))?;
+                bounded.reverse();
+                *history = bounded;
+            }
         }
         if let Some(followup) = input
             .get_mut("followup")
@@ -614,6 +638,12 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         }
         let input = serde_json::to_string(&input)?;
         let context = store.coordination_context(run, reused, artifact.as_deref())?;
+        let (text, context) = match (owner, context.as_deref()) {
+            // App Server writes context first. For an Owner, put the
+            // original dispatch before the actual input for this turn.
+            (true, Some(current)) => (current, Some(input.as_str())),
+            (_, context) => (input.as_str(), context),
+        };
         let collector = app.work_rollout(&thread_id).and_then(|path| {
             match crate::usage::Collector::new(path, &thread_id, reused) {
                 Ok(collector) => collector,
@@ -658,8 +688,8 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             TurnInput {
                 thread_id: &thread_id,
                 client_id: &run.id,
-                text: &input,
-                context: context.as_deref(),
+                text,
+                context,
                 effort: agent.reasoning_effort.as_deref(),
                 discussion_scope: None,
             },

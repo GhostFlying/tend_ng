@@ -2,6 +2,7 @@
 
 import base64
 import json
+from work_turn_input import assignment as work_assignment
 from pathlib import Path
 import struct
 import sys
@@ -87,7 +88,7 @@ def serve():
                 text = params["input"][-1]["text"]
                 answer = "TEND_NO_UPDATE"
                 if worker:
-                    assignment = json.loads(text)
+                    assignment = work_assignment(params["input"])
                     assert "parent_issue_id" not in assignment, assignment
                     stage = assignment["work"]["title"] == DESIGN_TITLE
                     assert assignment["work"]["objective"] == (DESIGN_GOAL if stage else FILE)

@@ -478,6 +478,9 @@ impl Store {
              CREATE INDEX IF NOT EXISTS handoff_proofs_by_assignment ON runner_handoff_proofs(predecessor, json_extract(proof, '$.assignment_id'));
              CREATE INDEX IF NOT EXISTS chat_artifacts_by_file ON chat_artifacts(artifact_id, message_id);
              CREATE INDEX IF NOT EXISTS issue_reports_by_issue ON issue_reports(issue_id);
+             CREATE INDEX IF NOT EXISTS owner_message_inputs_by_task ON issue_inputs(task_id)
+               WHERE run_id IS NOT NULL AND payload->>'kind' = 'issue_message'
+                 AND payload->'message'->>'kind' IN ('user', 'relay');
              CREATE INDEX IF NOT EXISTS issue_report_publications_by_report ON issue_report_publications(report_id);
              CREATE INDEX IF NOT EXISTS attention_report_dependencies_by_report ON attention_report_dependencies(report_id);",
         )?;

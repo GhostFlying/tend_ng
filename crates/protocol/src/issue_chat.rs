@@ -117,6 +117,9 @@ pub struct IssueMessage {
     pub issue_title: String,
     pub kind: IssueMessageKind,
     pub author: String,
+    /// Only projected on Owner delivery, never used to authorize a write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_source: Option<crate::OwnerMessageSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_link: Option<AgentDefinitionLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

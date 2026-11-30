@@ -206,6 +206,14 @@ def main():
                     assert wait_message(child, "常见问题已补进指南。")["reply_to"] == forwarded["id"]
                     assert len([row for row in rows(parent) if row["text"] == RELAY]) == 2
                     assert len([row for row in rows(child) if row["text"] == RELAY]) == 1
+                    [projected] = wait_for(
+                        lambda: sql("runner", "SELECT payload FROM local_issue_inputs "
+                                    "WHERE payload->'message'->>'id'=?", forwarded["id"]), bool)
+                    [(sent_at,)] = sql("server", "SELECT created_at FROM chat_messages WHERE id=?", relayed)
+                    assert json.loads(projected[0])["message"]["owner_source"] == {
+                        "origin": "chat_user", "message_id": relayed, "conversation_id": "main",
+                        "author": "user", "created_at": sent_at,
+                    }
                     inputs = wait_for(lambda: (root / "owner-inputs.jsonl").read_text().splitlines(),
                                       lambda inputs: any(json.loads(item).get("message", {}).get("id") ==
                                                          relay["id"] for item in inputs))

@@ -1,6 +1,7 @@
 """Fixed serial author/reviewer flow with persistent native thread identities."""
 
 import json
+from work_turn_input import assignment as work_assignment, context as work_context
 import os
 from pathlib import Path
 import subprocess
@@ -97,8 +98,8 @@ assert turn["method"] == "turn/start", turn
 assert turn["params"]["threadId"] == thread
 turn_id = str(uuid.uuid4())
 items = turn["params"]["input"]
-assignment = json.loads(items[-1]["text"])
-context = json.loads(items[0]["text"].split("\n", 1)[1]) if len(items) > 1 else {}
+assignment = work_assignment(items)
+context = work_context(items) if len(items) > 1 else {}
 inputs = context.get("child_inputs", [])
 respond(turn, {"turn": {"id": turn_id, "status": "inProgress", "items": []}})
 

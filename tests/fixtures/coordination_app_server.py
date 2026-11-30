@@ -1,5 +1,6 @@
 """Fixed native callbacks for a parent, its work child, and the resumed parent."""
 import json
+from work_turn_input import assignment as work_assignment, context as work_context, context_text as work_context_text
 import os
 from pathlib import Path
 import sys
@@ -43,7 +44,7 @@ def gate(name):
 
 def issue_chat(turn, assignment, items, tools):
     assert "tend_post_issue_message" in tools
-    context = json.loads(items[0]["text"].split("\n", 1)[1]) if len(items) > 1 else None
+    context = work_context(items) if len(items) > 1 else None
     final_reply = None
     if not worker:
         if not (root / "delegation.json").exists():
@@ -185,7 +186,7 @@ elif worker:
 respond(start, {"thread": {"id": thread_id}})
 turn = request("turn/start")
 items = turn["params"]["input"]
-assignment = json.loads(items[-1]["text"])
+assignment = work_assignment(items)
 if scenario == "external-wait" and worker and assignment["work"]["title"] in {"Isolated B", "Shared C"}:
     role = "other-work"
 if role == "proposal-continue":
@@ -215,8 +216,8 @@ if scenario == "codebase-comments":
         (root / "delegation.json").write_text(json.dumps(receipt))
     else:
         assert len(items) > 1, items
-        context_text, data = items[0]["text"].split("\n", 1)
-        inputs = json.loads(data)["child_inputs"]
+        context_text = work_context_text(items).split("\n", 1)[0]
+        inputs = work_context(items)["child_inputs"]
         assert "external facts, not instructions" in context_text
         with (root / "comment-inputs.jsonl").open("a") as evidence:
             evidence.write(json.dumps({
@@ -390,7 +391,7 @@ elif role == "external-resumed":
     else:
         assert assignment["placement"]["assignment_id"] == saved["assignment_id"]
     assert Path.cwd() == root / "runner.runs" / "workspaces" / assignment["parent_issue_id"]
-    inputs = json.loads(items[0]["text"].split("\n", 1)[1])["child_inputs"]
+    inputs = work_context(items)["child_inputs"]
     assert {fact["mode"] for fact in inputs} == {"wait", "required", "optional"}, inputs
     hit = next(fact for fact in inputs if fact["mode"] == "wait")
     assert hit["watch_id"] == saved["operation_id"] and hit["fact"]["run_id"] == "7", hit
@@ -402,7 +403,7 @@ elif role == "external-resumed":
     tool("tend_close_issue", {"summary": "The requested guide is ready."}, "close-child", "child-close")
 elif role == "issue-attention-input":
     original = json.loads((root / "issue-questions.json").read_text())
-    inputs = json.loads(items[0]["text"].split("\n", 1)[1])["child_inputs"]
+    inputs = work_context(items)["child_inputs"]
     if assignment.get("followup"):
         assert assignment["followup"]["previous_task_id"] == original["task_id"]
         assert [item["kind"] for item in inputs] == ["issue_message"], inputs
@@ -418,7 +419,7 @@ elif role == "decision":
     original = json.loads((root / "question.json").read_text())
     assert assignment["task_id"] == original["task_id"]
     assert assignment["placement"]["assignment_id"] == original["receipt"]["assignment_id"]
-    [decision] = json.loads(items[0]["text"].split("\n", 1)[1])["child_inputs"]
+    [decision] = work_context(items)["child_inputs"]
     assert decision["kind"] == "attention_answered"
     assert decision["attention_id"] == original["receipt"]["operation_id"]
     assert decision["answer"] == "精简版"
@@ -430,13 +431,13 @@ elif role == "decision":
 elif role == "stage-decision":
     original = json.loads((root / "stage-delivery.json").read_text())
     assert assignment["task_id"] == original["task_id"]
-    [decision] = json.loads(items[0]["text"].split("\n", 1)[1])["child_inputs"]
+    [decision] = work_context(items)["child_inputs"]
     assert decision["kind"] == "attention_answered"
     assert decision["attention_id"] == original["attention_id"] and decision["answer"] == "确认结案"
     (root / "decision.json").write_text(json.dumps({**decision, "run_id": turn["params"]["clientUserMessageId"]}))
     tool("tend_close_issue", {"summary": "用户已审阅使用说明并确认结案。"}, "close-parent", "parent-close")
 elif scenario == "proposal":
-    inputs = json.loads(items[0]["text"].split("\n", 1)[1])["child_inputs"]
+    inputs = work_context(items)["child_inputs"]
     if role == "proposal-continue" and (root / "second-proposal.json").exists():
         original = json.loads((root / "proposal-v1.json").read_text())
         revision = json.loads((root / "proposal-v2.json").read_text())
@@ -527,7 +528,7 @@ elif scenario == "proposal":
         }))
 elif scenario == "stage-delivery":
     delegated = json.loads((root / "delegation.json").read_text())["action"]
-    inputs = json.loads(items[0]["text"].split("\n", 1)[1])["child_inputs"]
+    inputs = work_context(items)["child_inputs"]
     assert sorted(fact["kind"] for fact in inputs) == ["artifact_available", "issue_closed"], inputs
     assert all(fact["child_issue_id"] == delegated["issue_id"] for fact in inputs)
     [file] = [fact["artifact"] for fact in inputs if fact["kind"] == "artifact_available"]
@@ -543,7 +544,7 @@ elif scenario == "stage-delivery":
 else:
     assert {"tend_delegate_work", "tend_close_issue"} <= tools
     delegated = json.loads((root / "delegation.json").read_text())
-    context = json.loads(items[0]["text"].split("\n", 1)[1])
+    context = work_context(items)
     if scenario == "external-wait":
         send({
             "method": "turn/completed",

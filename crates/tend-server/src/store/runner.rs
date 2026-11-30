@@ -429,6 +429,15 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
                 )
             })
             .transpose()?;
+        let owner_message_history = if matches!(
+            category.role,
+            protocol::AgentRole::Work | protocol::AgentRole::Coordinator
+        ) && (followup.is_some() || continuation.is_some())
+        {
+            super::issue_chat::owner_message_history(db, &dispatch.issue_id)?
+        } else {
+            Vec::new()
+        };
         let assignment = TaskAssignment {
             placement,
             agent_role: protocol::legacy_agent_role(&category.id)
@@ -447,6 +456,7 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
             followup,
             review,
             review_history,
+            owner_message_history,
             work: dispatch.work,
         };
         let contract = serde_json::to_string(&assignment)?;

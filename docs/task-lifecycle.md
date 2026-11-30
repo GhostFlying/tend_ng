@@ -2,6 +2,8 @@
 
 **已确认。** Issue 保存持续的目标、Owner 和工作事实。Task 是可由 Runner 独立推进的委托。主动等待暂停当前执行并让出 slot，Task 在待续跑期间保持原身份与目标。
 
+Task 的初始派单保留原样。用户后续原话可以更新当前工作阶段和停点，由原 Owner 在续跑输入中读取。普通留言不替代结构化审批。 [Owner 输入与 session 接续](agent-tools.md#session-接续)
+
 时间线里的派发者、历史接手 Agent 和当前 Owner 是不同事实。只在 Server 提交 Runner 的接受回执时展示该 assignment 合同中的接手 Agent。预分配和取件不能提前创建接手事件，后续 Owner 或 Run 也不改写历史。 [派发与投递](server-runner.md#分配与投递)
 
 Issue 详情的「负责 Agent」展示该 Issue 最近确认领取的具名 Owner。首次领取前显示「未领取」。等待、没有活跃 Run 或接续分配尚未确认时保留已生效的归属，子 Issue 不继承父级的 Owner。

@@ -1,5 +1,6 @@
 mod control;
 mod coordination;
+pub(crate) use coordination::bounded_background;
 mod handoff;
 mod reclaim;
 mod reconcile;
@@ -272,10 +273,28 @@ impl Store {
                 )
                 .optional()?;
             if let Some(prior) = prior {
+                if contract == prior {
+                    continue;
+                }
+                let mut original: protocol::TaskAssignment = serde_json::from_str(&prior)?;
+                // A legacy Runner can have accepted this immutable contract
+                // without retaining its optional presentation-only history.
+                let fill_history = original.owner_message_history.is_empty();
+                let mut supplied: protocol::TaskAssignment = serde_json::from_str(&contract)?;
+                if fill_history || supplied.owner_message_history.is_empty() {
+                    original.owner_message_history.clear();
+                    supplied.owner_message_history.clear();
+                }
                 ensure!(
-                    contract == prior,
+                    original == supplied,
                     "assignment changes its original contract"
                 );
+                if fill_history && !assignment.owner_message_history.is_empty() {
+                    tx.execute(
+                        "UPDATE received_assignments SET contract = ?2 WHERE id = ?1",
+                        params![id, contract],
+                    )?;
+                }
                 continue;
             }
 

@@ -3,8 +3,8 @@ use anyhow::Result;
 use codex_app::ToolCall;
 use protocol::{
     AnswerIssueAttention, Attention, AttentionRequest, AttentionState, AttentionStatus,
-    AttentionWithdrawal, IssueAttentionReceipt, IssueInput, IssueInputCause, WithdrawAttention,
-    WorkOperation,
+    AttentionWithdrawal, IssueAttentionReceipt, IssueInput, IssueInputCause, OwnerApprovalInput,
+    OwnerMessageOrigin, OwnerMessageSource, WithdrawAttention, WorkOperation,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -283,6 +283,8 @@ pub(super) fn answer_task(
                 answer: answer.to_owned(),
                 user_message_id: source.map(|message| message.id.clone()),
                 user_text: source.map(|message| message.text.clone()),
+                user_source: None,
+                approval: None,
             },
         },
     )?;
@@ -290,6 +292,59 @@ pub(super) fn answer_task(
         "UPDATE attentions SET answer_input_id = ?2, answer_seq = ?3, answer = ?4 WHERE id = ?1",
         params![id, input_id, source.map(|message| message.seq), answer],
     )?;
+    Ok(())
+}
+
+pub(super) fn project_owner_answer(db: &Connection, input: &mut IssueInput) -> Result<()> {
+    let IssueInputCause::AttentionAnswered {
+        user_source,
+        approval,
+        ..
+    } = &mut input.cause
+    else {
+        return Ok(());
+    };
+    *user_source = db
+        .prepare_cached(
+            "SELECT m.id, m.chat_id, m.created_at,
+                    EXISTS(SELECT 1 FROM discussion_handoffs h WHERE h.message_id = m.id)
+               FROM attentions a JOIN chat_messages m ON m.seq = a.answer_seq
+              WHERE a.answer_input_id = ?1",
+        )?
+        .query_row([&input.input_id], |row| {
+            let material: bool = row.get(3)?;
+            Ok(OwnerMessageSource {
+                origin: if material {
+                    OwnerMessageOrigin::DiscussionMaterial
+                } else {
+                    OwnerMessageOrigin::ChatUser
+                },
+                conversation_id: row.get(1)?,
+                message_id: row.get(0)?,
+                author: if material {
+                    "discussion handoff".into()
+                } else {
+                    "user".into()
+                },
+                author_id: None,
+                created_at: row.get(2)?,
+            })
+        })
+        .optional()?;
+    *approval = db
+        .prepare_cached(
+            "SELECT d.version, v.report_id, v.artifact_id, d.decided_at FROM proposal_decisions d
+         JOIN proposal_versions v USING (attention_id, version) WHERE d.input_id = ?1",
+        )?
+        .query_row([&input.input_id], |row| {
+            Ok(OwnerApprovalInput {
+                version: row.get(0)?,
+                report_id: row.get(1)?,
+                artifact_id: row.get(2)?,
+                decided_at: row.get(3)?,
+            })
+        })
+        .optional()?;
     Ok(())
 }
 

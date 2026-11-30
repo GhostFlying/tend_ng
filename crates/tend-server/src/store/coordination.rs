@@ -1233,7 +1233,8 @@ pub(super) fn pending_inputs_at(
     // has already reattached the older inputs.
     let mut statement = db.prepare(&format!(
         "WITH ready AS MATERIALIZED (
-           SELECT i.rowid AS seq, coalesce(o.seq, 0) AS received, i.task_id, i.wake_at, f.flush_id, i.payload, a.id AS assignment_id
+           SELECT i.rowid AS seq, coalesce(o.seq, 0) AS received, i.task_id, i.wake_at, f.flush_id, i.payload, a.id AS assignment_id,
+                  coalesce(a.contract->>'agent_role', t.category) != 'review' AS owner_input
            FROM issue_inputs i JOIN tasks t ON t.id = i.task_id
            LEFT JOIN issue_input_order o ON o.input_id = i.id
            LEFT JOIN issue_input_flushes f ON f.input_id = i.id
@@ -1256,7 +1257,7 @@ pub(super) fn pending_inputs_at(
          ), page AS MATERIALIZED (
            SELECT seq, task_id, wake_at, flush_id FROM ready ORDER BY received, seq LIMIT ?2
          )
-         SELECT payload, assignment_id FROM ready
+         SELECT payload, assignment_id, owner_input FROM ready
          WHERE seq IN (SELECT seq FROM page)
             OR (?4 >= 2 AND (task_id, wake_at) IN (SELECT task_id, wake_at FROM page WHERE wake_at IS NOT NULL))
             OR (?4 >= 2 AND (task_id, flush_id) IN (SELECT task_id, flush_id FROM page WHERE flush_id IS NOT NULL))
@@ -1274,13 +1275,31 @@ pub(super) fn pending_inputs_at(
                 shared_reviews,
                 codebase_review_comments,
             ],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
         )?
         .map(|value| {
-            let (payload, assignment_id) = value?;
+            let (payload, assignment_id, owner_input) = value?;
+            let mut input: IssueInput = serde_json::from_str(&payload)?;
+            if owner_input {
+                match input.cause {
+                    IssueInputCause::IssueMessage { .. } => {
+                        super::issue_chat::project_owner_source(db, &mut input)?
+                    }
+                    IssueInputCause::AttentionAnswered { .. } => {
+                        super::attention::project_owner_answer(db, &mut input)?
+                    }
+                    _ => {}
+                }
+            }
             Ok(IssueDelivery {
                 assignment_id,
-                input: serde_json::from_str(&payload)?,
+                input,
             })
         })
         .collect()
@@ -1311,6 +1330,7 @@ mod tests {
                 issue_title: "Child".into(),
                 kind,
                 author: "sender".into(),
+                owner_source: None,
                 agent_link: None,
                 agent_preview: None,
                 artifacts: Vec::new(),
@@ -1515,6 +1535,8 @@ mod tests {
                     answer: "Yes".into(),
                     user_message_id: None,
                     user_text: None,
+                    user_source: None,
+                    approval: None,
                 },
             ),
             input(

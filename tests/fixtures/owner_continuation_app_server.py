@@ -1,0 +1,137 @@
+"""Capture real Owner turn/start frames for an isolated staged-work fixture."""
+
+import json
+from pathlib import Path
+import sys
+import uuid
+
+import issue_title_app_server as app
+
+TITLE = "候选切换 fixture"
+INITIAL = "最初只调查，不制作候选，也不执行切换。"
+CANDIDATE = "  先做候选。\n请保留对照证据，暂不切换。  "
+GATE = "覆盖范围验证通过后才切换。\n在此之前保留原实现。"
+FOLLOWUP = "请报告候选和覆盖范围。普通留言不代表批准方案。"
+QUESTION = "是否批准这份有版本的候选方案？"
+CHILD = "验证覆盖报告"
+PULL = "https://github.com/example/guide/pull/82"
+
+
+def router():
+    if app.text == INITIAL:
+        draft = {"title": TITLE, "objective": INITIAL, "repo_ids": ["example"]}
+        if (app.root / "direct").exists():
+            draft["category"] = "implementation"
+        app.save("dispatch.json", app.call("tend_dispatch_issue", draft))
+    elif app.text == CANDIDATE:
+        issue = json.loads((app.root / "dispatch.json").read_text())["issue_id"]
+        app.save("relay.json", app.call("tend_relay_issue_message", {"issue_id": issue}))
+    elif app.text.startswith("Tend Attention for"):
+        attention = json.loads(app.text.split("\n", 1)[1])
+        app.call("tend_publish_attention", {"attention_id": attention["attention_id"], "text": QUESTION})
+    else:
+        raise AssertionError(app.text)
+
+
+def route_turn(is_router):
+    assert is_router
+    rpc = app.receive("turn/start")
+    app.turn = str(uuid.uuid4())
+    params = rpc["params"]
+    app.text = params["input"][-1]["text"]
+    app.reply(rpc, {"turn": {"id": app.turn, "status": "inProgress", "items": []}})
+    if app.text.startswith("Tend Issue report"):
+        final = "Fixture proposal delivered."
+    else:
+        router()
+        final = "TEND_NO_UPDATE"
+    finish(params, final)
+
+
+def finish(params, final=None):
+    history = {"id": app.turn, "status": "completed", "items": [
+        {"type": "userMessage", "clientId": params["clientUserMessageId"]},
+    ]}
+    if final is not None:
+        history["items"].append({"type": "agentMessage", "phase": "final_answer", "id": app.turn + "-final", "text": final})
+    app.save(f"history-{app.thread}.json", history)
+    app.send(method="turn/completed", params={"threadId": app.thread, "turn": history})
+
+
+def worker():
+    app.root = Path(sys.argv[1])
+    app.reply(app.receive("initialize"), {})
+    app.receive("initialized")
+    req = app.receive()
+    if req["method"] == "thread/resume":
+        app.thread = req["params"]["threadId"]
+        exists = (app.root / f"history-{app.thread}.json").exists()
+        if exists and not (app.root / f"missing-{app.thread}").exists():
+            app.reply(req, {"thread": {"id": app.thread, "status": {"type": "idle"}}})
+            attempt = "resumed"
+            req = app.receive()
+            if req["method"] == "thread/turns/list":
+                tail = json.loads((app.root / f"history-{app.thread}.json").read_text())
+                app.reply(req, {"data": [tail], "nextCursor": None})
+                req = app.receive()
+        else:
+            app.send(id=req["id"], error={"code": -32600, "message": f"no rollout found for thread id {app.thread}"})
+            attempt = "missing_then_fresh"
+            req = app.receive("thread/start")
+    else:
+        attempt = "fresh"
+    if req["method"] == "thread/start":
+        app.thread = str(uuid.uuid4())
+        app.reply(req, {"thread": {"id": app.thread}})
+        req = app.receive("turn/start")
+    assert req["method"] == "turn/start"
+    app.turn = str(uuid.uuid4())
+    params = req["params"]
+    assert params["threadId"] == app.thread
+    app.reply(req, {"turn": {"id": app.turn, "status": "inProgress", "items": []}})
+    assignment = json.loads(params["input"][0]["text"])
+    title = assignment["work"]["title"]
+    if title == CHILD:
+        app.wait("emit-child-evidence")
+        receipts = [app.call("tend_post_issue_message", {"text": f"覆盖证据 {n:02d}。"}) for n in range(34)]
+        # Larger than the historical byte budget, but intact in this Run's input.
+        receipts.append(app.call("tend_post_issue_message", {"text": "child-large:" + "Z" * (36 * 1024)}))
+        app.save("child-posts.json", receipts)
+        app.wait("finish-child")
+    else:
+        assert title == TITLE
+        frame = {"attempt": attempt, "turn": app.turn, "rpc": req}
+        app.save(f"owner-{params['clientUserMessageId']}.json", frame)
+        if len(params["input"]) == 1:
+            if "handoff" in assignment:
+                raise AssertionError("handoff lost its continuation input")
+            if not (app.root / "direct").exists():
+                child = app.call("tend_delegate_work", {
+                    "title": CHILD, "objective": "Report synthetic coverage evidence.",
+                    "category": "implementation", "isolated_workspace": True,
+                })
+                app.save("child.json", child["action"])
+                id = app.call("tend_request_attention", {"question": QUESTION})["operation_id"]
+                decision = {"id": id}
+            else:
+                Path("proposal.md").write_text("# Synthetic proposal\n")
+                file = app.call("tend_submit_artifact", {"path": "proposal.md"})["operation_id"]
+                report = app.call("tend_report_result", {"summary": "Fixture proposal delivered.",
+                                                         "artifact_ids": [file]})["operation_id"]
+                id = app.call("tend_propose_approval", {
+                    "version": 1, "title": TITLE, "report_id": report, "artifact_id": file, "question": QUESTION,
+                    "action": "Use the confirmed candidate", "highlights": ["Fixture only"],
+                })["operation_id"]
+                decision = {"id": id, "report": report, "file": file}
+            decision["watch"] = app.call("tend_waitfor", {"url": PULL, "event": "ci", "state": "success"})["operation_id"]
+            app.save("proposal.json", decision)
+            app.wait("finish-initial")
+    finish(params)
+
+
+if __name__ == "__main__":
+    if Path(sys.argv[1]).name == "app.sqlite":
+        app.run_turn = route_turn
+        app.main()
+    else:
+        worker()

@@ -1,6 +1,7 @@
 """A Router and four controllable Runner turns for the packaged upgrade fixture."""
 
 import json
+from work_turn_input import assignment as work_assignment, context as work_context
 from pathlib import Path
 import sys
 import time
@@ -69,11 +70,11 @@ for line in sys.stdin:
                 })
                 (root / f"{name}.dispatch").write_text(json.dumps(receipt))
             else:
-                assignment = json.loads(items[-1]["text"])
+                assignment = work_assignment(items)
                 name = assignment["work"]["title"]
                 cwd = Path.cwd()
                 if name == "original" and assignment.get("handoff"):
-                    context = json.loads(items[0]["text"].split("\n", 1)[1])
+                    context = work_context(items)
                     [input] = context["child_inputs"]
                     assert input["kind"] == "issue_message"
                     assert input["message"]["text"] == "Continue on the new Runner."

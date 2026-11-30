@@ -1,6 +1,7 @@
 """Fixed native calls exercising a root Work Agent and a root coordinator."""
 
 import json
+from work_turn_input import assignment as work_assignment, context as work_context
 from pathlib import Path
 import subprocess
 import sys
@@ -59,8 +60,8 @@ respond(start, {"thread": {"id": thread}})
 request = line()
 assert request["method"] == "turn/start", request
 items = request["params"]["input"]
-assignment = json.loads(items[-1]["text"])
-inputs = json.loads(items[0]["text"].split("\n", 1)[1])["child_inputs"] if len(items) > 1 else []
+assignment = work_assignment(items)
+inputs = work_context(items)["child_inputs"] if len(items) > 1 else []
 issue, task = assignment["issue_id"], assignment["task_id"]
 title = assignment["work"]["title"]
 owner = assignment["placement"]["agent"]

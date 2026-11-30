@@ -1,6 +1,7 @@
 """Emit native Codex usage notifications for isolated Issue tree Runs."""
 from datetime import datetime, timezone
 import json
+from work_turn_input import assignment as work_assignment
 import os
 from pathlib import Path
 import re
@@ -73,7 +74,7 @@ thread = f"fixture-usage-thread-{Path.cwd().name}"
 rollout = root / f"rollout-live-{thread}.jsonl"
 respond(start, {"thread": {"id": thread, "path": str(rollout)}})
 call = read("turn/start")
-assignment = json.loads(call["params"]["input"][-1]["text"])
+assignment = work_assignment(call["params"]["input"])
 turn = f'fixture-usage-turn-{call["params"]["clientUserMessageId"]}'
 role = assignment["placement"]["agent"]["category"]
 title = assignment["work"]["title"]
