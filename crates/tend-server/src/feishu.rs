@@ -22,6 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::File,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{
         Arc, Mutex, MutexGuard,
         mpsc::{self, RecvTimeoutError, SyncSender},
@@ -255,6 +256,10 @@ impl Access<'_> {
     }
 
     fn read(&self, args: &[&str]) -> ScanResult<Value> {
+        self.read_with_input(args, None)
+    }
+
+    fn read_with_input(&self, args: &[&str], input: Option<&[u8]>) -> ScanResult<Value> {
         let max_call = Duration::from_secs(25);
         let (limit, grace) = if let Some(deadline) = self.reader.deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -269,6 +274,9 @@ impl Access<'_> {
         let mut command = provider_process::command(&self.reader.cli, limit, grace)
             .map_err(|_| ScanError::Provider)?;
         command.args(args);
+        if input.is_some() {
+            command.stdin(Stdio::piped());
+        }
         if let Some(profile) = &self.reader.profile {
             command.args(["--profile", profile]);
         }
@@ -282,7 +290,7 @@ impl Access<'_> {
             provider_process::start(command)
         }
         .map_err(|_| ScanError::Provider)?;
-        let output = child.output().map_err(|_| ScanError::Provider)?;
+        let output = child.output(input).map_err(|_| ScanError::Provider)?;
         self.current()?;
         serde_json::from_slice(&output).map_err(|_| ScanError::Coverage)
     }

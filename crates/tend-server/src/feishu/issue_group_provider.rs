@@ -83,12 +83,50 @@ impl Reader {
         Ok(response["data"].clone())
     }
 
+    fn upload_group_avatar(&self) -> Result<String> {
+        let response = self
+            .access()
+            .read_with_input(
+                &[
+                    "im",
+                    "images",
+                    "create",
+                    "--as",
+                    "bot",
+                    "--data",
+                    r#"{"image_type":"avatar"}"#,
+                    "--file",
+                    "image=-",
+                ],
+                Some(include_bytes!("../../assets/icon-maskable-512.png")),
+            )
+            .map_err(|_| anyhow!("Feishu group avatar upload failed"))?;
+        ensure!(
+            response["ok"] == true && response["identity"] == "bot",
+            "missing Feishu bot upload receipt"
+        );
+        Ok(response["data"]["image_key"]
+            .as_str()
+            .filter(|key| !key.trim().is_empty())
+            .context("missing Feishu avatar image key")?
+            .into())
+    }
+
     pub(super) fn group_create(&self, key: &str, title: &str) -> Result<String> {
         self.group_identity()?;
-        let data = self.group_bot_api("POST", "/open-apis/im/v1/chats",
+        let mut body = json!({"name": title.chars().take(60).collect::<String>(), "owner_id": self.owner_open_id,
+                              "chat_mode": "group", "chat_type": "private"});
+        match self.upload_group_avatar() {
+            Ok(image_key) => body["avatar"] = json!(image_key),
+            Err(_) => eprintln!("Feishu Issue group avatar unavailable, using the default avatar"),
+        }
+        let data = self.group_bot_api(
+            "POST",
+            "/open-apis/im/v1/chats",
             Some(json!({"user_id_type":"open_id","uuid":request_key(key)?,"set_bot_manager":true})),
-            Some(json!({"name":title.chars().take(60).collect::<String>(), "owner_id":self.owner_open_id,
-                        "chat_mode":"group","chat_type":"private"})), false)?;
+            Some(body),
+            false,
+        )?;
         Ok(id_field(&data, "chat_id", "oc_")
             .context("Feishu returned no group ID")?
             .into())

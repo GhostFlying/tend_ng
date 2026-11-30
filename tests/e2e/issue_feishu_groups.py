@@ -46,7 +46,7 @@ def run(args, root):
         db.executescript("""
             CREATE TABLE calls(method,path,identity);
             CREATE TABLE messages(id PRIMARY KEY,created,author_type,author,name,text,parent,chat);
-            CREATE TABLE creations(key PRIMARY KEY,owner,type);
+            CREATE TABLE creations(key PRIMARY KEY,owner,type,avatar);
             CREATE TABLE attempts(key,text);
         """)
     lark = root / "fixture-lark"
@@ -139,6 +139,9 @@ def run(args, root):
             assert ("GET", "/open-apis/im/v1/messages", "user") in calls
             assert ("GET", "/open-apis/im/v1/messages/mget", "user") in calls
             assert ("POST", "/open-apis/im/v1/chats/oc_group/top_notice/put_top_notice", "bot") in calls
+            assert not any(path == "/open-apis/im/v1/images" or
+                           (path == "/open-apis/im/v1/chats/oc_group" and method != "GET")
+                           for method, path, _ in calls)
             assert group("stop", "stop-once")["state"] == "stopped"
         with sqlite3.connect(provider) as db:
             db.execute("INSERT INTO messages VALUES('om_after',?,'user','ou_colleague','Ada','After stop',NULL,'oc_group')",
@@ -148,16 +151,28 @@ def run(args, root):
             assert group()["state"] == "stopped"
             assert sql(provider, "SELECT count(*) FROM calls WHERE path='/open-apis/im/v1/messages'") == reads
             assert not any(m["text"] == "After stop" for m in timeline())
+            (root / "lose-create-receipt").touch()
             created = group("create", "create-once")
             assert created["state"] == "pending" and created["chat_id"] is None
+        with start():
+            wait_for(group, lambda g: g["last_error"] == "group_setup_failed", timeout=45)
+            assert sql(provider, "SELECT owner,type,avatar FROM creations") == [("ou_owner", "private", "img_avatar_1")]
         with start():
             created = wait_for(group, lambda g: g["state"] == "active" and g["navigation_pinned"], timeout=45)
             assert created["chat_id"] == "oc_group2"
             for operation in ("create-once", "confirm-existing"):
                 assert group("create", operation)["binding_id"] == created["binding_id"]
             assert sql(provider, "SELECT owner,type FROM creations") == [("ou_owner", "private")]
-            assert sql(provider, "SELECT count(*) FROM calls WHERE method='POST' AND path='/open-apis/im/v1/chats'") == [(1,)]
-    print("PASS Issue Feishu group: private bot-created group, bound CLI, user history and thread replies, batched Owner turn, bot pin and reply, restart replay and stop")
+            assert sql(provider, "SELECT path,count(*) FROM calls WHERE path IN ('/open-apis/im/v1/chats','/open-apis/im/v1/images') GROUP BY path ORDER BY path") == [
+                ("/open-apis/im/v1/chats", 2), ("/open-apis/im/v1/images", 2)]
+            assert group("stop", "stop-created")["state"] == "stopped"
+            (root / "upload-unavailable").touch()
+            assert group("create", "create-with-default")["state"] == "pending"
+        with start():
+            fallback = wait_for(group, lambda g: g["state"] == "active" and g["navigation_pinned"], timeout=45)
+            assert fallback["chat_id"] == "oc_group3"
+            assert sql(provider, "SELECT avatar FROM creations ORDER BY rowid") == [("img_avatar_1",), (None,)]
+    print("PASS Issue Feishu group: private bot-created group with avatar, lost creation receipt and default avatar fallback, bound CLI, user history and thread replies, batched Owner turn, bot pin and reply, restart replay and stop")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """Synthetic lark-cli with an idempotent provider-side send ledger."""
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ args = sys.argv[1:]
 assert args[-2:] == ["--profile", "fixture-user"] and not os.environ.get("TEND_TOKEN")
 args = args[:-2]
 owner = "ou_owner"
-chats = {"oc_group", "oc_group2"}
+chats = {"oc_group", "oc_group2", "oc_group3"}
 
 
 def emit(value):
@@ -28,7 +29,10 @@ if args == ["whoami"]:
     emit({"brand": "feishu", "identity": "user", "available": True, "onBehalfOf": {"openId": owner}})
 if args == ["whoami", "--as", "bot"]:
     emit({"brand": "feishu", "identity": "bot", "available": True, "appId": "cli_group"})
-_, method, path, *flags = args
+if args[:3] == ["im", "images", "create"]:
+    method, path, flags = "POST", "/open-apis/im/v1/images", args[3:]
+else:
+    _, method, path, *flags = args
 identity = flags[flags.index("--as") + 1]
 params, body = arg("--params"), arg("--data")
 db = sqlite3.connect(root / "provider.sqlite")
@@ -36,13 +40,26 @@ db.row_factory = sqlite3.Row
 with db:
     db.execute("INSERT INTO calls(method,path,identity) VALUES(?,?,?)", (method, path, identity))
 
-if path == "/open-apis/im/v1/chats" and method == "POST":
+if path == "/open-apis/im/v1/images":
+    assert identity == "bot" and body == {"image_type": "avatar"}
+    assert flags[flags.index("--file") + 1] == "image=-"
+    assert hashlib.sha256(sys.stdin.buffer.read()).hexdigest() == "ab63e5fd37f5ea0f0ed7000194b4d63eca2bc9e6bd8bdb206344c2e1c38b0177"
+    if (root / "upload-unavailable").exists():
+        sys.exit(1)
+    count = db.execute("SELECT count(*) FROM calls WHERE path=?", (path,)).fetchone()[0]
+    data = {"image_key": f"img_avatar_{count}"}
+elif path == "/open-apis/im/v1/chats" and method == "POST":
     assert identity == "bot" and params["user_id_type"] == "open_id" and params["set_bot_manager"]
     assert body["owner_id"] == owner and body["chat_type"] == "private" and body["chat_mode"] == "group"
     assert "Tend #1" in body["name"]
     with db:
-        db.execute("INSERT OR IGNORE INTO creations VALUES(?,?,?)", (params["uuid"], body["owner_id"], body["chat_type"]))
-    data = {"chat_id": "oc_group2"}
+        db.execute("INSERT OR IGNORE INTO creations VALUES(?,?,?,?)",
+                   (params["uuid"], body["owner_id"], body["chat_type"], body.get("avatar")))
+    if (root / "lose-create-receipt").exists():
+        (root / "lose-create-receipt").unlink()
+        sys.exit(1)
+    rowid = db.execute("SELECT rowid FROM creations WHERE key=?", (params["uuid"],)).fetchone()[0]
+    data = {"chat_id": f"oc_group{rowid + 1}"}
 elif path == "/open-apis/im/v1/chats/oc_group":
     assert identity == "user" and method == "GET"
     data = {"chat_mode": "group", "chat_type": "private"}

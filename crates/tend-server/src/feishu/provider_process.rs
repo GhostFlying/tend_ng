@@ -95,10 +95,18 @@ pub(super) fn start(mut command: Command) -> io::Result<Supervised> {
 }
 
 impl Supervised {
-    pub(super) fn output(self) -> io::Result<Vec<u8>> {
+    pub(super) fn output(mut self, input: Option<&[u8]>) -> io::Result<Vec<u8>> {
         // Reap the supervisor outside the rule gate even if start failed.
+        let written = input.map(|bytes| {
+            self.child
+                .stdin
+                .take()
+                .ok_or(ErrorKind::BrokenPipe)?
+                .write_all(bytes)
+        });
         let output = self.child.wait_with_output()?;
         self.started?;
+        written.transpose()?;
         if !output.status.success() {
             return Err(io::Error::other("Feishu provider failed"));
         }
