@@ -613,6 +613,9 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             app.start_thread(&cwd, instructions, &tools, agent.model.as_deref())?
         };
         let mut input = serde_json::to_value(&run.assignment)?;
+        if let Some(property) = crate::retention::background(&runtime.root, &config.host_id, &cwd) {
+            input["last_workspace_cache_cleanup"] = property;
+        }
         let owner = run.assignment.uses_owner_input();
         if owner {
             input["work_objective_kind"] = json!("initial_dispatch");

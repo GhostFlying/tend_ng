@@ -22,6 +22,7 @@ mod notification;
 mod pull;
 mod reclaim;
 mod report;
+mod retention;
 mod review;
 pub use control::*;
 pub use external::*;
@@ -34,6 +35,7 @@ pub use owner_input::*;
 pub use pull::*;
 pub use reclaim::*;
 pub use report::*;
+pub use retention::*;
 pub use review::*;
 
 pub const IMPLEMENTATION_USAGE_PATH: &str = "/api/v1/agents/implementation-usage";

@@ -6,6 +6,7 @@ mod inspect;
 mod launch_versions;
 mod owner_input;
 mod reconcile;
+mod retention;
 mod store;
 mod tools;
 use codex_app::usage;
@@ -270,6 +271,12 @@ fn main() -> Result<()> {
         Store::open(&database, &config)?,
         Arc::clone(&config),
         runtime.root.clone(),
+    );
+    retention::start(
+        Store::open(&database, &config)?,
+        Arc::clone(&config),
+        runtime.root.clone(),
+        Arc::clone(&server),
     );
     let mut backfill = backfill::Worker::start(
         Store::open(&database, &config)?,

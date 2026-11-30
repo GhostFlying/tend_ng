@@ -33,6 +33,7 @@ pub(crate) mod pull;
 mod reclaim;
 pub(crate) mod report_revisions;
 mod reports;
+pub(crate) mod retention;
 mod review;
 mod router_feedback;
 mod run;
@@ -134,7 +135,8 @@ const ISSUE_GROUP_REPORT_PARTS_SCHEMA: i64 = 74;
 const ISSUE_REVIEW_COMMENT_RECEIPTS_SCHEMA: i64 = 75;
 const ISSUE_BUSINESS_DELIVERY_SCHEMA: i64 = 76;
 const MAIN_CHAT_CHANNELS_SCHEMA: i64 = 77;
-pub(crate) const SCHEMA_VERSION: i64 = MAIN_CHAT_CHANNELS_SCHEMA;
+const WORKSPACE_RETENTION_SCHEMA: i64 = 78;
+pub(crate) const SCHEMA_VERSION: i64 = WORKSPACE_RETENTION_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -498,6 +500,9 @@ impl Store {
         if version < MAIN_CHAT_CHANNELS_SCHEMA {
             tx.execute_batch(include_str!("store/main_channels.sql"))?;
             crate::chat_uploads::create_tables(&tx)?;
+        }
+        if version < WORKSPACE_RETENTION_SCHEMA {
+            retention::migrate(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

@@ -21,6 +21,7 @@ pub(crate) fn compatible_protocols(server_protocol: u32) -> RangeInclusive<u32> 
 pub struct Endpoint {
     runner: String,
     task: Option<String>,
+    retention: bool,
     owner_history: Option<(String, Option<String>)>,
 }
 
@@ -31,6 +32,18 @@ impl Endpoint {
             return Some(Self {
                 runner: runner.to_owned(),
                 task: None,
+                retention: false,
+                owner_history: None,
+            });
+        }
+        if let Some(runner) = path
+            .strip_suffix("/workspace-retention")
+            .filter(|id| valid_id(id))
+        {
+            return Some(Self {
+                runner: runner.to_owned(),
+                task: None,
+                retention: true,
                 owner_history: None,
             });
         }
@@ -42,6 +55,7 @@ impl Endpoint {
                 || Self {
                     runner: runner.to_owned(),
                     task: None,
+                    retention: false,
                     owner_history: Some((assignment.to_owned(), input.map(str::to_owned))),
                 },
             );
@@ -50,12 +64,17 @@ impl Endpoint {
         (valid_id(runner) && valid_id(task)).then(|| Self {
             runner: runner.to_owned(),
             task: Some(task.to_owned()),
+            retention: false,
             owner_history: None,
         })
     }
 }
 
-pub fn serve(db: &Path, codebase_cli: OsString) -> Result<SyncSender<(Request, Endpoint)>> {
+pub fn serve(
+    db: &Path,
+    codebase_cli: OsString,
+    retention: crate::store::retention::Policy,
+) -> Result<SyncSender<(Request, Endpoint)>> {
     let (sender, receiver) = mpsc::sync_channel::<(Request, Endpoint)>(8);
     let receiver = Arc::new(Mutex::new(receiver));
     let root = db.with_extension("artifacts");
@@ -70,12 +89,18 @@ pub fn serve(db: &Path, codebase_cli: OsString) -> Result<SyncSender<(Request, E
                 let Ok((mut request, endpoint)) = job else {
                     return;
                 };
-                let (status, body) =
-                    handle(&mut store, &mut request, endpoint, &root, &codebase_cli)
-                        .unwrap_or_else(|error| {
-                            eprintln!("Runner sync request: {error:#}");
-                            api_error(500, "Server could not process Runner sync")
-                        });
+                let (status, body) = handle(
+                    &mut store,
+                    &mut request,
+                    endpoint,
+                    &root,
+                    &codebase_cli,
+                    retention,
+                )
+                .unwrap_or_else(|error| {
+                    eprintln!("Runner sync request: {error:#}");
+                    api_error(500, "Server could not process Runner sync")
+                });
                 if let Ok(response) = json_response(status, &body) {
                     let _ = request.respond(response);
                 }
@@ -91,6 +116,7 @@ fn handle(
     endpoint: Endpoint,
     artifact_root: &Path,
     codebase_cli: &OsStr,
+    retention: crate::store::retention::Policy,
 ) -> Result<(u16, Value)> {
     let runner_id = &endpoint.runner;
     if let Some((assignment, input)) = &endpoint.owner_history {
@@ -116,6 +142,15 @@ fn handle(
     let Some(bytes) = request_bytes(request)? else {
         return Ok(api_error(413, "Runner sync too large"));
     };
+    if endpoint.retention {
+        let Ok(input) = serde_json::from_slice::<protocol::RetentionRequest>(&bytes) else {
+            return Ok(api_error(400, "invalid workspace retention request"));
+        };
+        return Ok(match store.retention_runner(runner_id, input, retention)? {
+            Some(response) => (200, response),
+            None => api_error(409, "workspace retention identity or receipt did not match"),
+        });
+    }
     let Ok(sync) = serde_json::from_slice::<RunnerSync>(&bytes) else {
         return Ok(api_error(400, "invalid Runner sync"));
     };

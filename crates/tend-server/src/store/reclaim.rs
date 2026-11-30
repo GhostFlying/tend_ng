@@ -84,7 +84,7 @@ impl Store {
         let Some((state, Some(runner))) = target else {
             return Ok(ResultState::Missing);
         };
-        if state == "open" || tx.query_row(
+        if state == "open" || super::retention::blocks_manual(&tx,issue)? || tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_reclaims WHERE issue_id = ?1 AND receipt IS NULL) OR EXISTS(
                 SELECT 1 FROM tasks t JOIN issues i ON i.id = t.issue_id
                 WHERE (i.id = ?1 OR i.parent_issue_id = ?1) AND t.status NOT IN ('completed','failed','cancelled'))",

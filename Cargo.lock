@@ -699,6 +699,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "codex-app",
+ "libc",
  "protocol",
  "rusqlite",
  "serde",

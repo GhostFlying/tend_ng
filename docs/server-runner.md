@@ -158,7 +158,13 @@ PR #185 还处理过一条启动前检查。旧版会提交 Git 改动的任务�
 
 ## Workspace 保留与回收
 
-**已确认。** 顶层 Issue 结案后保留托管 workspace。一期只通过 CLI 显式发起回收，Server 将请求持久投递给所属 Runner。
+**已确认。** 顶层 Issue 结案后保留托管 workspace、Git worktree 和工作内容。整区回收仍只通过 CLI 显式发起，Server 将请求持久投递给所属 Runner。
+
+自动保留策略只拆除可核验的 Cargo 构建缓存。Server 按同 Host、同实际目录绑定中的所有已领取使用者取时钟，并排除开放 Issue、未停妥 Run、排队、领取和等待中的 Task。时钟是最新活动与各使用者本次进入终态中的最晚者。历史缺证从首次可靠确认起算。默认 30 天，Server 环境变量 `TEND_WORKSPACE_RETENTION_DAYS` 接受正整数天数。180 天只有数量和占盘统计，不引入 90 或 180 天自动整区回收。
+
+Runner 按日分页读取候选并核对本机独占、工作区 Git 挂载、Cargo 实际 target-dir、缓存标记及内容边界。Server 最终授权和派发使用同一 SQLite 写入边界。授权前到达的新输入或 reopen 使旧候选失效，授权后的输入可落盘，但原操作释放目录前不投递该目录的新工作。Runner 在目录锁内先固定原操作日志和有界树证据，获准后重新核对 Git/Cargo 范围和文件树，再在同一文件系统内原子移走缓存。隔离后的证据仍匹配才允许擦除，发生变化时恢复原目录或保留在 Host 隔离区。Server 收到实际回执后才释放占用。暂时缺失或不可读的日志保留原操作和占用，不阻挡其他目录。重传读取原操作结果，同 Host 后继沿已确认 drain 和同根日志接续。旧 Runner 继续使用原同步，不获自动清理授权。
+
+CLI 用 `tend workspace preview <issue-id|#number>` 读取当前生命周期判断和最近 Runner 预览/结果，用 `tend workspace stats` 读取 180 天统计。预览不发唤醒，也不会同步扫描磁盘。统计用独立有界队列读取元数据，不占用普通 API 的处理环。缓存隔离后，Agent 的自然下一回合可读到当前目录的上一次清理属性，不为终态 Issue 新建通知。 [实施和验证范围](plans/workspace-cargo-retention.md)
 
 Runner 核实目标是自己管理的目录，相关 Task 已结束、目录占用已释放，且相关执行已停妥后才回收。回收和同一目录的新占用互斥，结果沿原操作 ID 保存与回传。尚有占用时，记录具体原因供 CLI 查询。
 

@@ -1240,6 +1240,8 @@ pub(super) fn pending_inputs_at(
            WHERE i.run_id IS NULL AND a.runner_id = ?1 AND (?3 IS NULL OR t.id = ?3)
              AND t.status IN ('awaiting_receipt', 'accepted', 'waiting', 'running')
              AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id = t.issue_id)
+             AND NOT EXISTS(SELECT 1 FROM retention_bindings b JOIN retention_operations o
+                  ON o.workspace_id=b.workspace_id AND o.receipt IS NULL WHERE b.assignment_id=a.id)
              AND NOT EXISTS(SELECT 1 FROM task_controls c WHERE c.task_id = t.id
                  AND c.assignment_id = a.id AND c.state = 'pending' AND json_extract(c.action, '$.kind') = 'stop')
              AND (?4 >= 2 OR json_extract(i.payload, '$.kind') NOT IN ('review_finished','review_requested'))

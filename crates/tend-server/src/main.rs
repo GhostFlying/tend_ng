@@ -11,6 +11,7 @@ mod inspect;
 mod main_channels;
 mod maintenance;
 mod pull_worker;
+mod retention_api;
 mod router;
 mod runner_api;
 mod store;
@@ -207,7 +208,9 @@ fn main() -> Result<()> {
         main_channels::prepare(&db, main_channels_config.as_deref(), web_origin.as_deref())?;
     let transfers = artifacts::serve(&db)?;
     let inspections = inspect::serve(Store::open(&db)?, auth.clone());
-    let synchronization = runner_api::serve(&db, codebase_cli.clone())?;
+    let retention = store::retention::Policy::from_env()?;
+    let retention_stats = retention_api::serve(Store::open(&db)?);
+    let synchronization = runner_api::serve(&db, codebase_cli.clone(), retention)?;
     let pull_links = serve_pull_links(&db, codebase_cli.clone())?;
     let mut discussion = discussion::Service::new(
         discussion_config.as_deref(),
@@ -325,6 +328,15 @@ fn main() -> Result<()> {
             }
             continue;
         }
+        if route == retention_api::STATS_PATH && request.method() == &Method::Get {
+            if let Err(TrySendError::Full(request) | TrySendError::Disconnected(request)) =
+                retention_stats.try_send(request)
+            {
+                let (_, body) = api_error(503, "Workspace statistics API is busy");
+                let _ = request.respond(json_response(503, &body)?);
+            }
+            continue;
+        }
         if token_usage_api::matches(route) {
             if let Err(TrySendError::Full(request) | TrySendError::Disconnected(request)) =
                 token_usage_maintenance.try_send(request)
@@ -397,12 +409,17 @@ fn main() -> Result<()> {
             }
             continue;
         } else {
-            handle(&mut store, &mut request, &router_profile, &artifact_root).unwrap_or_else(
-                |error| {
-                    eprintln!("User API failed: {error:#}");
-                    api_error(500, "Server could not process the request")
-                },
+            handle(
+                &mut store,
+                &mut request,
+                &router_profile,
+                &artifact_root,
+                retention,
             )
+            .unwrap_or_else(|error| {
+                eprintln!("User API failed: {error:#}");
+                api_error(500, "Server could not process the request")
+            })
         };
         let response = if status == 200
             && request.method() == &Method::Get
@@ -494,6 +511,7 @@ fn handle(
     request: &mut Request,
     router: &Value,
     artifact_root: &Path,
+    retention: store::retention::Policy,
 ) -> Result<(u16, Value)> {
     let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
     let normalized;
@@ -640,6 +658,17 @@ fn handle(
         .filter(|id| protocol::valid_id(id))
     {
         return require_external(store, &message.to_owned(), request);
+    }
+    if let Some(issue) = path
+        .strip_prefix("/api/v1/issues/")
+        .and_then(|path| path.strip_suffix("/workspace-retention"))
+        .filter(|id| protocol::valid_id(id))
+        && request.method() == &Method::Get
+    {
+        return Ok(match store.retention_status(issue, retention)? {
+            Some(result) => (200, result),
+            None => api_error(404, "Issue not found"),
+        });
     }
     if let Some(id) = path
         .strip_prefix("/api/v1/workspace-reclaims/")

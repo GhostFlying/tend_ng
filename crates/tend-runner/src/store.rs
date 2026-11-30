@@ -16,6 +16,33 @@ use std::{path::Path, time::Duration};
 pub struct Store(Connection);
 
 impl Store {
+    pub fn retention_conflict(
+        &self,
+        path: &str,
+        stamp: &protocol::WorkspaceStamp,
+    ) -> Result<Option<&'static str>> {
+        let physical = stamp
+            .path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 workspace path"))?;
+        if self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_runs r JOIN local_workspace_claims a ON a.id=r.assignment_id
+                 WHERE r.workspace_stamp IS NOT NULL AND a.path IS NOT ?1 AND (
+                    r.workspace_stamp->>'path'=?2 OR
+                    (r.workspace_stamp->>'device'=?3 AND r.workspace_stamp->>'inode'=?4)))",
+            params![path,physical,stamp.device,stamp.inode], |row|row.get::<_,bool>(0),
+        )? {
+            return Ok(Some("workspace_has_recorded_local_alias"));
+        }
+        let busy: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_workspace_claims a WHERE a.path=?1
+               AND (a.execution_state IN ('queued','active','waiting','waiting_external') OR a.retains_workspace=1
+                    OR EXISTS(SELECT 1 FROM local_runs r WHERE r.assignment_id=a.id AND r.state IN ('prepared','running'))))",
+            [path], |row| row.get(0),
+        )?;
+        Ok(busy.then_some("local_workspace_claimed"))
+    }
+
     pub fn open(path: &Path, config: &Config) -> Result<Self> {
         let mut database = Connection::open(path)?;
         database.busy_timeout(Duration::from_secs(5))?;
@@ -56,6 +83,11 @@ impl Store {
         token_usage::create_tables(&tx)?;
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS records_by_assignment ON run_outbox(assignment_id);
+             CREATE INDEX IF NOT EXISTS local_runs_by_workspace_path ON local_runs((workspace_stamp->>'path'))
+               WHERE workspace_stamp IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS local_runs_by_workspace_inode ON local_runs(
+                 (workspace_stamp->>'device'),(workspace_stamp->>'inode'))
+               WHERE workspace_stamp IS NOT NULL;
              CREATE TABLE IF NOT EXISTS local_attention_stop_fences (
                  assignment_id TEXT PRIMARY KEY REFERENCES received_assignments(id),
                  run_id TEXT NOT NULL REFERENCES local_runs(id)

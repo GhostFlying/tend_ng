@@ -370,6 +370,18 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
             )",
             params![dispatch.task_id, profile.runner_id], |row| row.get::<_, bool>(0),
         )? { continue; }
+        let path = review
+            .as_ref()
+            .and_then(|review| review.author_workspace.clone())
+            .unwrap_or_else(|| {
+                match workspace_key.as_ref().or(dispatch.parent_issue_id.as_ref()) {
+                    Some(key) => format!("workspaces/{key}"),
+                    None => format!("tasks/{}", dispatch.task_id),
+                }
+            });
+        if super::retention::blocks_path(db, &profile.host_id, &path)? {
+            continue;
+        }
         let Some(agent) = task_agent(
             db,
             profile,
@@ -1084,7 +1096,9 @@ impl Store {
         // Only a Runner-wide exchange can settle its retirement. If a Runner
         // last talked to a legacy Server it may still report drain with usage.
         let drain_acknowledged = if task.is_none() && request.drained {
-            if request.token_usage.is_empty() {
+            if request.token_usage.is_empty()
+                && super::retention::can_drain(&tx, &profile.runner_id)?
+            {
                 super::handoff::note_drained(&tx, &profile.runner_id)?;
                 Some(super::handoff::drain_acknowledged(&tx, &profile.runner_id)?)
             } else {

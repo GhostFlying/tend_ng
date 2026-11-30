@@ -5,7 +5,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{DirEntryExt, MetadataExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -64,6 +64,83 @@ pub fn directory(root: &Path, run: &LocalRun) -> PathBuf {
     )
 }
 
+// Use the same non-symlink binding when opening a Run and when resolving
+// a workspace for maintenance. Namespace and leaf are checked before use.
+pub(crate) fn checked_directory(
+    root: &Path,
+    relative: &str,
+    create: bool,
+) -> Result<Option<PathBuf>> {
+    ensure!(
+        protocol::valid_workspace_path(relative),
+        "invalid_workspace_binding"
+    );
+    let root = root.canonicalize()?;
+    let (namespace, key) = relative
+        .split_once('/')
+        .expect("validated workspace binding");
+    let mut path = root;
+    for part in [namespace, key] {
+        path.push(part);
+        if create {
+            match fs::create_dir(&path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        match path.symlink_metadata() {
+            Ok(meta) => ensure!(
+                meta.is_dir() && path.canonicalize()? == path,
+                "workspace_binding_is_aliased"
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Some(path))
+}
+
+pub(crate) fn check_workspace_aliases(root: &Path, stage: &Path) -> Result<()> {
+    let identity = DirectoryIdentity::read(stage)?;
+    for path in [root.join("workspaces"), root.join("tasks")] {
+        match path.symlink_metadata() {
+            Ok(meta) => ensure!(
+                meta.is_dir() && path.canonicalize()? == path,
+                "workspace_namespace_is_aliased"
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+        // Only immediate binding names. Never walk another checkout or task.
+        for entry in fs::read_dir(&path)? {
+            let entry = entry?;
+            let alias = entry.path();
+            if alias == stage || !protocol::valid_id(entry.file_name().to_str().unwrap_or_default())
+            {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                match alias.canonicalize() {
+                    Ok(real) => ensure!(
+                        !real.starts_with(stage) && !stage.starts_with(real),
+                        "workspace_has_structural_alias"
+                    ),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+            } else if kind.is_dir() && entry.ino() == identity.inode {
+                ensure!(
+                    DirectoryIdentity::read(&alias)? != identity,
+                    "workspace_has_structural_alias"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn workspace_key(run: &LocalRun) -> Option<&str> {
     run.assignment
         .workspace_key
@@ -76,9 +153,8 @@ pub fn prepare(root: &Path, run: &LocalRun) -> Result<PathBuf> {
         run.assignment.review.is_none(),
         "bound reviews cannot prepare a new worktree"
     );
-    let path = directory(root, run);
-    fs::create_dir_all(&path)?;
-    let path = path.canonicalize()?;
+    let path = checked_directory(root, &run.assignment.workspace_path(), true)?
+        .context("could not create managed workspace")?;
     let Some(issue) = workspace_key(run) else {
         return Ok(path);
     };
@@ -319,21 +395,8 @@ pub fn existing_author_directory(root: &Path, run: &LocalRun) -> Result<PathBuf>
         .review_workspace
         .as_deref()
         .context("cannot verify the original author workspace on this Runner")?;
-    let (namespace, key) = relative
-        .split_once('/')
-        .context("invalid author workspace binding")?;
-    ensure!(
-        matches!(namespace, "workspaces" | "tasks") && protocol::valid_id(key),
-        "invalid author workspace binding"
-    );
-    let expected = root.canonicalize()?.join(relative);
-    let path = expected
-        .canonicalize()
+    let path = checked_directory(root, relative, false)?
         .context("original author workspace is missing")?;
-    ensure!(
-        path == expected && path.is_dir(),
-        "original author workspace path changed"
-    );
     let proof = run
         .author_workspace_stamp
         .as_ref()
@@ -572,7 +635,7 @@ pub fn git_during_turn(
     git_result(arguments, output)
 }
 
-fn try_mount_fence(path: &Path) -> Result<Option<fs::File>> {
+pub(crate) fn try_mount_fence(path: &Path) -> Result<Option<fs::File>> {
     let file = fs::File::open(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
@@ -800,6 +863,44 @@ fn reclaim_one(root: &Path, namespace: &str, key: &str, repos: &[Repo]) -> Resul
     Ok(())
 }
 
+pub(crate) fn retention_mounts(workspace: &Path, repos: &[Repo]) -> Result<Vec<PathBuf>> {
+    ensure!(
+        workspace
+            .join(".git")
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            && !(workspace.join("HEAD").exists() && workspace.join("objects").exists()),
+        "workspace_root_is_an_independent_repository"
+    );
+    ensure!(
+        workspace
+            .join("mounts.json")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file()),
+        "workspace_mount_manifest_missing_or_changed"
+    );
+    let mut verified = Vec::new();
+    for mount in read_mounts(workspace)? {
+        ensure!(
+            !mount.preparing && mount.directory.is_some(),
+            "unverified_workspace_mount"
+        );
+        let repo = repos
+            .iter()
+            .find(|repo| repo.id == mount.repo_id)
+            .context("workspace_repo_registration_missing")?;
+        ensure!(
+            mount.path == PathBuf::from("repos").join(component(&repo.id)),
+            "workspace_mount_path_changed"
+        );
+        let path = workspace.join(&mount.path);
+        mount.verify_directory(&path)?;
+        verify_registration(repo, &path)?;
+        verified.push(path);
+    }
+    Ok(verified)
+}
+
 pub fn discussion_mounts(
     root: &Path,
     relative: &str,
@@ -866,4 +967,30 @@ pub fn discussion_mounts(
         });
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    #[test]
+    fn managed_workspace_open_rejects_namespace_and_leaf_aliases() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("tend-workspace-path-{}", protocol::new_id()));
+        fs::create_dir(&root)?;
+        let result = (|| {
+            let stage = checked_directory(&root, "workspaces/example", true)?.unwrap();
+            let stage = stage.canonicalize()?;
+            std::os::unix::fs::symlink(&stage, root.join("workspaces/alias"))?;
+            assert!(checked_directory(&root, "workspaces/alias", true).is_err());
+            assert!(checked_directory(&root, "workspaces/alias", false).is_err());
+            assert!(check_workspace_aliases(&root.canonicalize()?, &stage).is_err());
+            fs::remove_file(root.join("workspaces/alias"))?;
+            assert!(check_workspace_aliases(&root.canonicalize()?, &stage).is_ok());
+            std::os::unix::fs::symlink(root.join("workspaces"), root.join("tasks"))?;
+            assert!(checked_directory(&root, "tasks/example", false).is_err());
+            Ok(())
+        })();
+        fs::remove_dir_all(&root)?;
+        result
+    }
 }
