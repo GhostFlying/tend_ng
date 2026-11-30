@@ -20,7 +20,7 @@ function link(scope, label) {
   return scope.getByRole("link", { name: label, exact: true });
 }
 
-async function assertPulls(scope) {
+async function assertPulls(scope, board = false) {
   for (const [label, href] of [
     ["example/guide !73", mr + "73"],
     ["example/guide !74", mr + "74"],
@@ -29,11 +29,23 @@ async function assertPulls(scope) {
     ["example/guide !204", mr + "204"],
     ["example/guide #73", pr],
   ]) {
-    const item = link(scope, label);
+    const item = board
+      ? scope.getByRole("link", { name: new RegExp(`^${label} ·`) })
+      : link(scope, label);
     await item.waitFor();
     assert.equal(await item.count(), 1);
     assert.equal(await item.getAttribute("href"), href);
     assert.equal(await item.getAttribute("target"), "_blank");
+  }
+  if (board) {
+    assert.equal(await scope.locator(".board-pull-ci").count(), 0);
+    assert.equal(
+      await link(scope, "example/guide !204 · 草稿")
+        .locator('svg[data-status="draft"]')
+        .count(),
+      1,
+    );
+    return;
   }
   await scope.getByText("CI 未确认", { exact: true }).waitFor();
   await scope.getByText("上次：CI 通过", { exact: true }).waitFor();
@@ -76,7 +88,7 @@ try {
     }
     const title = `#${parent} 示例仓库上手指南`;
     const card = page.locator(".board-card").filter({ has: link(page, title) });
-    await assertPulls(card);
+    await assertPulls(card, true);
     await card.scrollIntoViewIfNeeded();
     const bounds = await card.boundingBox();
     assert(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width);

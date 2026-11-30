@@ -140,6 +140,7 @@ export type BoardIssue = {
   waiting_for?: "external" | "reply" | "children" | "continuation";
   attention?: { chat_id: string; question_message_id: string };
   pulls: PullLink[];
+  waiting_ci_urls?: string[];
 };
 
 export type BoardPage = { issues: BoardIssue[]; next_before: string | null };

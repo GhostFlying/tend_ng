@@ -42,8 +42,37 @@ describe("board card status", () => {
     expect(html).toContain("example/demo-web #73");
   });
 
+  it.each(["waiting", "in_progress"] as const)(
+    "marks only the pull that a task in the %s tree is waiting for",
+    (stage) => {
+      const pr = issue.pulls[0];
+      const mr = {
+        ...pr,
+        provider: "codebase" as const,
+        url: "https://code.byted.org/example/demo-web/merge_requests/73",
+        facts: { state: "open", draft: true, ci: "pending" },
+      };
+      const html = renderToStaticMarkup(
+        <Card
+          issue={{
+            ...issue,
+            issue_state: "open",
+            stage,
+            pulls: [pr, mr],
+            waiting_ci_urls: [pr.url],
+          }}
+        />,
+      );
+      expect(html).toContain(
+        'aria-label="example/demo-web #73 · 已关闭 · 等待 CI · CI 汇总：通过"',
+      );
+      expect(html).toContain('aria-label="example/demo-web !73 · 草稿"');
+      expect(html.match(/class="board-pull-ci"/g)).toHaveLength(1);
+    },
+  );
+
   it.each(["in_progress", "done"] as const)(
-    "retains badges on %s cards with the same status facts",
+    "shows the pull state without CI on %s cards with collected facts",
     (stage) => {
       const html = renderToStaticMarkup(
         <Card
@@ -58,7 +87,7 @@ describe("board card status", () => {
       expect(html).toContain("2 项运行中");
       expect(html).toContain('href="/#message-fixture-question">待你决定</a>');
       expect(html).toContain("已关闭");
-      expect(html).toContain("CI 通过");
+      expect(html).not.toMatch(/等待 CI|board-pull-ci/);
     },
   );
 });

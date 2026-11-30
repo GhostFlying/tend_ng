@@ -9,13 +9,14 @@ import sys
 import tempfile
 
 from chat import server, wait_for
-from issue_chat import TESTS, free_port, prepare
+from issue_chat import TESTS, WEB, free_port, prepare
 
 PULL = "https://github.com/example/guide/pull/82"
 
 
 def main():
     server_bin, cli_bin, runner_bin = (Path(value).resolve() for value in sys.argv[1:4])
+    screenshots = os.environ.get("TEND_CI_WAIT_SCREENSHOTS")
     cancelling = "--cancel" in sys.argv[4:]
     handoff = "--handoff" in sys.argv[4:]
     backlog = "--backlog" in sys.argv[4:]
@@ -52,7 +53,8 @@ def main():
             wait_for(lambda: sql("server", "SELECT due_at > unixepoch() FROM pulls WHERE url = ?", PULL),
                      lambda rows: rows == [(1,)])
 
-        with server(server_bin, root, server_env, listen=addr, github_cli=TESTS / "fixtures/github_cli.py"):
+        with server(server_bin, root, server_env, listen=addr, github_cli=TESTS / "fixtures/github_cli.py",
+                    web_dir=WEB / "dist" if screenshots else None):
             runner = subprocess.Popen([
                 runner_bin, "--config", root / "runner.json", "--db", root / "runner.sqlite",
                 "--app-server", sys.executable, TESTS / "fixtures/coordination_app_server.py",
@@ -77,6 +79,15 @@ def main():
                                        lambda rows: len(rows) == 1 and rows[0]["stage"] == "waiting")
                 assert root_card["running"] == 0 and root_card["waiting_for"] == "external"
                 wait_for(lambda: cli("pr", "watches", issue), lambda rows: len(rows) == 3)
+                # The root card can link a pull that its child Task is waiting on.
+                cli("pr", "link", root_card["id"], PULL)
+                other_pull = "https://github.com/example/guide/pull/73"
+                cli("pr", "link", issue, other_pull)
+                [linked] = cli("issue", "list", "--scope=roots")["issues"]
+                assert {link["url"] for link in linked["pulls"]} == {PULL, other_pull}
+                assert linked["waiting_ci_urls"] == [PULL], linked
+                if screenshots:
+                    subprocess.run(["node", WEB / "tests/board-ci-wait.mjs"], env=env, check=True, timeout=35)
                 [(due,)] = wait_for(lambda: sql("server", "SELECT due_at FROM external_batches WHERE task_id = ?", task), bool)
                 assert sql("server", "SELECT count(*) FROM external_deliveries") == [(1,)]
 
@@ -84,6 +95,8 @@ def main():
                 assert {watch["state"] for watch in cli("pr", "watches", issue)} == {"active"}
                 assert sql("server", "SELECT count(*) FROM external_deliveries") == [(1,)]
                 reschedule("matching")
+                [matched] = cli("issue", "list", "--scope=roots")["issues"]
+                assert not matched.get("waiting_ci_urls"), matched
                 assert sql("server", "SELECT due_at FROM external_batches WHERE task_id = ?", task) == [(due,)]
                 assert sql("server", "SELECT count(*) FROM external_deliveries") == [(3,)]
                 reschedule("matching")

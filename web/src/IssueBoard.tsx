@@ -7,7 +7,7 @@ import {
   readIssueBoard,
 } from "./api";
 import type { BoardIssue, BoardPage, BoardStage } from "./api";
-import { PullAssociation } from "./PullAssociation";
+import { BoardPullLink } from "./BoardPullLink";
 
 const columns = Object.entries(issueStageLabels) as [BoardStage, string][];
 
@@ -76,7 +76,14 @@ export function Card({ issue }: { issue: BoardIssue }) {
         <ul className="board-pulls">
           {issue.pulls.map((pull) => (
             <li className="board-pull" key={pull.url}>
-              <PullAssociation pull={pull} showStatus={showStatus} />
+              <BoardPullLink
+                pull={pull}
+                cancelled={!showStatus}
+                waitingCi={
+                  issue.issue_state === "open" &&
+                  (issue.waiting_ci_urls?.includes(pull.url) ?? false)
+                }
+              />
             </li>
           ))}
         </ul>

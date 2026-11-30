@@ -310,6 +310,7 @@ impl Store {
                 &page.iter().map(|card| card.id.as_str()).collect::<Vec<_>>(),
             )?;
             enrich_cards(&tx, &roots, &mut page, roots_only, now)?;
+            attach_ci_waits(&tx, &mut page)?;
         }
         tx.commit()?;
         Ok(IssueBoard {
@@ -385,6 +386,7 @@ fn read_card(row: &Row<'_>) -> rusqlite::Result<IssueCard> {
         waiting_for: None,
         attention: None,
         pulls: Vec::new(),
+        waiting_ci_urls: Vec::new(),
     })
 }
 
@@ -506,6 +508,47 @@ fn attach_pulls(
         let links = &mut page[indices[&id]].pulls;
         if !links.iter().any(|link| link.url == pull.url) {
             links.push(pull);
+        }
+    }
+    Ok(())
+}
+
+fn attach_ci_waits(db: &Connection, page: &mut [IssueCard]) -> Result<()> {
+    let mut cards: HashMap<_, _> = page
+        .iter_mut()
+        .filter(|card| {
+            card.issue_state == "open"
+                && !card.pulls.is_empty()
+                && !matches!(card.stage, BoardStage::Backlog)
+        })
+        .map(|card| (card.id.clone(), card))
+        .collect();
+    if cards.is_empty() {
+        return Ok(());
+    }
+    let roots = serde_json::to_string(&cards.keys().collect::<Vec<_>>())?;
+    let mut query = db.prepare_cached(&format!(
+        "{TREE}
+         SELECT DISTINCT tree.root, w.url FROM tree
+         JOIN issues i ON i.id = tree.issue AND i.state = 'open'
+         CROSS JOIN tasks t INDEXED BY tasks_by_issue ON t.issue_id = tree.issue AND t.status = 'waiting'
+         CROSS JOIN external_watches w INDEXED BY external_task ON w.task_id = t.id AND w.mode = 'wait' AND w.state = 'active'
+         JOIN task_runs r ON r.rowid = (
+             SELECT rowid FROM task_runs WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1
+         )
+         WHERE json_extract(w.condition, '$.event') = 'ci'
+           AND json_extract(r.observation, '$.phase.waiting_for_external') = 1
+           AND NOT EXISTS (SELECT 1 FROM issue_parks p WHERE p.issue_id = i.id)
+         ORDER BY tree.root, w.url"
+    ))?;
+    let mut rows = query.query([roots])?;
+    while let Some(row) = rows.next()? {
+        let root: String = row.get(0)?;
+        let url: String = row.get(1)?;
+        if let Some(card) = cards.get_mut(&root)
+            && card.pulls.iter().any(|pull| pull.url == url)
+        {
+            card.waiting_ci_urls.push(url);
         }
     }
     Ok(())

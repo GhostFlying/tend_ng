@@ -239,6 +239,8 @@ pub struct IssueCard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<BoardAttention>,
     pub pulls: Vec<PullLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_ci_urls: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

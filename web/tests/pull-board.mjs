@@ -67,14 +67,13 @@ try {
     const pull = card
       .locator(".board-pull")
       .filter({ has: page.getByRole("link", { name: "example/guide #73" }) });
-    await pull.getByText("CI 通过").waitFor();
-    await pull.getByText("暂不可观测").waitFor();
+    await pull.getByRole("link", { name: /上次：开启 · 暂不可观测/ }).waitFor();
     assert.equal(
       await pull.getByRole("link").getAttribute("href"),
       "https://github.com/example/guide/pull/73",
     );
     await card.getByRole("link", { name: "example/guide #99" }).waitFor();
-    await card.getByText("CI 未确认").waitFor();
+    assert.equal(await card.locator(".board-pull-ci").count(), 0);
     assert.equal(
       await card
         .locator(".board-card-title")
