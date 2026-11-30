@@ -122,7 +122,8 @@ const FEISHU_ASSESSMENT_SESSIONS_SCHEMA: i64 = 67;
 const ISSUE_RUN_REOPENS_SCHEMA: i64 = 68;
 const ATTENTION_WITHDRAWAL_SCHEMA: i64 = 69;
 const ISSUE_GROUP_SCHEMA: i64 = 70;
-pub(crate) const SCHEMA_VERSION: i64 = ISSUE_GROUP_SCHEMA;
+const BOARD_IDLE_BACKLOG_SCHEMA: i64 = 71;
+pub(crate) const SCHEMA_VERSION: i64 = BOARD_IDLE_BACKLOG_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -464,6 +465,9 @@ impl Store {
         }
         if version < ISSUE_GROUP_SCHEMA {
             feishu_groups::migrate(&tx)?;
+        }
+        if version < BOARD_IDLE_BACKLOG_SCHEMA {
+            board::reconcile_legacy(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

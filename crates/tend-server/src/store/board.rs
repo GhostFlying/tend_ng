@@ -16,7 +16,9 @@ use std::collections::HashMap;
 mod order;
 #[cfg(test)]
 pub(super) use order::remove_projection_schema;
-pub(super) use order::{commit, install_tracking, migrate, record_reopen, refresh};
+pub(super) use order::{
+    commit, install_tracking, migrate, reconcile_legacy, record_reopen, refresh,
+};
 
 const TREE: &str =
     "WITH RECURSIVE tree(root, issue) AS (
@@ -57,7 +59,7 @@ impl Progress {
             _ if self.parked || task == "backlog" => BoardStage::Backlog,
             _ if self.ready_at.is_some_and(|at| at <= now) => BoardStage::Todo,
             _ if self.waiting || attention => BoardStage::Waiting,
-            _ => BoardStage::Todo,
+            _ => BoardStage::Backlog,
         }
     }
 
@@ -426,7 +428,7 @@ fn read_progress(db: &Connection, roots: &str) -> Result<HashMap<String, Progres
              )
          )
          SELECT w.root, SUM(w.status = 'running'),
-                MIN(CASE WHEN w.status IN ('awaiting_assignment','awaiting_receipt','accepted','waiting')
+                MIN(CASE WHEN w.status IN ('awaiting_assignment','reserved','awaiting_receipt','accepted','waiting')
                     AND NOT w.parked
                     AND NOT EXISTS (
                         SELECT 1 FROM work holder WHERE holder.root = w.root AND holder.id != w.id

@@ -242,7 +242,7 @@ env_key = "TEND_FIXTURE_MODEL_KEY"
         first_gate.set()
         latest = wait_for(view, lambda x: x["status"] == ("waiting" if args.wait else "completed"))
         assert latest["issue_state"] == "open" and latest["run"]["phase"]["state"] == "stopped"
-        assert board("stopped", "waiting" if args.wait else "todo", "open", 0) > running_entry
+        assert board("stopped", "waiting" if args.wait else "backlog", "open", 0) > running_entry
         [(consumed_run,)] = sql("server", "SELECT run_id FROM issue_inputs "
             "WHERE json_extract(payload,'$.message.id')=?", queued["message_id"])
         assert consumed_run == this_run["run_id"]
@@ -281,7 +281,7 @@ env_key = "TEND_FIXTURE_MODEL_KEY"
                 assert len(reply["confirmed_runs"]) == 2 and len(reply["confirmed_operations"]) == 1
                 assert effects() == before_replay and projection() == ("done", reclosed_at, "closed")
             cli("issue", "reopen", issue, "Explicit fixture reopen", "explicit-reopen")
-            assert board("explicit", "todo", "open", 0) > reclosed_at
+            assert board("explicit", "backlog", "open", 0) > reclosed_at
             cli("issue", "cancel", issue, "Fixture cancellation", "cancel")
             board("cancelled", "cancelled", "cancelled", 0)
             assert effects()[:2] == [("open", "cancelled", None), ("closed", "open", None)]

@@ -30,25 +30,34 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
          DROP INDEX pending_issue_inputs;
          CREATE INDEX pending_issue_inputs ON issue_inputs(task_id, wake_at) WHERE run_id IS NULL;",
     )?;
-    // Seed only current comparison facts, never an entry time for a legacy card.
+    db.execute_batch(
+        "CREATE INDEX board_entry_order ON issues(board_entry_key DESC, id DESC);
+         CREATE INDEX board_deadline_order ON issues(board_ready_at DESC, id DESC)
+             WHERE board_ready_at IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn reconcile_legacy(db: &Connection) -> Result<()> {
+    // Seed rows predating the projection and repair stages whose predicates
+    // changed. Run after all source tables and columns have been migrated.
     let now = now(db)?;
     let mut after = String::new();
     loop {
         let batch = db
-            .prepare_cached("SELECT id FROM issues WHERE id > ?1 ORDER BY id LIMIT 128")?
+            .prepare_cached(
+                "SELECT id FROM issues WHERE id > ?1
+                 AND (board_stage IS NULL OR board_stage IN ('todo', 'waiting'))
+                 ORDER BY id LIMIT 128",
+            )?
             .query_map([&after], |row| Ok((row.get::<_, String>(0)?, false)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let Some((last, _)) = batch.last() else {
             break;
         };
         after.clone_from(last);
-        project(db, &batch, now)?;
+        project(db, &batch, now, EntryClock::Legacy)?;
     }
-    db.execute_batch(
-        "CREATE INDEX board_entry_order ON issues(board_entry_key DESC, id DESC);
-         CREATE INDEX board_deadline_order ON issues(board_ready_at DESC, id DESC)
-             WHERE board_ready_at IS NOT NULL;",
-    )?;
     Ok(())
 }
 
@@ -129,7 +138,7 @@ pub(crate) fn refresh(tx: &Transaction<'_>) -> Result<()> {
 pub(crate) fn record_reopen(db: &Connection, issue: String) -> Result<()> {
     // Preserve this Issue's new entry even if the same receipt batch stops
     // the Run and closes it again. Other cards are projected only at commit.
-    project(db, &[(issue, false)], now(db)?)
+    project(db, &[(issue, false)], now(db)?, EntryClock::Business)
 }
 
 fn refresh_using(
@@ -150,7 +159,7 @@ fn refresh_using(
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !affected.is_empty() {
-        project(tx, &affected, clock()?)?;
+        project(tx, &affected, clock()?, EntryClock::Business)?;
         tx.execute("DELETE FROM temp.board_dirty", [])?;
     }
     Ok(())
@@ -183,7 +192,17 @@ fn stage_key(stage: BoardStage) -> &'static str {
     }
 }
 
-fn project(db: &Connection, affected: &[(String, bool)], now: i64) -> Result<()> {
+enum EntryClock {
+    Business,
+    Legacy,
+}
+
+fn project(
+    db: &Connection,
+    affected: &[(String, bool)],
+    now: i64,
+    entry_clock: EntryClock,
+) -> Result<()> {
     let ids = serde_json::to_string(&affected.iter().map(|(id, _)| id).collect::<Vec<_>>())?;
     let mut progress = read_progress(db, &ids)?;
     let attentions = read_attentions(db, &ids)?;
@@ -221,7 +240,12 @@ fn project(db: &Connection, affected: &[(String, bool)], now: i64) -> Result<()>
         };
         let effective_entry = matured.or(entered);
         let next_entry = if *created || effective_stage.is_some_and(|prior| prior != stage) {
-            Some(now)
+            // A corrected historical stage has no proven entry time. The old
+            // time belonged to another stage, and upgrade time is not evidence.
+            match entry_clock {
+                EntryClock::Business => Some(now),
+                EntryClock::Legacy => None,
+            }
         } else {
             effective_entry
         };

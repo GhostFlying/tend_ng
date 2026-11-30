@@ -74,6 +74,30 @@ try {
     await page.getByRole("button", { name: "较早", exact: true }).click();
     assert.equal((await response).status(), 200);
     await assertPage(older, "older");
+    const backlog = page.locator('section[aria-labelledby="board-backlog"]');
+    if (width === 390) {
+      await page.getByRole("button", { name: /^待安排/ }).click();
+    }
+    const idle = backlog.getByRole("link", { name: /开放但没有后续工作/ });
+    await idle.waitFor();
+    assert.equal(await backlog.locator(".board-card-title").count(), 1);
+    assert.equal(
+      await page
+        .locator('section[aria-labelledby="board-todo"]')
+        .getByText("开放但没有后续工作")
+        .count(),
+      0,
+    );
+    if (screenshots) {
+      await backlog.scrollIntoViewIfNeeded();
+      await page.evaluate(() => document.fonts.ready);
+      await page.screenshot({
+        path: join(screenshots, `board-order-${width}-idle.png`),
+      });
+    }
+    if (width === 390) {
+      await page.getByRole("button", { name: /^已取消/ }).click();
+    }
     assert.equal(
       await page
         .getByRole("button", { name: "较早", exact: true })
@@ -89,5 +113,5 @@ try {
   await browser.close();
 }
 console.log(
-  "PASS desktop and mobile board ordering and real HTTP cursor paging",
+  "PASS desktop and mobile board ordering, migrated idle backlog, and real HTTP cursor paging",
 );

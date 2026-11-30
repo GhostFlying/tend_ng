@@ -152,6 +152,8 @@ def exercise(args, root):
 
         assert decisions() == set(ids.values())
         assert card()["attention"]["question_message_id"] == first["question_message_id"]
+        assert card()["stage"] == "waiting" and card()["waiting_for"] == "reply"
+        assert overview()["stage"] == "waiting"
         preclaim = {"operation_id": "not-a-claimed-owner", "assignment_id": "not-claimed",
                     "run_id": "not-a-run", "action": {"kind": "withdraw_attention",
                     "request": {"attention_id": ids["first"]}}}
@@ -249,6 +251,10 @@ def exercise(args, root):
         assert expect(f, unpublished, "withdrawn")["question_message_id"] is None
         wait_for(lambda: f.cli("issue", "read", issue), lambda row: row["status"] == "completed")
         assert not decisions() and not card().get("attention")
+        idle = card()
+        assert (idle["issue_state"], idle["stage"], idle["running"]) == ("open", "backlog", 0)
+        assert overview()["stage"] == "backlog" and overview()["owner_agent_id"] == "worker"
+        assert f.sql("SELECT count(*) FROM issue_inputs WHERE task_id = ? AND run_id IS NULL", task) == [(0,)]
         assert f.sql("SELECT id FROM tasks WHERE issue_id = ?", issue) == [(task,)]
         assert f.sql("SELECT count(*) FROM task_runs WHERE task_id = ?", task) == [(4,)]
         assert f.sql("SELECT payload->>'attention_id' FROM issue_inputs "
@@ -278,6 +284,35 @@ def exercise(args, root):
         assert f.sql("SELECT count(*) FROM task_runs WHERE task_id = ?", other_task) == [(2,)]
         assert not card(other).get("attention")
         assert f.cli("attention", "read", "main", proposal)["proposal"] == old_proposal
+
+        # Freeze the Runner's heartbeat and drive the scheduler with its
+        # fixture profile. First an online, full Runner, then a free slot.
+        offline.set()
+        free = {**profile, "available_for_assignment": profile["slot_limit"], "running_slots": 0}
+        full = {**free, "available_for_assignment": 0, "running_slots": free["slot_limit"]}
+        assert free["available_for_assignment"] > 0
+        f.sync(full)
+        history = {row["id"] for row in timeline()}
+        old_entry = f.sql("SELECT board_entered_at FROM issues WHERE id = ?", issue)[0][0]
+        f.cli("issue", "message", issue, "请继续核对下一版指南。", "explicit-next-step")
+        queued = card()
+        assert (queued["stage"], queued["task_state"], queued["running"]) == ("todo", "awaiting_assignment", 0)
+        assert f.cli("issue", "list", "--scope=roots")["issues"][0]["id"] == issue
+        entry = f.sql("SELECT board_entered_at FROM issues WHERE id = ?", issue)[0][0]
+        assert entry > old_entry
+        assert history < {row["id"] for row in timeline()}
+        assert overview()["stage"] == "todo" and overview()["owner_agent_id"] == "worker"
+        f.sync(free)
+        reserved = wait_for(card, lambda row: row["task_state"] == "reserved")
+        assert reserved["stage"] == "todo" and reserved["running"] == 0
+        [claim] = f.sync(free)["assignments"]
+        assert claim["issue_id"] == issue and claim["task_id"] != task
+        assert f.sql("SELECT previous_task_id FROM tasks WHERE id = ?", claim["task_id"]) == [(task,)]
+        sent = card()
+        assert (sent["stage"], sent["task_state"]) == ("todo", "awaiting_receipt")
+        assert f.sql("SELECT board_entered_at FROM issues WHERE id = ?", issue) == [(entry,)]
+        print("Public board and overview: awaiting reply, idle backlog, explicit follow-up at full capacity, "
+              "and real reservation and dispatch without resetting the Todo entry.")
         print("Owner scope, exact replay, offline wait convergence, answer race, unpublished history, "
               "other questions and structured proposal checked.")
 

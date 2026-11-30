@@ -24,6 +24,19 @@ def main():
     with tempfile.TemporaryDirectory(prefix="tend-board-order-") as directory:
         root = Path(directory)
         env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": "board-order-fixture"}
+        with server(args.server, root, env):
+            pass
+        with closing(sqlite3.connect(root / "server.sqlite")) as db, db:
+            # Seed a v70 idle card with the old Todo fallback and ranking key.
+            db.executescript(
+                "INSERT INTO chat_messages (id, chat_id, text) VALUES "
+                "('board-fixture', 'main', 'Synthetic board data');"
+                "INSERT INTO issues (id, source_seq, title, objective, board_stage, board_entered_at) "
+                "VALUES ('legacy-idle', 1, '开放但没有后续工作', '', 'todo', 4000000000000);"
+                "INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities) "
+                "VALUES ('legacy-task', 'legacy-idle', 'implementation', 'completed', '[]', '[]');"
+                "PRAGMA user_version = 70;"
+            )
         with server(args.server, root, env, web_dir=WEB / "dist" if args.web else None) as address:
             env["TEND_URL"] = f"http://{address}"
 
@@ -37,10 +50,8 @@ def main():
                 return json.loads(result.stdout)
 
             with closing(sqlite3.connect(root / "server.sqlite")) as db, db:
-                db.execute(
-                    "INSERT INTO chat_messages (id, chat_id, text) VALUES "
-                    "('board-fixture', 'main', 'Synthetic board data')"
-                )
+                assert db.execute("SELECT state, board_stage, board_entered_at, board_ready_at "
+                                  "FROM issues WHERE id = 'legacy-idle'").fetchone() == ("open", "backlog", None, None)
                 # Seed comparison baselines like a migrated database. The known
                 # entry times below will come exclusively from real CLI writes.
                 db.executemany(
@@ -72,13 +83,15 @@ def main():
                 cursor = first["next_before"]
                 assert cursor == "v1.0.z-fixture-01", cursor
                 later = cli("issue", "list", scope, cursor)
-                assert [row["id"] for row in later["issues"]] == ["legacy-z", "legacy-a"]
+                assert [(row["id"], row["stage"]) for row in later["issues"]] == [
+                    ("legacy-z", "cancelled"), ("legacy-idle", "backlog"), ("legacy-a", "cancelled"),
+                ]
                 assert later["next_before"] is None
             cli("issue", "list", "--scope=roots", "50", error="restart at the first page")
 
             if args.web:
                 subprocess.run(["node", WEB / "tests/board-order.mjs"], check=True, timeout=45, env=env)
-    print("PASS real stage reentry, all board scopes, keyset paging, and legacy cursor rejection")
+    print("PASS v70 projection migration, real stage reentry, all board scopes, keyset paging, and legacy cursor rejection")
 
 
 if __name__ == "__main__":
