@@ -17,3 +17,11 @@
 ## 实际渲染
 
 [桌面 1440 px](images/execution-hosts-render-desktop.png) · [手机 390 px](images/execution-hosts-render-mobile.png)。实际 Web 使用真实 Server 和脱敏固定输入。示例包含同 Host 新旧代各自的 Run、未知启动时刻及空闲机器，不表示现网工作。
+
+## 已排空的前驱
+
+Server 已登记 drain、尚未登记 retire 时，Runner 行显示「已排空 · 待退役」。断连后展开该行仍可看到连接已离线和排空已确认。其他 Runner 按心跳显示连接状态。沿用执行主机快照的退役筛选、在线数和槽位统计。
+
+用固定快照在实际主机页核对排空前驱在线与离线两种情况，以及普通离线 Runner 的标签、展开内容和槽位。保存桌面和手机渲染图。
+
+[桌面 1440 px](images/execution-hosts-pending-retirement-1440.png) · [手机 390 px](images/execution-hosts-pending-retirement-390.png)。两图均来自本地 Server 和 Runner fixture，展示同机前驱已排空后断连，以及单 Runner 主机的普通离线状态。

@@ -352,15 +352,55 @@ try {
       width,
     );
     assert.equal(await page.locator("vite-error-overlay").count(), 0);
-    if (width === 390 && fixtureDb) {
+    if (fixtureDb) {
       const db = new DatabaseSync(fixtureDb);
       try {
-        db.prepare(
-          "UPDATE runner_replacements SET drained_at=unixepoch(), retired_at=unixepoch() WHERE predecessor='previous-runner'",
-        ).run();
+        db.exec(`
+          UPDATE runner_replacements SET drained_at=unixepoch() WHERE predecessor='previous-runner';
+          UPDATE runners SET last_seen=unixepoch() - 60 WHERE id IN ('previous-runner','idle-runner');
+          UPDATE runners SET last_seen=unixepoch() WHERE id='current-runner';
+        `);
+        await draining.getByText("已排空 · 待退役", { exact: true }).waitFor();
+        await idleRunner.getByText("离线", { exact: true }).waitFor();
+        await page.getByText(/执行主机 · 2 台 · 1 台在线/).waitFor();
+        assert.match(
+          await draining.locator("summary").ariaSnapshot(),
+          /已排空 · 待退役/,
+        );
+        assert.match(
+          await host.locator(".execution-host-count").innerText(),
+          /2.*6.*槽位/,
+        );
+        await toggle.click();
+        await draining.locator("summary").click();
+        await draining.getByText("连接已离线，Server 已确认排空。").waitFor();
+        await idleRunner.getByText("离线，无法确认正在运行的 Task。").waitFor();
+        assert.equal(
+          await page.evaluate(() => document.documentElement.scrollWidth),
+          width,
+        );
+        await capture(page, `execution-hosts-pending-retirement-${width}.png`);
+
+        db.exec(
+          "UPDATE runners SET last_seen=unixepoch() WHERE id IN ('current-runner','previous-runner','idle-runner')",
+        );
+        await draining.getByText("当前没有运行中的 Task。").waitFor();
+        await draining.getByText("已排空 · 待退役", { exact: true }).waitFor();
+        await toggle.click();
+        if (width === 1440) {
+          db.exec(
+            "UPDATE runner_replacements SET drained_at=NULL WHERE predecessor='previous-runner'",
+          );
+        } else {
+          db.exec(
+            "UPDATE runner_replacements SET retired_at=unixepoch() WHERE predecessor='previous-runner'",
+          );
+        }
       } finally {
         db.close();
       }
+    }
+    if (width === 390 && fixtureDb) {
       await draining.waitFor({ state: "detached" });
       assert.equal(await host.locator("details").count(), 1);
       assert.match(

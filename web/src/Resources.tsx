@@ -762,12 +762,14 @@ function timestamp(seconds: number) {
   );
 }
 
-const runnerModes: Record<ExecutionRunner["mode"], string> = {
-  serving: "接单中",
-  draining: "收尾中",
-  standby: "待接替",
-  drained: "已排空",
-};
+const runnerStatusLabels: Record<ExecutionRunner["mode"] | "offline", string> =
+  {
+    serving: "接单中",
+    draining: "收尾中",
+    standby: "待接替",
+    drained: "已排空 · 待退役",
+    offline: "离线",
+  };
 
 const taskNames: Record<string, string> = {
   "issue-router": "协调 Issue",
@@ -887,6 +889,8 @@ function RunnerActivity({
 }) {
   const [chosen, setChosen] = useState<boolean | null>(null);
   const open = chosen ?? runner.runs.length > 0;
+  const status =
+    runner.online || runner.mode === "drained" ? runner.mode : "offline";
   return (
     <details className="host-runner-block" open={open}>
       <summary
@@ -898,11 +902,8 @@ function RunnerActivity({
       >
         <span className="host-runner-id">
           <strong>{runnerName(runner.runner_id)}</strong>
-          <span
-            className="host-runner-mode"
-            data-mode={runner.online ? runner.mode : "offline"}
-          >
-            {runner.online ? runnerModes[runner.mode] : "离线"}
+          <span className="host-runner-mode" data-mode={status}>
+            {runnerStatusLabels[status]}
           </span>
         </span>
         <span className="host-runner-use">
@@ -918,7 +919,11 @@ function RunnerActivity({
             <RunningTasks runs={runner.runs} observedAt={observedAt} />
           )}
           {runner.running_slots === null ? (
-            <p className="host-run-empty">离线，无法确认正在运行的 Task。</p>
+            <p className="host-run-empty">
+              {runner.mode === "drained"
+                ? "连接已离线，Server 已确认排空。"
+                : "离线，无法确认正在运行的 Task。"}
+            </p>
           ) : runner.running_slots === 0 ? (
             <p className="host-run-empty">当前没有运行中的 Task。</p>
           ) : runner.running_slots > runner.runs.length ? (
