@@ -1,38 +1,73 @@
-.discussion-sidebar-items {
-  padding: 6px 0 10px 12px;
-  min-width: 0;
+.discussion-sidebar-history {
+  --history-gutter: 10px;
+  --history-label-inset: calc(var(--history-gutter) - 1px);
+  margin-block: 4px 8px;
+  margin-inline-start: calc(
+    var(--sidebar-nav-inset) + var(--sidebar-nav-icon) +
+      var(--sidebar-nav-gap) - var(--history-gutter)
+  );
+  border-inline-start: 1px solid var(--border);
 }
-.discussion-sidebar-history h2 {
+.discussion-sidebar-history p {
   color: var(--muted);
-  font-size: 11px;
-  margin: 0 0 3px;
-  padding-inline: 10px;
+  font-size: 12px;
+  margin-block-end: 2px;
+  padding-inline-start: var(--history-label-inset);
 }
 .discussion-sidebar-history ul {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 2px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 .sidebar nav .discussion-sidebar-history a {
-  height: auto;
-  min-height: 32px;
+  position: relative;
+  height: 32px;
   color: var(--muted);
-  font-size: 13px;
-  font-weight: 500;
-  padding-inline: 10px;
+  font-weight: 400;
+  padding-inline: var(--history-label-inset) 8px;
 }
 .sidebar nav .discussion-sidebar-history a[aria-current="page"] {
+  background: transparent;
   color: var(--label);
-  font-weight: 700;
+}
+.sidebar nav .discussion-sidebar-history a:hover {
+  background: var(--active);
+  color: var(--label);
+}
+.discussion-sidebar-history a[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: -2px;
+  block-size: 16px;
+  inline-size: 3px;
+  border-radius: 2px;
+  background: currentColor;
 }
 .discussion-sidebar-history a span {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.discussion-sidebar-history a:focus-visible {
+  outline-offset: -2px;
+}
+.discussion-sidebar-history a[data-title-truncated]:focus-visible::after {
+  content: attr(title) / "";
+  position: absolute;
+  z-index: 2;
+  inset-block-start: 0;
+  inset-inline-start: calc(100% + 8px);
+  inline-size: max-content;
+  max-inline-size: min(32rem, calc(100vw - var(--sidebar-width) - 24px));
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--input);
+  color: var(--label);
+  box-shadow: var(--composer-shadow);
+  overflow-wrap: anywhere;
+  pointer-events: none;
 }
 .discussion-start {
   display: inline-flex;
@@ -449,7 +484,7 @@
   }
 }
 @media (max-width: 1023px) {
-  .discussion-sidebar-items {
+  .discussion-sidebar-history {
     display: none;
   }
 }

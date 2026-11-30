@@ -41,7 +41,160 @@ async function shoot(page, name) {
       document.documentElement.clientWidth,
   );
   assert.equal(overflow, false, `${name} has horizontal page overflow`);
+  await page.evaluate(() => document.fonts.ready);
   await page.screenshot({ path: join(output, `${name}.png`), scale: "css" });
+}
+
+async function checkSidebarAlignment(menu, recent) {
+  await visible(recent);
+  const { primary, heading, titles, guide } = await menu.evaluate((nav) => {
+    const left = (element) => {
+      const text = document.createRange();
+      text.selectNodeContents(element);
+      return text.getBoundingClientRect().left;
+    };
+    const history = nav.querySelector(".discussion-sidebar-history");
+    return {
+      primary: ["对话", "讨论", "看板"].map((name) => {
+        const link = nav.querySelector(`a[aria-label="${name}"]`);
+        const { left: icon, right: iconRight } = link
+          .querySelector("svg")
+          .getBoundingClientRect();
+        return { icon, iconRight, label: left(link.querySelector("span")) };
+      }),
+      heading: left(history.querySelector("p")),
+      titles: Array.from(history.querySelectorAll("li a span"), left),
+      guide: history.getBoundingClientRect().left,
+    };
+  });
+  const { icon, iconRight, label } = primary[1];
+  for (const entry of primary) {
+    assert.ok(Math.abs(entry.icon - icon) <= 1, "primary icons align");
+    assert.ok(Math.abs(entry.label - label) <= 1, "primary labels align");
+  }
+  for (const text of [heading, ...titles]) {
+    assert.ok(Math.abs(text - label) <= 1, "recent text aligns with 讨论");
+  }
+  assert.ok(
+    guide >= iconRight && guide < label,
+    "guide is in the label gutter",
+  );
+}
+
+async function checkSidebarStates(page, menu, directory, recent, main) {
+  const longTitle =
+    "示例项目 · 梳理跨端部署前的配置检查、回归步骤、验收说明与后续计划";
+  const { chat_id: longChat } = cli("create", longTitle);
+  for (const title of [
+    "梳理上手文档",
+    "核对测试环境",
+    "整理发布清单",
+    "记录验收要点",
+    "补充使用示例",
+    "确认回归范围",
+    "讨论目录结构",
+    "准备演示资料",
+  ]) {
+    cli("create", title);
+  }
+  const href = `/discussions?chat=${longChat}`;
+  await directory.click();
+  await page.waitForURL(`${base}/discussions`);
+  const directoryLink = main.locator(`a[href="${href}"]`);
+  await visible(directoryLink);
+  const links = recent.getByRole("link");
+  await visible(recent.getByRole("link", { name: "准备演示资料" }));
+  assert.equal(await links.count(), 8);
+  const longLink = recent.getByRole("link", { name: longTitle, exact: true });
+  assert.equal(await longLink.count(), 0);
+  await checkSidebarAlignment(menu, recent);
+  await shoot(page, "discussion-sidebar-directory-1440");
+
+  await directoryLink.click();
+  await page.waitForURL(`${base}${href}`);
+  await visible(page.getByRole("heading", { name: longTitle, exact: true }));
+  const selected = await visible(longLink);
+  assert.equal(await selected.getAttribute("title"), longTitle);
+  assert.equal(await selected.getAttribute("aria-current"), "page");
+  assert.equal(await links.count(), 8);
+  assert.equal(await links.last().getAttribute("href"), href);
+  assert.equal(await menu.locator('[aria-current="page"]').count(), 1);
+  await checkSidebarAlignment(menu, recent);
+  assert.ok(
+    await selected.locator("span").evaluate((label) => {
+      const style = globalThis.getComputedStyle(label);
+      return (
+        style.whiteSpace === "nowrap" &&
+        style.textOverflow === "ellipsis" &&
+        label.scrollWidth > label.clientWidth
+      );
+    }),
+    "the deliberately long title is visually truncated, not the link name",
+  );
+  await page.mouse.move(0, 0);
+  for (const colorScheme of ["light", "dark"]) {
+    await page.emulateMedia({ colorScheme });
+    const style = await selected.evaluate((link) => {
+      const current = globalThis.getComputedStyle(link);
+      const marker = globalThis.getComputedStyle(link, "::before");
+      const sibling = link.closest("ul").querySelector("li:first-child a");
+      const luminance = (color) => {
+        const [r, g, b] = color.match(/\d+/g).map((part) => {
+          const value = Number(part) / 255;
+          return value <= 0.04045
+            ? value / 12.92
+            : ((value + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      };
+      const foreground = luminance(current.color);
+      const background = luminance(
+        globalThis.getComputedStyle(link.closest(".sidebar")).backgroundColor,
+      );
+      return {
+        background: current.backgroundColor,
+        weight: current.fontWeight,
+        siblingWeight: globalThis.getComputedStyle(sibling).fontWeight,
+        markerWidth: parseFloat(marker.width),
+        markerHeight: parseFloat(marker.height),
+        markerColor: marker.backgroundColor,
+        textColor: current.color,
+        contrast:
+          (Math.max(foreground, background) + 0.05) /
+          (Math.min(foreground, background) + 0.05),
+      };
+    });
+    assert.equal(style.background, "rgba(0, 0, 0, 0)");
+    assert.equal(style.weight, style.siblingWeight);
+    assert.ok(style.markerWidth >= 2 && style.markerWidth <= 4);
+    assert.ok(style.markerHeight > style.markerWidth);
+    assert.equal(style.markerColor, style.textColor);
+    assert.ok(style.contrast >= 4.5, `${colorScheme} selected title contrast`);
+    await shoot(page, `discussion-sidebar-current-${colorScheme}-1440`);
+  }
+  await page.emulateMedia({ colorScheme: "light" });
+
+  const focusedTitle = () =>
+    selected.evaluate(
+      (link) => globalThis.getComputedStyle(link, "::after").content,
+    );
+  await links.nth(6).focus();
+  await page.keyboard.press("Tab");
+  assert.equal(
+    await selected.evaluate((link) => link.matches(":focus-visible")),
+    true,
+  );
+  assert.ok((await focusedTitle()).includes(longTitle));
+  await shoot(page, "discussion-sidebar-title-focus-1440");
+  await page.keyboard.press("Escape");
+  assert.equal(await focusedTitle(), "none");
+  await page.keyboard.press("Tab");
+  assert.equal(
+    await menu
+      .getByRole("link", { name: "看板", exact: true })
+      .evaluate((link) => link === document.activeElement),
+    true,
+  );
 }
 
 async function createOne(page, activate) {
@@ -317,6 +470,7 @@ try {
       name: "新建讨论",
       exact: true,
     });
+    const sidebarList = menu.getByRole("list", { name: "最近讨论" });
     const main = page.getByRole("main");
     const userMessage = main.locator(`#message-${mainUserMessage}`);
     const tendReply = main.locator(`#message-${mainTendReply}`);
@@ -334,6 +488,26 @@ try {
     if (name === "desktop") {
       // The shortcut works globally and doesn't wait for hover or the list.
       await visible(navCreate);
+      for (const { chat_id } of beforeNavigation) cli("archive", chat_id);
+      try {
+        await directory.click();
+        await visible(main.getByText("还没有讨论。", { exact: true }));
+        assert.equal(await sidebarList.count(), 0);
+        assert.equal(
+          await menu.locator(".discussion-sidebar-history").count(),
+          0,
+        );
+        const row = await directory.boundingBox();
+        const board = await menu
+          .getByRole("link", { name: "看板" })
+          .boundingBox();
+        assert.ok(row && board && board.y === row.y + row.height);
+        await shoot(page, "discussion-sidebar-no-recent-1440");
+        await chatNav.click();
+        await page.waitForURL(`${base}/`);
+      } finally {
+        for (const { chat_id } of beforeNavigation) cli("restore", chat_id);
+      }
       await directory.click();
     } else {
       assert.equal(await navCreate.count(), 0);
@@ -347,7 +521,6 @@ try {
       name: "讨论列表",
       exact: true,
     });
-    const sidebarList = menu.getByRole("list", { name: "最近讨论" });
     const create = (name === "desktop" ? menu : main).getByRole("button", {
       name: "新建讨论",
       exact: true,
@@ -371,6 +544,7 @@ try {
     assert.equal(await create.getAttribute("aria-current"), null);
     if (name === "desktop") {
       await visible(sidebarList.locator(`a[href="${legacyHref}"]`));
+      await checkSidebarAlignment(menu, sidebarList);
       assert.equal(await sidebarList.getByRole("button").count(), 0);
       assert.equal(await sidebarList.locator("[aria-current]").count(), 0);
       assert.equal(await directory.getAttribute("href"), "/discussions");
@@ -390,7 +564,7 @@ try {
       assert.equal(await create.getAttribute("aria-label"), "新建讨论");
       await page.mouse.move(0, 0);
       const bounds = await create.boundingBox();
-      assert.ok(bounds && bounds.width >= 40 && bounds.height >= 40);
+      assert.ok(bounds && bounds.width === 40 && bounds.height === 40);
       const background = () =>
         create.evaluate(
           (button) => globalThis.getComputedStyle(button).backgroundColor,
@@ -449,9 +623,21 @@ try {
       // The narrow icon rail keeps the existing directory action.
       await page.setViewportSize({ width: 900, height: 844 });
       assert.equal(await navCreate.count(), 0);
+      assert.equal(await sidebarList.count(), 0);
+      assert.equal(await directory.locator("span").isVisible(), false);
+      await visible(directory.locator("svg"));
       await visible(
         main.getByRole("button", { name: "新建讨论", exact: true }),
       );
+      await directory.focus();
+      await page.keyboard.press("Tab");
+      assert.equal(
+        await menu
+          .getByRole("link", { name: "看板", exact: true })
+          .evaluate((link) => link === document.activeElement),
+        true,
+      );
+      await shoot(page, "discussion-sidebar-icon-rail-900");
       await page.setViewportSize(viewport);
 
       await directory.focus();
@@ -462,7 +648,15 @@ try {
       );
       await createOne(page, () => page.keyboard.press("Space"));
     }
-    if (name === "mobile") await shoot(page, "discussion-mobile-directory");
+    if (name === "mobile") {
+      for (const target of [directory, create]) {
+        const bounds = await target.boundingBox();
+        assert.ok(bounds && bounds.width >= 44 && bounds.height >= 44);
+      }
+      assert.equal(await directory.getAttribute("aria-current"), "page");
+      assert.equal(await sidebarList.count(), 0);
+      await shoot(page, "discussion-mobile-directory");
+    }
     const chat = await createOne(page, () =>
       name === "mobile" ? create.tap() : create.click(),
     );
@@ -874,12 +1068,15 @@ try {
         .locator(new URL(page.url()).hash)
         .getByText("请整理示例仓库的快速上手指南。", { exact: true }),
     );
+    if (name === "desktop") {
+      await checkSidebarStates(page, menu, directory, sidebarList, main);
+    }
     await assertSameDocument();
     await context.close();
   }
   assert.deepEqual(errors, []);
   console.log(
-    "PASS desktop and mobile Chromium: separate plus, same-document Back/Forward including same-URL entries during a pending create, native new tab and deep links, one in-flight POST, identity retained on lost receipt with storage failure, late create/restore refresh, no main Chat or Issue creation shortcut, manual references, existing origins, handoff and backlinks",
+    "PASS desktop, narrow rail and mobile Chromium: aligned recent discussion hierarchy, light/dark marker, zero/eight recent entries, keyboard-readable long title, separate plus, same-document Back/Forward including same-URL entries during a pending create, native new tab and deep links, one in-flight POST, identity retained on lost receipt with storage failure, late create/restore refresh, no main Chat or Issue creation shortcut, manual references, existing origins, handoff and backlinks",
   );
 } finally {
   await browser.close();

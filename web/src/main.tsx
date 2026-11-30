@@ -272,24 +272,29 @@ function App() {
               <NavIcon name="chat" />
               <span>对话</span>
             </a>
-            <div className="discussion-nav-row">
-              <a
-                href="/discussions"
-                aria-current={
-                  discussions && !discussionChat ? "page" : undefined
-                }
-                aria-label="讨论"
-              >
-                <NavIcon name="discussion" />
-                <span>讨论</span>
-              </a>
-              {!feishu && <DiscussionStart sidebar />}
+            <div>
+              <div className="discussion-nav-row">
+                <a
+                  href="/discussions"
+                  aria-current={
+                    discussions && !discussionChat ? "page" : undefined
+                  }
+                  aria-label="讨论"
+                >
+                  <NavIcon name="discussion" />
+                  <span>讨论</span>
+                </a>
+                {!feishu && <DiscussionStart sidebar />}
+              </div>
+              {discussions && (
+                <Suspense fallback={null}>
+                  <DiscussionSidebar
+                    key={discussionChat}
+                    chat={discussionChat}
+                  />
+                </Suspense>
+              )}
             </div>
-            {discussions && (
-              <Suspense fallback={null}>
-                <DiscussionSidebar key={discussionChat} chat={discussionChat} />
-              </Suspense>
-            )}
             {feishu && feishuLink}
             <a
               href="/issues"

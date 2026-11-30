@@ -335,6 +335,10 @@ def main():
         sql(db, "DROP VIEW runner_handoff_limits")
         sql(db, "ALTER TABLE runner_replacements DROP COLUMN occupied_slots")
         sql(db, "ALTER TABLE runner_replacements DROP COLUMN slot_budget")
+        # These later tables must not exist when v34 rebuilds issue_messages.
+        # Otherwise SQLite retargets their foreign keys to old_issue_messages.
+        sql(db, "DROP TABLE issue_native_replies")
+        sql(db, "DROP TABLE issue_group_unassigned")
         sql(db, "PRAGMA user_version=32")
 
         with server(args.server, root, env, **options), runner_process(command, env, root):

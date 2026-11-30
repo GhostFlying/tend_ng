@@ -136,13 +136,16 @@ a {
 }
 
 .sidebar nav {
+  --sidebar-nav-inset: 12px;
+  --sidebar-nav-icon: 18px;
+  --sidebar-nav-gap: 12px;
   padding: 12px;
 }
 .sidebar nav a {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 0 12px;
+  gap: var(--sidebar-nav-gap);
+  padding: 0 var(--sidebar-nav-inset);
   height: 40px;
   border-radius: 8px;
   text-decoration: none;
@@ -154,8 +157,8 @@ a {
   background: var(--active);
 }
 .sidebar nav svg {
-  width: 18px;
-  height: 18px;
+  width: var(--sidebar-nav-icon);
+  height: var(--sidebar-nav-icon);
   flex: none;
 }
 .discussion-nav-row {

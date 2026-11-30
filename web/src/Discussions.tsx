@@ -84,26 +84,34 @@ export function DiscussionSidebar({ chat }: { chat: string | null }) {
   if (current && !recent.includes(current)) {
     recent[RECENT_DISCUSSIONS - 1] = current;
   }
+  if (!recent.length) return null;
   return (
-    <div className="discussion-sidebar-items">
-      {!!recent.length && (
-        <div className="discussion-sidebar-history">
-          <h2>最近讨论</h2>
-          <ul aria-label="最近讨论">
-            {recent.map(({ chat_id, title }) => (
-              <li key={chat_id}>
-                <a
-                  href={discussionLink(chat_id)}
-                  aria-current={chat_id === chat ? "page" : undefined}
-                  title={title}
-                >
-                  <span>{title}</span>
-                </a>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+    <div className="discussion-sidebar-history">
+      <p aria-hidden="true">最近</p>
+      <ul aria-label="最近讨论">
+        {recent.map(({ chat_id, title }) => (
+          <li key={chat_id}>
+            <a
+              href={discussionLink(chat_id)}
+              aria-current={chat_id === chat ? "page" : undefined}
+              title={title}
+              onFocus={({ currentTarget }) => {
+                const text = currentTarget.firstElementChild;
+                currentTarget.toggleAttribute(
+                  "data-title-truncated",
+                  !!text && text.scrollWidth > text.clientWidth,
+                );
+              }}
+              onKeyDown={({ key, currentTarget }) => {
+                if (key === "Escape")
+                  currentTarget.removeAttribute("data-title-truncated");
+              }}
+            >
+              <span>{title}</span>
+            </a>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
