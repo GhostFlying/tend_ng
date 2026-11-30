@@ -7,6 +7,7 @@ import {
   readIssueAttentionHistory,
 } from "./api";
 import type { IssueDecision, PendingAttentionReply } from "./api";
+import { ChatLineTime, useTimeRow } from "./chatTime";
 import { Markdown } from "./Markdown";
 
 function savedReply(key: string): PendingAttentionReply | null {
@@ -24,10 +25,16 @@ function savedReply(key: string): PendingAttentionReply | null {
 function DirectReply({
   issue,
   reply,
+  answeredAt,
+  rowId,
+  onAnswered,
   onRefresh,
 }: {
   issue: string;
   reply: NonNullable<IssueDecision["reply"]>;
+  answeredAt?: number | null;
+  rowId: string;
+  onAnswered: (answeredAt: number | null | undefined) => void;
   onRefresh: () => void;
 }) {
   const key = `tend.pending-attention-reply.v1:${issue}:${reply.attention_id}`;
@@ -38,10 +45,14 @@ function DirectReply({
   const [text, setText] = useState(saved?.text ?? "");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
-  const [confirmed, setConfirmed] = useState<string | null>(null);
+  const [confirmed, setConfirmed] = useState<{
+    answer: string;
+    answered_at?: number | null;
+  } | null>(null);
   const record = useRef<HTMLDivElement>(null);
   const input = useId();
-  const answer = reply.answer ?? confirmed;
+  const answer = reply.answer ?? confirmed?.answer ?? null;
+  const answered_at = answeredAt ?? confirmed?.answered_at;
 
   useEffect(() => {
     if (answer === null) return;
@@ -78,7 +89,8 @@ function DirectReply({
         reply.attention_id,
         pending,
       );
-      setConfirmed(receipt.answer);
+      setConfirmed(receipt);
+      onAnswered(receipt.answered_at);
       onRefresh();
     } catch (error) {
       setError(
@@ -99,6 +111,7 @@ function DirectReply({
     return (
       <div className="attention-recorded" ref={record} tabIndex={-1}>
         <span>已记录答复</span>
+        <ChatLineTime timestamp={answered_at} row={rowId} />
         <p>{answer}</p>
       </div>
     );
@@ -130,6 +143,45 @@ function DirectReply({
         </button>
       </form>
     </details>
+  );
+}
+
+function DecisionRow({
+  issue,
+  chat,
+  decision,
+  answeredAt,
+  onAnswered,
+  onRefresh,
+}: {
+  issue: string;
+  chat: string;
+  decision: IssueDecision;
+  answeredAt?: number | null;
+  onAnswered: (answeredAt: number | null | undefined) => void;
+  onRefresh: () => void;
+}) {
+  const { message_id: message, text, reply } = decision;
+  const rowId = `decision:${message}`;
+  const timeRow = useTimeRow(rowId);
+  return (
+    <li id={replyRowId(message)} tabIndex={-1} {...timeRow}>
+      <Markdown text={text} />
+      {reply && (
+        <DirectReply
+          key={`${issue}:${reply.attention_id}`}
+          issue={issue}
+          reply={reply}
+          answeredAt={answeredAt}
+          rowId={rowId}
+          onAnswered={onAnswered}
+          onRefresh={onRefresh}
+        />
+      )}
+      <a href={chatLink(chat, message)}>
+        {!reply || reply.answer === null ? "在原 Chat 处理" : "查看原提问"}
+      </a>
+    </li>
   );
 }
 
@@ -172,6 +224,9 @@ export function IssueAttention({
   const [older, setOlder] = useState<ReplyHistory>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [localAnswers, setLocalAnswers] = useState<
+    Record<string, number | null | undefined>
+  >({});
   const request = useRef<AbortController | null>(null);
   const loadButton = useRef<HTMLButtonElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -263,23 +318,23 @@ export function IssueAttention({
         </h2>
       </div>
       <ul className="issue-decisions">
-        {rows.map(({ message_id: message, text, reply }) => (
-          <li key={message} id={replyRowId(message)} tabIndex={-1}>
-            <Markdown text={text} />
-            {reply && (
-              <DirectReply
-                key={`${issue}:${reply.attention_id}`}
-                issue={issue}
-                reply={reply}
-                onRefresh={onRefresh}
-              />
-            )}
-            <a href={chatLink(chat, message)}>
-              {!reply || reply.answer === null
-                ? "在原 Chat 处理"
-                : "查看原提问"}
-            </a>
-          </li>
+        {rows.map((decision) => (
+          <DecisionRow
+            key={decision.message_id}
+            issue={issue}
+            chat={chat}
+            decision={decision}
+            answeredAt={
+              decision.answered_at ?? localAnswers[decision.message_id]
+            }
+            onAnswered={(answeredAt) =>
+              setLocalAnswers((current) => ({
+                ...current,
+                [decision.message_id]: answeredAt,
+              }))
+            }
+            onRefresh={onRefresh}
+          />
         ))}
       </ul>
       {older?.mayHaveGap && (

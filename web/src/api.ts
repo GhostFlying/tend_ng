@@ -156,6 +156,7 @@ export type IssueDelivery = Artifact & {
 };
 type IssueReportContent = {
   message_id: string;
+  created_at?: number | null;
   text: string;
   artifacts: IssueDelivery[];
 };
@@ -202,6 +203,7 @@ export type IssueProposal = {
 export type IssueDecision = {
   message_id: string;
   text: string;
+  answered_at?: number | null;
   reply?: { attention_id: string; answer: string | null };
 };
 
@@ -276,6 +278,7 @@ export type Message = {
   id: string;
   text: string;
   author: "user" | "router" | "discussion" | "maintenance";
+  created_at?: number | null;
   reply_to: string | null;
   router_state: "queued" | "awaiting_turn" | "completed" | "failed" | null;
   router_error: string | null;
@@ -592,6 +595,7 @@ export async function answerIssueAttention(
     operation_id: string;
     attention_id: string;
     answer: string;
+    answered_at?: number | null;
   }>;
 }
 
@@ -639,6 +643,7 @@ export async function readMessages(
             issueMessage?.kind === "user" && issueMessage.author === "user"
               ? "user"
               : "router",
+          created_at: issueMessage?.created_at,
           reply_to: issueMessage?.reply_to ?? null,
           router_state: null,
           router_error: null,
@@ -689,6 +694,7 @@ export async function readMessages(
             message.kind === "user" && message.author === "user"
               ? "user"
               : "router",
+          created_at: message.created_at,
           reply_to: message.reply_to,
           router_state: null,
           router_error: null,

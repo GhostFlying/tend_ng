@@ -8,6 +8,7 @@ import {
   type Message,
 } from "./api";
 import { Markdown } from "./Markdown";
+import { ChatLineTime, useTimeRow } from "./chatTime";
 import { markdownPreview } from "./markdownPreview";
 
 type NativeReply = NonNullable<IssueMessage["native_reply"]>;
@@ -64,6 +65,8 @@ export function IssueAgentReply({
   receipts?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const timeRowId = `reply:${message.id}`;
+  const timeRow = useTimeRow(timeRowId);
   const label = primaryLabels[nativeReply.primary];
   const questionIds = new Set(nativeReply.user_message_ids);
   if (message.reply_to) questionIds.add(message.reply_to);
@@ -98,7 +101,7 @@ export function IssueAgentReply({
 
   if (descendant && nativeReply.primary !== "message") {
     return (
-      <li className="message" id={`message-${message.id}`}>
+      <li className="message" id={`message-${message.id}`} {...timeRow}>
         <div className="child-agent-reply">
           <div className="child-agent-heading">
             <button
@@ -124,6 +127,7 @@ export function IssueAgentReply({
               />
             </strong>
             <ChildReplyPreview text={message.text} />
+            <ChatLineTime timestamp={message.created_at} row={timeRowId} />
           </div>
           <div id={`child-reply-${message.id}`} hidden={!open}>
             {open && (
@@ -140,7 +144,7 @@ export function IssueAgentReply({
   }
 
   return (
-    <li className="message" id={`message-${message.id}`}>
+    <li className="message" id={`message-${message.id}`} {...timeRow}>
       <div className="message-heading">
         <span className="author">
           <AgentName
@@ -151,6 +155,7 @@ export function IssueAgentReply({
         </span>
         {label && <span className="message-state">{label}</span>}
         {descendant && source}
+        <ChatLineTime timestamp={message.created_at} row={timeRowId} />
       </div>
       {body}
       {receipts}

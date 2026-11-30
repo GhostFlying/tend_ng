@@ -32,6 +32,7 @@ import type {
 import { AgentName } from "./AgentName";
 import { ArtifactGallery } from "./ArtifactGallery";
 import { ArtifactImage, isImageArtifactName } from "./ArtifactImage";
+import { ChatLineTime, ChatTimeScope, useTimeRow } from "./chatTime";
 import { ChatProposal, DecisionTime } from "./ProposalApproval";
 import { discussionLink } from "./discussionApi";
 import { DiscussionProgress } from "./DiscussionProgress";
@@ -225,6 +226,7 @@ function RunRow({
   agentLink,
   agentPreview,
   issue,
+  createdAt,
   children,
 }: {
   id: string;
@@ -233,11 +235,13 @@ function RunRow({
   agentLink?: IssueMessage["agent_link"];
   agentPreview?: IssueMessage["agent_preview"];
   issue?: string;
+  createdAt?: number | null;
   children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const timeRow = useTimeRow(`run:${id}`);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
   function toggle() {
@@ -260,7 +264,7 @@ function RunRow({
     );
   }
   return (
-    <li className="run-row" id={`message-${id}`}>
+    <li className="run-row" id={`message-${id}`} {...timeRow}>
       {children}
       <div className="run-heading">
         <button
@@ -277,6 +281,7 @@ function RunRow({
           <AgentName name={author} link={agentLink} preview={agentPreview} />
           {issue ? ` · ${issue}` : ""}
         </span>
+        <ChatLineTime timestamp={createdAt} row={`run:${id}`} />
       </div>
       {open && (
         <div id={`run-${run}`} className="run-detail">
@@ -300,9 +305,13 @@ function RunRow({
 function MessageHeading({
   message,
   descendant,
+  timeRowId,
+  timestamp,
 }: {
   message: Message;
   descendant: boolean;
+  timeRowId?: string;
+  timestamp?: number | null;
 }) {
   const user = message.author === "user";
   const detail = message.issue;
@@ -373,6 +382,7 @@ function MessageHeading({
             )}
         </span>
       )}
+      <ChatLineTime timestamp={timestamp} row={timeRowId} />
     </div>
   );
 }
@@ -409,6 +419,9 @@ function MessageRow({
   // A scoped Issue reply retains the exact ID even when its original or alias
   // is outside the page preview. The hash handler resolves it on navigation.
   const referenceId = source?.id ?? (detail ? message.reply_to : null);
+  const timestamp = message.created_at ?? detail?.created_at;
+  const timeRowId = `message:${message.id}`;
+  const timeRow = useTimeRow(timeRowId);
   const pending =
     message.router_state === "queued" ||
     message.router_state === "awaiting_turn";
@@ -437,8 +450,14 @@ function MessageRow({
     <li
       className={user ? "message message-user" : "message"}
       id={`message-${message.id}`}
+      {...timeRow}
     >
-      <MessageHeading message={message} descendant={descendant} />
+      <MessageHeading
+        message={message}
+        descendant={descendant}
+        timeRowId={timeRowId}
+        timestamp={timestamp}
+      />
       {referenceId && showReference && (
         <a className="reference" href={`#message-${referenceId}`}>
           {source?.text ?? "查看原消息"}
@@ -586,6 +605,9 @@ function ImageGalleryRow({
   receipts?: ReactNode;
 }) {
   const first = group.messages[0];
+  const timestamp = first?.created_at ?? first?.issue?.created_at;
+  const timeRowId = first ? `gallery:${first.id}` : undefined;
+  const timeRow = useTimeRow(timeRowId);
   if (!first) return null;
   const references: { key: string; href: string; text: string }[] = [];
   const seen = new Set<string>();
@@ -602,8 +624,17 @@ function ImageGalleryRow({
     });
   }
   return (
-    <li className="message message-image-gallery" data-message={first.id}>
-      <MessageHeading message={first} descendant={descendant} />
+    <li
+      className="message message-image-gallery"
+      data-message={first.id}
+      {...timeRow}
+    >
+      <MessageHeading
+        message={first}
+        descendant={descendant}
+        timeRowId={timeRowId}
+        timestamp={timestamp}
+      />
       {references.map((reference) => (
         <a className="reference" href={reference.href} key={reference.key}>
           {reference.text}
@@ -831,6 +862,8 @@ export function Chat({
   const [chatKind, setChatKind] = useState<Page["chat_kind"] | "missing">();
   const ordinaryLink = !issue && !standalone && chatId !== "main";
   const canCompose = !ordinaryLink || chatKind === "discussion";
+  const showLineTimes =
+    !standalone && (issue !== undefined || chatKind === "main");
   const [canonicalIssue, setCanonicalIssue] = useState<string>();
   const issueLoaded = useRef(false);
   const numericRoute = issue !== undefined && /^#?[1-9][0-9]*$/.test(issue);
@@ -1204,6 +1237,7 @@ export function Chat({
           author={detail.author}
           agentLink={detail.agent_link}
           agentPreview={detail.agent_preview}
+          createdAt={message.created_at ?? detail.created_at}
           issue={
             descendant
               ? issueTitle(detail.issue_title, detail.short_number)
@@ -1315,10 +1349,11 @@ export function Chat({
   );
 
   return (
-    <>
+    <ChatTimeScope enabled={showLineTimes}>
       <main
         ref={timeline}
         className="timeline"
+        data-line-times={showLineTimes ? "" : undefined}
         onScroll={(event) => {
           const view = event.currentTarget;
           follow.current =
@@ -1381,6 +1416,6 @@ export function Chat({
           }}
         />
       ) : null}
-    </>
+    </ChatTimeScope>
   );
 }

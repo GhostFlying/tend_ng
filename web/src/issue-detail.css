@@ -291,6 +291,7 @@ p.issue-objective {
   justify-content: space-between;
   align-items: center;
   padding-bottom: 8px;
+  position: relative;
 }
 
 .delivery-report-heading > span {
@@ -298,7 +299,12 @@ p.issue-objective {
 }
 
 .delivery-report-heading > a {
+  order: 1;
   white-space: nowrap;
+}
+
+.delivery-report-heading .chat-line-time {
+  order: 2;
 }
 
 .delivery-files,
@@ -415,6 +421,10 @@ p.issue-objective {
 
 .issue-decisions {
   padding: 14px 16px;
+}
+
+.issue-decisions > li {
+  position: relative;
 }
 
 .detail-properties li + li {

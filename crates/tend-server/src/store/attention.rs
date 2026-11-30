@@ -831,10 +831,19 @@ mod tests {
             store.answer_issue_attention("unrelated", "attention", &request)?,
             IssueReply::NotFound
         ));
-        assert!(matches!(
-            store.answer_issue_attention("owner", "attention", &request)?,
-            IssueReply::Recorded(_)
-        ));
+        let IssueReply::Recorded(receipt) =
+            store.answer_issue_attention("owner", "attention", &request)?
+        else {
+            panic!("expected the Issue reply to be recorded");
+        };
+        let answered_at = receipt.answered_at.expect("new reply time");
+        let overview = store.issue_overview("owner")?.unwrap();
+        let decision = overview
+            .decisions
+            .iter()
+            .find(|decision| decision.reply.is_some())
+            .expect("recorded decision");
+        assert_eq!(decision.answered_at, Some(answered_at));
         // The already-started Run fails without consuming the newly accepted input.
         run.event_id = "failed".into();
         run.phase = RunPhase::Stopped {
@@ -876,16 +885,17 @@ pub(super) fn record_issue_answer(
     request: &AnswerIssueAttention,
     feishu_local_id: Option<&str>,
 ) -> Result<IssueReply> {
-    let receipt = |answer| {
+    let receipt = |answer, answered_at| {
         IssueReply::Recorded(IssueAttentionReceipt {
             operation_id: request.operation_id.clone(),
             attention_id: id.to_owned(),
             answer,
+            answered_at,
         })
     };
-    if let Some((saved_scope, saved_attention, answer)) = tx
+    if let Some((saved_scope, saved_attention, answer, answered_at)) = tx
         .query_row(
-            "SELECT r.scope_issue_id, r.attention_id, a.answer
+            "SELECT r.scope_issue_id, r.attention_id, a.answer, r.received_at
              FROM issue_attention_replies r JOIN attentions a ON a.id = r.attention_id
              WHERE r.operation_id = ?1",
             [&request.operation_id],
@@ -894,6 +904,7 @@ pub(super) fn record_issue_answer(
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
                 ))
             },
         )
@@ -901,7 +912,7 @@ pub(super) fn record_issue_answer(
     {
         return Ok(
             if saved_scope == scope && saved_attention == id && answer == request.text {
-                receipt(answer)
+                receipt(answer, answered_at)
             } else {
                 IssueReply::Conflict("operation ID already used for a different Attention reply")
             },
@@ -942,5 +953,10 @@ pub(super) fn record_issue_answer(
              VALUES (?1, ?2, ?3, ?4, ?5, unixepoch(), ?6)",
             params![request.operation_id, scope, issue, id, input, feishu_local_id],
         )?;
-    Ok(receipt(request.text.clone()))
+    let answered_at = tx.query_row(
+        "SELECT received_at FROM issue_attention_replies WHERE operation_id = ?1",
+        [&request.operation_id],
+        |row| row.get(0),
+    )?;
+    Ok(receipt(request.text.clone(), answered_at))
 }

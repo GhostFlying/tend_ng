@@ -26,6 +26,7 @@ import {
 import { ArtifactGallery } from "./ArtifactGallery";
 import { ArtifactImage, isImageArtifactName } from "./ArtifactImage";
 import { Chat } from "./Chat";
+import { ChatLineTime, useTimeRow } from "./chatTime";
 import { IssueAttention } from "./IssueAttention";
 import { IssueTitleTimeline } from "./IssueTitleTimeline";
 import { IssueTokenUsage } from "./IssueTokenUsage";
@@ -307,6 +308,8 @@ function ReportArticle({
   chat: string;
 }) {
   const history = report.history ?? [];
+  const timeRowId = `report:${report.message_id}`;
+  const timeRow = useTimeRow(timeRowId);
   const imageArtifacts = report.artifacts.filter((file) =>
     isImageArtifactName(file.name),
   );
@@ -315,9 +318,14 @@ function ReportArticle({
     ? report.artifacts.filter((file) => !isImageArtifactName(file.name))
     : report.artifacts;
   return (
-    <article id={`message-${report.message_id}`} className="delivery-report">
+    <article
+      id={`message-${report.message_id}`}
+      className="delivery-report"
+      {...timeRow}
+    >
       <div className="delivery-report-heading">
         <span>来自原 Chat 的交付报告</span>
+        <ChatLineTime timestamp={report.created_at} row={timeRowId} />
         <a href={chatLink(chat, report.message_id)}>查看原报告消息</a>
       </div>
       <Markdown text={report.text} artifacts={report.artifacts} />

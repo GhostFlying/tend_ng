@@ -102,6 +102,8 @@ pub struct IssueAttentionReceipt {
     pub operation_id: String,
     pub attention_id: String,
     pub answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<i64>,
 }
 
 /// Present only for a replyable question or a recorded direct reply.

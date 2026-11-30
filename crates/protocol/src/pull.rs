@@ -336,6 +336,8 @@ pub struct IssueDeliveryReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_id: Option<String>,
     pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
     pub text: String,
     pub artifacts: Vec<IssueOverviewArtifact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -346,6 +348,8 @@ pub struct IssueDeliveryReport {
 pub struct IssueDeliveryReportVersion {
     pub report_id: String,
     pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
     pub text: String,
     pub artifacts: Vec<IssueOverviewArtifact>,
 }
@@ -354,6 +358,8 @@ pub struct IssueDeliveryReportVersion {
 pub struct IssueDecision {
     pub message_id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<crate::IssueAttentionReply>,
 }

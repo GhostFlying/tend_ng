@@ -1,6 +1,7 @@
 import { AgentName } from "./AgentName";
 import { issueLink, issueTitle } from "./api";
 import type { IssueMessage } from "./api";
+import { ChatLineTime, useTimeRow } from "./chatTime";
 
 export function DispatchAuthor({
   provenance,
@@ -48,8 +49,13 @@ export function IssueTakeoverEvent({
   message: IssueMessage;
   descendant: boolean;
 }) {
+  const timeRow = useTimeRow(`takeover:${message.id}`);
   return (
-    <li className="takeover-row message-heading" id={`message-${message.id}`}>
+    <li
+      className="takeover-row message-heading"
+      id={`message-${message.id}`}
+      {...timeRow}
+    >
       <span>
         <strong>
           <AgentName
@@ -68,6 +74,10 @@ export function IssueTakeoverEvent({
           {issueTitle(message.issue_title, message.short_number)}
         </a>
       )}
+      <ChatLineTime
+        timestamp={message.created_at}
+        row={`takeover:${message.id}`}
+      />
     </li>
   );
 }

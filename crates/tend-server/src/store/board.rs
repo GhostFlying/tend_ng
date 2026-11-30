@@ -212,6 +212,7 @@ impl Store {
                     Ok(IssueDecision {
                         message_id: row.get(0)?,
                         text: row.get(1)?,
+                        answered_at: None,
                         reply,
                     })
                 })?
@@ -341,8 +342,9 @@ fn reply_history(
              WHERE q.chat_id = ?2
              ORDER BY direct.rowid DESC LIMIT ?4
          )
-         SELECT selected.seq, question.id, question.text, a.id, a.answer
+         SELECT selected.seq, question.id, question.text, a.id, a.answer, direct.received_at
          FROM selected JOIN attentions a ON a.id = selected.attention
+         JOIN issue_attention_replies direct ON direct.attention_id = a.id
          JOIN chat_messages question ON question.seq = selected.question
          ORDER BY selected.seq DESC"
     ))?;
@@ -360,6 +362,7 @@ fn reply_history(
         decisions.push(IssueDecision {
             message_id: row.get(1)?,
             text: row.get(2)?,
+            answered_at: row.get(5)?,
             reply: Some(IssueAttentionReply {
                 attention_id: row.get(3)?,
                 answer: row.get(4)?,

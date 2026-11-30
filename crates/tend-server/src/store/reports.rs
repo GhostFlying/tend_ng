@@ -227,7 +227,8 @@ fn legacy_reports(db: &Connection, issue: &str) -> Result<Vec<(i64, IssueDeliver
              FROM completed_reports r JOIN report_artifacts file ON file.report_id = r.id
              JOIN chat_artifacts link ON link.artifact_id = file.artifact_id
          )
-         SELECT m.id, m.text, a.id, a.name, a.bytes, a.available, i.id, i.title, n.number, t.id, m.seq
+         SELECT m.id, m.text, a.id, a.name, a.bytes, a.available, i.id, i.title, n.number, t.id, m.seq,
+                m.created_at
          FROM submitted_messages submitted JOIN chat_messages m ON m.id = submitted.message_id
          JOIN chat_artifacts c ON c.message_id = m.id
          JOIN artifacts a ON a.id = c.artifact_id
@@ -263,6 +264,7 @@ fn legacy_reports(db: &Connection, issue: &str) -> Result<Vec<(i64, IssueDeliver
                 IssueDeliveryReport {
                     report_id: None,
                     message_id: id,
+                    created_at: row.get(11)?,
                     text: row.get(1)?,
                     artifacts: Vec::new(),
                     history: Vec::new(),
@@ -311,7 +313,7 @@ pub(super) fn delivery_reports(db: &Connection, issue: &str) -> Result<Vec<Issue
     // messages for revision members and the latest exact message otherwise.
     let mut statement = db.prepare(
         "SELECT m.id, m.text, a.id, a.name, a.bytes, a.available, i.id, i.title, n.number, a.task_id,
-                m.seq, r.id, incoming.previous_report_id
+                m.seq, r.id, incoming.previous_report_id, m.created_at
          FROM issue_reports r
          LEFT JOIN report_revisions incoming ON incoming.report_id = r.id
          LEFT JOIN report_revisions outgoing ON outgoing.previous_report_id = r.id
@@ -347,6 +349,7 @@ pub(super) fn delivery_reports(db: &Connection, issue: &str) -> Result<Vec<Issue
                 version: IssueDeliveryReportVersion {
                     report_id: id,
                     message_id: row.get(0)?,
+                    created_at: row.get(13)?,
                     text: row.get(1)?,
                     artifacts: Vec::new(),
                 },
@@ -382,6 +385,7 @@ pub(super) fn delivery_reports(db: &Connection, issue: &str) -> Result<Vec<Issue
             IssueDeliveryReport {
                 report_id: Some(v.report_id),
                 message_id: v.message_id,
+                created_at: v.created_at,
                 text: v.text,
                 artifacts: v.artifacts,
                 history,
@@ -583,13 +587,25 @@ mod tests {
         assert_eq!(legacy.report_id, None);
         assert_eq!(legacy.message_id, "legacy-reply");
         assert_eq!(legacy.artifacts[0].artifact.id, "draft");
+        let legacy_at: i64 = store.db.query_row(
+            "SELECT created_at FROM chat_messages WHERE id = 'legacy-reply'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(legacy.created_at, Some(legacy_at));
         assert_eq!(report.report_id.as_deref(), Some("report"));
         let published_id: String = store.db.query_row(
             "SELECT id FROM chat_messages WHERE native_item_id = 'report-item'",
             [],
             |row| row.get(0),
         )?;
+        let published_at: i64 = store.db.query_row(
+            "SELECT created_at FROM chat_messages WHERE id = ?1",
+            [&published_id],
+            |row| row.get(0),
+        )?;
         assert_eq!(report.message_id, published_id);
+        assert_eq!(report.created_at, Some(published_at));
         assert_eq!(report.text, "This is the published review message.");
         assert_eq!(report.artifacts.len(), 2);
         let files = report
