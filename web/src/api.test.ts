@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { artifactImageMime, issueLink, issueTitle, mergeMessages } from "./api";
+import {
+  artifactImageMime,
+  issueLink,
+  issueTitle,
+  mergeMainChatMessages,
+  mergeMessages,
+} from "./api";
 import type { Message } from "./api";
 
 function message(id: string): Message {
@@ -14,6 +20,23 @@ function message(id: string): Message {
 }
 
 describe("chat pages", () => {
+  it("reuses unchanged main Chat rows but updates old receipts and appends a reply", () => {
+    const older = message("older");
+    const settled = {
+      ...message("settled"),
+      author: "user" as const,
+      router_state: "queued" as const,
+    };
+    const current = [older, settled];
+    expect(mergeMainChatMessages(current, [{ ...settled }])).toBe(current);
+    const changed = { ...settled, router_state: "completed" as const };
+    const added = { ...message("reply"), reply_to: settled.id };
+    const next = mergeMainChatMessages(current, [changed, added]);
+    expect(next).toEqual([older, changed, added]);
+    expect(next[0]).toBe(older);
+    expect(next[1]).toBe(changed);
+  });
+
   it("updates repeated messages without moving or dropping other messages", () => {
     const prior = [message("first"), message("second")];
     const update = { ...message("second"), text: "updated" };

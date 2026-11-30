@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { approveProposal, issueLink, readProposalStatus } from "./api";
 import type { ApprovalDecision, ProposalStatus } from "./api";
+import { pollChat } from "./chatPolling";
 
 export function DecisionTime({ time }: { time: number }) {
   const date = new Date(time * 1000);
@@ -132,23 +133,18 @@ export function ChatProposal({
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
     if (!historical) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    let timer: number;
-    async function update() {
-      try {
-        const status = await readProposalStatus(chat, attention, signal);
-        if (!signal.aborted) setFresh(status);
-      } catch {
-        // Keep the last saved view. The Server still validates every write.
-      }
-      if (!signal.aborted) timer = window.setTimeout(() => void update(), 5000);
-    }
-    void update();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
+    return pollChat(
+      async (signal) => {
+        try {
+          const status = await readProposalStatus(chat, attention, signal);
+          if (!signal.aborted) setFresh(status);
+        } catch {
+          // Keep the last saved view. The Server still validates every write.
+        }
+      },
+      5000,
+      chat === "main",
+    );
   }, [chat, attention, historical, refresh]);
   const status = historical ? (fresh ?? initial) : initial;
   return (

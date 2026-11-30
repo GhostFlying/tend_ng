@@ -28,6 +28,8 @@ jobs:
         run: cargo build --release --locked
       - name: Check Web session and Bearer boundaries
         run: python3 -B tests/e2e/web_session.py target/release/tend-server target/release/tend target/release/tend-runner
+      - name: Check main Chat validators and static asset variants
+        run: python3 -B tests/e2e/main_chat_web.py target/release/tend-server
       - name: Check migration and read-only ordinary Chat archives
         run: python3 -B tests/e2e/chat_archive.py target/release/tend-server target/release/tend
       - name: Check exact approval choices in Issues with archived source Chats

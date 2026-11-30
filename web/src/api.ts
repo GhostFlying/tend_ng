@@ -534,7 +534,10 @@ export class ApiRequestError extends Error {
 }
 
 async function request(path: string, options?: RequestInit) {
-  const response = await sessionFetch(path, options);
+  return checkResponse(await sessionFetch(path, options), path);
+}
+
+async function checkResponse(response: Response, path: string) {
   if (!response.ok) {
     const body: { error?: string } = await response.json().catch(() => ({}));
     if (response.status === 409 && path.startsWith("/api/v1/artifacts/")) {
@@ -546,6 +549,20 @@ async function request(path: string, options?: RequestInit) {
     );
   }
   return response;
+}
+
+export async function readMainChatPage(signal: AbortSignal, etag?: string) {
+  const path = messagePath(undefined, "main");
+  const response = await sessionFetch(path, {
+    signal,
+    headers: etag ? { "If-None-Match": etag } : undefined,
+  });
+  if (response.status === 304 && etag) return null;
+  await checkResponse(response, path);
+  return {
+    page: (await response.json()) as Page,
+    etag: response.headers.get("ETag") ?? undefined,
+  };
 }
 
 export async function readAttentionStatus(
@@ -1162,6 +1179,19 @@ export async function download(file: Artifact) {
   link.download = file.name;
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function mergeMainChatMessages(saved: Message[], page: Message[]) {
+  const byId = new Map(saved.map((message) => [message.id, message]));
+  let changed = false;
+  for (const message of page) {
+    const previous = byId.get(message.id);
+    if (previous && JSON.stringify(previous) === JSON.stringify(message))
+      continue;
+    byId.set(message.id, message);
+    changed = true;
+  }
+  return changed ? Array.from(byId.values()) : saved;
 }
 
 export function mergeMessages(

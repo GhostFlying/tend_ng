@@ -5,6 +5,7 @@ mod codebase_comments;
 mod discussion;
 mod feishu;
 mod github;
+mod http_cache;
 mod implementation_usage_api;
 mod inspect;
 mod main_channels;
@@ -20,6 +21,7 @@ mod web_session;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use protocol::{ApiError, DEFAULT_LISTEN, SendMessage, TOKEN_ENV};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     env,
     ffi::OsString,
@@ -390,7 +392,14 @@ fn main() -> Result<()> {
                 },
             )
         };
-        let response = json_response(status, &body)?;
+        let response = if status == 200
+            && request.method() == &Method::Get
+            && request.url() == "/api/v1/chats/main/messages"
+        {
+            main_chat_response(&request, &body)?
+        } else {
+            json_response(status, &body)?.boxed()
+        };
         if let Err(error) = request.respond(response) {
             eprintln!("Send user API response: {error}");
         }
@@ -445,6 +454,27 @@ fn json_response(status: u16, body: &Value) -> Result<Response<Cursor<Vec<u8>>>>
         .with_status_code(status)
         .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
         .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()))
+}
+
+fn main_chat_response(request: &Request, body: &Value) -> Result<tiny_http::ResponseBox> {
+    // Validate the actual representation, not the newest message sequence:
+    // receipts, attachments, links and Attention state can change in place.
+    let bytes = serde_json::to_vec(body)?;
+    let tag = format!("\"{:x}\"", Sha256::digest(&bytes));
+    let status = if http_cache::not_modified(request, &tag) {
+        304
+    } else {
+        200
+    };
+    // tiny_http suppresses the 304 body and retains the length of the 200
+    // representation in the headers.
+    Ok(Response::from_data(bytes)
+        .with_status_code(status)
+        .with_chunked_threshold(usize::MAX)
+        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+        .with_header(Header::from_bytes("ETag", tag).unwrap())
+        .boxed())
 }
 
 fn handle(

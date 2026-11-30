@@ -54,6 +54,8 @@ devcontainer 统一提供 Rust 和 Go 工具链。Web 工具链跟随选中的 V
 
 Web 静态资源与用户 API 同源。Server 验证一次 `TEND_TOKEN` 后签发 HttpOnly Cookie，随后只在明确列出的 Web 用户 API 验证会话。HTTP 本机回环仅使用非持久 Cookie。远程 Web 使用同机可信 TLS 代理经回环转发到 HTTP 上游，Server 以 `--web-origin` 配置的完整 HTTPS origin 判断入口，不信任客户端声明的转发头。发布时按入口核对 Host 保留、准确 Origin 校验与 Cookie 属性。 [接口、测试与回退边界](web-session.md)
 
+`pnpm --dir web build` 在 `web/dist/assets` 为哈希 JS/CSS 写入更小的 Brotli 和 gzip 副本。Server 协商客户端接受且已打包的表示，按编码区分缓存与验证器，只让哈希资源长期缓存。HTML 入口每次获取新的资源名。缺少预压缩副本时仍可服务原文件。
+
 ## 数据库
 
 **已确认。** 一期 Server 和每个 Runner 各自使用本地 SQLite WAL。Server 保存权威的完整 Chat 正文和 Issue 当前状态。Runner 持有自己的输入、执行与发送记录，在本机确认已接收的指令、原生回执和补传位置。SQL 与事务由各组件的存储实现持有。Smoke 已验证 `rusqlite` 的 bundled SQLite 配置，作为产品实现的驱动候选。 [数据归属与访问边界](storage.md) · [Smoke 结果](plans/rust-offline-smoke.md#执行结果)

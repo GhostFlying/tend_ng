@@ -264,6 +264,12 @@ a {
   overscroll-behavior: contain;
 }
 
+.timeline[data-main-chat]::after {
+  display: block;
+  height: var(--main-chat-reading-inset, 0px);
+  content: "";
+}
+
 .chat {
   padding: 32px 24px 28px;
 }
@@ -907,6 +913,9 @@ a {
 .composer:focus-within {
   border-color: var(--muted);
 }
+.main-composer-expand {
+  display: none;
+}
 .composer textarea {
   display: block;
   width: 100%;
@@ -1071,6 +1080,22 @@ a {
   }
   .compose-actions {
     margin-top: 6px;
+  }
+  .dock[data-main-composer-collapsed] .composer {
+    display: none;
+  }
+  .dock[data-main-composer-collapsed] .main-composer-expand {
+    display: block;
+    width: 100%;
+    min-height: 44px;
+    padding: 0 16px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    color: var(--muted);
+    background: var(--input);
+    text-align: left;
+    font-size: 15px;
+    box-shadow: var(--composer-shadow);
   }
   .send {
     width: 44px;

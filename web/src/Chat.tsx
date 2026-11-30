@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -14,9 +15,11 @@ import {
   issueLink,
   issueTitle,
   mergeMessages,
+  mergeMainChatMessages,
   operationId,
   readAttentionStatus,
   readMessages,
+  readMainChatPage,
   readIssueDeliveryAnchor,
   readRollout,
   sendMessage,
@@ -46,6 +49,8 @@ import { ReceiptLines, reconcileReceipts } from "./IssueInputReceipt";
 import type { ReceiptSnapshot, TimedReceipt } from "./IssueInputReceipt";
 import { DeliveryReceipts, IssueDeliveryRow } from "./IssueDelivery";
 import { IssueReviewReceipts } from "./IssueReviewReceipts";
+import { pollChat } from "./chatPolling";
+import { useMainChatComposer } from "./mainChatComposer";
 
 function OrdinaryChatAttention({
   chat,
@@ -76,26 +81,21 @@ function OrdinaryChatAttention({
 
   useEffect(() => {
     if (!watch || !visible) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    let timer: number;
-    async function update() {
-      try {
-        const current = await readAttentionStatus(chat, id, signal);
-        if (signal.aborted) return;
-        setFresh(current);
-        if (current.state === "delivered" || current.state === "withdrawn")
-          return;
-      } catch {
-        // Keep the last known status while the read is unavailable.
-      }
-      if (!signal.aborted) timer = window.setTimeout(() => void update(), 5000);
-    }
-    void update();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
+    return pollChat(
+      async (signal) => {
+        try {
+          const current = await readAttentionStatus(chat, id, signal);
+          if (signal.aborted) return;
+          setFresh(current);
+          if (current.state === "delivered" || current.state === "withdrawn")
+            return false;
+        } catch {
+          // Keep the last known status while the read is unavailable.
+        }
+      },
+      5000,
+      chat === "main",
+    );
   }, [chat, id, watch, visible]);
 
   return (
@@ -394,7 +394,7 @@ function MessageHeading({
   );
 }
 
-function MessageRow({
+const MessageRow = memo(function MessageRow({
   message,
   source,
   linkedReplyIssues,
@@ -599,7 +599,7 @@ function MessageRow({
       {receipts}
     </li>
   );
-}
+});
 
 function ImageGalleryRow({
   group,
@@ -678,6 +678,8 @@ function Composer({
   onCancelReply,
   onSent,
   standalone,
+  dock,
+  onExpand,
 }: {
   issue?: string;
   chatId: string;
@@ -687,6 +689,8 @@ function Composer({
   onCancelReply: () => void;
   onSent: (reply: string | null) => void;
   standalone?: Standalone;
+  dock?: RefObject<HTMLElement | null>;
+  onExpand?: () => void;
 }) {
   const key = pendingKey(chatId, issue);
   const [pending] = useState(() => savedMessage(chatId, issue));
@@ -855,12 +859,21 @@ function Composer({
   );
 
   return (
-    <footer className="dock">
+    <footer ref={dock} className="dock">
       <div className="lane">
         {error && (
           <p className="error composer-error" role="alert">
             {error}
           </p>
+        )}
+        {onExpand && (
+          <button
+            className="main-composer-expand"
+            type="button"
+            onClick={onExpand}
+          >
+            发消息…
+          </button>
         )}
         <form className="composer" onSubmit={submit}>
           {replyId && (
@@ -1026,7 +1039,34 @@ export function Chat({
   const textarea = useRef<HTMLTextAreaElement>(null);
   const ownTimeline = useRef<HTMLElement>(null);
   const timeline = standalone?.timeline ?? ownTimeline;
-  const beforeTimelinePosition = standalone?.beforeTimelinePosition;
+  const mainChat = !issue && !standalone && chatId === "main";
+  const dock = useRef<HTMLElement>(null);
+  const { beforePosition, focusEditor } = useMainChatComposer(
+    mainChat,
+    timeline,
+    dock,
+    textarea,
+  );
+  const standalonePosition = standalone?.beforeTimelinePosition;
+  const beforeTimelinePosition = useCallback(
+    (clearInset?: boolean) => {
+      standalonePosition?.();
+      beforePosition(clearInset);
+    },
+    [standalonePosition, beforePosition],
+  );
+  const mainChatEtag = useRef<string | undefined>(undefined);
+  const requestRefresh = useCallback(
+    () => setRefresh((value) => value + 1),
+    [],
+  );
+  const replyToMessage = useCallback(
+    (question: Message) => {
+      setReplyId(question.id);
+      focusEditor();
+    },
+    [focusEditor],
+  );
   const follow = useRef(!detail);
   const [anchor, setAnchor] = useState(messageAnchor);
   const handledAnchor = useRef("");
@@ -1057,61 +1097,89 @@ export function Chat({
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    let timer: number;
-    async function update() {
-      try {
-        const page = await readMessages(undefined, signal, issue, chatId);
-        if (signal.aborted) return;
-        setMessages((current) => mergeMessages(current, page.messages));
-        const observedMs = performance.now();
-        setReceiptSnapshot((previous) =>
-          reconcileReceipts(previous, page.receipts, observedMs),
-        );
-        if (!issue) setLatestIds(new Set(page.messages.map(({ id }) => id)));
-        setBefore((cursor) =>
-          cursor === undefined ? page.next_before : cursor,
-        );
-        setError("");
-        if (issue && !issueLoaded.current) {
-          issueLoaded.current = true;
-          const id = page.issue_id ?? issue;
-          setCanonicalIssue(id);
-          if (id !== issue) {
-            const savedReply = savedMessage(chatId, id)?.reply_to ?? null;
-            setReplyId((current) => current ?? savedReply);
-          }
-        }
-        setSourceChat(page.chat_id || chatId);
-        setChatKind(page.chat_kind);
-        setAwaitingStart(page.awaiting_start === true);
-        onReachable(true);
-      } catch (error) {
-        if (!signal.aborted) {
-          if (
-            ordinaryLink &&
-            error instanceof ApiRequestError &&
-            error.status === 404
-          ) {
-            setChatKind("missing");
-            setError("");
-            onReachable(true);
-            return;
+    return pollChat(
+      async (signal) => {
+        try {
+          let page: Page;
+          if (mainChat) {
+            const result = await readMainChatPage(signal, mainChatEtag.current);
+            if (signal.aborted) return;
+            if (!result) {
+              setError("");
+              onReachable(true);
+              return;
+            }
+            page = result.page;
+            mainChatEtag.current = result.etag;
           } else {
-            setError(errorText(error));
-            onReachable(false);
+            page = await readMessages(undefined, signal, issue, chatId);
+          }
+          if (signal.aborted) return;
+          setMessages((current) =>
+            mainChat
+              ? mergeMainChatMessages(current, page.messages)
+              : mergeMessages(current, page.messages),
+          );
+          const observedMs = performance.now();
+          setReceiptSnapshot((previous) =>
+            reconcileReceipts(previous, page.receipts, observedMs),
+          );
+          if (!issue)
+            setLatestIds((current) => {
+              const ids = page.messages.map(({ id }) => id);
+              return mainChat &&
+                ids.length === current.size &&
+                ids.every((id) => current.has(id))
+                ? current
+                : new Set(ids);
+            });
+          setBefore((cursor) =>
+            cursor === undefined ? page.next_before : cursor,
+          );
+          setError("");
+          if (issue && !issueLoaded.current) {
+            issueLoaded.current = true;
+            const id = page.issue_id ?? issue;
+            setCanonicalIssue(id);
+            if (id !== issue) {
+              const savedReply = savedMessage(chatId, id)?.reply_to ?? null;
+              setReplyId((current) => current ?? savedReply);
+            }
+          }
+          setSourceChat(page.chat_id || chatId);
+          setChatKind(page.chat_kind);
+          setAwaitingStart(page.awaiting_start === true);
+          onReachable(true);
+        } catch (error) {
+          if (!signal.aborted) {
+            if (
+              ordinaryLink &&
+              error instanceof ApiRequestError &&
+              error.status === 404
+            ) {
+              setChatKind("missing");
+              setError("");
+              onReachable(true);
+              return false;
+            } else {
+              setError(errorText(error));
+              onReachable(false);
+            }
           }
         }
-      }
-      if (!signal.aborted) timer = window.setTimeout(() => void update(), 1500);
-    }
-    void update();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
-  }, [issue, chatId, ordinaryLink, refresh, detailRefresh, onReachable]);
+      },
+      1500,
+      mainChat,
+    );
+  }, [
+    issue,
+    chatId,
+    mainChat,
+    ordinaryLink,
+    refresh,
+    detailRefresh,
+    onReachable,
+  ]);
 
   useLayoutEffect(() => {
     const element = timeline.current;
@@ -1130,13 +1198,13 @@ export function Chat({
         ) {
           if (parent instanceof HTMLDetailsElement) parent.open = true;
         }
-        beforeTimelinePosition?.();
+        beforeTimelinePosition(true);
         target.scrollIntoView({ block: "center" });
         return;
       }
     }
     if (preserve.current) {
-      beforeTimelinePosition?.();
+      beforeTimelinePosition();
       element.scrollTop =
         preserve.current.top + element.scrollHeight - preserve.current.height;
       preserve.current = null;
@@ -1144,11 +1212,21 @@ export function Chat({
       follow.current &&
       (!anchor || handledAnchor.current === anchor)
     ) {
-      if (element.scrollHeight - element.clientHeight - element.scrollTop > 1)
-        beforeTimelinePosition?.();
+      if (
+        mainChat ||
+        element.scrollHeight - element.clientHeight - element.scrollTop > 1
+      )
+        beforeTimelinePosition(true);
       element.scrollTop = element.scrollHeight;
     }
-  }, [messages, readyForAnchor, anchor, timeline, beforeTimelinePosition]);
+  }, [
+    messages,
+    readyForAnchor,
+    anchor,
+    timeline,
+    beforeTimelinePosition,
+    mainChat,
+  ]);
 
   const loadHistory = useCallback(
     async (before: number | null, target?: string) => {
@@ -1282,6 +1360,8 @@ export function Chat({
     );
   }
   function allReceipts(message: Message) {
+    if (!message.delivery && !receiptSnapshot?.byAnchor.has(message.id))
+      return undefined;
     const openedIssue = canonicalIssue ?? issue;
     return (
       <>
@@ -1299,10 +1379,7 @@ export function Chat({
   const rows = messages.map((message) => {
     const reply =
       canCompose && message.delivery?.message_in_scope !== false
-        ? (question: Message) => {
-            setReplyId(question.id);
-            textarea.current?.focus({ preventScroll: true });
-          }
+        ? replyToMessage
         : undefined;
     const imageGroup = groupsByFirst.get(message.id);
     if (imageGroup) {
@@ -1418,7 +1495,7 @@ export function Chat({
         showReference={showReference}
         sourceChat={sourceChat}
         descendant={descendant}
-        onRefresh={() => setRefresh((value) => value + 1)}
+        onRefresh={requestRefresh}
         historical={!latestIds.has(message.id)}
         discussion={!!standalone && !issue}
         onReply={reply}
@@ -1497,6 +1574,7 @@ export function Chat({
       <main
         ref={timeline}
         className="timeline"
+        data-main-chat={mainChat ? "" : undefined}
         data-line-times={showLineTimes ? "" : undefined}
         onScroll={(event) => {
           const view = event.currentTarget;
@@ -1556,12 +1634,20 @@ export function Chat({
           }
           textarea={textarea}
           standalone={standalone}
+          dock={mainChat ? dock : undefined}
+          onExpand={mainChat ? focusEditor : undefined}
           onCancelReply={() => setReplyId(null)}
           onSent={(sentReply) => {
             standalone?.onPromptAccepted?.();
             follow.current = true;
+            if (mainChat && timeline.current) {
+              // The poll may already contain the sent message. A conditional
+              // refresh in that case need not produce another layout commit.
+              beforeTimelinePosition(true);
+              timeline.current.scrollTop = timeline.current.scrollHeight;
+            }
             setReplyId((current) => (current === sentReply ? null : current));
-            setRefresh((number) => number + 1);
+            requestRefresh();
           }}
         />
       ) : null}
