@@ -406,6 +406,9 @@ function MessageRow({
   const [downloading, setDownloading] = useState<string | null>(null);
   const user = message.author === "user";
   const detail = message.issue;
+  // A scoped Issue reply retains the exact ID even when its original or alias
+  // is outside the page preview. The hash handler resolves it on navigation.
+  const referenceId = source?.id ?? (detail ? message.reply_to : null);
   const pending =
     message.router_state === "queued" ||
     message.router_state === "awaiting_turn";
@@ -436,9 +439,9 @@ function MessageRow({
       id={`message-${message.id}`}
     >
       <MessageHeading message={message} descendant={descendant} />
-      {source && showReference && (
-        <a className="reference" href={`#message-${source.id}`}>
-          {source.text}
+      {referenceId && showReference && (
+        <a className="reference" href={`#message-${referenceId}`}>
+          {source?.text ?? "查看原消息"}
         </a>
       )}
       {!message.attention?.proposal ? (

@@ -73,6 +73,9 @@ def seed_mixed(db):
     WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<35)
         INSERT INTO issue_messages(id,issue_id,kind,author,text,forwarded_from,created_at)
         SELECT 'alias-message-'||i,'alias-child-'||i,'relay','Laurel','多方采用同一个原说明。','original-alias',1780000050 FROM n;
+    INSERT INTO issue_messages(id,issue_id,kind,author,text,reply_to,created_at) VALUES
+        ('alias-reply-preview','alias-child-2','user','user','已核对前面的转达。','alias-message-2',1780000051),
+        ('alias-reply-lazy','alias-child-7','user','user','另外核对这一条转达。','alias-message-7',1780000052);
 
     INSERT INTO runner_operations(id,runner_id,operation) VALUES
         ('historic-attention','fixture','{}'),('historic-report','fixture','{}'),('historic-artifact','fixture','{}'),
@@ -176,8 +179,14 @@ def exercise(binary, screenshots, web):
             alias = get("issues/aliases-root/deliveries/message/alias-message-35")
             assert alias["message_id"] == "original-alias"
             assert get("issues/alias-child-1/deliveries/message/alias-message-35")["message_id"] is None
-            [alias_row] = collect("aliases-root")
-            assert "alias-message-35" not in alias_row["aliases"] and alias_row["message_id"] == "original-alias"
+            alias_page = page("aliases-root")
+            [alias_row] = [entry for entry in alias_page["delivery_entries"]
+                           if entry["message_id"] == "original-alias"]
+            assert len(alias_page["delivery_entries"]) == 3 and alias_page["next_before"] is None
+            assert "alias-message-2" in alias_row["aliases"]
+            assert {"alias-message-7", "alias-message-35"}.isdisjoint(alias_row["aliases"])
+            assert {m["reply_to"] for m in alias_page["messages"] if m["reply_to"]} == {
+                "alias-message-2", "alias-message-7"}
             approval = collect("approval-history")
             assert [(entry["message_id"], entry["approval"] is not None) for entry in approval] == [
                 ("approval-before", False), (None, True), ("approval-after", False)]

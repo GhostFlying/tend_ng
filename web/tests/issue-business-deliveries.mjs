@@ -198,6 +198,45 @@ try {
     await review.getByRole("link", { name: /独立审阅打包改动/ }).count(),
     1,
   );
+  const aliasReads = [];
+  mixedPage.on("request", (request) => {
+    if (request.url().includes("/deliveries/message/"))
+      aliasReads.push(request.url());
+  });
+  await mixedPage.goto(`${url}/issues/${aliases}`);
+  const previewReply = mixedPage.locator(
+    "#message-alias-reply-preview .reference",
+  );
+  await previewReply.waitFor();
+  assert.equal(
+    await previewReply.getAttribute("href"),
+    "#message-alias-message-2",
+  );
+  assert.equal(await previewReply.textContent(), "多方采用同一个原说明。");
+  const lazyReply = mixedPage.locator("#message-alias-reply-lazy");
+  const lazyLink = lazyReply.getByRole("link", {
+    name: "查看原消息",
+    exact: true,
+  });
+  assert.equal(
+    await lazyReply
+      .locator(".reference")
+      .getAttribute("href", { timeout: 4000 }),
+    "#message-alias-message-7",
+  );
+  assert.equal(await mixedPage.locator("#message-alias-message-7").count(), 0);
+  assert.deepEqual(
+    aliasReads,
+    [],
+    "rendering replies does not resolve each alias",
+  );
+  const lazyAnchor = mixedPage.waitForResponse((response) =>
+    response.url().endsWith("/deliveries/message/alias-message-7"),
+  );
+  await lazyLink.click();
+  assert.equal((await (await lazyAnchor).json()).message_id, "original-alias");
+  assert.match(mixedPage.url(), /#message-alias-message-7$/);
+
   await mixedPage.goto(`${url}/issues/${aliases}#message-alias-message-35`);
   await mixedPage.locator("#message-original-alias").waitFor();
   await mixedPage.waitForFunction(() => {
@@ -209,7 +248,12 @@ try {
   assert.match(mixedPage.url(), /#message-alias-message-35$/);
   assert.equal(
     await mixedPage
-      .getByText("多方采用同一个原说明。", { exact: true })
+      .locator(".message")
+      .filter({
+        has: mixedPage
+          .locator("p")
+          .filter({ hasText: "多方采用同一个原说明。" }),
+      })
       .count(),
     1,
   );
