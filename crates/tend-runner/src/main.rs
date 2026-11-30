@@ -4,6 +4,7 @@ mod config;
 mod execution;
 mod inspect;
 mod launch_versions;
+mod owner_input;
 mod reconcile;
 mod store;
 mod tools;
@@ -245,6 +246,7 @@ fn main() -> Result<()> {
         Arc::clone(&server),
     );
     let runtime = execution::Runtime {
+        server: Arc::clone(&server),
         proposal_approval: Arc::clone(&server.proposal_approval),
         stage_attention: Arc::clone(&server.stage_attention),
         root: workspace_root,

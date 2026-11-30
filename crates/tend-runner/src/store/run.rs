@@ -436,7 +436,7 @@ impl Store {
         Ok(binding)
     }
 
-    fn has_earlier_run(&self, run: &LocalRun) -> Result<bool> {
+    pub(crate) fn has_earlier_run(&self, run: &LocalRun) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM local_runs WHERE assignment_id = ?1 AND id != ?2)",
             params![run.assignment.placement.assignment_id, run.id],

@@ -483,7 +483,7 @@ fn apply_quoted_answer(
                     text: text.to_owned(),
                 };
                 answered = matches!(
-                    attention::record_issue_answer(db, issue, id, &request)?,
+                    attention::record_issue_answer(db, issue, id, &request, Some(local))?,
                     attention::IssueReply::Recorded(_)
                 );
             }

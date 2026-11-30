@@ -15,7 +15,10 @@ pub enum OwnerMessageOrigin {
 pub struct OwnerMessageSource {
     pub origin: OwnerMessageOrigin,
     pub conversation_id: String,
-    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
     pub author: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_id: Option<String>,
@@ -37,6 +40,7 @@ impl OwnerMessageSource {
         self.origin == other.origin
             && self.conversation_id == other.conversation_id
             && self.message_id == other.message_id
+            && (self.message_id.is_some() || self.operation_id == other.operation_id)
     }
 }
 
@@ -57,7 +61,8 @@ impl IssueMessage {
         (self.kind == IssueMessageKind::User && self.author == "user").then(|| OwnerMessageSource {
             origin: OwnerMessageOrigin::IssueUser,
             conversation_id: self.issue_id.clone(),
-            message_id: self.id.clone(),
+            message_id: Some(self.id.clone()),
+            operation_id: None,
             author: self.author.clone(),
             author_id: None,
             created_at: self.created_at,
@@ -88,6 +93,17 @@ impl OwnerMessageHistory {
     }
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OwnerHistorySnapshot {
+    /// Latest Run of this assignment with a native turn confirmed by Server.
+    pub frontier_run_id: Option<String>,
+    pub messages: Vec<OwnerMessageHistory>,
+}
+
+pub fn owner_history_path(runner_id: &str, assignment_id: &str) -> String {
+    format!("/api/v1/runners/{runner_id}/owner-history/{assignment_id}")
+}
+
 const OWNER_HISTORY_COUNT: usize = 8;
 const OWNER_HISTORY_BYTES: usize = 64 * 1024;
 
@@ -109,6 +125,9 @@ pub fn owner_message_history<E: From<serde_json::Error>>(
                 .any(|prior| prior.source.same_message(&item.source))
         {
             continue;
+        }
+        if item.text.is_none() && !history.is_empty() {
+            break;
         }
         let mut bytes = serde_json::to_vec(&item)?.len() + 1;
         if bytes > remaining {
@@ -142,7 +161,8 @@ mod tests {
             source: OwnerMessageSource {
                 origin: OwnerMessageOrigin::ChatUser,
                 conversation_id: "main".into(),
-                message_id: format!("original-{id}"),
+                message_id: Some(format!("original-{id}")),
+                operation_id: None,
                 author: "user".into(),
                 author_id: None,
                 // A provider clock never overrides durable intake order.

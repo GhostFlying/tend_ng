@@ -197,7 +197,8 @@ pub(super) fn project_owner_source(db: &Connection, input: &mut IssueInput) -> R
                         OwnerMessageOrigin::FeishuParticipant
                     },
                     conversation_id: row.get(6)?,
-                    message_id: provider_id,
+                    message_id: Some(provider_id),
+                    operation_id: None,
                     author: row.get(2)?,
                     author_id: row.get(7)?,
                     created_at: row.get(3)?,
@@ -216,7 +217,8 @@ pub(super) fn project_owner_source(db: &Connection, input: &mut IssueInput) -> R
                             OwnerMessageOrigin::ChatUser
                         },
                         conversation_id: row.get(10)?,
-                        message_id: chat_message,
+                        message_id: Some(chat_message),
+                        operation_id: None,
                         author: if is_material {
                             "discussion handoff".into()
                         } else {
@@ -232,7 +234,8 @@ pub(super) fn project_owner_source(db: &Connection, input: &mut IssueInput) -> R
                 return Ok(Some(OwnerMessageSource {
                     origin: OwnerMessageOrigin::IssueUser,
                     conversation_id: row.get(1)?,
-                    message_id: row.get(0)?,
+                    message_id: Some(row.get(0)?),
+                    operation_id: None,
                     author,
                     author_id: None,
                     created_at: row.get(3)?,
@@ -716,13 +719,13 @@ mod tests {
         };
         let provenance = material.owner_source.unwrap();
         assert_eq!(provenance.origin, OwnerMessageOrigin::DiscussionMaterial);
-        assert_eq!(provenance.message_id, "handoff");
+        assert_eq!(provenance.message_id.as_deref(), Some("handoff"));
         assert_eq!(provenance.created_at, Some(101));
 
         let user = OwnerMessageHistory::from_input(&source("valid")?).unwrap();
         assert_eq!(user.text.as_deref(), Some("  User words.  "));
         assert_eq!(user.source.origin, OwnerMessageOrigin::ChatUser);
-        assert_eq!(user.source.message_id, "direct");
+        assert_eq!(user.source.message_id.as_deref(), Some("direct"));
         assert_eq!(user.source.created_at, Some(102));
         assert!(OwnerMessageHistory::from_input(&source("altered")?).is_none());
         Ok(())

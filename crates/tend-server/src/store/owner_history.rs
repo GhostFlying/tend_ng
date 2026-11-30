@@ -1,0 +1,79 @@
+use super::{Store, issue_chat};
+use anyhow::Result;
+use protocol::{IssueInput, OwnerHistorySnapshot, OwnerMessageHistory, TaskAssignment};
+use rusqlite::{Connection, OptionalExtension, params};
+
+impl Store {
+    pub(crate) fn read_owner_history(
+        &self,
+        runner: &str,
+        assignment: &str,
+    ) -> Result<Option<OwnerHistorySnapshot>> {
+        let tx = self.db.unchecked_transaction()?;
+        let Some((issue, task)) = scope(&tx, runner, assignment)? else {
+            return Ok(None);
+        };
+        let frontier_run_id = tx
+            .query_row(
+                "SELECT id FROM task_runs WHERE task_id=?1 AND assignment_id=?2
+               AND observation->>'turn_id' IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+                params![task, assignment],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let messages = issue_chat::owner_message_history(&tx, &issue)?;
+        tx.commit()?;
+        Ok(Some(OwnerHistorySnapshot {
+            frontier_run_id,
+            messages,
+        }))
+    }
+
+    pub(crate) fn read_owner_original(
+        &self,
+        runner: &str,
+        assignment: &str,
+        input_id: &str,
+    ) -> Result<Option<OwnerMessageHistory>> {
+        let tx = self.db.unchecked_transaction()?;
+        let Some((issue, _)) = scope(&tx, runner, assignment)? else {
+            return Ok(None);
+        };
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT p.payload FROM issue_inputs p JOIN tasks t ON t.id=p.task_id
+             JOIN task_runs r ON r.id=p.run_id AND r.task_id=t.id
+             WHERE p.id=?1 AND t.issue_id=?2 AND p.payload->>'child_issue_id'=?2
+               AND p.payload->>'kind'='issue_message' AND r.observation->>'turn_id' IS NOT NULL",
+                params![input_id, issue],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let mut input: IssueInput = serde_json::from_str(&payload)?;
+        issue_chat::project_owner_source(&tx, &mut input)?;
+        Ok(OwnerMessageHistory::from_input(&input))
+    }
+}
+
+fn scope(db: &Connection, runner: &str, assignment: &str) -> Result<Option<(String, String)>> {
+    let addressed: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT t.issue_id, t.id, a.contract FROM runner_assignments a
+         JOIN tasks t ON t.id=a.task_id AND t.current_assignment=a.id
+         JOIN issues i ON i.id=t.issue_id
+         WHERE a.id=?1 AND a.runner_id=?2 AND a.state='accepted'
+           AND t.status IN ('accepted','waiting','running') AND i.state!='cancelled'
+           AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=i.id)",
+            params![assignment, runner],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((issue, task, contract)) = addressed else {
+        return Ok(None);
+    };
+    let contract: TaskAssignment = serde_json::from_str(&contract)?;
+    Ok(contract.uses_owner_input().then_some((issue, task)))
+}

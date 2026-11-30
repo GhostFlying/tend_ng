@@ -16,3 +16,12 @@ Runner 目前把协调输入放在本轮第一个 text item，原 Task 派单放
 ## 验收
 
 用合成数据运行真实 Server、Runner 和捕获 JSON-RPC 的 fixture App Server。以「最初只调查，随后用户要求先做候选、验证覆盖后才切换」核对 turn/start 的原派单、原话及实际顺序。分别实测原线程复用和线程确定不可用时新建，以及原本地记录不存在的重新分配恢复。用同批子项和外部事实、Chat 原话、群来源、超历史上限和审批边界验证来源、原 ID、时间、去重和边界。运行受影响模块测试和现有续跑、审批与协议 fixture。验收只证明实际送入的内容，不推断模型行动。
+
+## 审阅修订
+
+精确候选 d37c1bb 的三条发现均纳入原交付。
+
+1. 普通 Attention 的 Issue 回复按原 input ID 关联持久回复记录。飞书本人引用答复按原群消息、核实作者和引用目标标记。网页或 CLI 的直接回复用操作 ID，不伪造聊天消息，也不为旧记录推测时间。保持原 Task、原 Attention 与审批或父级决定的边界。
+2. 新 Runner 在需要恢复历史时优先向 Server 通过 Runner 自己的认证读取当前已领取 assignment 的已送入原话。Server 沿实际 Run 核实来源并给出该 assignment 已确认的 Run 前沿，Runner 补入前沿之后的本地已送入记录。未投递消息、其他 Issue、Review Agent 与其他 assignment 的访问不能进入这项读取。Server 不可达或旧版无此接口时沿本机及已持久派单恢复，不把来源未核实的旧转发冒充用户。读取不是重投递或新的唤醒。
+3. 对超出 64 KiB 的最新历史原话保持内联引用。优先从本机已收记录取全文，清洁接替或旧数据缺失时经已领取身份向 Server 定向查原 input ID。只为需要恢复的原话制作临时只读文件，并在发出的引用中附可由 Owner 原生工具读取的路径。文件不改变 native tool catalogue、原消息、收件队列、workspace 文件或审批。全文不可读时明示该限制，不把更早原话当成最新。结束后清理临时文件，不向模型泄露 Runner 凭据。
+4. 在既有实际 turn/start fixture 上增补原 Issue Attention、真实旧版本 Runner 已消费且保留原 assignment 的复用/替换，以及干净后继通过引用读回超限原话的测试。记录新旧 Server 不可达时的范围，并沿同一 Review Task 复审。

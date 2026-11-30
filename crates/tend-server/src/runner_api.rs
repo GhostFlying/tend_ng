@@ -21,6 +21,7 @@ pub(crate) fn compatible_protocols(server_protocol: u32) -> RangeInclusive<u32> 
 pub struct Endpoint {
     runner: String,
     task: Option<String>,
+    owner_history: Option<(String, Option<String>)>,
 }
 
 impl Endpoint {
@@ -30,12 +31,26 @@ impl Endpoint {
             return Some(Self {
                 runner: runner.to_owned(),
                 task: None,
+                owner_history: None,
             });
+        }
+        if let Some((runner, path)) = path.split_once("/owner-history/") {
+            let (assignment, input) = path
+                .split_once('/')
+                .map_or((path, None), |(a, i)| (a, Some(i)));
+            return (valid_id(runner) && valid_id(assignment) && input.is_none_or(valid_id)).then(
+                || Self {
+                    runner: runner.to_owned(),
+                    task: None,
+                    owner_history: Some((assignment.to_owned(), input.map(str::to_owned))),
+                },
+            );
         }
         let (runner, task) = path.split_once("/reconcile/")?;
         (valid_id(runner) && valid_id(task)).then(|| Self {
             runner: runner.to_owned(),
             task: Some(task.to_owned()),
+            owner_history: None,
         })
     }
 }
@@ -78,6 +93,23 @@ fn handle(
     codebase_cli: &OsStr,
 ) -> Result<(u16, Value)> {
     let runner_id = &endpoint.runner;
+    if let Some((assignment, input)) = &endpoint.owner_history {
+        if request.method() != &Method::Get {
+            return Ok(api_error(405, "method not allowed"));
+        }
+        let original = match input {
+            Some(input) => store
+                .read_owner_original(runner_id, assignment, input)?
+                .map(serde_json::to_value),
+            None => store
+                .read_owner_history(runner_id, assignment)?
+                .map(serde_json::to_value),
+        };
+        return Ok(match original {
+            Some(body) => (200, body?),
+            None => api_error(404, "No readable Owner input under this assignment"),
+        });
+    }
     if request.method() != &Method::Post {
         return Ok(api_error(405, "method not allowed"));
     }

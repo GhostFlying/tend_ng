@@ -2,7 +2,8 @@ use super::{Store, run::LocalRun};
 use anyhow::{Result, ensure};
 use codex_app::ToolCall;
 use protocol::{
-    IssueDelivery, IssueInput, IssueInputCause, OwnerMessageHistory, WorkAction, WorkOperation,
+    IssueDelivery, IssueInput, IssueInputCause, OwnerHistorySnapshot, OwnerMessageHistory,
+    WorkAction, WorkOperation,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -54,7 +55,11 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
 }
 
 impl Store {
-    fn owner_message_history(&self, run: &LocalRun) -> Result<Vec<OwnerMessageHistory>> {
+    pub(crate) fn owner_message_history(
+        &self,
+        run: &LocalRun,
+        verified: Option<&OwnerHistorySnapshot>,
+    ) -> Result<Vec<OwnerMessageHistory>> {
         let exclude = run
             .inputs
             .iter()
@@ -66,6 +71,7 @@ impl Store {
         let mut query = self.0.prepare_cached(
             "SELECT i.payload FROM local_runs r JOIN local_issue_inputs i ON i.run_id = r.id
              WHERE r.assignment_id = ?1 AND r.id != ?2 AND r.turn_id IS NOT NULL
+               AND r.rowid > coalesce((SELECT rowid FROM local_runs WHERE id=?4 AND assignment_id=?1), 0)
                AND i.child_issue_id = ?3 AND i.payload->>'kind' = 'issue_message'
                AND (i.payload->'message'->'owner_source'->>'origin' IN ('issue_user','chat_user','feishu_owner')
                     OR (i.payload->'message'->'owner_source' IS NULL
@@ -76,7 +82,8 @@ impl Store {
             params![
                 run.assignment.placement.assignment_id,
                 run.id,
-                run.assignment.issue_id
+                run.assignment.issue_id,
+                verified.and_then(|snapshot| snapshot.frontier_run_id.as_deref()),
             ],
             |row| row.get::<_, String>(0),
         )?;
@@ -87,9 +94,10 @@ impl Store {
             })()
             .transpose()
         });
-        let snapshot = run
-            .assignment
-            .owner_message_history
+        let snapshot = verified
+            .map_or(&run.assignment.owner_message_history, |snapshot| {
+                &snapshot.messages
+            })
             .iter()
             .rev()
             .cloned()
@@ -97,11 +105,38 @@ impl Store {
         protocol::owner_message_history(local.chain(snapshot), &exclude)
     }
 
+    pub(crate) fn owner_original(
+        &self,
+        run: &LocalRun,
+        selected: &OwnerMessageHistory,
+    ) -> Result<Option<OwnerMessageHistory>> {
+        let payload: Option<String> = self
+            .0
+            .query_row(
+                "SELECT i.payload FROM local_issue_inputs i JOIN local_runs r ON r.id=i.run_id
+             JOIN received_assignments a ON a.id=r.assignment_id
+             WHERE i.id=?1 AND r.id!=?2 AND r.turn_id IS NOT NULL AND i.child_issue_id=?3
+               AND a.contract->>'issue_id'=?3",
+                params![selected.input_id, run.id, run.assignment.issue_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let input = serde_json::from_str(&payload)?;
+        Ok(OwnerMessageHistory::from_input(&input).filter(|original| {
+            original.issue_message_id == selected.issue_message_id
+                && original.source == selected.source
+        }))
+    }
+
     pub fn coordination_context(
         &self,
         run: &LocalRun,
         resumed: bool,
         review_artifact: Option<&std::path::Path>,
+        history: &crate::owner_input::History,
     ) -> Result<Option<String>> {
         let owner = run.assignment.uses_owner_input();
         if !owner
@@ -137,21 +172,6 @@ impl Store {
             delegations.collect::<Result<Vec<_>>>()?
         };
         delegations.reverse();
-        let prior_owner_messages = if !owner {
-            Vec::new()
-        } else if !resumed {
-            self.owner_message_history(run)?
-        } else if run
-            .inputs
-            .iter()
-            .any(|input| OwnerMessageHistory::from_input(input).is_some())
-        {
-            Vec::new()
-        } else {
-            // A native session can have compacted the exact words. A wake
-            // carrying only facts still gets the most recent user instruction.
-            self.owner_message_history(run)?.pop().into_iter().collect()
-        };
         // A replacement session also needs the previous inputs and accepted
         // operations, without repeating large histories on native reuse.
         let recovery = if !resumed {
@@ -169,7 +189,17 @@ impl Store {
                     params![run.assignment.placement.assignment_id, run.id, owner],
                     |row| row.get::<_, String>(0),
                 )?
-                .map(|raw| Ok(serde_json::from_str::<IssueInput>(&raw?)?));
+                .filter_map(|raw| {
+                    (|| -> Result<_> {
+                        let input: IssueInput = serde_json::from_str(&raw?)?;
+                        Ok((!history
+                            .messages
+                            .iter()
+                            .any(|item| item.input_id == input.input_id))
+                        .then_some(input))
+                    })()
+                    .transpose()
+                });
             let prior = if owner {
                 bounded_background(prior)?
             } else {
@@ -237,7 +267,8 @@ impl Store {
             && followup.is_none()
             && recovery.is_none()
             && review_artifact.is_none()
-            && prior_owner_messages.is_empty()
+            && history.messages.is_empty()
+            && history.coverage != Some("local_only")
         {
             return Ok(None);
         }
@@ -262,13 +293,19 @@ impl Store {
             struct OwnerContext<'a> {
                 #[serde(flatten)]
                 background: serde_json::Value,
-                #[serde(skip_serializing_if = "Vec::is_empty")]
-                prior_owner_messages: Vec<OwnerMessageHistory>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                owner_history_coverage: Option<&'static str>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                original_owner_message: Option<serde_json::Value>,
+                #[serde(skip_serializing_if = "<[OwnerMessageHistory]>::is_empty")]
+                prior_owner_messages: &'a [OwnerMessageHistory],
                 current_inputs: &'a [IssueInput],
             }
             serde_json::to_string(&OwnerContext {
                 background: snapshot,
-                prior_owner_messages,
+                owner_history_coverage: history.coverage,
+                original_owner_message: history.original_reference(),
+                prior_owner_messages: &history.messages,
                 current_inputs: &run.inputs,
             })?
         } else {

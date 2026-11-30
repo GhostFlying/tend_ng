@@ -1,11 +1,15 @@
 """Capture real Owner turn/start frames for an isolated staged-work fixture."""
 
+from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 import uuid
 
 import issue_title_app_server as app
+from work_turn_input import assignment as work_assignment, context as work_context
 
 TITLE = "候选切换 fixture"
 INITIAL = "最初只调查，不制作候选，也不执行切换。"
@@ -15,6 +19,7 @@ FOLLOWUP = "请报告候选和覆盖范围。普通留言不代表批准方案�
 QUESTION = "是否批准这份有版本的候选方案？"
 CHILD = "验证覆盖报告"
 PULL = "https://github.com/example/guide/pull/82"
+LARGE_GATE = GATE + "\n" + "原始覆盖记录。" * 4200
 
 
 def router():
@@ -89,7 +94,7 @@ def worker():
     params = req["params"]
     assert params["threadId"] == app.thread
     app.reply(req, {"turn": {"id": app.turn, "status": "inProgress", "items": []}})
-    assignment = json.loads(params["input"][0]["text"])
+    assignment = work_assignment(params["input"])
     title = assignment["work"]["title"]
     if title == CHILD:
         app.wait("emit-child-evidence")
@@ -101,6 +106,15 @@ def worker():
     else:
         assert title == TITLE
         frame = {"attempt": attempt, "turn": app.turn, "rpc": req}
+        reference = work_context(params["input"]).get("original_owner_message", {})
+        if "read_only_file" in reference:
+            path = Path(reference["read_only_file"])
+            assert stat.S_IMODE(path.stat().st_mode) == 0o400
+            assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+            assert "TEND_TOKEN" not in os.environ
+            body = path.read_bytes()
+            frame["original_read"] = {"input_id": reference["input_id"],
+                                      "bytes": len(body), "sha256": sha256(body).hexdigest()}
         app.save(f"owner-{params['clientUserMessageId']}.json", frame)
         if len(params["input"]) == 1:
             if "handoff" in assignment:

@@ -27,6 +27,7 @@ use std::{
 
 #[derive(Clone)]
 pub struct Runtime {
+    pub(crate) server: Arc<crate::Server>,
     pub proposal_approval: Arc<AtomicBool>,
     pub stage_attention: Arc<AtomicBool>,
     pub root: PathBuf,
@@ -583,6 +584,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
     };
     let mut may_have_started = false;
     let mut empty_thread_process = None;
+    let mut owner_history = crate::owner_input::History::default();
     let result = (|| {
         if store.has_stop(&run.assignment.placement.assignment_id)? {
             return Err(StopRequested(None).into());
@@ -637,7 +639,9 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             followup.remove("latest_report");
         }
         let input = serde_json::to_string(&input)?;
-        let context = store.coordination_context(run, reused, artifact.as_deref())?;
+        owner_history = crate::owner_input::History::prepare(store, run, reused, &runtime.server)?;
+        let context =
+            store.coordination_context(run, reused, artifact.as_deref(), &owner_history)?;
         let (text, context) = match (owner, context.as_deref()) {
             // App Server writes context first. For an Owner, put the
             // original dispatch before the actual input for this turn.

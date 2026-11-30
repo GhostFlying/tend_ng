@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+from hashlib import sha256
 import json
 from pathlib import Path
 import tempfile
@@ -10,6 +11,7 @@ from chat import server, wait_for
 from issue_title import Fixture, TESTS
 
 import owner_continuation_app_server as sample
+from work_turn_input import assignment as work_assignment, context as work_context
 
 APP = TESTS / "fixtures/owner_continuation_app_server.py"
 
@@ -116,7 +118,8 @@ def exercise(args, root, direct):
         wait_for(lambda: f.sql("SELECT json_extract(payload,'$.fact.state') FROM issue_inputs "
                                "WHERE task_id=? AND payload->>'watch_id'=?", task, proposal["watch"]),
                  lambda rows: rows == [("success",)], timeout=30)
-        latest = f.request(messages, {"operation_id": "coverage-gate", "text": sample.GATE})["message_id"]
+        gate = sample.LARGE_GATE if direct else sample.GATE
+        latest = f.request(messages, {"operation_id": "coverage-gate", "text": gate})["message_id"]
         [latest_input] = f.sql("SELECT id FROM issue_inputs WHERE task_id=? AND payload->'message'->>'id'=?", task, latest)
         wait_for(lambda: f.sql("SELECT id FROM local_issue_inputs WHERE id=?", latest_input[0], database="runner"), bool)
         assert not f.sql("SELECT input_id FROM proposal_decisions")
@@ -147,7 +150,7 @@ def exercise(args, root, direct):
         assert relay_index < fact_index < len(inputs) - 1
         fact = inputs[fact_index]
         assert fact["watch_id"] == proposal["watch"] and fact["fact"]["state"] == "success"
-        assert_issue_source(inputs[-1], latest, sample.GATE, issue)
+        assert_issue_source(inputs[-1], latest, gate, issue)
         if not direct:
             child_index, report = next((n, item) for n, item in enumerate(inputs)
                                        if item.get("message", {}).get("id") == child_id)
@@ -185,7 +188,21 @@ def exercise(args, root, direct):
         [note] = context["current_inputs"]
         assert_issue_source(note, followup, sample.FOLLOWUP, issue)
         assert history[-1] == {"input_id": latest_input[0], "issue_message_id": latest,
-                               "source": inputs[-1]["message"]["owner_source"], "text": sample.GATE}
+                               "source": inputs[-1]["message"]["owner_source"], "text": None if direct else gate}
+        if direct:
+            ref = context["original_owner_message"]
+            assert ref["input_id"] == latest_input[0]
+            assert fresh["original_read"] == {"input_id": latest_input[0], "bytes": len(gate.encode()),
+                                               "sha256": sha256(gate.encode()).hexdigest()}
+            wait_for(lambda: Path(ref["read_only_file"]).exists(), lambda exists: not exists)
+            assignment_id = assignment["placement"]["assignment_id"]
+            path = f"/api/v1/runners/next-runner/owner-history/{assignment_id}"
+            assert f.request(f"{path}/{latest_input[0]}")["text"] == gate
+            f.request(f"{path}/missing", status=404)
+            f.request(path.replace("/next-runner/", "/demo-runner/"), status=404)
+            assert not f.sql("SELECT id FROM local_issue_inputs WHERE id=?", latest_input[0], database="successor")
+        else:
+            assert "original_owner_message" not in context
         assert fresh["rpc"]["params"]["input"][1]["text"].index("prior_owner_messages") < (
             fresh["rpc"]["params"]["input"][1]["text"].rindex('"current_inputs"'))
         if not direct:
@@ -212,15 +229,116 @@ def exercise(args, root, direct):
         assert event["attention_id"] == proposal["id"] and "user_text" not in event
         if direct:
             assert event["input_id"] == approved["id"]
+            assert "user_source" not in event
             assert event["approval"] == {"version": 1, "decided_at": approved["decided_at"],
                                          "report_id": proposal["report"], "artifact_id": proposal["file"]}
         else:
             assert event["answer"] == "只核对证据。" and "approval" not in event
+            [(at,)] = f.sql("SELECT received_at FROM issue_attention_replies WHERE input_id=?", event["input_id"])
+            assert at is not None
+            assert event["user_source"] == {"origin": "issue_user", "conversation_id": issue,
+                                            "operation_id": "ordinary-answer", "author": "user",
+                                            "created_at": at}
         [latest_raw] = context["prior_owner_messages"]
         assert latest_raw["text"] == sample.FOLLOWUP and latest_raw["source"]["message_id"] == followup
 
     print(f"PASS {'direct Work Owner with a clean successor database' if direct else 'Coordinator on the same Runner'}: "
-          f"turn/start reused, replaced and handled the original Attention, {len(history)} exact prior messages, original Task {task}", flush=True)
+          f"turn/start reused, replaced and handled the original Attention, {len(history)} prior messages"
+          f"{' including a readable oversized original' if direct else ''}, original Task {task}", flush=True)
+    return frames
+
+
+def exercise_legacy(args, root):
+    """Old Runner consumes a relay, then a new binary keeps its assignment and DB."""
+    f = Fixture(args, root, APP)
+    f.gate("direct")
+    (root / "wait-mode").write_text("pending")
+    env = {**f.env, "GH_TOKEN": "fixture-read-token", "TEND_GITHUB_FIXTURE_DIR": str(root)}
+
+    def stopped(task, count):
+        rows = wait_for(lambda: f.sql(
+            "SELECT id, thread_id, assignment_id FROM local_runs WHERE state='stopped' AND assignment_id IN ("
+            "SELECT id FROM received_assignments WHERE task_id=?) ORDER BY rowid", task, database="runner"),
+            lambda rows: len(rows) >= count)
+        run_id, thread, assignment = rows[count - 1]
+        frame = f.read(f"owner-{run_id}.json")
+        assert frame["rpc"]["params"]["threadId"] == thread
+        return run_id, thread, assignment, frame
+
+    frames = []
+    with server(args.server, root, env, listen=f.address, router_fixture=APP,
+                github_cli=TESTS / "fixtures/github_cli.py"):
+        with f.run(binary=args.legacy_runner):
+            f.owners_ready()
+            source = f.send(sample.INITIAL)
+            issue = f.read("dispatch.json")["issue_id"]
+            task = f.cli("issue", "read", issue)["task_id"]
+            messages = f"/api/v1/issues/{issue}/messages"
+            proposal = f.read("proposal.json")
+            earlier = f.request(messages, {"operation_id": "older-scope", "text": "仍然只调查。"})["message_id"]
+            chat_id = f.send(sample.CANDIDATE)
+            relay = f.read("relay.json")
+            [(when,)] = f.sql("SELECT created_at FROM chat_messages WHERE id=?", chat_id)
+            [(input_id,)] = f.sql("SELECT id FROM issue_inputs WHERE task_id=? AND payload->'message'->>'id'=?",
+                                  task, relay["id"])
+            wait_for(lambda: f.sql("SELECT id FROM local_issue_inputs WHERE id=?", input_id, database="runner"), bool)
+            f.gate("finish-initial")
+            run_id, thread, original_assignment, legacy = stopped(task, 2)
+            frames.append(legacy)
+            assert legacy["attempt"] == "resumed"
+            legacy_work = work_assignment(legacy["rpc"]["params"]["input"])
+            assert "work_objective_kind" not in legacy_work
+            original = legacy_work["placement"]["assignment_id"]
+            assert original == original_assignment
+            [raw] = [item for item in work_context(legacy["rpc"]["params"]["input"])["child_inputs"]
+                     if item["input_id"] == input_id]
+            assert raw["message"]["text"] == sample.CANDIDATE and "owner_source" not in raw["message"]
+            wait_for(lambda: f.sql("SELECT run_id FROM issue_inputs WHERE id=?", input_id),
+                     lambda rows: rows == [(run_id,)])
+            wait_for(lambda: (root / "github-reads").exists(), bool)
+            wait_for(lambda: f.cli("issue", "read", issue), lambda x: x["status"] == "waiting")
+
+        # Only the binary changes. Neither frozen contract nor native
+        # thread is replaced. A CI wake carries no current user message.
+        with f.run():
+            (root / "wait-mode").write_text("matching")
+            f.sql("UPDATE pulls SET due_at=0 WHERE url=?", sample.PULL)
+            wait_for(lambda: f.sql("SELECT id FROM external_deliveries WHERE watch_id=?", proposal["watch"]), bool)
+            f.sql("UPDATE external_batches SET due_at=0 WHERE task_id=?", task)
+            _, resumed_thread, assignment, resumed = stopped(task, 3)
+            frames.append(resumed)
+            assert resumed_thread == thread and assignment == original and resumed["attempt"] == "resumed"
+            parts = resumed["rpc"]["params"]["input"]
+            dispatch = json.loads(parts[0]["text"])
+            assert dispatch["work_objective_kind"] == "initial_dispatch"
+            assert dispatch["source_message_id"] == source and dispatch["task_id"] == task
+            context = work_context(parts)
+            assert context["owner_history_coverage"] == "verified_with_server"
+            assert [item["kind"] for item in context["child_inputs"]] == ["external_fact"]
+            newest = {"input_id": input_id, "issue_message_id": relay["id"], "text": sample.CANDIDATE,
+                      "source": {"origin": "chat_user", "conversation_id": "main", "message_id": chat_id,
+                                 "author": "user", "created_at": when}}
+            assert context["prior_owner_messages"] == [newest]
+
+            f.gate("missing-" + thread)
+            fresh_note = f.request(messages, {"operation_id": "fresh-note", "text": sample.FOLLOWUP})["message_id"]
+            _, fresh_thread, assignment, fresh = stopped(task, 4)
+            frames.append(fresh)
+            assert fresh_thread != thread and assignment == original and fresh["attempt"] == "missing_then_fresh"
+            parts = fresh["rpc"]["params"]["input"]
+            assert json.loads(parts[0]["text"]) == dispatch
+            context = work_context(parts)
+            assert context["owner_history_coverage"] == "verified_with_server"
+            assert [item["issue_message_id"] for item in context["prior_owner_messages"]] == [earlier, relay["id"]]
+            assert context["prior_owner_messages"][-1] == newest
+            [current] = context["child_inputs"]
+            assert current["message"]["id"] == fresh_note
+            # Reads never requeue or rewrite the consumed legacy input.
+            assert f.sql("SELECT run_id FROM issue_inputs WHERE id=?", input_id) == [(run_id,)]
+            assert f.sql("SELECT run_id, payload->'message'->'owner_source' FROM local_issue_inputs WHERE id=?",
+                         input_id, database="runner") == [(run_id, None)]
+    print(f"PASS real legacy Runner consumption: verified Chat original in both reused and fresh turn/start "
+          f"on unchanged assignment {original}", flush=True)
     return frames
 
 
@@ -229,6 +347,7 @@ def main():
     for binary in ("server", "cli", "runner"):
         parser.add_argument(binary, type=lambda value: Path(value).resolve())
     parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--legacy-runner", type=lambda value: Path(value).resolve())
     args = parser.parse_args()
     args.web = False
     evidence = []
@@ -236,6 +355,9 @@ def main():
         with tempfile.TemporaryDirectory(prefix="tend-owner-continuation-") as directory:
             evidence.append({"owner": "direct_work" if direct else "coordinator",
                              "frames": exercise(args, Path(directory), direct)})
+    if args.legacy_runner:
+        with tempfile.TemporaryDirectory(prefix="tend-owner-legacy-") as directory:
+            evidence.append({"owner": "legacy_direct_work", "frames": exercise_legacy(args, Path(directory))})
     if args.evidence:
         args.evidence.write_text(json.dumps(evidence, ensure_ascii=False) + "\n")
 

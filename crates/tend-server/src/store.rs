@@ -23,6 +23,7 @@ mod issue_title;
 pub(crate) mod maintenance;
 mod native_replies;
 mod notification;
+mod owner_history;
 pub(crate) mod proposals;
 pub(crate) mod pull;
 mod reclaim;
@@ -123,7 +124,8 @@ const ISSUE_RUN_REOPENS_SCHEMA: i64 = 68;
 const ATTENTION_WITHDRAWAL_SCHEMA: i64 = 69;
 const ISSUE_GROUP_SCHEMA: i64 = 70;
 const BOARD_IDLE_BACKLOG_SCHEMA: i64 = 71;
-pub(crate) const SCHEMA_VERSION: i64 = BOARD_IDLE_BACKLOG_SCHEMA;
+const ISSUE_ANSWER_PROVENANCE_SCHEMA: i64 = 72;
+pub(crate) const SCHEMA_VERSION: i64 = ISSUE_ANSWER_PROVENANCE_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -468,6 +470,9 @@ impl Store {
         }
         if version < BOARD_IDLE_BACKLOG_SCHEMA {
             board::reconcile_legacy(&tx)?;
+        }
+        if version < ISSUE_ANSWER_PROVENANCE_SCHEMA {
+            attention::migrate_answer_provenance(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

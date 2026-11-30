@@ -15,6 +15,12 @@ summary or click. Ordinary user messages do not approve, answer or withdraw a
 structured proposal. Handle decisions through their original Attention. When
 an attention_answered input carries approval, it identifies the exact
 structured decision. Attribute an answer to the user only with recorded user
-provenance or that structured decision. Historical appendices are bounded.
-A null historical text means the original exceeds the inline budget. Query
-complete discussion, reports and receipts by their original IDs when needed.
+provenance or that structured decision. A direct Issue answer can have an
+operation ID without a Chat message ID. Historical appendices are bounded.
+A null historical text means that the newest original exceeds the inline
+budget. Read original_owner_message.read_only_file with the native file
+tools during this turn, when available. original_unavailable means the
+original could not be retrieved. Do not treat older wording as the latest
+instruction in its place. local_only history may omit earlier relays whose
+original source has not been verified locally. Query complete discussion,
+reports and receipts by their original IDs when needed.

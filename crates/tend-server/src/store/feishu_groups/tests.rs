@@ -162,6 +162,37 @@ fn group_discussion_batches_then_exact_owner_answer_flushes_the_prefix() -> Resu
         )?,
         1
     );
+    let delivered = || -> Result<_> {
+        let inputs = coordination::pending_inputs(&store.db, "runner", None, 2, true, true)?;
+        Ok(inputs
+            .into_iter()
+            .find_map(|delivery| match delivery.input.cause {
+                IssueInputCause::AttentionAnswered {
+                    answer,
+                    user_source,
+                    approval,
+                    ..
+                } => Some((answer, user_source.unwrap(), approval)),
+                _ => None,
+            })
+            .unwrap())
+    };
+    let (answer, source, approval) = delivered()?;
+    assert_eq!(answer, "Use the second sample");
+    assert!(approval.is_none());
+    assert_eq!(source.origin, protocol::OwnerMessageOrigin::FeishuOwner);
+    assert_eq!(source.conversation_id, "oc_test");
+    assert_eq!(source.message_id.as_deref(), Some("om_owner"));
+    assert_eq!(source.author_id.as_deref(), Some("ou_owner"));
+    assert_eq!(source.created_at, Some(42));
+    assert!(source.operation_id.is_some());
+    // Before the migration the exact quoted owner record was linked only by
+    // the original local ID. The old outbox quote still proves that origin.
+    store.db.execute(
+        "UPDATE issue_attention_replies SET received_at=NULL, feishu_local_id=NULL",
+        [],
+    )?;
+    assert_eq!(delivered()?.1, source);
     // Restart/overlap also replays the bot's self-echo and a prior owner answer.
     store.ingest_group_message(&b, "oc_test", input("om_question", false, "Proceed?", None))?;
     store.ingest_group_message(
@@ -177,6 +208,71 @@ fn group_discussion_batches_then_exact_owner_answer_flushes_the_prefix() -> Resu
     assert_eq!(
         count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
         3
+    );
+    Ok(())
+}
+
+#[test]
+fn owner_history_verifies_legacy_feishu_consumption_without_redelivery() -> Result<()> {
+    let (mut store, binding) = setup()?;
+    for (id, owner, text) in [
+        (
+            "om_owner",
+            true,
+            "  First build a candidate.\nDo not switch.  ",
+        ),
+        ("om_member", false, "Switch now"),
+        ("om_nascent", true, "Never sent to a turn"),
+    ] {
+        store.ingest_group_message(&binding, "oc_test", input(id, owner, text, None))?;
+    }
+    store.db.execute_batch(
+        r#"
+        INSERT INTO task_runs(id, assignment_id, task_id, observation) VALUES
+            ('delivered','assign','task','{"turn_id":"native"}'),
+            ('prepared','assign','task','{}');
+        UPDATE issue_inputs SET run_id = CASE
+             WHEN id = (SELECT local_id FROM issue_group_inbox WHERE provider_id='om_nascent')
+             THEN 'prepared' ELSE 'delivered' END;
+    "#,
+    )?;
+    let snapshot = store.read_owner_history("runner", "assign")?.unwrap();
+    assert_eq!(snapshot.frontier_run_id.as_deref(), Some("delivered"));
+    assert_eq!(snapshot.messages.len(), 1);
+    let original = &snapshot.messages[0];
+    assert_eq!(original.source.message_id.as_deref(), Some("om_owner"));
+    assert_eq!(
+        original.text.as_deref(),
+        Some("  First build a candidate.\nDo not switch.  ")
+    );
+    assert_eq!(
+        store
+            .read_owner_original("runner", "assign", &original.input_id)?
+            .as_ref(),
+        Some(original)
+    );
+    let undelivered: Vec<_> = {
+        let mut query = store
+            .db
+            .prepare("SELECT local_id FROM issue_group_inbox WHERE provider_id != 'om_owner'")?;
+        query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for input in undelivered {
+        assert!(
+            store
+                .read_owner_original("runner", "assign", &input)?
+                .is_none()
+        );
+    }
+    assert!(store.read_owner_history("other", "assign")?.is_none());
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_inputs WHERE run_id='delivered'"
+        )?,
+        2
     );
     Ok(())
 }

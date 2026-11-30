@@ -78,7 +78,7 @@ Server 启用 Issue 飞书群后，Owner 可用 `tend_manage_feishu_group` 为�
 
 Runner 上负责 Issue 的 Coordinator 和 Work Agent（包括直接拥有顶层 Issue 的 Work Agent）先收到标记为 `initial_dispatch` 的原派单，再收到按持久收件顺序排列的 `current_inputs`。原派单保留初始授权与未被更新的约束。普通用户原话可以更新工作阶段。子项事实、飞书其他群成员的建议及生成材料不等同于用户指令。原消息、转投记录、作者、渠道和时间分别可追溯。结构化审批仍沿原 Attention 唤醒，只在确有决定记录时附原版本、报告、原件与决定时间。
 
-替换 session 最多前置 8 条已送达的用户原话（合计不超过 64 KiB 序列化正文），跨 assignment 时从已送达的原 Issue 记录恢复。若复用原 session 但本轮没有新的用户指令，仅前置最近一条。极长的历史消息以内联引用保留原身份，当前批次不截断。其他背景附录各自最多 32 条及 64 KiB，原讨论、交付和回执仍沿已有入口按需查阅。此投影不修改原消息、队列、审批或线程复用规则。 [Owner 续跑实施与验收](plans/owner-continuation-input.md)
+替换 session 最多前置 8 条已送达的用户原话（合计不超过 64 KiB 序列化正文）。若复用原 session 但本轮没有新的用户指令，仅前置最近一条。Runner 经当前已领取的 assignment 读取 Server 核实的原 Issue 已送达记录，并补上 Server 前沿之后已在本机送入的消息。Server 不可达或不支持时沿已有本机记录恢复，已失去来源证据的旧转达不冒充用户。超限的最新原话以内联引用保留原身份，并在原件可读时提供本轮专用临时只读文件。当前批次不截断。其他背景附录各自最多 32 条及 64 KiB，原讨论、交付和回执仍沿已有入口按需查阅。此投影不修改原消息、队列、审批或线程复用规则。 [Owner 续跑实施与验收](plans/owner-continuation-input.md)
 
 新 session 按需查询完整讨论、交付文件、操作回执和执行原件。旧 Tend 的 Issue 上下文曾内联历史工具结果，连续调用时会把上次查询结果再次包入正文。后来修复为保留原件引用及按 ID 读取完整正文。 [旧 Tend 故障记录](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/plans/native-event-ingress-and-context-projection.md#L3-L8) · [修复及回归用例](https://github.com/GhostFlying/tend/blob/83bc15ae/internal/app/context_tool_originals_test.go#L12-L59)
 

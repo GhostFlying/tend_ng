@@ -45,6 +45,20 @@ pub(super) fn migrate_issue_replies(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn migrate_answer_provenance(db: &Connection) -> Result<()> {
+    // Some migration fixtures rewind only an adjacent schema.
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('issue_attention_replies') WHERE name='received_at')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        db.execute_batch(
+            "ALTER TABLE issue_attention_replies ADD COLUMN received_at INTEGER;
+             ALTER TABLE issue_attention_replies ADD COLUMN feishu_local_id TEXT;",
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn migrate_report_dependencies(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS attention_report_dependencies (
@@ -320,7 +334,8 @@ pub(super) fn project_owner_answer(db: &Connection, input: &mut IssueInput) -> R
                     OwnerMessageOrigin::ChatUser
                 },
                 conversation_id: row.get(1)?,
-                message_id: row.get(0)?,
+                message_id: Some(row.get(0)?),
+                operation_id: None,
                 author: if material {
                     "discussion handoff".into()
                 } else {
@@ -331,6 +346,45 @@ pub(super) fn project_owner_answer(db: &Connection, input: &mut IssueInput) -> R
             })
         })
         .optional()?;
+    if user_source.is_none() {
+        // Legacy Feishu answers shared the local message ID as operation ID.
+        // Require the original owner's message, exact quote and scope, not a
+        // display author or a coincidentally matching string.
+        *user_source = db.prepare_cached(
+            "SELECT r.operation_id, r.scope_issue_id, r.received_at, f.chat, f.provider_id,
+                    f.author_id, m.author, m.created_at
+             FROM issue_attention_replies r JOIN attentions a ON a.answer_input_id = r.input_id
+             LEFT JOIN issue_group_inbox f ON f.is_owner AND f.local_id = coalesce(r.feishu_local_id, r.operation_id)
+                 AND (r.feishu_local_id IS NOT NULL OR (r.received_at IS NULL AND EXISTS (
+                    SELECT 1 FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
+                     WHERE o.provider_id=f.parent_id AND b.chat_id=f.chat AND o.kind='attention'
+                       AND o.source=r.attention_id AND o.proposal_version IS NULL)))
+             LEFT JOIN issue_messages m ON m.id=f.local_id AND m.issue_id=r.scope_issue_id AND m.text=a.answer
+             WHERE r.input_id=?1",
+        )?.query_row([&input.input_id], |row| {
+            let operation_id = Some(row.get(0)?);
+            Ok(if let Some(author) = row.get(6)? {
+                OwnerMessageSource {
+                    origin: OwnerMessageOrigin::FeishuOwner,
+                    conversation_id: row.get(3)?,
+                    message_id: Some(row.get(4)?),
+                    operation_id, author,
+                    author_id: Some(row.get(5)?),
+                    created_at: row.get(7)?,
+                }
+            } else {
+                OwnerMessageSource {
+                    origin: OwnerMessageOrigin::IssueUser,
+                    conversation_id: row.get(1)?,
+                    message_id: None,
+                    operation_id,
+                    author: "user".into(),
+                    author_id: None,
+                    created_at: row.get(2)?,
+                }
+            })
+        }).optional()?;
+    }
     *approval = db
         .prepare_cached(
             "SELECT d.version, v.report_id, v.artifact_id, d.decided_at FROM proposal_decisions d
@@ -492,7 +546,7 @@ impl Store {
         request: &AnswerIssueAttention,
     ) -> Result<IssueReply> {
         let (tx, timing) = super::timing::begin(&mut self.db, "issue_attention_answer")?;
-        let reply = record_issue_answer(&tx, scope, id, request)?;
+        let reply = record_issue_answer(&tx, scope, id, request, None)?;
         if matches!(reply, IssueReply::Recorded(_)) {
             super::board::refresh(&tx)?;
         }
@@ -820,6 +874,7 @@ pub(super) fn record_issue_answer(
     scope: &str,
     id: &str,
     request: &AnswerIssueAttention,
+    feishu_local_id: Option<&str>,
 ) -> Result<IssueReply> {
     let receipt = |answer| {
         IssueReply::Recorded(IssueAttentionReceipt {
@@ -882,9 +937,10 @@ pub(super) fn record_issue_answer(
     let input = protocol::new_id();
     answer_task(tx, id, &issue, &task, &input, &request.text, None)?;
     tx.execute(
-            "INSERT INTO issue_attention_replies (operation_id, scope_issue_id, owner_issue_id, attention_id, input_id)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![request.operation_id, scope, issue, id, input],
+            "INSERT INTO issue_attention_replies
+                (operation_id, scope_issue_id, owner_issue_id, attention_id, input_id, received_at, feishu_local_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, unixepoch(), ?6)",
+            params![request.operation_id, scope, issue, id, input, feishu_local_id],
         )?;
     Ok(receipt(request.text.clone()))
 }
