@@ -1112,6 +1112,40 @@ fn handle(
         }
         return Ok((200, json!({"chat_ids": store.archived_chats()?})));
     }
+    if let Some((issue, rest)) = path
+        .strip_prefix("/api/v1/issues/")
+        .and_then(|tail| tail.split_once("/deliveries/"))
+        .filter(|(issue, _)| protocol::valid_id(issue))
+    {
+        if request.method() != &Method::Get {
+            return Ok(api_error(405, "method not allowed"));
+        }
+        let after = if query.is_empty() {
+            Some(0)
+        } else {
+            query
+                .strip_prefix("after=")
+                .and_then(|value| value.parse::<i64>().ok())
+                .filter(|n| *n >= 0)
+        };
+        let Some(after) = after else {
+            return Ok(api_error(400, "invalid delivery evidence cursor"));
+        };
+        let evidence = if let Some(seed) = rest
+            .strip_prefix("batch/")
+            .filter(|id| protocol::valid_id(id))
+        {
+            store.issue_delivery_batch(issue, seed, after)?
+        } else if let Ok(entry) = rest.parse::<i64>() {
+            store.issue_delivery_evidence(issue, entry, after)?
+        } else {
+            None
+        };
+        return Ok(match evidence {
+            Some(evidence) => (200, serde_json::to_value(evidence)?),
+            None => api_error(404, "Issue delivery not found"),
+        });
+    }
     let target = path
         .strip_suffix("/messages")
         .and_then(|path| {
@@ -1126,11 +1160,25 @@ fn handle(
 
     match request.method() {
         Method::Get => {
-            let Some(before) = page_cursor(query) else {
+            let delivery_cursor = issue
+                .then(|| {
+                    if query == "timeline=deliveries" {
+                        Some("")
+                    } else {
+                        query.strip_prefix("timeline=deliveries&")
+                    }
+                })
+                .flatten();
+            let Some(before) = page_cursor(delivery_cursor.unwrap_or(query)) else {
                 return Ok(api_error(400, "invalid message cursor"));
             };
             if issue {
-                return Ok(match store.issue_messages(id, before)? {
+                let page = if delivery_cursor.is_some() {
+                    store.issue_delivery_page(id, before)?
+                } else {
+                    store.issue_messages(id, before)?
+                };
+                return Ok(match page {
                     Some(mut page) => {
                         if let Some(preview) = router_agent_preview(router) {
                             let name = preview.name();

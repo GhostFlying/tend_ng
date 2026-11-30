@@ -25,6 +25,15 @@ async function open(viewport, mockClock = false) {
   page.on("console", (message) => {
     if (message.type() === "warning") errors.push(message.text());
   });
+  // This regression asserts the compatibility projection and its countdown.
+  await page.route(
+    "**/api/v1/issues/*/messages?timeline=deliveries*",
+    (route) => {
+      const url = new URL(route.request().url());
+      url.searchParams.delete("timeline");
+      return route.continue({ url: url.toString() });
+    },
+  );
   await page.goto(issueUrl);
   await page.getByLabel("访问令牌").fill(token);
   await page.getByRole("button", { name: "连接", exact: true }).click();
@@ -120,10 +129,12 @@ try {
     release = resolve;
   });
   let followupReads = 0;
-  const messagesPath = "**/api/v1/issues/*/messages";
+  const messagesPath = "**/api/v1/issues/*/messages?timeline=deliveries";
   await mobile.route(messagesPath, async (route) => {
     followupReads += 1;
-    const snapshot = await route.fetch();
+    const url = new URL(route.request().url());
+    url.searchParams.delete("timeline");
+    const snapshot = await route.fetch({ url: url.toString() });
     nextPoll(await snapshot.json());
     await resume;
     await route.fulfill({ response: snapshot });

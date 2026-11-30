@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from urllib.request import Request, urlopen
 
 from chat import server, wait_for
 from issue_chat import TESTS, free_port, prepare
@@ -31,6 +32,13 @@ def main():
             with sqlite3.connect(root / f"{database}.sqlite") as db:
                 return db.execute(statement, values).fetchall()
 
+        def deliveries(issue):
+            request = Request(f"http://{addr}/api/v1/issues/{issue}/messages?timeline=deliveries",
+                              headers={"Authorization": f"Bearer {env['TEND_TOKEN']}"})
+            with urlopen(request, timeout=6) as response:
+                return [row for row in json.load(response)["delivery_entries"]
+                        if row["event"] and row["event"]["kind"] == "external_fact"]
+
         def require(message, number, event, state, op, **fields):
             return cli("pr", "require", message, json.dumps({
                 "url": PULL + str(number), "event": event, "state": state, **fields
@@ -49,6 +57,7 @@ def main():
             [[task, due]] = sql("SELECT task_id, due_at FROM external_batches")
             assert task == cli("issue", "read", issue["id"])["task_id"] and due > 0
             assert sql("SELECT COUNT(*) FROM external_deliveries") == [(2,)]
+            assert deliveries(issue["id"]) == [], "A watch match is not yet a Task input"
             sql("UPDATE external_batches SET due_at = 0")
             rows = wait_for(lambda: sql("SELECT task_id,payload FROM issue_inputs"), lambda rows: len(rows) == 2)
             for target, raw in rows:
@@ -56,6 +65,11 @@ def main():
                 assert target == task and receipt["child_issue_id"] == issue["id"]
                 assert receipt["mode"] == "required"
             assert sql("SELECT COUNT(*) FROM external_route_batches") == [(0,)]
+
+            projected = deliveries(issue["id"])
+            assert {row["event"]["fact"]["fact"]["event"] for row in projected} == {"pull", "ci"}
+            assert all(row["receipts"]["receipts"][0]["mode"] == "required" for row in projected)
+            assert all(row["receipts"]["receipts"][0]["state"] == "queued" for row in projected)
 
             topic = cli("chat", "send", "main", "Subscribe to demo CI.")["message_id"]
             wait_for(lambda: sql("SELECT id FROM external_routes WHERE mode = 'optional'"), bool)
@@ -94,6 +108,7 @@ def main():
             assert facts.keys() == {"pinned-head", optional, "unassigned-open"}, facts
             assert facts["pinned-head"]["head_sha"] == "b" * 40
             assert facts["pinned-head"]["run_id"] == "13"
+            assert len(deliveries(issue["id"])) == 2, "Router-only facts are not Issue deliveries"
 
     print("PASS observed PR state, required Issue and Router routes, native subscriptions, and one batch per recipient")
 

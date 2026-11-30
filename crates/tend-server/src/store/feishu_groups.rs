@@ -588,10 +588,19 @@ fn apply_quoted_answer(
                     version: *version,
                     from_issue: false,
                 };
-                answered = matches!(
-                    super::proposals::record_approval(db, source_chat, id, &request)?,
-                    super::proposals::Approval::Recorded(_)
-                );
+                let prior: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM proposal_decisions WHERE attention_id=?1)",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if let super::proposals::Approval::Recorded(decision) =
+                    super::proposals::record_approval(db, source_chat, id, &request)?
+                {
+                    if !prior {
+                        super::issue_deliveries::attach_feishu_decision(db, &decision.id, local)?;
+                    }
+                    answered = true;
+                }
             }
             None => {
                 let request = AnswerIssueAttention {
@@ -602,6 +611,12 @@ fn apply_quoted_answer(
                     attention::record_issue_answer(db, issue, id, &request, Some(local))?,
                     attention::IssueReply::Recorded(_)
                 );
+                if answered && let Some(input) = db.query_row(
+                    "SELECT input_id FROM issue_attention_replies WHERE operation_id=?1 AND feishu_local_id=?1",
+                    [local], |r| r.get::<_, String>(0),
+                ).optional()? {
+                    super::issue_deliveries::attach_feishu_decision(db, &input, local)?;
+                }
             }
             Some(_) => {}
         }

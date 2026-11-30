@@ -19,6 +19,7 @@ mod followup;
 mod handoff;
 pub(crate) mod implementation_usage;
 mod issue_chat;
+mod issue_deliveries;
 mod issue_receipts;
 mod issue_review_receipts;
 mod issue_title;
@@ -130,7 +131,8 @@ const ISSUE_ANSWER_PROVENANCE_SCHEMA: i64 = 72;
 const ISSUE_INPUT_RECEIPTS_SCHEMA: i64 = 73;
 const ISSUE_GROUP_REPORT_PARTS_SCHEMA: i64 = 74;
 const ISSUE_REVIEW_COMMENT_RECEIPTS_SCHEMA: i64 = 75;
-pub(crate) const SCHEMA_VERSION: i64 = ISSUE_REVIEW_COMMENT_RECEIPTS_SCHEMA;
+const ISSUE_BUSINESS_DELIVERY_SCHEMA: i64 = 76;
+pub(crate) const SCHEMA_VERSION: i64 = ISSUE_BUSINESS_DELIVERY_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -489,6 +491,7 @@ impl Store {
         if version < ISSUE_REVIEW_COMMENT_RECEIPTS_SCHEMA {
             issue_review_receipts::migrate(&tx)?;
         }
+        issue_deliveries::initialize(&tx, version < ISSUE_BUSINESS_DELIVERY_SCHEMA)?;
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -514,6 +517,7 @@ impl Store {
 
     pub fn open(path: &Path) -> Result<Self> {
         let store = Self::connect(path)?;
+        issue_deliveries::initialize(&store.db, false)?;
         board::install_tracking(&store.db)?;
         Ok(store)
     }
@@ -523,6 +527,7 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", true)?;
         db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "temp_store", "MEMORY")?;
         Ok(Self { db })
     }
 

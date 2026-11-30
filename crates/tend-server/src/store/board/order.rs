@@ -66,8 +66,7 @@ pub(crate) fn reconcile_legacy(db: &Connection) -> Result<()> {
 // again after either commit or rollback. None of these triggers write to WAL.
 pub(crate) fn install_tracking(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "PRAGMA temp_store = MEMORY;
-         CREATE TEMP TABLE board_dirty (id TEXT PRIMARY KEY, created INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+        "CREATE TEMP TABLE board_dirty (id TEXT PRIMARY KEY, created INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
          CREATE TEMP TRIGGER board_new_issue AFTER INSERT ON main.issues BEGIN
              INSERT INTO board_dirty(id, created) VALUES (NEW.id, 1)
              ON CONFLICT(id) DO UPDATE SET created = 1;

@@ -1,0 +1,87 @@
+.issue-delivery-row {
+  margin-block: 0.25rem;
+  padding: 0.65rem 0.8rem;
+  border-left: 2px solid var(--border);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 0.86rem;
+}
+
+.issue-delivery-heading,
+.issue-delivery-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.3rem 0.65rem;
+}
+
+.issue-delivery-heading > :not(strong),
+.issue-delivery-meta,
+.issue-delivery-ids {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.issue-delivery-details,
+.issue-delivery-original {
+  margin-top: 0.35rem;
+  font-size: 0.82rem;
+  text-align: left;
+}
+
+.issue-delivery-details > summary,
+.issue-delivery-original > summary,
+.issue-delivery-ids > summary {
+  cursor: pointer;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.issue-delivery-details > summary {
+  color: var(--muted);
+}
+
+.issue-delivery-details > summary:hover {
+  color: var(--label);
+}
+
+.issue-delivery-evidence {
+  margin: 0.4rem 0 0;
+  padding-left: 0.85rem;
+  list-style: none;
+}
+
+.issue-delivery-evidence > li {
+  margin: 0.5rem 0;
+}
+
+.issue-delivery-meta [data-state="received"] {
+  font-weight: 600;
+}
+
+.issue-delivery-ids dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  margin: 0.25rem 0;
+  gap: 0.2rem 0.65rem;
+  overflow-wrap: anywhere;
+}
+
+.issue-delivery-ids dd {
+  margin: 0;
+}
+
+.issue-delivery-body,
+.issue-delivery-ids pre {
+  margin: 0.3rem 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.issue-delivery-refresh {
+  margin-inline-end: 0.65rem;
+}
+
+.approval-event > .issue-delivery-details {
+  flex-basis: 100%;
+}

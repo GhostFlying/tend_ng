@@ -191,6 +191,8 @@ pub struct IssueMessagePage {
     pub approvals: Vec<IssueApprovalEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipts: Option<IssueInputReceipts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_entries: Option<Vec<IssueDeliveryEntry>>,
 }
 
 /// Outstanding delayed Issue messages in the selected timeline, independent of
@@ -258,4 +260,76 @@ pub fn retired_rollout_ids(path: &str) -> Option<(&str, &str)> {
         .strip_suffix("/rollout")?
         .split_once("/runs/")?;
     (crate::valid_id(origin) && crate::valid_id(run)).then_some((origin, run))
+}
+
+/// The delivery timeline uses its own cursor. Legacy message clients keep
+/// paging by the original issue_messages sequence.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct IssueDeliveryEntry {
+    pub seq: i64,
+    pub recorded_ms: Option<i64>,
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub approval: Option<IssueApprovalEvent>,
+    pub event: Option<IssueDeliveryOriginal>,
+    pub receipts: IssueDeliveryEvidencePage,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct IssueDeliveryOriginal {
+    pub kind: String,
+    pub source_issue: IssueDeliveryIssue,
+    pub source_task: Option<String>,
+    pub source_run: Option<String>,
+    /// Original business fact. Not an instruction or authority to act.
+    pub fact: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct IssueDeliveryIssue {
+    pub id: String,
+    pub number: i64,
+    pub title: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct IssueDeliveryEvidencePage {
+    pub receipts: Vec<IssueDeliveryEvidence>,
+    pub next_after: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct IssueDeliveryEvidence {
+    pub id: String,
+    pub entry_seq: i64,
+    pub kind: String,
+    pub message_id: Option<String>,
+    pub mode: Option<String>,
+    pub watch_id: Option<String>,
+    pub source_issue: IssueDeliveryIssue,
+    pub source_task: Option<String>,
+    pub source_run: Option<String>,
+    pub target_issue: IssueDeliveryIssue,
+    pub task_id: String,
+    pub enqueued_task: Option<String>,
+    pub assignment_id: Option<String>,
+    pub agent_name: Option<String>,
+    pub run_id: Option<String>,
+    pub enqueued_ms: Option<i64>,
+    pub received_ms: Option<i64>,
+    pub due_ms: Option<i64>,
+    pub batch: bool,
+    pub state: IssueDeliveryEvidenceState,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueDeliveryEvidenceState {
+    Delayed,
+    Queued,
+    Received,
+    Unconfirmed,
+    Undelivered,
+    Requeued,
 }

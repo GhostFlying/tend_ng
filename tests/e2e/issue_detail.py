@@ -12,6 +12,7 @@ import tempfile
 
 from chat import server
 from issue_chat import WEB
+from issue_business_deliveries import restore_previous_projection_schema
 
 REPORT = """已交付 **两份评审原件**。请确认是否采用推荐方案。
 
@@ -137,9 +138,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="tend-issue-detail-") as directory:
         root = Path(directory)
         env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": token}
-        with server(args.server, root, env, web_dir=WEB / "dist") as address:
+        with server(args.server, root, env):
             seed(root)
-
+        with closing(sqlite3.connect(root / "server.sqlite")) as db:
+            restore_previous_projection_schema(db)
+        with server(args.server, root, env, web_dir=WEB / "dist") as address:
             def get(path, authenticated=True):
                 with closing(http.client.HTTPConnection(address, timeout=5)) as connection:
                     headers = {"Authorization": f"Bearer {token}"} if authenticated else {}

@@ -1,0 +1,501 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  chatLink,
+  download,
+  issueLink,
+  readIssueDeliveryEvidence,
+  type IssueDeliveryEntry,
+  type IssueDeliveryEvidencePage,
+  type IssueDeliveryIssue,
+  type IssueDeliveryReceipt,
+} from "./api";
+import { markdownLink } from "./Markdown";
+import "./issue-delivery.css";
+
+const stateLabels = {
+  delayed: "等候合并窗口",
+  queued: "已入队，未确认收件",
+  received: "已确认原生收件",
+  unconfirmed: "缺少原生收件证据",
+  undelivered: "未送达原回合",
+  requeued: "原回合未送达，已改排队",
+};
+
+const modeLabels: Record<string, string> = {
+  optional: "订阅",
+  required: "必送",
+  wait: "等待条件",
+  steer: "Steer",
+  review_assignment: "首次审阅派发",
+};
+
+function IssueRef({ issue }: { issue: IssueDeliveryIssue }) {
+  return (
+    <a title={issue.title} href={issueLink(issue.id, issue.number)}>
+      #{issue.number}
+    </a>
+  );
+}
+
+function EventTime({ ms }: { ms: number }) {
+  const time = new Date(ms);
+  return (
+    <time dateTime={time.toISOString()} title={time.toLocaleString()}>
+      {time.toLocaleString(undefined, {
+        dateStyle: "short",
+        timeStyle: "short",
+      })}
+    </time>
+  );
+}
+
+function RunRef({ run, issue }: { run: string; issue: IssueDeliveryIssue }) {
+  return (
+    <a
+      href={`${issueLink(issue.id, issue.number)}#message-${encodeURIComponent(run)}`}
+    >
+      原 Run
+    </a>
+  );
+}
+
+function EvidenceList({
+  receipts,
+  issue,
+  inBatch,
+}: {
+  receipts: IssueDeliveryReceipt[];
+  issue: string;
+  inBatch?: boolean;
+}) {
+  return (
+    <ul className="issue-delivery-evidence">
+      {receipts.map((receipt) => (
+        <li key={receipt.id}>
+          <div className="issue-delivery-meta">
+            <IssueRef issue={receipt.target_issue} />
+            <strong>{receipt.agent_name || "收件 Owner 未确认"}</strong>
+            <span data-state={receipt.state}>{stateLabels[receipt.state]}</span>
+            {receipt.mode && (
+              <span>{modeLabels[receipt.mode] ?? receipt.mode}</span>
+            )}
+          </div>
+          <div className="issue-delivery-meta">
+            <span>
+              来源 <IssueRef issue={receipt.source_issue} />
+            </span>
+            {receipt.source_run && (
+              <RunRef run={receipt.source_run} issue={receipt.source_issue} />
+            )}
+            {inBatch && (
+              <a
+                href={`#message-${encodeURIComponent(receipt.message_id ?? `delivery-${receipt.entry_seq}`)}`}
+              >
+                原消息 / 事实
+              </a>
+            )}
+            {!receipt.mode && receipt.kind === "attention_answered" && (
+              <span>Attention 答复</span>
+            )}
+            {!receipt.mode &&
+              receipt.kind === "issue_message" &&
+              receipt.message_id && (
+                <a href={`#message-${encodeURIComponent(receipt.message_id)}`}>
+                  原留言 / 转交
+                </a>
+              )}
+            {receipt.run_id &&
+              (receipt.state === "received" || receipt.mode === "steer") && (
+                <span>
+                  {receipt.mode === "steer" ? "目标" : "接收"}{" "}
+                  <RunRef run={receipt.run_id} issue={receipt.target_issue} />
+                </span>
+              )}
+            {receipt.enqueued_ms !== null && (
+              <span>
+                入队 <EventTime ms={receipt.enqueued_ms} />
+              </span>
+            )}
+            {receipt.due_ms !== null && (
+              <span>
+                窗口截止 <EventTime ms={receipt.due_ms} />
+              </span>
+            )}
+            {receipt.received_ms !== null && (
+              <span>
+                确认 <EventTime ms={receipt.received_ms} />
+              </span>
+            )}
+          </div>
+          <details className="issue-delivery-ids">
+            <summary>原投递凭证</summary>
+            <dl>
+              <dt>输入 / 操作</dt>
+              <dd>{receipt.id}</dd>
+              <dt>接收 Task</dt>
+              <dd>{receipt.task_id}</dd>
+              {receipt.source_task && (
+                <>
+                  <dt>原 Task</dt>
+                  <dd>{receipt.source_task}</dd>
+                </>
+              )}
+              {receipt.enqueued_task &&
+                receipt.enqueued_task !== receipt.task_id && (
+                  <>
+                    <dt>入队 Task</dt>
+                    <dd>{receipt.enqueued_task}</dd>
+                  </>
+                )}
+              {receipt.assignment_id && (
+                <>
+                  <dt>分配</dt>
+                  <dd>{receipt.assignment_id}</dd>
+                </>
+              )}
+              {receipt.source_run && (
+                <>
+                  <dt>来源 Run</dt>
+                  <dd>{receipt.source_run}</dd>
+                </>
+              )}
+              {receipt.run_id && (
+                <>
+                  <dt>接收 Run</dt>
+                  <dd>{receipt.run_id}</dd>
+                </>
+              )}
+              {receipt.watch_id && (
+                <>
+                  <dt>订阅 / 等待 / 必送</dt>
+                  <dd>{receipt.watch_id}</dd>
+                </>
+              )}
+            </dl>
+          </details>
+          {!inBatch && receipt.batch && (
+            <EvidenceDisclosure
+              issue={issue}
+              entry={receipt.id}
+              label="查看同批次"
+            />
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function EvidenceDisclosure({
+  issue,
+  entry,
+  preview,
+  label,
+}: {
+  issue: string;
+  entry: number | string;
+  preview?: IssueDeliveryEvidencePage;
+  label: string | ((page: IssueDeliveryEvidencePage) => string);
+}) {
+  const [page, setPage] = useState<IssueDeliveryEvidencePage>();
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
+  function load(after: number | null) {
+    request.current?.abort();
+    request.current = new AbortController();
+    const { signal } = request.current;
+    setError("");
+    setLoading(true);
+    void readIssueDeliveryEvidence(issue, entry, after, signal).then(
+      (next) => {
+        if (signal.aborted) return;
+        setLoading(false);
+        setPage((previous) =>
+          after && previous
+            ? { ...next, receipts: [...previous.receipts, ...next.receipts] }
+            : next,
+        );
+      },
+      (reason: unknown) => {
+        if (signal.aborted) return;
+        setLoading(false);
+        setError(
+          reason instanceof Error ? reason.message : "暂时无法读取投递凭证",
+        );
+      },
+    );
+  }
+
+  const visible = page ?? preview;
+  return (
+    <details
+      className="issue-delivery-details"
+      onToggle={(event) => {
+        if (event.currentTarget.open) load(null);
+      }}
+    >
+      <summary>
+        {typeof label === "function" && visible
+          ? label(visible)
+          : typeof label === "string"
+            ? label
+            : "查看收件"}
+      </summary>
+      {visible && (
+        <EvidenceList
+          receipts={visible.receipts}
+          issue={issue}
+          inBatch={typeof entry === "string"}
+        />
+      )}
+      {loading && <span className="detail-muted">正在核对收件证据…</span>}
+      {error && (
+        <div role="status">
+          {error}{" "}
+          <button
+            type="button"
+            className="text-button"
+            onClick={() => load(null)}
+          >
+            重试
+          </button>
+        </div>
+      )}
+      {visible && !loading && (
+        <button
+          type="button"
+          className="text-button issue-delivery-refresh"
+          onClick={() => load(null)}
+        >
+          刷新凭证
+        </button>
+      )}
+      {visible?.next_after != null && !loading && (
+        <button
+          type="button"
+          className="text-button"
+          onClick={() => load(visible.next_after)}
+        >
+          更多收件记录
+        </button>
+      )}
+    </details>
+  );
+}
+
+export function DeliveryReceipts({
+  delivery,
+  issue,
+}: {
+  delivery: IssueDeliveryEntry;
+  issue: string;
+}) {
+  if (!delivery.receipts.receipts.length) return null;
+  function label({ receipts, next_after }: IssueDeliveryEvidencePage) {
+    if (!receipts.length) return "收件关系未确认";
+    const receipt = receipts[0];
+    const many = receipts.length > 1 || next_after !== null;
+    const who = many
+      ? next_after
+        ? "多个收件关系"
+        : `${receipts.length} 个收件关系`
+      : `#${receipt.target_issue.number}${receipt.agent_name ? ` · ${receipt.agent_name}` : ""}`;
+    const state =
+      next_after ||
+      (many && !receipts.every((item) => item.state === receipt.state))
+        ? "查看各自收件状态"
+        : stateLabels[receipt.state];
+    return `${who} · ${state}`;
+  }
+  return (
+    <EvidenceDisclosure
+      issue={issue}
+      entry={delivery.seq}
+      preview={delivery.receipts}
+      label={label}
+    />
+  );
+}
+
+const record = (value: unknown): Record<string, unknown> =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+const text = (value: unknown) => (typeof value === "string" ? value : "");
+
+const titles: Record<string, string> = {
+  issue_closed: "子 Issue 结算回传",
+  task_stopped: "Task 停妥回传",
+  task_cancelled: "Task 取消回传",
+  no_candidate: "派发无候选",
+  artifact_available: "交付文件",
+  attention_requested: "Attention 请求转交",
+  attention_answered: "Attention 答复",
+  review_requested: "审阅申请",
+  review_finished: "审阅回传",
+  steer: "Steer · 当前回合",
+};
+
+export function IssueDeliveryRow({
+  delivery,
+  issue,
+  id,
+}: {
+  delivery: IssueDeliveryEntry;
+  issue: string;
+  id: string;
+}) {
+  const [downloadError, setDownloadError] = useState("");
+  const event = delivery.event;
+  if (!event) return null;
+  const { fact, source_issue, kind } = event;
+  const github = record(fact.fact);
+  const comment = record(fact.comment);
+  const artifact = record(fact.artifact);
+  const answerSource = record(fact.user_source);
+  const review = record(fact.review);
+  const url =
+    text(comment.comment_url) || text(comment.url) || text(github.url);
+  const href =
+    url.startsWith("https://") || url.startsWith("http://")
+      ? markdownLink(url)
+      : undefined;
+  const mr = kind === "codebase_review_comment";
+  const external = kind === "external_fact";
+  const title = mr
+    ? `Codebase !${String(comment.number ?? "")} · 评审评论`
+    : external
+      ? `GitHub ${github.event === "ci" ? "CI" : "PR"} · ${fact.error ? "观察失败" : text(github.state)}`
+      : (titles[kind] ?? "业务投递");
+  const body = mr
+    ? text(comment.body)
+    : external
+      ? text(fact.error) ||
+        [text(github.check), text(github.state)].filter(Boolean).join(" · ")
+      : text(fact.user_text) ||
+        text(fact.answer) ||
+        text(fact.text) ||
+        text(fact.summary);
+  return (
+    <li id={`message-${id}`} className="issue-delivery-row">
+      <div className="issue-delivery-heading">
+        <strong>{title}</strong>
+        <span>
+          来源 <IssueRef issue={source_issue} />
+        </span>
+        {delivery.recorded_ms !== null ? (
+          <EventTime ms={delivery.recorded_ms} />
+        ) : (
+          <span>原入队时间无记录</span>
+        )}
+      </div>
+      {mr ? (
+        <details className="issue-delivery-original">
+          <summary>
+            {text(comment.display_name) ||
+              text(comment.username) ||
+              "评审者未记录"}{" "}
+            · 原评论
+          </summary>
+          <div className="issue-delivery-meta">
+            {text(comment.created_at) && (
+              <span>{text(comment.created_at)}</span>
+            )}
+            {href && (
+              <a href={href} rel="noreferrer">
+                {comment.comment_url ? "原评论链接" : "打开原 MR"}
+              </a>
+            )}
+          </div>
+          <div className="issue-delivery-body">{body}</div>
+          <details className="issue-delivery-ids">
+            <summary>评论及定位证据</summary>
+            <pre>
+              {JSON.stringify(
+                {
+                  id: comment.id,
+                  source: comment.source,
+                  thread_id: comment.thread_id,
+                  positions: comment.positions,
+                  diff: comment.diff,
+                  outdating_diff: comment.outdating_diff,
+                },
+                null,
+                2,
+              )}
+            </pre>
+          </details>
+        </details>
+      ) : (
+        <>
+          {href && (
+            <a href={href} rel="noreferrer">
+              打开原 PR
+            </a>
+          )}
+          {body && kind !== "artifact_available" && (
+            <div className="issue-delivery-body">{body}</div>
+          )}
+          {kind === "artifact_available" &&
+            (artifact.available ? (
+              <button
+                className="text-button"
+                type="button"
+                onClick={() => {
+                  setDownloadError("");
+                  void download({
+                    id: text(artifact.id),
+                    name: text(artifact.name),
+                    bytes: Number(artifact.bytes),
+                    available: true,
+                  }).catch((reason: unknown) =>
+                    setDownloadError(
+                      reason instanceof Error ? reason.message : "原件不可用",
+                    ),
+                  );
+                }}
+              >
+                {text(artifact.name)}
+              </button>
+            ) : (
+              <span>{text(artifact.name)} · 原件暂不可用</span>
+            ))}
+          {downloadError && <span role="alert">{downloadError}</span>}
+          {text(answerSource.conversation_id) &&
+            text(answerSource.message_id) &&
+            answerSource.origin === "chat_user" && (
+              <a
+                href={chatLink(
+                  text(answerSource.conversation_id),
+                  text(answerSource.message_id),
+                )}
+              >
+                原对话答复
+              </a>
+            )}
+          {(external || text(review.request_id)) && (
+            <details className="issue-delivery-ids">
+              <summary>原事实证据</summary>
+              <pre>
+                {JSON.stringify(
+                  external
+                    ? { id: fact.fact_id, ...github, error: fact.error }
+                    : {
+                        review,
+                        result: fact.result,
+                        source_id: fact.source_id,
+                      },
+                  null,
+                  2,
+                )}
+              </pre>
+            </details>
+          )}
+        </>
+      )}
+      <DeliveryReceipts delivery={delivery} issue={issue} />
+    </li>
+  );
+}

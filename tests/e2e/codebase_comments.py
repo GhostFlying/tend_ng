@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.request import Request, urlopen
 
 from chat import server, wait_for
 from issue_chat import free_port, prepare, REQUEST, TESTS
@@ -61,6 +62,13 @@ def exercise(args, root):
                                 capture_output=True, timeout=8)
         assert result.returncode == 0, (words, result.stderr)
         return json.loads(result.stdout)
+
+    def projected(issue):
+        request = Request(f"http://{address}/api/v1/issues/{issue}/messages?timeline=deliveries",
+                          headers={"Authorization": f"Bearer {env['TEND_TOKEN']}"})
+        with urlopen(request, timeout=6) as response:
+            return [row for row in json.load(response)["delivery_entries"]
+                    if row["event"] and row["event"]["kind"] == KIND]
 
     def sql(query, *values):
         with sqlite3.connect(root / "server.sqlite") as db:
@@ -159,6 +167,7 @@ def exercise(args, root):
             assert due.keys() == {parent, child}
             assert all(started + 300_000 <= at <= started + 303_000 for at in due.values()), due
             assert comment_turns() == []
+            assert projected(parent) == [], "Provider sightings alone are not Issue input receipts"
 
             # A same-Issue immediate input cuts the old child window and
             # preserves its order. The parent is a separate recipient.
@@ -178,6 +187,11 @@ def exercise(args, root):
             [[first_batch]] = sql("SELECT review_comment_batch_key FROM issue_inputs WHERE id=?",
                                   first_delivery["input_id"])
             assert first_batch.startswith("codebase:")
+            [shown] = projected(parent)
+            assert shown["event"]["fact"]["comment"]["id"] == "inline"
+            [proof] = shown["receipts"]["receipts"]
+            assert proof["target_issue"]["id"] == child and proof["state"] == "received"
+            assert proof["run_id"] and proof["batch"]
             wait_for(lambda: sql("SELECT count(*) FROM tasks WHERE status='running'"), lambda rows: rows == [(0,)])
 
         # The Runner is offline from here to the next Server startup.
@@ -237,6 +251,9 @@ def exercise(args, root):
                  lambda rows: rows == [(9,)])
         assert not batches()
         assert sql("SELECT count(*) FROM issue_inputs WHERE payload->>'kind'=? AND run_id IS NOT NULL", KIND) == [(1,)]
+        rows = projected(parent)
+        [first] = [row for row in rows if row["event"]["fact"]["comment"]["id"] == "inline"]
+        assert sorted(r["state"] for r in first["receipts"]["receipts"]) == ["queued", "received"]
 
     with start_server(), start_runner():
         all_turns = wait_for(comment_turns, lambda rows: len(rows) >= 3)

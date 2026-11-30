@@ -369,3 +369,29 @@ pub(super) fn issue_events(
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
+
+pub(super) fn issue_event_for_input(
+    db: &Connection,
+    input: &str,
+) -> Result<Option<IssueApprovalEvent>> {
+    Ok(db
+        .query_row(
+            &format!(
+                "SELECT a.issue_id, v.title, {DECISION_COLUMNS}
+         FROM proposal_decisions d JOIN attentions a ON a.id=d.attention_id
+         JOIN tasks t ON t.id=a.task_id
+         JOIN proposal_versions v ON v.attention_id=a.id AND v.version=d.version
+         {DECISION_RUN} WHERE d.input_id=?1"
+            ),
+            [input],
+            |r| {
+                Ok(IssueApprovalEvent {
+                    decision: read_decision(r, 2)?.expect("joined decision"),
+                    issue_id: r.get(0)?,
+                    report_title: r.get(1)?,
+                    before_message_id: None,
+                })
+            },
+        )
+        .optional()?)
+}

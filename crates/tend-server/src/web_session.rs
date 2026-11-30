@@ -382,6 +382,10 @@ fn web_route(method: &Method, url: &str) -> bool {
             ],
         )
         | (Method::Post, ["issues", id, "messages" | "start" | "state" | "backlog"]) => issue(id),
+        (Method::Get, ["issues", id, "deliveries", entry]) => {
+            issue(id) && entry.parse::<i64>().is_ok_and(|seq| seq > 0)
+        }
+        (Method::Get, ["issues", id, "deliveries", "batch", input]) => issue(id) && valid(input),
         (Method::Post, ["issues", id, "attentions", attention, "answer"]) => {
             issue(id) && valid(attention)
         }

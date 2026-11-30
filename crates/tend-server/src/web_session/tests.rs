@@ -55,6 +55,19 @@ fn cookie_policy_uses_only_explicit_https_or_canonical_loopback_authorities() ->
 
 #[test]
 fn cookie_routes_are_explicit_and_method_specific() {
+    assert!(web_route(
+        &Method::Get,
+        "/api/v1/issues/%2342/deliveries/123?after=5"
+    ));
+    assert!(web_route(
+        &Method::Get,
+        "/api/v1/issues/42/deliveries/batch/input-a"
+    ));
+    assert!(!web_route(
+        &Method::Post,
+        "/api/v1/issues/42/deliveries/123"
+    ));
+    assert!(!web_route(&Method::Get, "/api/v1/issues/42/deliveries/0"));
     for (method, path) in [
         (Method::Get, "/api/v1/runners"),
         (Method::Get, protocol::EXECUTION_HOSTS_PATH),

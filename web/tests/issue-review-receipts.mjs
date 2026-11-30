@@ -57,6 +57,16 @@ try {
       if (message.type() === "warning") errors.push(message.text());
     });
 
+    // Exercise the legacy message endpoint's receipt shape explicitly.
+    await page.route(
+      "**/api/v1/issues/*/messages?timeline=deliveries*",
+      (route) => {
+        const url = new URL(route.request().url());
+        url.searchParams.delete("timeline");
+        return route.continue({ url: url.toString() });
+      },
+    );
+
     await page.goto(`${url}/issues/${parent}`);
     await page.getByLabel("访问令牌").fill(token);
     await page.getByRole("button", { name: "连接", exact: true }).click();

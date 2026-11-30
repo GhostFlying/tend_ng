@@ -41,6 +41,7 @@ import { Markdown } from "./Markdown";
 import { IssueAgentReply } from "./IssueAgentReply";
 import { ReceiptLines, reconcileReceipts } from "./IssueInputReceipt";
 import type { ReceiptSnapshot, TimedReceipt } from "./IssueInputReceipt";
+import { DeliveryReceipts, IssueDeliveryRow } from "./IssueDelivery";
 import { IssueReviewReceipts } from "./IssueReviewReceipts";
 
 function OrdinaryChatAttention({
@@ -347,7 +348,28 @@ function MessageHeading({
       )}
       {detail?.kind === "relay" && (
         <span className="message-state">
-          {detail.forwarded_from ? "转达" : "来自主对话"}
+          {detail.forwarded_from
+            ? "Issue 转交"
+            : detail.owner_source?.origin === "discussion_material"
+              ? "讨论转交"
+              : "Chat 转交"}
+          {detail.owner_source?.message_id &&
+            ["chat_user", "discussion_material"].includes(
+              detail.owner_source.origin,
+            ) && (
+              <>
+                {" "}
+                ·{" "}
+                <a
+                  href={chatLink(
+                    detail.owner_source.conversation_id,
+                    detail.owner_source.message_id,
+                  )}
+                >
+                  原对话
+                </a>
+              </>
+            )}
         </span>
       )}
     </div>
@@ -967,7 +989,11 @@ export function Chat({
           if (
             !target ||
             handledAnchor.current === target ||
-            page.messages.some((message) => message.id === target)
+            page.messages.some(
+              (message) =>
+                message.id === target ||
+                message.delivery?.aliases?.includes(target),
+            )
           ) {
             break;
           }
@@ -1022,6 +1048,8 @@ export function Chat({
   const linkedReplies = new Map<string, Set<string>>();
   for (const message of messages) {
     byId.set(message.id, message);
+    for (const alias of message.delivery?.aliases ?? [])
+      byId.set(alias, { ...message, id: alias });
     if (
       !issue &&
       chatId === "main" &&
@@ -1047,6 +1075,20 @@ export function Chat({
       />
     );
   }
+  function allReceipts(message: Message) {
+    const openedIssue = canonicalIssue ?? issue;
+    return (
+      <>
+        {message.delivery?.aliases?.map((alias) => (
+          <span key={alias} id={`message-${alias}`} />
+        ))}
+        {message.delivery && openedIssue && (
+          <DeliveryReceipts delivery={message.delivery} issue={openedIssue} />
+        )}
+        {receiptLines(receiptSnapshot?.byAnchor.get(message.id))}
+      </>
+    );
+  }
   let lastUser: string | null = null;
   const rows = messages.map((message) => {
     const reply = canCompose
@@ -1067,12 +1109,9 @@ export function Chat({
           group={imageGroup}
           descendant={descendant}
           onReply={detail && first && reply ? () => reply(first) : undefined}
-          receipts={receiptLines(
-            receiptSnapshot &&
-              imageGroup.messages.flatMap(
-                ({ id }) => receiptSnapshot.byAnchor.get(id) ?? [],
-              ),
-          )}
+          receipts={imageGroup.messages.map((item) => (
+            <div key={item.id}>{allReceipts(item)}</div>
+          ))}
         />
       );
     }
@@ -1091,10 +1130,27 @@ export function Chat({
           <strong>你批准了 v{decision.version}</strong>
           <span className="detail-muted">{report_title}</span>
           <DecisionTime time={decision.decided_at} />
+          {message.issue && (
+            <span>
+              {message.issue.author} · {message.text}
+            </span>
+          )}
           {issue_id !== (canonicalIssue ?? issue) && (
             <a href={issueLink(issue_id)}>来源 Issue</a>
           )}
+          {allReceipts(message)}
         </li>
+      );
+    }
+    const openedIssue = canonicalIssue ?? issue;
+    if (!message.issue && message.delivery && openedIssue) {
+      return (
+        <IssueDeliveryRow
+          key={message.delivery.seq}
+          delivery={message.delivery}
+          issue={openedIssue}
+          id={message.id}
+        />
       );
     }
     const detail = message.issue;
@@ -1141,7 +1197,7 @@ export function Chat({
           descendant={descendant}
           messagesById={byId}
           onReply={reply && (() => reply(message))}
-          receipts={receiptLines(receiptSnapshot?.byAnchor.get(message.id))}
+          receipts={allReceipts(message)}
         />
       );
     }
@@ -1158,7 +1214,7 @@ export function Chat({
         historical={!latestIds.has(message.id)}
         discussion={!!standalone && !issue}
         onReply={reply}
-        receipts={receiptLines(receiptSnapshot?.byAnchor.get(message.id))}
+        receipts={allReceipts(message)}
       />
     );
   });

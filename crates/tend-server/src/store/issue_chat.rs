@@ -165,6 +165,10 @@ pub(super) fn project_owner_source(db: &Connection, input: &mut IssueInput) -> R
     let IssueInputCause::IssueMessage { message } = &mut input.cause else {
         return Ok(());
     };
+    project_message_source(db, message)
+}
+
+fn project_message_source(db: &Connection, message: &mut IssueMessage) -> Result<()> {
     if !matches!(
         message.kind,
         IssueMessageKind::User | IssueMessageKind::Relay
@@ -466,6 +470,23 @@ fn project_agent_attribution(db: &Connection, page: &mut [(i64, IssueMessage)]) 
 
 impl Store {
     pub fn issue_messages(&self, issue: &str, before: i64) -> Result<Option<IssueMessagePage>> {
+        self.issue_message_page(issue, before, false)
+    }
+
+    pub fn issue_delivery_page(
+        &self,
+        issue: &str,
+        before: i64,
+    ) -> Result<Option<IssueMessagePage>> {
+        self.issue_message_page(issue, before, true)
+    }
+
+    fn issue_message_page(
+        &self,
+        issue: &str,
+        before: i64,
+        delivery: bool,
+    ) -> Result<Option<IssueMessagePage>> {
         let header = self
             .db
             .query_row(
@@ -481,8 +502,31 @@ impl Store {
             return Ok(None);
         };
         let tx = self.db.unchecked_transaction()?;
-        let mut statement = tx.prepare(&format!(
-            "{TREE}
+        let (mut page, next_before, delivery_entries) = if delivery {
+            let (entries, next_before) =
+                super::issue_deliveries::page(&tx, issue, before, PAGE_SIZE)?;
+            let ids = serde_json::to_string(
+                &entries
+                    .iter()
+                    .filter_map(|entry| entry.message_id.as_ref())
+                    .collect::<Vec<_>>(),
+            )?;
+            let mut statement = tx.prepare_cached(&format!(
+                "SELECT m.seq, {MESSAGE_COLUMNS} FROM json_each(?1) selected
+                 CROSS JOIN issue_messages m ON m.id=selected.value
+                 CROSS JOIN issues i ON i.id=m.issue_id
+                 CROSS JOIN issue_short_numbers n ON n.issue_id=i.id
+                 ORDER BY selected.key DESC"
+            ))?;
+            let page = statement
+                .query_map([ids], |row| {
+                    Ok((row.get::<_, i64>(0)?, read_message(row, 1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            (page, next_before, Some(entries))
+        } else {
+            let mut statement = tx.prepare(&format!(
+                "{TREE}
             SELECT m.seq, {MESSAGE_COLUMNS} FROM issue_messages m
             JOIN tree ON tree.id = m.issue_id JOIN issues i ON i.id = m.issue_id
             JOIN issue_short_numbers n ON n.issue_id = i.id
@@ -490,24 +534,37 @@ impl Store {
                 SELECT 1 FROM issue_native_replies f
                 WHERE f.message_id = m.id AND f.explicit_message_id IS NOT NULL
             ) ORDER BY m.seq DESC LIMIT ?3"
-        ))?;
-        let mut page = statement
-            .query_map(params![issue, before, PAGE_SIZE + 1], |row| {
-                Ok((row.get::<_, i64>(0)?, read_message(row, 1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let next_before = if page.len() > PAGE_SIZE {
-            page.pop();
-            page.last().map(|(seq, _)| *seq)
-        } else {
-            None
+            ))?;
+            let mut page = statement
+                .query_map(params![issue, before, PAGE_SIZE + 1], |row| {
+                    Ok((row.get::<_, i64>(0)?, read_message(row, 1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let next_before = if page.len() > PAGE_SIZE {
+                page.pop();
+                page.last().map(|(seq, _)| *seq)
+            } else {
+                None
+            };
+            (page, next_before, None)
         };
         super::native_replies::enrich_page(&tx, &mut page)?;
         project_agent_attribution(&tx, &mut page)?;
         for (_, message) in &mut page {
-            super::feishu_groups::project_report_quote(&tx, message)?;
+            if delivery
+                && matches!(
+                    message.kind,
+                    IssueMessageKind::User | IssueMessageKind::Relay
+                )
+            {
+                project_message_source(&tx, message)?;
+            } else {
+                super::feishu_groups::project_report_quote(&tx, message)?;
+            }
         }
-        super::issue_review_receipts::enrich_page(&tx, &mut page)?;
+        if !delivery {
+            super::issue_review_receipts::enrich_page(&tx, &mut page)?;
+        }
         // Only the bounded page of existing timeline rows is enriched.
         let ids = serde_json::to_string(&page.iter().map(|(_, m)| &m.id).collect::<Vec<_>>())?;
         let mut withdrawals = tx
@@ -527,7 +584,9 @@ impl Store {
         for (_, message) in &mut page {
             message.attention_withdrawal = withdrawals.remove(&message.id).flatten();
         }
-        let approvals =
+        let approvals = if delivery {
+            Vec::new()
+        } else {
             super::proposals::issue_events(&tx, issue, next_before.unwrap_or(0), before)?
                 .into_iter()
                 .map(|(seq, mut event)| {
@@ -538,9 +597,13 @@ impl Store {
                         .map(|(_, message)| message.id.clone());
                     event
                 })
-                .collect();
-        let receipts = super::issue_receipts::outstanding(&tx, issue)?;
-        drop(statement);
+                .collect()
+        };
+        let receipts = if delivery {
+            None
+        } else {
+            super::issue_receipts::outstanding(&tx, issue)?
+        };
         tx.commit()?;
         Ok(Some(IssueMessagePage {
             issue_id: Some(issue.to_owned()),
@@ -552,6 +615,7 @@ impl Store {
             next_before,
             approvals,
             receipts,
+            delivery_entries,
         }))
     }
 

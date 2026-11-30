@@ -284,6 +284,7 @@ export type Message = {
   issue_numbers?: number[];
   issue?: IssueMessage;
   approval?: IssueApprovalEvent;
+  delivery?: IssueDeliveryEntry;
   attention?: AttentionStatus;
   discussion_id?: string;
   discussion_progress?: DiscussionProgressItem[];
@@ -319,6 +320,18 @@ export type IssueMessage = {
   issue_title: string;
   kind: "user" | "agent" | "dispatch" | "relay" | "run" | "takeover";
   author: string;
+  owner_source?: {
+    origin:
+      | "issue_user"
+      | "chat_user"
+      | "feishu_owner"
+      | "feishu_participant"
+      | "discussion_material";
+    conversation_id: string;
+    message_id?: string;
+    author: string;
+    created_at: number | null;
+  };
   agent_link?: AgentDefinitionLink;
   agent_preview?: AgentNamePreview;
   artifacts?: Artifact[];
@@ -353,6 +366,75 @@ export type IssueReviewCommentReceipt = {
     comment_url?: string;
   }[];
 };
+
+export type IssueDeliveryIssue = { id: string; number: number; title: string };
+
+export type IssueDeliveryReceipt = {
+  id: string;
+  entry_seq: number;
+  kind: string;
+  message_id: string | null;
+  mode: string | null;
+  watch_id: string | null;
+  source_issue: IssueDeliveryIssue;
+  source_task: string | null;
+  source_run: string | null;
+  target_issue: IssueDeliveryIssue;
+  task_id: string;
+  enqueued_task: string | null;
+  assignment_id: string | null;
+  agent_name: string | null;
+  run_id: string | null;
+  enqueued_ms: number | null;
+  received_ms: number | null;
+  due_ms: number | null;
+  batch: boolean;
+  state:
+    | "delayed"
+    | "queued"
+    | "received"
+    | "unconfirmed"
+    | "undelivered"
+    | "requeued";
+};
+
+export type IssueDeliveryEvidencePage = {
+  receipts: IssueDeliveryReceipt[];
+  next_after: number | null;
+};
+
+export type IssueDeliveryFact = {
+  kind: string;
+  source_issue: IssueDeliveryIssue;
+  source_task: string | null;
+  source_run: string | null;
+  fact: Record<string, unknown>;
+};
+
+export type IssueDeliveryEntry = {
+  seq: number;
+  recorded_ms: number | null;
+  message_id: string | null;
+  aliases?: string[];
+  event: IssueDeliveryFact | null;
+  approval: IssueApprovalEvent | null;
+  receipts: IssueDeliveryEvidencePage;
+};
+
+export async function readIssueDeliveryEvidence(
+  issue: string,
+  entry: number | string,
+  after: number | null,
+  signal: AbortSignal,
+): Promise<IssueDeliveryEvidencePage> {
+  const key =
+    typeof entry === "string" ? `batch/${encodeURIComponent(entry)}` : entry;
+  const prefix = `/api/v1/issues/${encodeURIComponent(issue)}/deliveries/${key}`;
+  const response = await request(after ? `${prefix}?after=${after}` : prefix, {
+    signal,
+  });
+  return response.json() as Promise<IssueDeliveryEvidencePage>;
+}
 
 export type IssueInputReceipt = {
   task_id: string;
@@ -496,7 +578,10 @@ export async function readMessages(
   chat?: string,
 ): Promise<Page> {
   const messages = messagePath(issue, chat);
-  const path = before === undefined ? messages : `${messages}?before=${before}`;
+  const params = new URLSearchParams();
+  if (issue) params.set("timeline", "deliveries");
+  if (before !== undefined) params.set("before", String(before));
+  const path = params.size ? `${messages}?${params}` : messages;
   const response = await request(path, { signal });
   if (!issue) return response.json() as Promise<Page>;
   const page: {
@@ -508,8 +593,45 @@ export async function readMessages(
     next_before: number | null;
     messages: IssueMessage[];
     approvals?: IssueApprovalEvent[];
+    delivery_entries?: IssueDeliveryEntry[];
     receipts?: IssueInputReceipts;
   } = await response.json();
+  if (page.delivery_entries) {
+    const originals = new Map(
+      page.messages.map((message) => [message.id, message]),
+    );
+    return {
+      ...page,
+      messages: page.delivery_entries.map((delivery) => {
+        const issueMessage = delivery.message_id
+          ? originals.get(delivery.message_id)
+          : undefined;
+        return {
+          id: delivery.approval
+            ? `approval-${delivery.approval.decision.id}`
+            : (issueMessage?.id ?? `delivery-${delivery.seq}`),
+          text: issueMessage?.text ?? "",
+          author:
+            issueMessage?.kind === "user" && issueMessage.author === "user"
+              ? "user"
+              : "router",
+          reply_to: issueMessage?.reply_to ?? null,
+          router_state: null,
+          router_error: null,
+          artifacts: issueMessage?.artifacts,
+          issue: issueMessage,
+          approval: delivery.approval ?? undefined,
+          delivery:
+            delivery.approval && issueMessage
+              ? {
+                  ...delivery,
+                  aliases: [issueMessage.id, ...(delivery.aliases ?? [])],
+                }
+              : delivery,
+        };
+      }),
+    };
+  }
   const eventsBefore = new Map<string | null, Message[]>();
   for (const approval of page.approvals ?? []) {
     const key = approval.before_message_id;
@@ -995,18 +1117,23 @@ export function mergeMessages(
   const attachedRuns = new Set<string>();
   for (const message of earlier ? [...page, ...saved] : [...saved, ...page]) {
     const issue = message.issue;
+    const key = message.delivery
+      ? `delivery:${message.delivery.seq}`
+      : message.id;
     if (issue?.native_reply?.primary === "message" && issue.run_id) {
       attachedRuns.add(issue.run_id);
     } else if (
       issue &&
-      messagesById.get(message.id)?.issue?.native_reply?.primary === "message"
+      messagesById.get(key)?.issue?.native_reply?.primary === "message"
     ) {
       // An overlapping page can still carry the original, unadorned comment.
       continue;
     }
-    messagesById.set(message.id, message);
+    messagesById.set(key, message);
   }
   const rows = Array.from(messagesById.values());
+  if (rows.every((row) => row.delivery))
+    rows.sort((left, right) => left.delivery!.seq - right.delivery!.seq);
   // A delayed tool receipt can attach a previously standalone final to the
   // original message, even when we merged the two pages at different times.
   return attachedRuns.size
