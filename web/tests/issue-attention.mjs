@@ -68,6 +68,19 @@ function questionRow(page, text) {
   });
 }
 
+async function waitForOverviewPolls(page, count) {
+  for (let index = 0; index < count; index++) {
+    await page.waitForResponse((response) => {
+      if (!response.ok()) return false;
+      try {
+        return new URL(response.url()).pathname.endsWith("/overview");
+      } catch {
+        return false;
+      }
+    });
+  }
+}
+
 async function fillReply(question, value) {
   await question.getByText("回答此问题", { exact: true }).click();
   const field = question.getByLabel("答复原文");
@@ -244,6 +257,20 @@ async function directFlow() {
   await submit.scrollIntoViewIfNeeded();
   await screenshot(page, "issue-attention-desktop-form.png");
 
+  await waitForOverviewPolls(page, 3);
+  assert.equal(await page.locator("#issue-decisions").count(), 1);
+  assert.equal(await page.locator(".issue-decisions").count(), 1);
+  assert.equal(await page.locator(".token-section").count(), 1);
+  assert.equal(await page.locator(".issue-decisions > li").count(), 2);
+  assert.equal(await one.getByLabel("答复原文").inputValue(), firstAnswer);
+  assert.equal(await one.getByRole("button", { name: "提交答复" }).count(), 1);
+  assert.equal(await two.getByRole("button", { name: "提交答复" }).count(), 0);
+  const rowIds = await page
+    .locator(".issue-decisions > li")
+    .evaluateAll((rows) => rows.map((row) => row.id));
+  assert.equal(rowIds.length, new Set(rowIds).size);
+  await screenshot(page, "issue-attention-polled.png");
+
   const posts = [];
   await page.route("**/api/v1/issues/*/attentions/*/answer", async (route) => {
     const body = route.request().postDataJSON();
@@ -265,7 +292,14 @@ async function directFlow() {
   await answerShown(one, firstAnswer);
   assert.equal(posts.length, 2);
   assert.deepEqual(posts[0], posts[1]);
+  assert.equal(await one.getByRole("button", { name: "提交答复" }).count(), 0);
+  assert.equal(await page.locator("#issue-decisions").count(), 1);
   await two.getByText("回答此问题", { exact: true }).waitFor();
+  await waitForOverviewPolls(page, 1);
+  assert.equal(await one.getByRole("button", { name: "提交答复" }).count(), 0);
+  assert.equal(await page.locator(".attention-recorded").count(), 1);
+  assert.equal(await two.getByText("回答此问题", { exact: true }).count(), 1);
+  assert.equal(await page.locator("#issue-decisions").count(), 1);
   await one.getByRole("link", { name: "查看原提问" }).click();
   assert.equal(new URL(page.url()).hash, `#message-${firstId}`);
   const firstMessage = page.locator(`#message-${firstId}`);
@@ -315,7 +349,7 @@ async function directFlow() {
   assert.deepEqual(desktop.errors, []);
   assert.deepEqual(mobile.errors, []);
   console.log(
-    "PASS two specific Issue replies, lost response retry, Chat and board updates at 1440 and 390 px",
+    "PASS three overview polls with one decision card and preserved draft, two specific Issue replies, lost response retry, Chat and board updates at 1440 and 390 px",
   );
 }
 

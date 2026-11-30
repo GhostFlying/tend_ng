@@ -489,14 +489,14 @@ function IssueSummary({
         </section>
       )}
       <IssueAttention
-        key={data.id}
+        key={`attention:${data.id}`}
         issue={data.id}
         chat={data.chat_id}
         decisions={decisions}
         historyBefore={data.decision_history_before}
         onRefresh={onRefresh}
       />
-      <IssueTokenUsage key={data.id} issue={data.id} />
+      <IssueTokenUsage key={`token-usage:${data.id}`} issue={data.id} />
     </>
   );
 }
