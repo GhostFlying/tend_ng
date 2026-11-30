@@ -89,10 +89,7 @@ async function verifyOwner(page, expected, size, capture = false) {
     "阶段",
     "负责 Agent",
   ]);
-  assert.equal(
-    await properties.locator("dl dd").nth(1).textContent(),
-    expected,
-  );
+  assert.equal(await properties.locator("dl dd").nth(1).innerText(), expected);
   assert(
     await labels.nth(1).evaluate((label) => {
       const range = document.createRange();
@@ -203,7 +200,7 @@ try {
         await childDispatch.getByText("来自主会话", { exact: true }).count(),
         0,
       );
-      assert.deepEqual(await claims.locator("span").allTextContents(), [
+      assert.deepEqual(await claims.locator(":scope > span").allInnerTexts(), [
         "coordinator 已接手",
         "worker 已接手",
       ]);
@@ -216,7 +213,7 @@ try {
               rows
                 .map((row) =>
                   row.classList.contains("takeover-row")
-                    ? row.querySelector("span").textContent
+                    ? row.querySelector("span").innerText
                     : row.querySelector("p")?.textContent,
                 )
                 .filter(
@@ -240,7 +237,11 @@ try {
           exact: true,
         })
         .waitFor();
-      await claims.getByText("worker 已接手", { exact: true }).waitFor();
+      await claims.getByRole("link", { name: "worker", exact: true }).waitFor();
+      assert.equal(
+        await claims.locator(":scope > span").innerText(),
+        "worker 已接手",
+      );
       assert.equal(await claims.count(), 1);
       await verifyOwner(page, "worker", size);
       await verifyAndCapture(page, "child", size);

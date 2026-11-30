@@ -41,7 +41,7 @@ try {
     const rows = disclosure.locator("ol li");
     await rows.nth(2).waitFor();
     assert.equal(await rows.count(), 3);
-    assert.deepEqual(await rows.locator("strong").allTextContents(), [
+    assert.deepEqual(await rows.locator("strong").allInnerTexts(), [
       "用户",
       "worker",
       "worker",

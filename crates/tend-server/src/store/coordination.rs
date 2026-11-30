@@ -1312,6 +1312,7 @@ mod tests {
                 kind,
                 author: "sender".into(),
                 agent_link: None,
+                agent_preview: None,
                 artifacts: Vec::new(),
                 text: "message".into(),
                 reply_to: None,

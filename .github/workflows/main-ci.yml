@@ -58,6 +58,7 @@ jobs:
         run: |
           python3 -B tests/e2e/resources.py target/release/tend-server target/release/tend target/release/tend-runner
           python3 -B tests/e2e/named_agent_links.py target/release/tend-server
+          cargo test --release --locked -p tend-server store::agent_links
       - name: Check the persistent Runner handoff budget
         run: cargo test --release --locked -p tend-server store::handoff
       - name: Check the packaged Runner upgrade entry

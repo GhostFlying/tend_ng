@@ -27,6 +27,8 @@ pub struct IssueTitleChange {
     pub actor: IssueTitleActor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_link: Option<crate::AgentDefinitionLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_preview: Option<Box<crate::AgentNamePreview>>,
     pub changed_at: i64,
 }
 

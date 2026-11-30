@@ -529,6 +529,7 @@ mod tests {
             kind: IssueMessageKind::Agent,
             author: "Laurel".into(),
             agent_link: None,
+            agent_preview: None,
             artifacts: Vec::new(),
             text: "Published result".into(),
             reply_to: None,

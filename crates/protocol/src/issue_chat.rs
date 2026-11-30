@@ -58,6 +58,56 @@ pub enum AgentDefinitionLink {
     },
 }
 
+/// The display fields shared by the signature preview and the directory.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AgentPreviewConfig {
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+impl From<&crate::AgentProfile> for AgentPreviewConfig {
+    fn from(agent: &crate::AgentProfile) -> Self {
+        Self {
+            category: agent.category.clone(),
+            app_server: agent.app_server.clone(),
+            model: agent.model.clone(),
+            reasoning_effort: agent.reasoning_effort.clone(),
+        }
+    }
+}
+
+/// Configuration evidence may outlive the directory target.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentNamePreview {
+    Runner {
+        agent_id: String,
+        runner_id: String,
+        host_id: String,
+        source: AgentPreviewConfig,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current: Option<AgentPreviewConfig>,
+    },
+    Router {
+        name: String,
+        current: AgentPreviewConfig,
+    },
+}
+
+impl AgentNamePreview {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Runner { agent_id, .. } => agent_id,
+            Self::Router { name, .. } => name,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct IssueMessage {
     pub id: String,
@@ -69,6 +119,8 @@ pub struct IssueMessage {
     pub author: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_link: Option<AgentDefinitionLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_preview: Option<Box<AgentNamePreview>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<crate::Artifact>,
     pub text: String,

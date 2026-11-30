@@ -119,6 +119,7 @@ fn read_message(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Issu
         kind,
         author: row.get(offset + 4)?,
         agent_link: None,
+        agent_preview: None,
         artifacts: Vec::new(),
         text: row.get(offset + 5)?,
         reply_to: row.get(offset + 6)?,
@@ -279,7 +280,7 @@ fn enqueue(db: &Connection, target: &str, source_task: &str, message: &IssueMess
 }
 
 // Only the public page is enriched. The persisted Runner input stays unchanged.
-fn project_agent_links(db: &Connection, page: &mut [(i64, IssueMessage)]) -> Result<()> {
+fn project_agent_attribution(db: &Connection, page: &mut [(i64, IssueMessage)]) -> Result<()> {
     let ids: Vec<_> = page
         .iter()
         .filter_map(|(_, m)| match m.kind {
@@ -325,7 +326,9 @@ fn project_agent_links(db: &Connection, page: &mut [(i64, IssueMessage)]) -> Res
             Some(_) => continue,
             None => &m.author,
         };
-        m.agent_link = definitions.link(ids.get(&m.id).map(String::as_str), author)?;
+        let attribution = definitions.attribution(ids.get(&m.id).map(String::as_str), author)?;
+        m.agent_link = attribution.link;
+        m.agent_preview = attribution.preview;
     }
     Ok(())
 }
@@ -369,7 +372,7 @@ impl Store {
             None
         };
         super::native_replies::enrich_page(&tx, &mut page)?;
-        project_agent_links(&tx, &mut page)?;
+        project_agent_attribution(&tx, &mut page)?;
         // Only the bounded page of existing timeline rows is enriched.
         let ids = serde_json::to_string(&page.iter().map(|(_, m)| &m.id).collect::<Vec<_>>())?;
         let mut withdrawals = tx

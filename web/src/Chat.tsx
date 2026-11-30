@@ -218,12 +218,14 @@ function RunRow({
   run,
   author,
   agentLink,
+  agentPreview,
   issue,
 }: {
   id: string;
   run: string;
   author: string;
   agentLink?: IssueMessage["agent_link"];
+  agentPreview?: IssueMessage["agent_preview"];
   issue?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -264,7 +266,7 @@ function RunRow({
           <span>{open ? "收起执行过程" : "查看执行过程"}</span>
         </button>
         <span className="run-author">
-          <AgentName name={author} link={agentLink} />
+          <AgentName name={author} link={agentLink} preview={agentPreview} />
           {issue ? ` · ${issue}` : ""}
         </span>
       </div>
@@ -302,13 +304,18 @@ function MessageHeading({
         <DispatchAuthor
           provenance={detail.dispatch_provenance}
           link={detail.agent_link}
+          preview={detail.agent_preview}
         />
       ) : (
         <span className="author">
           {user ? (
             "你"
           ) : detail ? (
-            <AgentName name={detail.author} link={detail.agent_link} />
+            <AgentName
+              name={detail.author}
+              link={detail.agent_link}
+              preview={detail.agent_preview}
+            />
           ) : message.author === "discussion" ? (
             "讨论助手"
           ) : message.author === "maintenance" ? (
@@ -1078,6 +1085,7 @@ export function Chat({
           run={detail.run_id}
           author={detail.author}
           agentLink={detail.agent_link}
+          agentPreview={detail.agent_preview}
           issue={
             descendant
               ? issueTitle(detail.issue_title, detail.short_number)

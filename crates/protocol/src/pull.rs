@@ -281,6 +281,8 @@ pub struct IssueOverview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_agent_link: Option<crate::AgentDefinitionLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_preview: Option<Box<crate::AgentNamePreview>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_history: Option<crate::IssueTitleHistory>,
     pub objective: String,
     pub repo_ids: Vec<String>,

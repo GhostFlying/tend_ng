@@ -1,0 +1,75 @@
+.agent-name-history {
+  cursor: help;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+
+.agent-name-preview {
+  position: fixed;
+  z-index: 8;
+  width: min(280px, calc(100% - 16px));
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--label);
+  box-shadow: var(--composer-shadow);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.agent-name-preview-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 650;
+  margin-bottom: 4px;
+}
+
+.agent-name-preview-scroll-hint {
+  display: none;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.agent-name-preview[data-scrollable] .agent-name-preview-scroll-hint {
+  display: inline;
+}
+
+.agent-name-preview section {
+  border-top: 1px solid var(--border-soft);
+  margin-top: 6px;
+  padding-top: 6px;
+}
+
+.agent-name-preview-section {
+  font-weight: 600;
+  margin-bottom: 3px;
+}
+
+.agent-name-preview dl,
+.agent-name-preview dd {
+  margin: 0;
+}
+
+.agent-name-preview dl > div {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.agent-name-preview dt,
+.agent-name-preview p {
+  color: var(--muted);
+}
+
+.agent-name-preview p {
+  margin-top: 6px;
+}

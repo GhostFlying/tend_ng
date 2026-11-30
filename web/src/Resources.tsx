@@ -853,7 +853,11 @@ function RunningTasks({
                       className="host-task-agent"
                       aria-label={`执行者 ${run.agent_id}`}
                     >
-                      <AgentName name={run.agent_id} link={run.agent_link} />
+                      <AgentName
+                        name={run.agent_id}
+                        link={run.agent_link}
+                        preview={run.agent_preview}
+                      />
                     </span>
                     <span
                       className="host-run-time"

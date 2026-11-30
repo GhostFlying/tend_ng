@@ -71,13 +71,18 @@ export function IssueTitleTimeline({
             new_title,
             actor,
             agent_link,
+            agent_preview,
             changed_at,
           }) => (
             <li key={`${actor.kind}:${operation_id}`}>
               <p className="issue-title-history-meta">
                 <strong>
                   {actor.kind === "owner" ? (
-                    <AgentName name={actor.agent_id} link={agent_link} />
+                    <AgentName
+                      name={actor.agent_id}
+                      link={agent_link}
+                      preview={agent_preview}
+                    />
                   ) : (
                     "用户"
                   )}

@@ -40,6 +40,7 @@ fn read_change(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Issue
         },
         changed_at: row.get(offset + 5)?,
         agent_link: None,
+        agent_preview: None,
     })
 }
 
@@ -177,7 +178,9 @@ pub(super) fn history(db: &Connection, issue: &str, before: i64) -> Result<Issue
                 )?
                 .query_row(params![op, issue], |row| row.get::<_, String>(0))
                 .optional()?;
-            change.agent_link = definitions.link(assignment.as_deref(), agent_id)?;
+            let attribution = definitions.attribution(assignment.as_deref(), agent_id)?;
+            change.agent_link = attribution.link;
+            change.agent_preview = attribution.preview;
         }
         changes.push(change);
     }

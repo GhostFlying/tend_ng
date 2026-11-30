@@ -27,6 +27,33 @@ export type AgentDefinitionLink =
     }
   | { kind: "router"; name: string };
 
+export type AgentPreviewConfig = {
+  category: string;
+  app_server?: string;
+  model?: string;
+  reasoning_effort?: string;
+};
+
+export type AgentNamePreview =
+  | {
+      kind: "runner";
+      agent_id: string;
+      runner_id: string;
+      host_id: string;
+      source: AgentPreviewConfig;
+      current?: AgentPreviewConfig;
+    }
+  | { kind: "router"; name: string; current: AgentPreviewConfig };
+
+export type AgentPreviewRoster = {
+  runners: {
+    runner_id: string;
+    host_id: string;
+    agents: Record<string, AgentPreviewConfig>;
+  }[];
+  router: Extract<AgentNamePreview, { kind: "router" }> | null;
+};
+
 export type AgentAssignmentSnapshot = {
   assignment_id: string;
   runner_id: string;
@@ -195,6 +222,7 @@ type IssueTitleChange = {
   new_title: string;
   actor: { kind: "user" } | { kind: "owner"; agent_id: string };
   agent_link?: AgentDefinitionLink;
+  agent_preview?: AgentNamePreview;
   changed_at: number;
 };
 
@@ -210,6 +238,8 @@ export type IssueOverviewData = {
   stage: BoardStage;
   owner_agent_id?: string;
   owner_agent_link?: AgentDefinitionLink;
+  owner_agent_preview?: AgentNamePreview;
+  agent_roster?: AgentPreviewRoster;
   title_history?: IssueTitleHistory;
   objective: string;
   repo_ids: string[];
@@ -289,6 +319,7 @@ export type IssueMessage = {
   kind: "user" | "agent" | "dispatch" | "relay" | "run" | "takeover";
   author: string;
   agent_link?: AgentDefinitionLink;
+  agent_preview?: AgentNamePreview;
   artifacts?: Artifact[];
   text: string;
   reply_to: string | null;
@@ -512,7 +543,7 @@ export async function readIssueTitleHistory(
 }
 
 export async function readIssueOverview(issue: string, signal: AbortSignal) {
-  const path = `/api/v1/issues/${encodeURIComponent(issue)}/overview`;
+  const path = `/api/v1/issues/${encodeURIComponent(issue)}/overview?agent_roster=1`;
   return (await request(path, { signal })).json() as Promise<IssueOverviewData>;
 }
 
@@ -689,6 +720,7 @@ export type RunningTask = {
   category: string;
   agent_id: string;
   agent_link?: AgentDefinitionLink;
+  agent_preview?: AgentNamePreview;
   started_at: number | null;
   issue: ActivityIssue;
   root_issue: ActivityIssue;

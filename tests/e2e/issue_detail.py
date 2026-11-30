@@ -51,6 +51,7 @@ def seed(root):
     with sqlite3.connect(root / "server.sqlite") as db:
         db.execute("PRAGMA foreign_keys = ON")
         db.executescript("""
+            INSERT INTO archived_chats (chat_id) VALUES ('work');
             INSERT INTO chat_messages (seq, id, chat_id, text, operation_id) VALUES
                 (1, 'review-request', 'work', '请交付方案与设计稿以便评审。', 'submit-request');
             INSERT INTO issues (id, source_seq, title, objective, state, parent_issue_id) VALUES

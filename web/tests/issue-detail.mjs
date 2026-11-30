@@ -37,7 +37,7 @@ async function interleavedHistory(page, width) {
   const duplicate = Promise.withResolvers();
   const cursors = [];
   const issue = "/issues/historical-parent";
-  const overviewPattern = `**/api/v1${issue}/overview`;
+  const overviewPattern = `**/api/v1${issue}/overview?agent_roster=1`;
   const historyPattern = `**/api/v1${issue}/messages?before=*`;
   await page.route(overviewPattern, async (route) => {
     await overview.promise;
@@ -135,7 +135,7 @@ async function recoveredOverview(page, id, width) {
   const recovery = Promise.withResolvers();
   const failAgain = id === "review-report";
   const retry = Promise.withResolvers();
-  const pattern = "**/api/v1/issues/1/overview";
+  const pattern = "**/api/v1/issues/1/overview?agent_roster=1";
   let attempts = 0;
   await page.route(pattern, async (route) => {
     attempts++;
@@ -161,7 +161,7 @@ async function recoveredOverview(page, id, width) {
       assert.equal(await page.getByRole("button", { name: older }).count(), 0);
       const secondFailure = page.waitForResponse(
         (response) =>
-          response.url() === `${url}/api/v1/issues/1/overview` &&
+          response.url() === `${url}/api/v1/issues/1/overview?agent_roster=1` &&
           response.status() === 503,
       );
       retry.resolve();
@@ -422,7 +422,7 @@ try {
     await recoveredOverview(page, "old-note", width);
     assert.equal(errors.length, 3);
     for (const error of errors) {
-      assert.equal(error.url, `${url}/api/v1/issues/1/overview`);
+      assert.equal(error.url, `${url}/api/v1/issues/1/overview?agent_roster=1`);
       assert.match(error.text, /503/);
     }
     console.log(

@@ -892,7 +892,16 @@ fn handle(
             return Ok(api_error(405, "method not allowed"));
         }
         return Ok(match store.issue_overview(issue_id)? {
-            Some(issue) => (200, serde_json::to_value(issue)?),
+            Some(issue) => {
+                let mut value = serde_json::to_value(issue)?;
+                if query == "agent_roster=1" {
+                    value["agent_roster"] = json!({
+                        "runners": store.agent_preview_roster()?,
+                        "router": router_agent_preview(router),
+                    });
+                }
+                (200, value)
+            }
             None => api_error(404, "Issue not found"),
         });
     }
@@ -1123,7 +1132,8 @@ fn handle(
             if issue {
                 return Ok(match store.issue_messages(id, before)? {
                     Some(mut page) => {
-                        if let Some(name) = router["name"].as_str() {
+                        if let Some(preview) = router_agent_preview(router) {
+                            let name = preview.name();
                             for message in &mut page.messages {
                                 if let Some(protocol::DispatchProvenance::MainChat {
                                     agent_name: Some(original),
@@ -1134,6 +1144,7 @@ fn handle(
                                         Some(protocol::AgentDefinitionLink::Router {
                                             name: name.to_owned(),
                                         });
+                                    message.agent_preview = Some(Box::new(preview.clone()));
                                 }
                             }
                         }
@@ -1377,6 +1388,18 @@ fn require_external(
             ),
         },
     )
+}
+
+fn router_agent_preview(router: &Value) -> Option<protocol::AgentNamePreview> {
+    Some(protocol::AgentNamePreview::Router {
+        name: router["name"].as_str()?.to_owned(),
+        current: protocol::AgentPreviewConfig {
+            category: "router".into(),
+            app_server: None,
+            model: router["model"].as_str().map(str::to_owned),
+            reasoning_effort: router["reasoning_effort"].as_str().map(str::to_owned),
+        },
+    })
 }
 
 fn page_cursor(query: &str) -> Option<i64> {

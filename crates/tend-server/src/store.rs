@@ -483,6 +483,7 @@ impl Store {
         )?;
         token_usage::rebuild::abandon(&tx)?;
         execution_hosts::install_index(&tx)?;
+        agent_links::install_live_roster(&tx)?;
         tx.commit()?;
         board::install_tracking(&store.db)?;
         Ok(store)

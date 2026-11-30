@@ -83,6 +83,8 @@ struct Running {
     agent_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_link: Option<protocol::AgentDefinitionLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_preview: Option<Box<protocol::AgentNamePreview>>,
     started_at: Option<i64>,
     issue: Issue,
     root_issue: Issue,
@@ -114,6 +116,7 @@ fn running(db: &Connection, cutoff: i64) -> Result<BTreeMap<String, Vec<Running>
                 category: row.get(3)?,
                 agent_id: row.get(4)?,
                 agent_link: None,
+                agent_preview: None,
                 started_at: row.get(5)?,
                 issue: issue(row, 6)?,
                 root_issue: issue(row, 9)?,
@@ -125,7 +128,9 @@ fn running(db: &Connection, cutoff: i64) -> Result<BTreeMap<String, Vec<Running>
     let mut definitions = super::agent_links::Definitions::new(db);
     for row in rows {
         let (runner, mut data, assignment) = row?;
-        data.agent_link = definitions.link(Some(&assignment), &data.agent_id)?;
+        let attribution = definitions.attribution(Some(&assignment), &data.agent_id)?;
+        data.agent_link = attribution.link;
+        data.agent_preview = attribution.preview;
         result.entry(runner).or_default().push(data);
     }
     Ok(result)

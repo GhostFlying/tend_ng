@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import tempfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Thread
+from threading import Event, Thread
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -33,6 +33,10 @@ ELM_SOURCE = agent("Elm", "review", "elm-1", "fixture-review-v1", "high", "revie
 PINE_CURRENT = dict(PINE_SOURCE, category="implementation-economy",
                     revision="pine-2", model="fixture-work-v2", reasoning_effort="medium")
 ELM_CURRENT = dict(ELM_SOURCE, revision="elm-2", model="fixture-review-v2", reasoning_effort="medium")
+ASTER_SOURCE = agent("Aster", "investigation", "aster-1", "fixture-aster-original", None, "history-codex")
+ASTER_SUCCESSOR = agent("Aster", "implementation", "aster-3", "fixture-aster-successor", "high", "new-codex")
+ASTER_PREDECESSOR = "runner-aster-previous"
+ASTER_MESSAGE = "aster-history-note"
 
 
 def seed(db, inspect_url):
@@ -44,9 +48,10 @@ def seed(db, inspect_url):
         db.execute("INSERT INTO runners(id,host_id,profile,last_seen,protocol) VALUES (?,?,?,unixepoch()-?,2)",
                    (rid, host, json.dumps(profile), age))
 
-    runner(RUNNER, HOST, [PINE_CURRENT, ELM_CURRENT], running=1, inspect=inspect_url)
+    runner(RUNNER, HOST, [PINE_CURRENT, ELM_CURRENT, ASTER_SUCCESSOR], running=1, inspect=inspect_url)
     runner("runner-spare", "spare-fixture",
            [dict(ELM_CURRENT, model="other-host-review"), dict(PINE_CURRENT, model="other-host-work")])
+    runner(ASTER_PREDECESSOR, HOST, [dict(ASTER_SOURCE, revision="aster-2")])
     runner("runner-retired", HOST, [PINE_SOURCE, ELM_SOURCE], age=3600)
     db.execute("INSERT INTO runner_replacements(predecessor,successor,drained_at,retired_at) "
                "VALUES ('runner-retired',?,unixepoch(),unixepoch())", (RUNNER,))
@@ -61,6 +66,10 @@ def seed(db, inspect_url):
         db.execute("INSERT INTO issues(id,source_seq,title,objective,parent_issue_id) "
                    "SELECT ?,seq,?,'从已有结构化身份打开对应 Agent 的定义。',? "
                    "FROM chat_messages WHERE id='source'", (issue, title, parent))
+    db.execute("UPDATE sqlite_sequence SET seq=187 WHERE name='issue_short_numbers'")
+    db.execute("INSERT INTO issues(id,source_seq,title,objective) "
+               "SELECT 'aster-history',seq,'历史署名与 Runner 换代','离线验收脱敏示例' "
+               "FROM chat_messages WHERE id='source'")
 
     def assign(key, issue, profile, *, runner_id=RUNNER, started=False, legacy=False):
         task, assignment, run = f"task-{key}", f"claim-{key}", f"run-{key}"
@@ -94,6 +103,7 @@ def seed(db, inspect_url):
                (json.dumps({"state": "stopped", "outcome": "completed"}), pine_run))
     task_review, elm, elm_run = assign("elm", "review", ELM_SOURCE)
     _, _, legacy = assign("legacy", "legacy", ELM_SOURCE, legacy=True)
+    _, _, aster_run = assign("aster", "aster-history", ASTER_SOURCE, runner_id=ASTER_PREDECESSOR)
 
     def message(mid, issue, kind, author, text="", **extra):
         columns = ("id", "issue_id", "kind", "author", "text", *extra)
@@ -135,6 +145,12 @@ def seed(db, inspect_url):
     db.execute("INSERT INTO issue_native_replies(run_id,message_id,user_message_ids,result_id) "
                "VALUES (?,'final-elm','[]','deliver-review')", (elm_run,))
     message("old-elm", "legacy", "agent", "Elm", "旧留言仅保留作者名。", run_id=legacy)
+    message(ASTER_MESSAGE, "aster-history", "agent", "Aster",
+            "这条留言的署名来自换代前的原分配。", run_id=aster_run)
+    message("aster-unproven", "aster-history", "agent", "Aster", "这一行没有可查的原分配。")
+    message("aster-wrong-author", "aster-history", "agent", "Pine", "原分配不是这个名字。", run_id=aster_run)
+    for index in range(51):
+        message(f"aster-later-{index}", "aster-history", "user", "user", f"后续记录 {index + 1}")
     message("system-note", "work", "agent", "系统", "系统记录，没有具名定义。")
     message("final-pine", "work", "agent", "Pine", "本轮已完成归属验证。", run_id="run-pine-final")
     db.execute("INSERT INTO issue_native_replies(run_id,message_id,user_message_ids) "
@@ -168,7 +184,9 @@ def main():
         root = Path(temp)
         (root / "fixture-codex").mkdir()
         listen = free_port()
+        retire_signal = root / "retire-aster"
         env = {**os.environ, "TEND_TOKEN": "named-agent-fixture-token", "TEND_URL": f"http://{listen}",
+               "TEND_ASTER_RETIRE_SIGNAL": str(retire_signal),
                "CODEX_HOME": str(root / "fixture-codex")}
         opener = build_opener(ProxyHandler({}))
 
@@ -180,33 +198,95 @@ def main():
         def link(agent_id, key):
             return dict(kind="runner", runner_id=RUNNER, agent_id=agent_id, assignment_id=f"claim-{key}")
 
+        def config(profile):
+            return {k: profile[k] for k in ("category", "app_server", "model", "reasoning_effort")
+                    if profile[k] is not None}
+
+        def preview(source, current=None, runner=RUNNER):
+            result = dict(kind="runner", agent_id=source["id"], runner_id=runner,
+                          host_id=HOST, source=config(source))
+            if current:
+                result["current"] = config(current)
+            return result
+
+        def aster_message():
+            latest = read("issues/188/messages")
+            assert ASTER_MESSAGE not in {m["id"] for m in latest["messages"]}
+            messages = {m["id"]: m for m in read(f"issues/188/messages?before={latest['next_before']}")["messages"]}
+            for key in ("aster-unproven", "aster-wrong-author"):
+                assert "agent_link" not in messages[key] and "agent_preview" not in messages[key]
+            return messages[ASTER_MESSAGE]
+
+        def retire(db):
+            # The same-name successor is registered on the same physical host.
+            db.execute("INSERT INTO runner_replacements(predecessor,successor,drained_at,retired_at) "
+                       "VALUES (?,?,unixepoch(),unixepoch())", (ASTER_PREDECESSOR, RUNNER))
+
+        def roster():
+            return {runner["runner_id"]: runner
+                    for runner in read("issues/188/overview?agent_roster=1")["agent_roster"]["runners"]}
+
         with (HTTPServer(("127.0.0.1", 0), InspectFixture) as inspect,
               server(args.server, root, env, listen=listen, web_dir=WEB / "dist" if args.web else None,
                      router_name=ROUTER, router_model="fixture-router")):
             thread = Thread(target=inspect.serve_forever, daemon=True)
             thread.start()
+            stop_heartbeats = Event()
+
+            def heartbeat():
+                # Leave the fixture's running host observable while browser
+                # flows take longer than the live Runner freshness window.
+                retired = False
+                with sqlite3.connect(root / "server.sqlite") as db:
+                    while not stop_heartbeats.wait(2):
+                        if retire_signal.exists() and not retired:
+                            retire(db)
+                            retired = True
+                        db.execute("UPDATE runners SET last_seen=unixepoch() WHERE id=?", (RUNNER,))
+                        db.commit()
+
+            keep_active = Thread(target=heartbeat, daemon=True)
             try:
                 with sqlite3.connect(root / "server.sqlite") as db:
                     seed(db, f"http://127.0.0.1:{inspect.server_port}")
+                keep_active.start()
                 overview = read("issues/168/overview")
+                assert "agent_roster" not in overview
                 pine, elm = link("Pine", "pine"), link("Elm", "elm")
+                pine_preview, elm_preview = preview(PINE_SOURCE, PINE_CURRENT), preview(ELM_SOURCE, ELM_CURRENT)
                 assert overview["owner_agent_link"] == pine
+                assert overview["owner_agent_preview"] == pine_preview
                 assert read("issues/169/overview")["owner_agent_link"] == elm
                 assert "owner_agent_link" not in read("issues/170/overview")
                 for history in [overview["title_history"], read("issues/168/title-history")]:
                     assert history["changes"][0]["agent_link"] == pine
+                    assert history["changes"][0]["agent_preview"] == pine_preview
                 timeline = {m["id"]: m for m in read("issues/168/messages")["messages"]}
                 for key in ("claim-work", "run-pine", "note-pine", "delegate-review", "forward-review", "final-pine"):
                     assert timeline[key]["agent_link"] == pine, timeline[key]
+                    assert timeline[key]["agent_preview"] == pine_preview, timeline[key]
                 for key in ("claim-review", "run-elm", "final-elm"):
                     assert timeline[key]["agent_link"] == elm, timeline[key]
+                    assert timeline[key]["agent_preview"] == elm_preview, timeline[key]
                 assert timeline["final-elm"]["native_reply"]["primary"] == "review"
                 assert timeline["dispatch-root"]["agent_link"] == {"kind": "router", "name": ROUTER}
+                assert timeline["dispatch-root"]["agent_preview"] == {
+                    "kind": "router", "name": ROUTER, "current": {"category": "router", "model": "fixture-router"},
+                }
                 for key in ("claim-old", "run-old-pine", "dispatch-old", "question", "router-relay", "old-elm", "system-note"):
                     assert "agent_link" not in timeline[key], timeline[key]
-                host = read("execution-hosts")["hosts"][0]
-                assert host["host_id"] == HOST
-                assert host["runners"][0]["runs"][0]["agent_link"] == pine
+                for key in ("claim-old", "run-old-pine"):
+                    assert timeline[key]["agent_preview"] == preview(PINE_SOURCE, runner="runner-retired")
+                for key in ("dispatch-old", "question", "router-relay", "old-elm", "system-note"):
+                    assert "agent_preview" not in timeline[key], timeline[key]
+                host = next(h for h in read("execution-hosts")["hosts"] if h["host_id"] == HOST)
+                active = next(r for r in host["runners"] if r["runner_id"] == RUNNER)["runs"][0]
+                assert active["agent_link"] == pine
+                assert active["agent_preview"] == pine_preview
+                before = aster_message()
+                assert before["agent_link"] == dict(link("Aster", "aster"), runner_id=ASTER_PREDECESSOR)
+                assert before["agent_preview"] == preview(ASTER_SOURCE, ASTER_SOURCE, ASTER_PREDECESSOR)
+                assert roster()[ASTER_PREDECESSOR]["agents"]["Aster"] == config(ASTER_SOURCE)
                 assert "source_assignment" not in read("agents")
                 source = read("agents?assignment=claim-elm")["source_assignment"]
                 assert (source["host_id"], source["runner_id"], source["agent"]) == (HOST, RUNNER, ELM_SOURCE)
@@ -218,6 +298,19 @@ def main():
                     raise AssertionError("anonymous Agent snapshot read")
                 if args.web:
                     subprocess.run(["node", WEB / "tests/named-agent-links.mjs"], env=env, check=True, timeout=90)
+                else:
+                    with sqlite3.connect(root / "server.sqlite") as db:
+                        retire(db)
+                after_aster = aster_message()
+                assert after_aster["id"] == before["id"] and after_aster["author"] == before["author"]
+                assert "agent_link" not in after_aster
+                assert after_aster["agent_preview"] == preview(ASTER_SOURCE, runner=ASTER_PREDECESSOR)
+                after_roster = roster()
+                assert ASTER_PREDECESSOR not in after_roster
+                assert after_roster[RUNNER]["agents"]["Aster"] == config(ASTER_SUCCESSOR)
+                if args.web:
+                    subprocess.run(["node", WEB / "tests/named-agent-links.mjs"],
+                                   env={**env, "TEND_ASTER_RETIRED": "1"}, check=True, timeout=45)
 
                 # Remove only the source definition. The same name on another Runner
                 # must not become the new target, even though the snapshot survives.
@@ -225,9 +318,14 @@ def main():
                     db.execute("UPDATE runners SET profile=json_remove(profile,'$.agents[1]') WHERE id=?", (RUNNER,))
                 after = {m["id"]: m for m in read("issues/168/messages")["messages"]}
                 assert after["final-elm"]["author"] == "Elm" and "agent_link" not in after["final-elm"]
+                assert after["final-elm"]["agent_preview"] == preview(ELM_SOURCE)
                 assert "owner_agent_link" not in read("issues/169/overview")
+                assert read("issues/169/overview")["owner_agent_preview"] == preview(ELM_SOURCE)
                 assert read("agents?assignment=claim-elm")["source_assignment"] == source
             finally:
+                stop_heartbeats.set()
+                if keep_active.ident is not None:
+                    keep_active.join()
                 inspect.shutdown()
                 thread.join()
 

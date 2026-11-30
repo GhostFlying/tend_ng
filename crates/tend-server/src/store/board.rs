@@ -117,10 +117,10 @@ impl Store {
             .map_or((None, None), |(assignment, agent)| {
                 (Some(assignment), agent)
             });
-        let owner_agent_link = match owner_agent_id.as_deref() {
+        let owner = match owner_agent_id.as_deref() {
             Some(author) => super::agent_links::Definitions::new(&tx)
-                .link(owner_assignment_id.as_deref(), author)?,
-            None => None,
+                .attribution(owner_assignment_id.as_deref(), author)?,
+            None => super::agent_links::Attribution::default(),
         };
         let title_history = super::issue_title::history(&tx, id, i64::MAX)?;
         let title_history = (!title_history.changes.is_empty()).then_some(title_history);
@@ -226,7 +226,8 @@ impl Store {
             title: card.title,
             stage: card.stage,
             owner_agent_id,
-            owner_agent_link,
+            owner_agent_link: owner.link,
+            owner_agent_preview: owner.preview,
             title_history,
             objective,
             repo_ids: card.repo_ids,

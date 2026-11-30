@@ -107,7 +107,11 @@ export function IssueAgentReply({
                 : message.issue_title}
             </span>
             <strong>
-              <AgentName name={message.author} link={message.agent_link} />
+              <AgentName
+                name={message.author}
+                link={message.agent_link}
+                preview={message.agent_preview}
+              />
             </strong>
             <span className="child-agent-preview">{firstLine}</span>
           </div>
@@ -128,7 +132,11 @@ export function IssueAgentReply({
     <li className="message" id={`message-${message.id}`}>
       <div className="message-heading">
         <span className="author">
-          <AgentName name={message.author} link={message.agent_link} />
+          <AgentName
+            name={message.author}
+            link={message.agent_link}
+            preview={message.agent_preview}
+          />
         </span>
         {label && <span className="message-state">{label}</span>}
         {descendant && source}

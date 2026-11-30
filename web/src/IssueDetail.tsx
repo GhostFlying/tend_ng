@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   chatLink,
   download,
@@ -19,6 +19,10 @@ import type {
   ProposalVersion,
 } from "./api";
 import { AgentName } from "./AgentName";
+import {
+  AgentPreviewRosterContext,
+  indexAgentPreviewRoster,
+} from "./agentPreviewRoster";
 import { ArtifactGallery } from "./ArtifactGallery";
 import { ArtifactImage, isImageArtifactName } from "./ArtifactImage";
 import { Chat } from "./Chat";
@@ -573,6 +577,7 @@ function IssueProperties({ data }: { data: IssueOverviewData }) {
             <AgentName
               name={data.owner_agent_id ?? "未领取"}
               link={data.owner_agent_link}
+              preview={data.owner_agent_preview}
             />
           </dd>
         </div>
@@ -671,35 +676,42 @@ export function IssueDetail({
     };
   }, [issue, refresh, onOverview]);
 
+  const roster = useMemo(
+    () => indexAgentPreviewRoster(data?.agent_roster),
+    [data?.agent_roster],
+  );
+
   return (
-    <Chat
-      issue={issue}
-      chatId={chatId}
-      onReachable={onReachable}
-      detail={{
-        overviewLoaded: data !== null,
-        refresh,
-        structured: Boolean(data?.proposals?.length),
-        header: (
-          <>
-            {error && (
-              <p className="error" role="alert">
-                {error}
-              </p>
-            )}
-            {data ? (
-              <IssueSummary
-                data={data}
-                onRefresh={() => setRefresh((value) => value + 1)}
-              />
-            ) : (
-              !error && <p role="status">正在读取 Issue 详情…</p>
-            )}
-          </>
-        ),
-        work: data && <WorkDeliveries data={data} />,
-        properties: data && <IssueProperties data={data} />,
-      }}
-    />
+    <AgentPreviewRosterContext value={roster}>
+      <Chat
+        issue={issue}
+        chatId={chatId}
+        onReachable={onReachable}
+        detail={{
+          overviewLoaded: data !== null,
+          refresh,
+          structured: Boolean(data?.proposals?.length),
+          header: (
+            <>
+              {error && (
+                <p className="error" role="alert">
+                  {error}
+                </p>
+              )}
+              {data ? (
+                <IssueSummary
+                  data={data}
+                  onRefresh={() => setRefresh((value) => value + 1)}
+                />
+              ) : (
+                !error && <p role="status">正在读取 Issue 详情…</p>
+              )}
+            </>
+          ),
+          work: data && <WorkDeliveries data={data} />,
+          properties: data && <IssueProperties data={data} />,
+        }}
+      />
+    </AgentPreviewRosterContext>
   );
 }
