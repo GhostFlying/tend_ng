@@ -6,7 +6,7 @@ use std::process::Command;
 /// until the command group exits. File-backed capture cannot hold up exit.
 #[cfg(unix)]
 pub fn supervised_output(
-    command: &mut Command,
+    mut command: Command,
     deadline: std::time::Instant,
     mut poll: impl FnMut() -> Result<()>,
 ) -> Result<std::process::Output> {
@@ -36,8 +36,19 @@ pub fn supervised_output(
 
     let (mut stdout, mut stderr) = (capture()?, capture()?);
     check(deadline, &mut poll)?;
+    // Keep a paused supervisor alive when the owner exits. In the owner's
+    // session its newly orphaned process group would receive SIGHUP/SIGCONT
+    // and could release the resource fence with the command still running.
+    // SAFETY: setsid is async-signal-safe and operates only on this child.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = command
-        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
@@ -324,12 +335,10 @@ mod tests {
     #[test]
     fn a_blocked_command_finishes_at_its_deadline() {
         let start = Instant::now();
-        let error = supervised_output(
-            Command::new("sh").args(["-c", "read -r line"]),
-            start + Duration::from_millis(100),
-            || Ok(()),
-        )
-        .unwrap_err();
+        let mut command = Command::new("sh");
+        command.args(["-c", "read -r line"]);
+        let error =
+            supervised_output(command, start + Duration::from_millis(100), || Ok(())).unwrap_err();
         assert!(error.to_string().contains("deadline exceeded"));
         assert!(start.elapsed() < Duration::from_secs(3));
     }

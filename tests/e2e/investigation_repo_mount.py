@@ -154,11 +154,13 @@ def exercise(args, root):
         assert json.loads((root / "workspaces/workspaces" / issue / "mounts.json").read_text()) == []
 
     def start_runner(log):
+        # Give the Runner its own session so a test harness that adopts
+        # orphans cannot accidentally keep its process groups non-orphaned.
         return subprocess.Popen([
             args.runner, "--config", root / "runner.json", "--db", root / "runner.sqlite",
             "--app-server", sys.executable, FIXTURE, root, "work",
         ], env={**env, "FIXTURE_ROOT": str(root), "REAL_GIT": shutil.which("git"),
-                "PATH": f"{root / 'bin'}:{env['PATH']}"}, stderr=log)
+                "PATH": f"{root / 'bin'}:{env['PATH']}"}, stderr=log, start_new_session=True)
 
     with server(args.server, root, env, router_fixture=FIXTURE) as address:
         env["TEND_URL"] = f"http://{address}"
@@ -213,6 +215,9 @@ def exercise(args, root):
                 # the recovered Run cannot report stopped based on Codex alone.
                 os.kill(supervisor, signal.SIGSTOP)
                 try:
+                    wait_for(lambda: subprocess.check_output(
+                        ["ps", "-p", str(supervisor), "-o", "stat="], text=True
+                    ).strip(), lambda status: status.startswith("T"))
                     runner.kill()
                     runner.wait(timeout=5)
                     cli("task", "stop", active["task_id"], "crashed-mount-stop")

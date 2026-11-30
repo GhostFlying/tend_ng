@@ -567,7 +567,7 @@ pub fn git_during_turn(
         .args(arguments)
         .current_dir(cwd)
         .env_remove(protocol::TOKEN_ENV);
-    let output = codex_app::supervised_output(&mut command, deadline, poll)
+    let output = codex_app::supervised_output(command, deadline, poll)
         .with_context(|| format!("run Git {} for the Tend workspace", arguments[0]))?;
     git_result(arguments, output)
 }
