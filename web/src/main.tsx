@@ -1,6 +1,8 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useCallback, useState } from "react";
 import type { FormEvent, MouseEvent } from "react";
 import { createRoot } from "react-dom/client";
+import { issueLink } from "./api";
+import type { IssueOverviewData } from "./api";
 import { allowsWebLogin } from "./webSession";
 import { useWebSession } from "./useWebSession";
 import { IssueBoard } from "./IssueBoard";
@@ -50,6 +52,13 @@ const DiscussionPage = lazy(() =>
     default: DiscussionPage,
   })),
 );
+
+type IssueNavigation = {
+  route: string;
+  id: string;
+  shortNumber?: number;
+  title: string;
+};
 
 function followPageLink(event: MouseEvent<HTMLDivElement>) {
   if (
@@ -148,6 +157,8 @@ function Connect({
 function App() {
   const { state, notice, ending, connect, disconnect } = useWebSession();
   const [reachable, setReachable] = useState<boolean | null>(null);
+  const [issueNavigation, setIssueNavigation] =
+    useState<IssueNavigation | null>(null);
   const connected = state === "connected";
   const { pathname: path, search, searchParams: query } = usePageURL();
   const page = path === "/agents" ? path : path + search;
@@ -177,7 +188,41 @@ function App() {
   const discussionChat = chatId !== "main" ? chatId : null;
   const issueRoute = issuePath.exec(path);
   const issue = issueRoute ? decodeURIComponent(issueRoute[1]) : undefined;
-  const issueNumber = issue?.match(/^#?([1-9][0-9]*)$/)?.[1];
+  const navigation =
+    issue && issueNavigation?.route === issue ? issueNavigation : null;
+  const issueNumber =
+    navigation?.shortNumber?.toString() ??
+    issue?.match(/^#?([1-9][0-9]*)$/)?.[1];
+  const issueDestination = issue
+    ? issueLink(
+        navigation?.id ?? issue,
+        navigation?.shortNumber ??
+          (issueNumber ? Number(issueNumber) : undefined),
+      )
+    : undefined;
+  const issueLabel = issueNumber
+    ? `#${issueNumber}${navigation?.title ? ` ${navigation.title}` : ""}`
+    : (navigation?.title ?? "Issue 详情");
+
+  const rememberIssueOverview = useCallback(
+    (overview: IssueOverviewData) => {
+      if (!issue) return;
+      setIssueNavigation((current) =>
+        current?.route === issue &&
+        current.id === overview.id &&
+        current.shortNumber === overview.short_number &&
+        current.title === overview.title
+          ? current
+          : {
+              route: issue,
+              id: overview.id,
+              shortNumber: overview.short_number,
+              title: overview.title,
+            },
+      );
+    },
+    [issue],
+  );
 
   async function handleConnect(token: string, remember: boolean) {
     await connect(token, remember);
@@ -301,9 +346,19 @@ function App() {
                   返回看板
                 </a>
                 <span aria-hidden="true">/</span>
-                <span>
-                  {issueNumber ? `Issue #${issueNumber}` : "Issue 详情"}
-                </span>
+                <a
+                  href={issueDestination}
+                  className="issue-crumb-current"
+                  aria-label={issueLabel}
+                  title={issueLabel}
+                >
+                  <span className="issue-crumb-number">
+                    {issueNumber ? `#${issueNumber}` : "Issue"}
+                  </span>
+                  <span className="issue-crumb-title">
+                    {navigation?.title ?? (issueNumber ? "" : "详情")}
+                  </span>
+                </a>
               </nav>
             ) : (
               <h1>
@@ -351,6 +406,7 @@ function App() {
                 issue={issue}
                 chatId={chatId}
                 onReachable={setReachable}
+                onOverview={rememberIssueOverview}
               />
             </Suspense>
           ) : discussions ? (

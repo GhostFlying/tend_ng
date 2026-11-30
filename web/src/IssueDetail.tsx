@@ -632,10 +632,12 @@ export function IssueDetail({
   issue,
   chatId,
   onReachable,
+  onOverview,
 }: {
   issue: string;
   chatId: string;
   onReachable: (online: boolean) => void;
+  onOverview: (overview: IssueOverviewData) => void;
 }) {
   const [data, setData] = useState<IssueOverviewData | null>(null);
   const [refresh, setRefresh] = useState(0);
@@ -650,6 +652,7 @@ export function IssueDetail({
         if (!controller.signal.aborted) {
           setData(result);
           setError("");
+          onOverview(result);
         }
       } catch (error) {
         if (!controller.signal.aborted) {
@@ -666,7 +669,7 @@ export function IssueDetail({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [issue, refresh]);
+  }, [issue, refresh, onOverview]);
 
   return (
     <Chat

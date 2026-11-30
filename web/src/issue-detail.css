@@ -60,15 +60,47 @@
 
 .issue-crumb {
   display: flex;
+  flex: 1;
+  min-width: 0;
   gap: 8px;
   align-items: baseline;
   font-size: 13px;
   color: var(--muted);
+  overflow: hidden;
 }
 
-.issue-crumb > :last-child {
+.issue-crumb > a:first-child,
+.issue-crumb > span {
+  flex: none;
+  white-space: nowrap;
+}
+
+.issue-crumb-current {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  gap: 6px;
+  align-items: baseline;
   color: var(--label);
   font-weight: 600;
+  text-decoration: none;
+}
+
+.issue-crumb-current:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.issue-crumb-number {
+  flex: none;
+  white-space: nowrap;
+}
+
+.issue-crumb-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .detail-heading h1 {
