@@ -474,7 +474,7 @@ export async function readMessages(
         {
           id: message.id,
           text: message.text,
-          author: message.kind === "user" ? "user" : "router",
+          author: message.kind === "user" && message.author === "user" ? "user" : "router",
           reply_to: message.reply_to,
           router_state: null,
           router_error: null,

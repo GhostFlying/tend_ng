@@ -3,6 +3,8 @@ pub(crate) use agent::{ASSESSMENT_PROMPT, assessment_input_digest};
 mod api;
 mod context;
 pub(crate) mod evidence;
+mod issue_group_provider;
+mod issue_groups;
 pub(crate) mod locator;
 pub(crate) mod provider_process;
 mod reads;
@@ -93,9 +95,14 @@ impl Config {
     }
 }
 
-pub fn serve(mut config: Option<Config>, db: &Path) -> Result<SyncSender<Request>> {
+pub fn serve(
+    mut config: Option<Config>,
+    db: &Path,
+    web_origin: Option<&str>,
+) -> Result<SyncSender<Request>> {
     spawn_retention(db)?;
     let gate = RuleGate::default();
+    issue_groups::spawn(db, config.as_ref().map(|c| c.reader(&gate)), web_origin)?;
     let (owner, assessor) = if let Some(config) = &mut config {
         if let Some(assessment) = config.agent.take() {
             let name = assessment.id.clone();

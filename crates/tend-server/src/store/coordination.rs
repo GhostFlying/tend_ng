@@ -273,6 +273,11 @@ pub fn apply(
             return Ok(false);
         }
     }
+    if let WorkAction::ManageFeishuGroup { change } = &operation.action
+        && (!has_turn || !change.valid() || !protocol::valid_id(&operation.operation_id))
+    {
+        return Ok(false);
+    }
     let rename_agent = if let WorkAction::RenameIssue { issue_id, title } = &operation.action {
         if issue_id != &source_issue
             || !has_turn
@@ -399,6 +404,19 @@ pub fn apply(
                 Some(result),
                 &result.conclusion,
             )?;
+        }
+        WorkAction::ManageFeishuGroup { change } => {
+            if super::work::accepted_owner(db, &source_issue)?
+                .is_some_and(|(id, _)| id == operation.assignment_id)
+            {
+                super::feishu_groups::operate(
+                    db,
+                    &source_issue,
+                    &operation.operation_id,
+                    change.action.as_str(),
+                    change.chat_id.as_deref(),
+                )?;
+            }
         }
         WorkAction::RenameIssue { title, .. } => {
             super::issue_title::apply_owner(
@@ -1044,6 +1062,16 @@ fn enqueue_at(db: &Connection, task: &str, input: IssueInput, now: i64) -> Resul
         }
         _ => false,
     };
+    enqueue_with_window(db, task, input, now, ordinary)
+}
+
+pub(super) fn enqueue_with_window(
+    db: &Connection,
+    task: &str,
+    input: IssueInput,
+    now: i64,
+    ordinary: bool,
+) -> Result<()> {
     let group = if !ordinary {
         let duplicate = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM issue_inputs WHERE id = ?1)",

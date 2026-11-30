@@ -14,6 +14,7 @@ use std::{
 
 pub(crate) const MODE: &str = "--internal-feishu-provider";
 const STARTED: u8 = 1;
+pub(super) const EDIT_ERROR_CODE: &str = "--tend-feishu-edit-error-code";
 
 pub(super) fn command(cli: &Path, limit: Duration, grace: Duration) -> io::Result<Command> {
     // On Linux, use the running image even if its installed path was replaced.
@@ -117,21 +118,48 @@ pub(crate) fn supervise(mut args: impl Iterator<Item = OsString>) -> io::Result<
         .next()
         .filter(|arg| Path::new(arg).is_absolute())
         .ok_or(ErrorKind::InvalidInput)?;
-    let child = Command::new(program)
-        .args(args)
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .spawn()?;
+    let mut args = args.peekable();
+    let edit_error_code = args.next_if(|arg| arg == EDIT_ERROR_CODE).is_some();
+    let mut command = Command::new(program);
+    command.args(args).process_group(0).stdout(Stdio::piped());
+    if edit_error_code {
+        // The CLI puts structured API failures on stderr. Merge it into the
+        // supervised pipe only for navigation edits; forward only a recognized
+        // numeric error, never provider diagnostics or user content.
+        // SAFETY: dup2 is async-signal-safe and both descriptors are standard I/O.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::dup2(libc::STDOUT_FILENO, libc::STDERR_FILENO) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let child = command.spawn()?;
     let mut stdout = io::stdout().lock();
     // spawn has confirmed exec. A lost Server pipe must not cancel cleanup.
     let started = stdout.write_all(&[STARTED]).and_then(|()| stdout.flush());
     let (status, output) = wait(child, limit, grace)?;
     started?;
-    if !status.success() {
+    if status.success() {
+        stdout.write_all(&output)?;
+    } else if let Some(code) = edit_error_code.then(|| edit_limit_code(&output)).flatten() {
+        serde_json::to_writer(
+            &mut stdout,
+            &serde_json::json!({"ok":false,"identity":"bot","error":{"code":code}}),
+        )?;
+    } else {
         return Err(io::Error::other("Feishu CLI failed"));
     }
-    stdout.write_all(&output)?;
     stdout.flush()
+}
+
+fn edit_limit_code(output: &[u8]) -> Option<i64> {
+    let data: serde_json::Value = serde_json::from_slice(output).ok()?;
+    let code = data["error"]["code"].as_i64()?;
+    (data["identity"] == "bot" && data["ok"] == false && matches!(code, 230072 | 230075))
+        .then_some(code)
 }
 
 /// Wait with one deadline for both pipe output and the actual CLI exit. The
@@ -225,6 +253,22 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap()
+    }
+
+    #[test]
+    fn only_explicit_bot_edit_limits_allow_navigation_replacement() {
+        for code in [230072, 230075] {
+            let error = serde_json::json!({"ok":false,"identity":"bot","error":{"code":code,"message":"private provider details"}});
+            assert_eq!(
+                edit_limit_code(&serde_json::to_vec(&error).unwrap()),
+                Some(code)
+            );
+        }
+        for (identity, code) in [("user", 230075), ("bot", 232014)] {
+            let error = serde_json::json!({"ok":false,"identity":identity,"error":{"code":code}});
+            assert!(edit_limit_code(&serde_json::to_vec(&error).unwrap()).is_none());
+        }
+        assert!(edit_limit_code(b"230075").is_none());
     }
 
     #[test]

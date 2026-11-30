@@ -81,6 +81,7 @@ impl Store {
             return Ok(None);
         };
         let mut issue = serde_json::to_value(issue)?;
+        self.include_issue_group(id, &mut issue)?;
         issue["reports"] = serde_json::to_value(reports::delivery_reports(&tx, id)?)?;
         tx.commit()?;
         Ok(Some(issue))

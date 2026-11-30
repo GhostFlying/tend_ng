@@ -205,7 +205,7 @@ fn main() -> Result<()> {
         discussion.protect_feishu_home(home.to_owned())?;
     }
     let feishu_owner = feishu.as_ref().map(|config| config.owner().to_owned());
-    let feishu_api = feishu::serve(feishu, &db)?;
+    let feishu_api = feishu::serve(feishu, &db, web_origin.as_deref())?;
     let discussion = std::sync::Arc::new(discussion);
     let history = store::agent_metering::spawn_history(&db, router_home.clone(), discussion_home)?;
     let token_usage_maintenance = token_usage_api::serve(&db, history)?;
@@ -464,6 +464,47 @@ fn handle(
     };
     if path == "/health" && request.method() == &Method::Get {
         return Ok((200, json!({ "status": "ok" })));
+    }
+    if let Some(issue) = path
+        .strip_prefix("/api/v1/issues/")
+        .and_then(|p| p.strip_suffix("/feishu-group"))
+        .filter(|id| protocol::valid_id(id))
+    {
+        let issue = issue.to_owned();
+        return match request.method() {
+            Method::Get => Ok(match store.group_status(&issue)? {
+                Some(status) => (200, status),
+                None => api_error(404, "Issue not found"),
+            }),
+            Method::Post => {
+                let Some(bytes) = request_bytes(request)? else {
+                    return Ok(api_error(413, "request too large"));
+                };
+                let Ok(command) =
+                    serde_json::from_slice::<protocol::ChangeIssueFeishuGroup>(&bytes)
+                else {
+                    return Ok(api_error(400, "invalid Feishu group command"));
+                };
+                if !protocol::valid_id(&command.operation_id) || !command.change.valid() {
+                    return Ok(api_error(400, "invalid Feishu group action or chat ID"));
+                }
+                let result = store.change_group(
+                    &issue,
+                    &command.operation_id,
+                    command.change.action.as_str(),
+                    command.change.chat_id.as_deref(),
+                )?;
+                Ok((
+                    if result.get("error").is_some() {
+                        409
+                    } else {
+                        200
+                    },
+                    result,
+                ))
+            }
+            _ => Ok(api_error(405, "method not allowed")),
+        };
     }
     if path == protocol::REPORT_REVISIONS_PATH {
         if request.method() != &Method::Post {

@@ -422,8 +422,9 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         &run.assignment,
         runtime.proposal_approval.load(Ordering::Relaxed),
         runtime.stage_attention.load(Ordering::Relaxed),
-        store.issue_rename_supported()?,
-        store.attention_withdrawal_supported()?,
+        store.server_feature("issue_rename")?,
+        store.server_feature("attention_withdrawal")?,
+        store.server_feature("issue_feishu_group")?,
     );
     let native_context =
         native_context(runtime, run, agent, app_server, &cwd, instructions, &tools)?;

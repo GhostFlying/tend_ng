@@ -238,60 +238,72 @@ impl Store {
         id: &str,
         request: &ApproveProposal,
     ) -> Result<Approval> {
-        let version = request.version;
         let (tx, timing) = super::timing::begin(&mut self.db, "proposal_approve")?;
-        let Some(attention) = attention::lookup(&tx, chat, id)? else {
-            return Ok(Approval::NotFound);
-        };
-        let Some(status) = attention.status.proposal else {
-            return Ok(Approval::NotFound);
-        };
-        if status.version != version {
-            return Ok(Approval::Conflict);
+        let result = record_approval(&tx, chat, id, request)?;
+        if matches!(result, Approval::Recorded(_)) {
+            super::board::refresh(&tx)?;
         }
-        if let Some(decision) = status.decision {
-            return Ok(Approval::Recorded(decision));
-        }
-        let source_archived = Self::chat_kind(&tx, chat)? == Some(protocol::ChatKind::Archived);
-        if !request.from_issue && source_archived {
-            return Ok(Approval::ArchivedChat);
-        }
-        if !status.can_approve
-            || request.from_issue && requires_chat(&tx, &attention.issue_id, source_archived)?
-        {
-            return Ok(Approval::Conflict);
-        }
-        let input = protocol::new_id();
-        // Legacy Runners receive an ordinary wake, with explicit version and
-        // exact immutable report reference in the existing answer text.
-        let (report_id, artifact_id): (String, String) = tx.query_row(
+        super::timing::commit(tx, timing)?;
+        Ok(result)
+    }
+}
+
+pub(super) fn record_approval(
+    tx: &Connection,
+    chat: &str,
+    id: &str,
+    request: &ApproveProposal,
+) -> Result<Approval> {
+    let version = request.version;
+    let Some(attention) = attention::lookup(tx, chat, id)? else {
+        return Ok(Approval::NotFound);
+    };
+    let Some(status) = attention.status.proposal else {
+        return Ok(Approval::NotFound);
+    };
+    if status.version != version {
+        return Ok(Approval::Conflict);
+    }
+    if let Some(decision) = status.decision {
+        return Ok(Approval::Recorded(decision));
+    }
+    let source_archived = Store::chat_kind(tx, chat)? == Some(protocol::ChatKind::Archived);
+    if !request.from_issue && source_archived {
+        return Ok(Approval::ArchivedChat);
+    }
+    if !status.can_approve
+        || request.from_issue && requires_chat(tx, &attention.issue_id, source_archived)?
+    {
+        return Ok(Approval::Conflict);
+    }
+    let input = protocol::new_id();
+    // Legacy Runners receive an ordinary wake, with explicit version and
+    // exact immutable report reference in the existing answer text.
+    let (report_id, artifact_id): (String, String) = tx.query_row(
             "SELECT report_id, artifact_id FROM proposal_versions WHERE attention_id = ?1 AND version = ?2",
             params![id, version],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let answer = format!(
-            "The user approved proposal v{version}: {}. Report ID: {report_id}. Markdown artifact ID: {artifact_id}.",
-            status.action
-        );
-        attention::answer_task(
-            &tx,
-            id,
-            &attention.issue_id,
-            &attention.task_id,
-            &input,
-            &answer,
-            None,
-        )?;
-        tx.execute(
-            "INSERT INTO proposal_decisions (attention_id, version, input_id, after_issue_seq)
+    let answer = format!(
+        "The user approved proposal v{version}: {}. Report ID: {report_id}. Markdown artifact ID: {artifact_id}.",
+        status.action
+    );
+    attention::answer_task(
+        tx,
+        id,
+        &attention.issue_id,
+        &attention.task_id,
+        &input,
+        &answer,
+        None,
+    )?;
+    tx.execute(
+        "INSERT INTO proposal_decisions (attention_id, version, input_id, after_issue_seq)
              VALUES (?1, ?2, ?3, coalesce((SELECT max(seq) FROM issue_messages), 0))",
-            params![id, version, input],
-        )?;
-        let decision = status_decision(&tx, id)?;
-        super::board::refresh(&tx)?;
-        super::timing::commit(tx, timing)?;
-        Ok(Approval::Recorded(decision))
-    }
+        params![id, version, input],
+    )?;
+    let decision = status_decision(tx, id)?;
+    Ok(Approval::Recorded(decision))
 }
 
 fn status_decision(db: &Connection, id: &str) -> Result<ApprovalDecision> {

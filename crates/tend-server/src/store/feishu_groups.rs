@@ -1,0 +1,544 @@
+use super::{Store, attention, coordination, issue_chat};
+use anyhow::Result;
+use protocol::{AnswerIssueAttention, IssueInput, IssueInputCause};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::{Value, json};
+
+pub(super) fn migrate(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("feishu_groups/schema.sql"))?;
+    Ok(())
+}
+
+fn status(db: &Connection, issue: &str, binding: Option<&str>) -> Result<Value> {
+    Ok(db.query_row(
+        "SELECT id,state,chat_id,last_error,pinned FROM issue_group_bindings
+         WHERE issue_id=?1 AND (?2 IS NULL OR id=?2) ORDER BY rowid DESC LIMIT 1",
+        params![issue,binding], |row| {
+            let chat = row.get::<_,Option<String>>(2)?;
+            Ok(json!({"issue_id":issue, "binding_id":row.get::<_,String>(0)?,
+                "state":row.get::<_,String>(1)?, "chat_id":chat,
+                "group_url":chat.map(|id| format!("https://applink.feishu.cn/client/chat/open?openChatId={id}")),
+                "last_error":row.get::<_,Option<String>>(3)?, "navigation_pinned":row.get::<_,bool>(4)?}))
+        }).optional()?.unwrap_or_else(||json!({"issue_id":issue,"state":"unbound"})))
+}
+
+// Used inside the HTTP command or the Runner operation transaction. An expected
+// refusal is a business receipt so an offline Owner's outbox can still advance.
+pub(crate) fn operate(
+    db: &Connection,
+    issue: &str,
+    operation: &str,
+    action: &str,
+    chat: Option<&str>,
+) -> Result<Value> {
+    if let Some((saved_issue, saved_action, saved_chat, binding)) = db
+        .query_row(
+            "SELECT issue_id,action,chat,binding FROM issue_group_operations WHERE id=?",
+            [operation],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    {
+        if saved_issue != issue || saved_action != action || saved_chat.as_deref() != chat {
+            return Ok(json!({"error":"operation ID already used for another command"}));
+        }
+        return match binding {
+            Some(binding) => status(db, issue, Some(&binding)),
+            None => Ok(json!({"issue_id":issue,"state":"unbound"})),
+        };
+    }
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM issues WHERE id=?)",
+        [issue],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(json!({"error":"Issue not found"}));
+    }
+    if action != "stop" && !enabled(db)? {
+        return Ok(
+            json!({"error":"Feishu group sync needs a configured Feishu profile and public Web origin"}),
+        );
+    }
+    let current = db
+        .query_row(
+            "SELECT id,chat_id FROM issue_group_bindings WHERE issue_id=? AND state!='stopped'",
+            [issue],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    let binding = match (action, current) {
+        ("stop", current) => {
+            if let Some((id, _)) = &current {
+                db.execute(
+                    "UPDATE issue_group_bindings SET state='stopped',last_error=NULL WHERE id=?",
+                    [id],
+                )?;
+            }
+            current.map(|(id, _)| id)
+        }
+        ("create", Some((id, _))) => Some(id),
+        ("bind", Some((id, existing))) if existing.as_deref() == chat => Some(id),
+        ("bind", Some(_)) => return Ok(json!({"error":"stop the existing group binding first"})),
+        ("create" | "bind", None) => {
+            if let Some(chat)=chat && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM issue_group_bindings WHERE chat_id=? AND issue_id!=?)",
+                params![chat,issue],|r|r.get::<_,bool>(0))? {
+                return Ok(json!({"error":"group was associated with a different Issue"}));
+            }
+            let id = protocol::new_id();
+            db.execute("INSERT INTO issue_group_bindings(id,issue_id,chat_id,state) VALUES(?,?,?,'pending')",
+                params![id,issue,chat])?;
+            Some(id)
+        }
+        _ => return Ok(json!({"error":"unknown Feishu group action"})),
+    };
+    db.execute(
+        "INSERT INTO issue_group_operations(id,issue_id,action,chat,binding) VALUES(?,?,?,?,?)",
+        params![operation, issue, action, chat, binding],
+    )?;
+    if let Some(previous) = coordination::latest_task(db, issue)?
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM issue_inputs WHERE task_id=? AND run_id IS NULL AND wake_at IS NOT NULL)",
+            [&previous], |row| row.get::<_,bool>(0),
+        )?
+        && let Some(task) = coordination::target_task(db,issue)?
+    {
+        coordination::flush_pending(db, &task)?;
+    }
+    status(db, issue, binding.as_deref())
+}
+
+fn enabled(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM issue_group_settings)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) struct Binding {
+    pub id: String,
+    pub issue: String,
+    pub chat: Option<String>,
+    pub active: bool,
+    pub title: String,
+    pub number: i64,
+    pub since: i64,
+    pub cursor: i64,
+    pub nav_id: Option<String>,
+    pub nav_text: Option<String>,
+    pub pinned: bool,
+}
+
+pub(crate) struct Incoming<'a> {
+    pub id: &'a str,
+    pub author_id: &'a str,
+    pub author_name: &'a str,
+    pub owner: bool,
+    pub time: i64,
+    pub text: &'a str,
+    pub parent: Option<&'a str>,
+    pub thread: Option<&'a str>,
+}
+
+pub(crate) struct Outgoing {
+    pub seq: i64,
+    pub key: String,
+    pub text: Option<String>,
+}
+
+impl Store {
+    pub fn issue_groups_enabled(&self) -> Result<bool> {
+        enabled(&self.db)
+    }
+    pub fn configure_issue_groups(&self, enabled: bool) -> Result<()> {
+        if enabled {
+            self.db
+                .execute("INSERT OR IGNORE INTO issue_group_settings VALUES(1)", [])?;
+        } else {
+            self.db.execute("DELETE FROM issue_group_settings", [])?;
+        }
+        Ok(())
+    }
+    pub fn include_issue_group(&self, issue: &str, body: &mut Value) -> Result<()> {
+        let group = status(&self.db, issue, None)?;
+        if group.get("binding_id").is_some() {
+            body["feishu_group"] = group;
+        }
+        Ok(())
+    }
+    pub fn group_status(&self, issue: &str) -> Result<Option<Value>> {
+        if !self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM issues WHERE id=?)",
+            [issue],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
+        Ok(Some(status(&self.db, issue, None)?))
+    }
+    pub fn change_group(
+        &mut self,
+        issue: &str,
+        operation: &str,
+        action: &str,
+        chat: Option<&str>,
+    ) -> Result<Value> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = operate(&tx, issue, operation, action, chat)?;
+        tx.commit()?;
+        Ok(result)
+    }
+    pub fn active_groups(&self) -> Result<Vec<Binding>> {
+        let mut stmt=self.db.prepare_cached("SELECT b.id,b.issue_id,b.chat_id,b.state,i.title,n.number,b.since_time,b.cursor,b.nav_id,b.nav_text,b.pinned
+            FROM issue_group_bindings b JOIN issues i ON i.id=b.issue_id JOIN issue_short_numbers n ON n.issue_id=i.id
+            WHERE b.state!='stopped' ORDER BY b.rowid")?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(Binding {
+                    id: r.get(0)?,
+                    issue: r.get(1)?,
+                    chat: r.get(2)?,
+                    active: r.get::<_, String>(3)? == "active",
+                    title: r.get(4)?,
+                    number: r.get(5)?,
+                    since: r.get(6)?,
+                    cursor: r.get(7)?,
+                    nav_id: r.get(8)?,
+                    nav_text: r.get(9)?,
+                    pinned: r.get(10)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn activate_group(&self, id: &str, chat: &str) -> Result<bool> {
+        Ok(self.db.execute("UPDATE issue_group_bindings SET chat_id=?,state='active' WHERE id=? AND state='pending'",params![chat,id])?==1)
+    }
+    pub fn group_error(&self, id: &str, error: Option<&str>) -> Result<()> {
+        self.db.execute("UPDATE issue_group_bindings SET last_error=?1 WHERE id=?2 AND state!='stopped' AND last_error IS NOT ?1",params![error,id])?;
+        Ok(())
+    }
+    pub fn group_live(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM issue_group_bindings WHERE id=? AND state='active')",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn group_nav_sent(&self, id: &str, message: &str, text: &str) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO issue_group_navigation(binding,provider_id) VALUES(?,?)",
+            params![id, message],
+        )?;
+        tx.execute("UPDATE issue_group_bindings SET pinned=CASE WHEN nav_id=?1 THEN pinned ELSE 0 END,nav_id=?1,nav_text=?2 WHERE id=?3",params![message,text,id])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn group_nav_pinned(&self, id: &str) -> Result<()> {
+        self.db
+            .execute("UPDATE issue_group_bindings SET pinned=1 WHERE id=?", [id])?;
+        Ok(())
+    }
+    pub fn group_checkpoint(&self, id: &str, until: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE issue_group_bindings SET cursor=max(cursor,?) WHERE id=? AND state='active'",
+            params![until, id],
+        )?;
+        Ok(())
+    }
+    pub fn ingest_group_message(
+        &mut self,
+        binding: &Binding,
+        chat: &str,
+        m: Incoming<'_>,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let echo_or_seen:bool=tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM issue_group_bindings WHERE id=?1 AND state='active' AND chat_id=?2)
+             OR EXISTS(SELECT 1 FROM issue_group_inbox WHERE chat=?2 AND provider_id=?3)
+             OR EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.chat_id=?2 AND (EXISTS(SELECT 1 FROM issue_group_navigation n WHERE n.binding=b.id AND n.provider_id=?3) OR EXISTS
+                 (SELECT 1 FROM issue_group_outbox o WHERE o.binding=b.id AND o.provider_id=?3)))",
+            params![binding.id,chat,m.id],|r|r.get(0))?;
+        if echo_or_seen {
+            return Ok(());
+        }
+        let local = protocol::new_id();
+        tx.execute("INSERT INTO issue_group_inbox(chat,provider_id,binding,local_id,author_id,is_owner,parent_id,thread_id) VALUES(?,?,?,?,?,?,?,?)",
+            params![chat,m.id,binding.id,local,m.author_id,m.owner,m.parent,m.thread])?;
+        let parent=tx.query_row("SELECT local_id FROM issue_group_inbox WHERE chat=?1 AND provider_id=?2
+             UNION ALL SELECT o.source FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
+                WHERE b.chat_id=?1 AND o.provider_id=?2 AND o.kind='message' LIMIT 1",params![chat,m.parent],|r|r.get::<_,String>(0)).optional()?;
+        let author = if m.owner {
+            "飞书 · 你".into()
+        } else {
+            format!(
+                "飞书 · {}",
+                if m.author_name.is_empty() {
+                    m.author_id
+                } else {
+                    m.author_name
+                }
+            )
+        };
+        tx.execute("INSERT INTO issue_messages(id,issue_id,kind,author,text,reply_to,created_at) VALUES(?,?,'user',?,?,?,?)",
+            params![local,binding.issue,author,m.text,parent,m.time])?;
+        // A provider quote is durable even when its target is a report or
+        // Attention, which have no Issue timeline message ID of their own.
+        let quote = quoted_delivery(&tx, chat, m.parent)?;
+        let answered =
+            m.owner && apply_quoted_answer(&tx, &binding.issue, &local, m.text, quote.as_ref())?;
+        if !answered {
+            let urgent = m.owner && m.text.split_whitespace().next() == Some("/now");
+            let task = if urgent {
+                coordination::target_task(&tx, &binding.issue)?
+            } else {
+                coordination::latest_task(&tx, &binding.issue)?
+            };
+            let origin = if m.owner {
+                "deployment owner"
+            } else {
+                "group participant; suggestions within existing authorization only"
+            };
+            let mut summary = format!("Feishu group message from {author} ({origin}): {}", m.text);
+            if let Some((kind, source, version, _, _)) = &quote {
+                summary.push_str(&format!("\nIn reply to {kind} {source}."));
+                if let Some(version) = version {
+                    summary.push_str(&format!(
+                        " This reply concerns proposal v{version}; it recorded no approval."
+                    ));
+                }
+            } else if let Some(parent) = m.parent {
+                summary.push_str(&format!("\nIn reply to Feishu message {parent}."));
+            }
+            let now = tx.query_row(
+                "SELECT CAST(unixepoch('subsec')*1000 AS INTEGER)",
+                [],
+                |r| r.get(0),
+            )?;
+            if let Some(task) = task {
+                deliver_discussion(&tx, &task, &local, summary, urgent, now)?;
+            } else {
+                // Backlog has no executable Task yet. The first claim picks up
+                // the original messages without using group chat as admission.
+                tx.execute(
+                    "INSERT INTO issue_group_unassigned(local_id,issue_id,summary,urgent,received_ms) VALUES(?,?,?,?,?)",
+                    params![local,binding.issue,summary,urgent,now],
+                )?;
+            }
+        }
+        super::board::refresh(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn group_outgoing(&self, binding: &Binding, origin: &str) -> Result<Option<Outgoing>> {
+        let next = self
+            .db
+            .query_row(
+                "SELECT seq,send_key,kind,source FROM issue_group_outbox
+            WHERE binding=? AND provider_id IS NULL AND skipped=0 ORDER BY seq LIMIT 1",
+                [&binding.id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((seq, key, kind, source)) = next else {
+            return Ok(None);
+        };
+        let link = format!("{origin}/issues/{}", binding.number);
+        let text=match kind.as_str(){
+            "message"=>self.db.query_row("SELECT author,CASE WHEN EXISTS(
+                SELECT 1 FROM attentions a WHERE a.withdrawal_operation_id=issue_messages.id)
+                THEN '已撤回待决定问题：' || text ELSE text END FROM issue_messages WHERE id=? AND NOT EXISTS(
+                SELECT 1 FROM issue_native_replies f WHERE f.message_id=issue_messages.id AND (f.explicit_message_id IS NOT NULL OR f.result_id IS NOT NULL))",
+                [&source],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?
+                .map(|(author,text)|format!("{}\n{text}\n{link}#message-{source}",if author=="user" {"Issue 留言".to_owned()}else{author})),
+            "artifact"=>Some(self.db.query_row("SELECT name FROM artifacts WHERE id=?",[&source],|r|r.get::<_,String>(0))?)
+                .map(|name|format!("交付 · {name}\n{origin}{}",protocol::artifact_path(&source))),
+            "attention_answer" => Some(self.db.query_row(
+                "SELECT answer FROM attentions WHERE id=?",[&source],|r|r.get::<_,String>(0))?)
+                .map(|text|format!("已答复待决定问题\n{text}\n{link}")),
+            "attention"|"proposal_revision"=>{
+                let (question,version): (String,Option<u32>)=self.db.query_row(
+                   "SELECT coalesce(v.question,question.text),o.proposal_version FROM issue_group_outbox o
+                    JOIN attentions a ON a.id=CASE WHEN o.kind='attention' THEN o.source ELSE
+                       (SELECT attention_id FROM proposal_versions WHERE operation_id=o.source) END
+                    JOIN chat_messages question ON question.seq=a.question_seq
+                    LEFT JOIN proposal_versions v ON v.attention_id=a.id AND v.version=o.proposal_version WHERE o.seq=?",
+                    [seq],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                Some(if let Some(version)=version {
+                    format!("待你决定 · 方案 v{version}\n{question}\n同意此版本请引用本消息回复「同意」。\n{link}")
+                }else{format!("待你决定\n{question}\n请引用本消息作答。\n{link}")})
+            }
+            "report"=>{
+                let summary:String=self.db.query_row("SELECT summary FROM issue_reports WHERE id=?",[&source],|r|r.get(0))?;
+                let mut text=format!("交付报告\n{summary}\n{link}");
+                let mut stmt=self.db.prepare_cached("SELECT a.id,a.name FROM report_artifacts f JOIN artifacts a ON a.id=f.artifact_id WHERE f.report_id=? ORDER BY f.rowid")?;
+                for file in stmt.query_map([&source],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
+                    let (id,name)=file?;
+                    text.push_str(&format!("\n{name} · {origin}{}",protocol::artifact_path(&id)));
+                }
+                Some(text)
+            }
+            _=>anyhow::bail!("unknown issue group delivery kind"),
+        };
+        Ok(Some(Outgoing { seq, key, text }))
+    }
+    pub fn group_outcome(&self, seq: i64, provider: Option<&str>) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("UPDATE issue_group_outbox SET provider_id=?1,skipped=(?1 IS NULL) WHERE seq=?2 AND provider_id IS NULL",params![provider,seq])?;
+        // The group may already contain a reply when we recover a lost send
+        // receipt. Reconcile it using the original pinned sender and question.
+        if let Some(provider) = provider {
+            let replies = {
+                let mut stmt=tx.prepare_cached("SELECT b.issue_id,b.chat_id,m.id,m.text FROM issue_group_outbox o
+                   JOIN issue_group_bindings b ON b.id=o.binding JOIN issue_group_inbox i ON i.binding=b.id AND i.parent_id=?2
+                   JOIN issue_messages m ON m.id=i.local_id WHERE o.seq=?1 AND o.kind IN ('attention','proposal_revision')
+                   AND i.is_owner ORDER BY m.seq")?;
+                stmt.query_map(params![seq, provider], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (issue, chat, id, text) in replies {
+                let quote = quoted_delivery(&tx, &chat, Some(provider))?;
+                if apply_quoted_answer(&tx, &issue, &id, &text, quote.as_ref())? {
+                    super::board::refresh(&tx)?;
+                    break;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+type QuotedDelivery = (String, String, Option<u32>, Option<String>, Option<String>);
+
+fn quoted_delivery(
+    db: &Connection,
+    chat: &str,
+    parent: Option<&str>,
+) -> Result<Option<QuotedDelivery>> {
+    db.query_row(
+            "SELECT o.kind, o.source, o.proposal_version, a.id, origin.chat_id
+             FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
+             LEFT JOIN attentions a ON a.id=CASE WHEN o.kind='attention' THEN o.source
+               WHEN o.kind='proposal_revision' THEN (SELECT attention_id FROM proposal_versions WHERE operation_id=o.source) END
+             LEFT JOIN chat_messages origin ON origin.seq=a.source_seq
+             WHERE b.chat_id=? AND o.provider_id=?",
+            params![chat,parent], |row| Ok((
+                row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<u32>>(2)?,
+                row.get::<_,Option<String>>(3)?,row.get::<_,Option<String>>(4)?,
+            )),
+        ).optional().map_err(Into::into)
+}
+
+fn apply_quoted_answer(
+    db: &Connection,
+    issue: &str,
+    local: &str,
+    text: &str,
+    quote: Option<&QuotedDelivery>,
+) -> Result<bool> {
+    let mut answered = false;
+    if let Some((_, _, version, Some(id), Some(source_chat))) = quote {
+        match version {
+            Some(version) if text.trim() == "同意" => {
+                let request = protocol::ApproveProposal {
+                    version: *version,
+                    from_issue: false,
+                };
+                answered = matches!(
+                    super::proposals::record_approval(db, source_chat, id, &request)?,
+                    super::proposals::Approval::Recorded(_)
+                );
+            }
+            None => {
+                let request = AnswerIssueAttention {
+                    operation_id: local.to_owned(),
+                    text: text.to_owned(),
+                };
+                answered = matches!(
+                    attention::record_issue_answer(db, issue, id, &request)?,
+                    attention::IssueReply::Recorded(_)
+                );
+            }
+            Some(_) => {}
+        }
+    }
+    if answered && let Some((_, _, _, Some(id), _)) = quote {
+        // The original answer is already visible in this group.
+        db.execute("UPDATE issue_group_outbox SET skipped=1 WHERE kind='attention_answer' AND source=? AND provider_id IS NULL",[id])?;
+    }
+    Ok(answered)
+}
+
+fn deliver_discussion(
+    db: &Connection,
+    task: &str,
+    id: &str,
+    summary: String,
+    urgent: bool,
+    now: i64,
+) -> Result<()> {
+    let message = issue_chat::message(db, id)?;
+    let input = IssueInput {
+        input_id: id.to_owned(),
+        child_issue_id: message.issue_id.clone(),
+        child_task_id: task.to_owned(),
+        summary,
+        cause: IssueInputCause::IssueMessage { message },
+    };
+    coordination::enqueue_with_window(db, task, input, now, !urgent)
+}
+
+pub(super) fn deliver_unassigned(db: &Connection, assignment: &str) -> Result<()> {
+    let mut stmt = db.prepare_cached(
+        "SELECT q.local_id,q.summary,q.urgent,q.received_ms,t.id FROM runner_assignments a
+        JOIN tasks t ON t.id=a.task_id JOIN issue_group_unassigned q ON q.issue_id=t.issue_id
+        JOIN issue_messages m ON m.id=q.local_id WHERE a.id=? ORDER BY m.seq",
+    )?;
+    let pending = stmt
+        .query_map([assignment], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, summary, urgent, received, task) in pending {
+        deliver_discussion(db, &task, &id, summary, urgent, received)?;
+        db.execute("DELETE FROM issue_group_unassigned WHERE local_id=?", [id])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

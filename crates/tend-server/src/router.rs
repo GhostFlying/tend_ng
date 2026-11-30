@@ -773,10 +773,14 @@ impl TurnHandler for DispatchHandler<'_> {
                     });
                 }
                 match self.store.issue(&id)? {
-                    Some(issue) if issue.chat_id() == chat => Ok(ToolOutput {
-                        success: true,
-                        body: serde_json::to_value(issue)?,
-                    }),
+                    Some(issue) if issue.chat_id() == chat => {
+                        let mut body = serde_json::to_value(issue)?;
+                        self.store.include_issue_group(&id, &mut body)?;
+                        Ok(ToolOutput {
+                            success: true,
+                            body,
+                        })
+                    }
                     _ => Ok(tool_error("That Issue is not in this Chat")),
                 }
             }

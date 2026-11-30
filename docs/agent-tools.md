@@ -59,6 +59,8 @@ App Server 以 `item/tool/call` 交给执行端，回调携带 `threadId`、`tur
 
 旧 Tend 已为逻辑请求固定 `request_id`，Web 发消息前会生成并保存到发送记录。#393 记录了负责人事件已被处理、SQLite ACK 写入超时后原执行中止的情况。新版收件与推进所需记录一起提交，各入站操作的回执从已提交记录生成，故障恢复沿原身份读取。 [旧请求身份](https://github.com/GhostFlying/tend/blob/83bc15ae/internal/protocol/envelope.go#L16-L32) · [旧 Web 发送记录](https://github.com/GhostFlying/tend/blob/83bc15ae/web/src/queue/sendQueue.ts#L182-L217) · [负责人 ACK 恢复](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/plans/manager-run-timeout-recovery.md#L1-L8) · [首个切片的定向验收](plans/first-product-slice.md#最少验收)
 
+Server 启用 Issue 飞书群后，Owner 可用 `tend_manage_feishu_group` 为本 Issue 创建群、绑定指定群或停止同步。Runner 只持久受理原操作，Server 同步后执行并记录群状态。用户通过 `tend issue feishu-group <issue>` 查看状态，在该命令后加 `create`、`bind <oc_chat_id>` 或 `stop` 发起对应操作。群成员的讨论可在既定目标内采纳，扩大范围或需要本人决定时交给用户。
+
 `tend_propose_approval` 由支持该能力的 Server 开启。顶层 Issue Owner 可以引用具体的正式报告操作和 Markdown 原件登记待批准版本。修订以原 Attention ID 和下一个版本提交，不登记第二个等待义务。回执仍是 Runner 本地受理。 [结构化方案批准](plans/inline-proposal-approval.md#implemented-contract)
 
 `tend_rename_issue` 只接受新标题。原生回调关联到正在执行的已领取 Run 后，Runner 将当前 Issue 和原操作一起持久受理。已保存的同原生调用返回原回执，其他角色不能传入目标或操作者。回执不是 Server 已改名的证明。 [Issue 标题契约](task-lifecycle.md#issue-标题与改名历史)

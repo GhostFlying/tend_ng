@@ -437,76 +437,12 @@ impl Store {
         request: &AnswerIssueAttention,
     ) -> Result<IssueReply> {
         let (tx, timing) = super::timing::begin(&mut self.db, "issue_attention_answer")?;
-        let receipt = |answer| {
-            IssueReply::Recorded(IssueAttentionReceipt {
-                operation_id: request.operation_id.clone(),
-                attention_id: id.to_owned(),
-                answer,
-            })
-        };
-        if let Some((saved_scope, saved_attention, answer)) = tx
-            .query_row(
-                "SELECT r.scope_issue_id, r.attention_id, a.answer
-             FROM issue_attention_replies r JOIN attentions a ON a.id = r.attention_id
-             WHERE r.operation_id = ?1",
-                [&request.operation_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()?
-        {
-            return Ok(
-                if saved_scope == scope && saved_attention == id && answer == request.text {
-                    receipt(answer)
-                } else {
-                    IssueReply::Conflict(
-                        "operation ID already used for a different Attention reply",
-                    )
-                },
-            );
+        let reply = record_issue_answer(&tx, scope, id, request)?;
+        if matches!(reply, IssueReply::Recorded(_)) {
+            super::board::refresh(&tx)?;
         }
-        let Some((issue, task, eligible)) = tx.query_row(
-            &format!(
-                "WITH RECURSIVE ancestors(id, parent_issue_id, source_seq) AS (
-                    SELECT id, parent_issue_id, source_seq FROM issues
-                    WHERE id = (SELECT issue_id FROM attentions WHERE id = ?2)
-                    UNION ALL SELECT p.id, p.parent_issue_id, p.source_seq FROM issues p
-                    JOIN ancestors child ON child.parent_issue_id = p.id
-                 )
-                 SELECT a.issue_id, a.task_id, ({LIVE_TARGET}) AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
-                 FROM attentions a JOIN issues i ON i.id = a.issue_id
-                 JOIN tasks t ON t.id = a.task_id AND t.issue_id = i.id
-                 JOIN chat_messages question ON question.seq = a.question_seq
-                 JOIN chat_messages origin ON origin.seq = a.source_seq AND origin.chat_id = question.chat_id
-                 JOIN ancestors scope ON scope.id = ?1
-                 JOIN chat_messages source ON source.seq = scope.source_seq AND source.chat_id = origin.chat_id
-                 WHERE a.id = ?2 AND ({ORDINARY_ROUTED})"
-            ),
-            params![scope, id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
-        ).optional()? else {
-            return Ok(IssueReply::NotFound);
-        };
-        if !eligible {
-            return Ok(IssueReply::Conflict(
-                "the Attention is already answered, withdrawn, or its original Task can no longer receive a reply",
-            ));
-        }
-        let input = protocol::new_id();
-        answer_task(&tx, id, &issue, &task, &input, &request.text, None)?;
-        tx.execute(
-            "INSERT INTO issue_attention_replies (operation_id, scope_issue_id, owner_issue_id, attention_id, input_id)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![request.operation_id, scope, issue, id, input],
-        )?;
-        super::board::refresh(&tx)?;
         super::timing::commit(tx, timing)?;
-        Ok(receipt(request.text.clone()))
+        Ok(reply)
     }
 
     pub fn publish_attention(
@@ -822,4 +758,78 @@ mod tests {
         assert_eq!(input, ("original".to_owned(), None));
         Ok(())
     }
+}
+
+pub(super) fn record_issue_answer(
+    tx: &Connection,
+    scope: &str,
+    id: &str,
+    request: &AnswerIssueAttention,
+) -> Result<IssueReply> {
+    let receipt = |answer| {
+        IssueReply::Recorded(IssueAttentionReceipt {
+            operation_id: request.operation_id.clone(),
+            attention_id: id.to_owned(),
+            answer,
+        })
+    };
+    if let Some((saved_scope, saved_attention, answer)) = tx
+        .query_row(
+            "SELECT r.scope_issue_id, r.attention_id, a.answer
+             FROM issue_attention_replies r JOIN attentions a ON a.id = r.attention_id
+             WHERE r.operation_id = ?1",
+            [&request.operation_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    {
+        return Ok(
+            if saved_scope == scope && saved_attention == id && answer == request.text {
+                receipt(answer)
+            } else {
+                IssueReply::Conflict("operation ID already used for a different Attention reply")
+            },
+        );
+    }
+    let Some((issue, task, eligible)) = tx.query_row(
+            &format!(
+                "WITH RECURSIVE ancestors(id, parent_issue_id, source_seq) AS (
+                    SELECT id, parent_issue_id, source_seq FROM issues
+                    WHERE id = (SELECT issue_id FROM attentions WHERE id = ?2)
+                    UNION ALL SELECT p.id, p.parent_issue_id, p.source_seq FROM issues p
+                    JOIN ancestors child ON child.parent_issue_id = p.id
+                 )
+                 SELECT a.issue_id, a.task_id, ({LIVE_TARGET}) AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
+                 FROM attentions a JOIN issues i ON i.id = a.issue_id
+                 JOIN tasks t ON t.id = a.task_id AND t.issue_id = i.id
+                 JOIN chat_messages question ON question.seq = a.question_seq
+                 JOIN chat_messages origin ON origin.seq = a.source_seq AND origin.chat_id = question.chat_id
+                 JOIN ancestors scope ON scope.id = ?1
+                 JOIN chat_messages source ON source.seq = scope.source_seq AND source.chat_id = origin.chat_id
+                 WHERE a.id = ?2 AND ({ORDINARY_ROUTED})"
+            ),
+            params![scope, id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
+        ).optional()? else {
+            return Ok(IssueReply::NotFound);
+        };
+    if !eligible {
+        return Ok(IssueReply::Conflict(
+            "the Attention is already answered, withdrawn, or its original Task can no longer receive a reply",
+        ));
+    }
+    let input = protocol::new_id();
+    answer_task(tx, id, &issue, &task, &input, &request.text, None)?;
+    tx.execute(
+            "INSERT INTO issue_attention_replies (operation_id, scope_issue_id, owner_issue_id, attention_id, input_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![request.operation_id, scope, issue, id, input],
+        )?;
+    Ok(receipt(request.text.clone()))
 }

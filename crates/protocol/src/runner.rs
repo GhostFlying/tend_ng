@@ -248,6 +248,8 @@ pub struct RunnerSyncReply {
     /// Confirmed withdrawal operations that actually removed a question.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied_attention_withdrawals: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub issue_feishu_group: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_reclaims: Vec<crate::WorkspaceReclaim>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -336,6 +338,10 @@ pub enum WorkAction {
     SetIssueState {
         state: String,
         reason: String,
+    },
+    ManageFeishuGroup {
+        #[serde(flatten)]
+        change: crate::FeishuGroupChange,
     },
     RenameIssue {
         issue_id: String,

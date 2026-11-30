@@ -678,6 +678,7 @@ impl Store {
     ) -> Result<Option<RunnerSyncReply>> {
         let profile = &request.profile;
         let profile_json = serde_json::to_string(profile)?;
+        let issue_feishu_group = self.issue_groups_enabled()?;
         let backfill = request.token_backfill.as_ref().filter(|_| task.is_none());
         let stored = self
             .db
@@ -774,6 +775,7 @@ impl Store {
                 issue_rename: true,
                 attention_withdrawal: true,
                 applied_attention_withdrawals: Vec::new(),
+                issue_feishu_group,
                 agent_categories: profile
                     .dynamic_categories
                     .then(|| categories::read(&snapshot))
@@ -1089,6 +1091,7 @@ impl Store {
             issue_rename: true,
             attention_withdrawal: true,
             applied_attention_withdrawals,
+            issue_feishu_group,
             agent_categories: catalogue.filter(|_| profile.dynamic_categories),
             workspace_reclaims,
             confirmed_reclaims,

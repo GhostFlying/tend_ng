@@ -108,12 +108,8 @@ impl Store {
             .collect()
     }
 
-    pub fn attention_withdrawal_supported(&self) -> Result<bool> {
-        server_feature(&self.0, "attention_withdrawal")
-    }
-
-    pub fn issue_rename_supported(&self) -> Result<bool> {
-        issue_rename_supported(&self.0)
+    pub fn server_feature(&self, name: &str) -> Result<bool> {
+        server_feature(&self.0, name)
     }
 
     pub fn agent_categories(&self) -> Result<Vec<AgentCategory>> {
@@ -147,9 +143,18 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()?;
         let categories_changed = ordered && self.saved_agent_categories()? != category_snapshot;
-        let issue_rename_changed = ordered && self.issue_rename_supported()? != reply.issue_rename;
-        let withdrawal_changed =
-            ordered && self.attention_withdrawal_supported()? != reply.attention_withdrawal;
+        let mut changed_features = Vec::new();
+        if ordered {
+            for (name, advertised) in [
+                ("issue_rename", reply.issue_rename),
+                ("attention_withdrawal", reply.attention_withdrawal),
+                ("issue_feishu_group", reply.issue_feishu_group),
+            ] {
+                if self.server_feature(name)? != advertised {
+                    changed_features.push((name, advertised));
+                }
+            }
+        }
         let execution_limit = if let Some(slots) = reply.execution_slot_limit {
             let saved: Option<u32> = self
                 .0
@@ -173,8 +178,7 @@ impl Store {
             && reply.workspace_reclaims.is_empty()
             && reply.confirmed_reclaims.is_empty()
             && execution_limit.is_none()
-            && !issue_rename_changed
-            && !withdrawal_changed
+            && changed_features.is_empty()
             && reply.applied_attention_withdrawals.is_empty()
             && !categories_changed
         {
@@ -201,30 +205,14 @@ impl Store {
                 tx.execute("DELETE FROM local_agent_categories", [])?;
             }
         }
-        if issue_rename_changed {
-            if reply.issue_rename {
+        for (name, advertised) in changed_features {
+            if advertised {
                 tx.execute(
-                    "INSERT OR IGNORE INTO local_server_features VALUES ('issue_rename')",
-                    [],
+                    "INSERT OR IGNORE INTO local_server_features VALUES (?1)",
+                    [name],
                 )?;
             } else {
-                tx.execute(
-                    "DELETE FROM local_server_features WHERE name = 'issue_rename'",
-                    [],
-                )?;
-            }
-        }
-        if withdrawal_changed {
-            if reply.attention_withdrawal {
-                tx.execute(
-                    "INSERT OR IGNORE INTO local_server_features VALUES ('attention_withdrawal')",
-                    [],
-                )?;
-            } else {
-                tx.execute(
-                    "DELETE FROM local_server_features WHERE name = 'attention_withdrawal'",
-                    [],
-                )?;
+                tx.execute("DELETE FROM local_server_features WHERE name = ?1", [name])?;
             }
         }
         if let Some(target) = &reply.drain_to {
@@ -375,10 +363,6 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-}
-
-fn issue_rename_supported(db: &Connection) -> Result<bool> {
-    server_feature(db, "issue_rename")
 }
 
 fn server_feature(db: &Connection, name: &str) -> Result<bool> {

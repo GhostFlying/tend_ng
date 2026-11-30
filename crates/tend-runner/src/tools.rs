@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 const DELEGATE: &str = "tend_delegate_work";
 const REQUEST_REVIEW: &str = "tend_request_review";
 const DELIVER_REVIEW: &str = "tend_deliver_review";
+const MANAGE_FEISHU_GROUP: &str = "tend_manage_feishu_group";
 const RENAME: &str = "tend_rename_issue";
 const CLOSE: &str = "tend_close_issue";
 const SUBMIT: &str = "tend_submit_artifact";
@@ -29,6 +30,7 @@ pub fn catalogue(
     stage_attention: bool,
     issue_rename: bool,
     attention_withdrawal: bool,
+    issue_feishu_group: bool,
 ) -> (&'static str, Vec<Value>) {
     let role = assignment.role();
     let post = json!({
@@ -173,6 +175,16 @@ pub fn catalogue(
                 "reason":{"type":"string"},
                 "feedback_message_id":{"type":"string"}
             }, "required":["attention_id"], "additionalProperties":false}
+        }));
+    }
+    if issue_feishu_group {
+        catalogue.push(json!({
+            "type":"function","name":MANAGE_FEISHU_GROUP,
+            "description":"When asked to use a Feishu group for this Issue, create one or bind the specified group. Stop ends group sync when requested. The receipt confirms local acceptance; the Server performs the operation. Group participants can contribute within the existing objective. Refer scope changes and personal decisions to the user.",
+            "inputSchema":{"type":"object","properties":{
+                "action":{"type":"string","enum":["create","bind","stop"]},
+                "chat_id":{"type":"string","description":"Required for bind only; use the specified Feishu oc_ chat ID."}
+            },"required":["action"],"additionalProperties":false}
         }));
     }
     if issue_rename {
@@ -591,6 +603,12 @@ pub fn action(
                 protocol::MAX_ATTENTION_WITHDRAWAL_REASON_BYTES,
             );
             Ok(WorkAction::WithdrawAttention { request })
+        }
+        MANAGE_FEISHU_GROUP if call.namespace.is_none() => {
+            let change: protocol::FeishuGroupChange =
+                serde_json::from_value(call.arguments.clone())?;
+            ensure!(change.valid(), "Supply a Feishu chat ID only for bind");
+            Ok(WorkAction::ManageFeishuGroup { change })
         }
         RENAME if call.namespace.is_none() => {
             #[derive(Deserialize)]

@@ -2,6 +2,48 @@ use serde::{Deserialize, Serialize};
 
 pub const FEISHU_SUGGESTIONS_PATH: &str = "/api/v1/feishu-suggestions";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeishuGroupAction {
+    Create,
+    Bind,
+    Stop,
+}
+
+impl FeishuGroupAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Bind => "bind",
+            Self::Stop => "stop",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeishuGroupChange {
+    pub action: FeishuGroupAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+}
+
+impl FeishuGroupChange {
+    pub fn valid(&self) -> bool {
+        match self.action {
+            FeishuGroupAction::Bind => self.chat_id.as_deref().is_some_and(valid_feishu_chat_id),
+            FeishuGroupAction::Create | FeishuGroupAction::Stop => self.chat_id.is_none(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ChangeIssueFeishuGroup {
+    pub operation_id: String,
+    #[serde(flatten)]
+    pub change: FeishuGroupChange,
+}
+
 pub fn valid_feishu_chat_id(id: &str) -> bool {
     id.starts_with("oc_") && id.len() > 3 && crate::valid_id(id)
 }

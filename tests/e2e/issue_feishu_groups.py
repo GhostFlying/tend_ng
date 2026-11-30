@@ -1,0 +1,159 @@
+"""Run a bound Issue through real CLI, Server and Runner with synthetic Feishu transport."""
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+from chat import server, wait_for
+from child_windows import expire_child_window
+from discussions import sql
+from issue_chat import REQUEST, TESTS, free_port, prepare
+
+
+@contextmanager
+def running_runner(binary, root, env):
+    with (root / "runner.log").open("w+") as log:
+        runner = subprocess.Popen([
+            binary, "--config", root / "runner.json", "--db", root / "runner.sqlite",
+            "--app-server", sys.executable, TESTS / "fixtures/issue_feishu_owner.py", root,
+        ], stderr=log, env=env)
+        try:
+            yield
+        except BaseException:
+            log.seek(0)
+            print(log.read(), file=sys.stderr)
+            raise
+        finally:
+            runner.terminate()
+            runner.wait(timeout=8)
+
+
+def run(args, root):
+    address = free_port()
+    prepare(root, free_port())
+    home = root / "codex"
+    home.mkdir()
+    env = {**os.environ, "TEND_TOKEN": "fixture-group-only", "TEND_URL": f"http://{address}",
+           "CODEX_HOME": str(home)}
+    provider = root / "provider.sqlite"
+    with sqlite3.connect(provider) as db:
+        db.executescript("""
+            CREATE TABLE calls(method,path,identity);
+            CREATE TABLE messages(id PRIMARY KEY,created,author_type,author,name,text,parent,chat);
+            CREATE TABLE creations(key PRIMARY KEY,owner,type);
+            CREATE TABLE attempts(key,text);
+        """)
+    lark = root / "fixture-lark"
+    lark.write_text(f"#!{sys.executable}\n" + (TESTS / "fixtures/issue_feishu_group_cli.py").read_text())
+    lark.chmod(0o700)
+    config = root / "feishu.json"
+    config.write_text(json.dumps({"owner_open_id": "ou_owner", "profile": "fixture-user", "cli": "./fixture-lark"}))
+
+    def start():
+        return server(args.server, root, env, listen=address, web_origin="https://tend.example",
+                      feishu_config=config, github_cli="/bin/false")
+
+    def cli(*words):
+        raw = subprocess.run([args.cli, *words], capture_output=True, text=True, env=env, timeout=10)
+        assert raw.returncode == 0, raw.stderr
+        return json.loads(raw.stdout)
+
+    def group(*words):
+        return cli("issue", "feishu-group", "#1", *words)
+
+    def timeline():
+        return cli("issue", "messages", "#1")["messages"]
+
+    with running_runner(args.runner, root, env):
+        with start():
+            wait_for(lambda: cli("runner", "list"), bool)
+            original = cli("chat", "send", "main", REQUEST)["message_id"]
+            wait_for(lambda: cli("chat", "read", "main")["messages"],
+                     lambda rows: any(m.get("reply_to") == original and m.get("issue_ids") for m in rows))
+            wait_for(lambda: (root / "owner-ready").exists(), bool)
+            assert group()["state"] == "unbound"
+            receipt = group("bind", "oc_group", "bind-once")
+            assert receipt["chat_id"] == "oc_group" and receipt["state"] in {"active", "pending"}
+            issue = receipt["issue_id"]
+            assert group("bind", "oc_group", "bind-once")["binding_id"] == receipt["binding_id"]
+        timestamp = int(time.time() * 1000)
+        with sqlite3.connect(provider) as db:
+            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,'oc_group')", [
+                ("om_colleague", timestamp, "user", "ou_colleague", "Ada", "Check the new trace", None),
+                ("om_owner", timestamp + 1, "user", "ou_owner", "Owner", "Use the second trace", "om_colleague"),
+            ])
+        # Ensure both posts fall in the next whole-second history window.
+        time.sleep(1.1)
+        with start():
+            rows = wait_for(timeline, lambda rows: any(m["text"] == "Use the second trace" for m in rows), timeout=45)
+            colleague, owner = [next(m for m in rows if m["text"] == t)
+                                for t in ("Check the new trace", "Use the second trace")]
+            assert colleague["author"] == "飞书 · Ada" and owner["author"] == "飞书 · 你"
+            assert owner["reply_to"] == colleague["id"]
+            assert group()["navigation_pinned"]
+            pull = "https://github.com/example/guide/pull/7"
+            cli("pr", "link", "#1", pull, "associate-pr")
+            # Only fast-forward this fixture ledger's existing five-minute wake.
+            expire_child_window(root, "issue_message")
+            answer = wait_for(timeline, lambda r: any(m["text"] == "OWNER-ANSWER" for m in r))
+            assert next(m for m in answer if m["text"] == "OWNER-ANSWER")["reply_to"] == owner["id"]
+            [received] = [json.loads(row) for row in (root / "owner-inputs.jsonl").read_text().splitlines()]
+            assert received["issue"] == issue
+            assert [i["message"]["id"] for i in received["inputs"]] == [colleague["id"], owner["id"]]
+            assert "group participant" in received["inputs"][0]["summary"]
+            assert "deployment owner" in received["inputs"][1]["summary"]
+
+        # The bot sends, the provider persists the write, but its first receipt is lost.
+        with start():
+            wait_for(lambda: group()["last_error"], lambda s: s == "send_group_message_failed", timeout=45)
+            assert sql(provider, "SELECT count(*) FROM messages WHERE text LIKE '%OWNER-ANSWER%'") == [(1,)]
+            assert sql(provider, "SELECT count(*) FROM messages WHERE text LIKE ?", ("%" + pull + "%")) == [(1,)]
+        time.sleep(1.1)
+        with start():
+            wait_for(lambda: sql(provider, "SELECT count(*) FROM attempts WHERE text LIKE '%OWNER-ANSWER%'"),
+                     lambda r: r == [(2,)], timeout=45)
+            wait_for(group, lambda g: g["last_error"] is None and g["state"] == "active")
+            assert sql(provider, "SELECT count(DISTINCT key) FROM attempts WHERE text LIKE '%OWNER-ANSWER%'") == [(1,)]
+            assert sql(provider, "SELECT count(*) FROM messages WHERE author_type='app' AND text LIKE '%/issues/1%'") == [(2,)]
+            rows = timeline()
+            assert [m["text"] for m in rows].count("Check the new trace") == 1
+            assert [m["text"] for m in rows].count("Use the second trace") == 1
+            assert not any(m["author"].startswith("飞书") and "/issues/1" in m["text"] for m in rows)
+            calls = sql(provider, "SELECT DISTINCT method,path,identity FROM calls")
+            assert ("POST", "/open-apis/im/v1/messages", "bot") in calls
+            assert ("GET", "/open-apis/im/v1/messages", "user") in calls
+            assert ("GET", "/open-apis/im/v1/messages/mget", "user") in calls
+            assert ("POST", "/open-apis/im/v1/chats/oc_group/top_notice/put_top_notice", "bot") in calls
+            assert group("stop", "stop-once")["state"] == "stopped"
+        with sqlite3.connect(provider) as db:
+            db.execute("INSERT INTO messages VALUES('om_after',?,'user','ou_colleague','Ada','After stop',NULL,'oc_group')",
+                       (int(time.time() * 1000),))
+        reads = sql(provider, "SELECT count(*) FROM calls WHERE path='/open-apis/im/v1/messages'")
+        with start():
+            assert group()["state"] == "stopped"
+            assert sql(provider, "SELECT count(*) FROM calls WHERE path='/open-apis/im/v1/messages'") == reads
+            assert not any(m["text"] == "After stop" for m in timeline())
+            created = group("create", "create-once")
+            assert created["state"] == "pending" and created["chat_id"] is None
+        with start():
+            created = wait_for(group, lambda g: g["state"] == "active" and g["navigation_pinned"], timeout=45)
+            assert created["chat_id"] == "oc_group2"
+            for operation in ("create-once", "confirm-existing"):
+                assert group("create", operation)["binding_id"] == created["binding_id"]
+            assert sql(provider, "SELECT owner,type FROM creations") == [("ou_owner", "private")]
+            assert sql(provider, "SELECT count(*) FROM calls WHERE method='POST' AND path='/open-apis/im/v1/chats'") == [(1,)]
+    print("PASS Issue Feishu group: private bot-created group, bound CLI, user history and thread replies, batched Owner turn, bot pin and reply, restart replay and stop")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("server", "cli", "runner"):
+        parser.add_argument(name, type=lambda path: Path(path).resolve())
+    with tempfile.TemporaryDirectory(prefix="tend-issue-group-") as directory:
+        run(parser.parse_args(), Path(directory))

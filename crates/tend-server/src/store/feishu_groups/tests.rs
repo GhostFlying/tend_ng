@@ -1,0 +1,498 @@
+use super::*;
+use std::path::Path;
+
+fn setup() -> Result<(Store, Binding)> {
+    let mut store = Store::initialize(Path::new(":memory:"))?;
+    store.configure_issue_groups(true)?;
+    store.db.execute_batch(r#"
+        INSERT INTO chat_messages(seq,id,chat_id,text) VALUES(1,'origin','main','Fixture'),(2,'question','main','Proceed?');
+        INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Group fixture','Scope');
+        INSERT INTO issues(id,source_seq,title,objective,parent_issue_id) VALUES('child',1,'Child','','issue');
+        INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+             VALUES('task','issue','implementation','accepted','[]','[]');
+        INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
+        INSERT INTO runner_assignments(id, task_id, runner_id, contract, state, expires_at)
+            VALUES('assign','task','runner','{"placement":{"assignment_id":"assign","runner_id":"runner","host_id":"host",
+            "agent":{"id":"Pine","category":"implementation","revision":"1"}},"task_id":"task",
+            "issue_id":"issue","source_message_id":"origin","chat_id":"main","work":{"title":"Fixture","objective":"Test"}}','accepted',0);
+        UPDATE tasks SET current_assignment='assign' WHERE id='task';
+        INSERT INTO runner_operations(id,runner_id,operation) VALUES('ask','runner','{}');
+    "#)?;
+    let first = store.change_group("issue", "req", "create", None)?;
+    let id = first["binding_id"].as_str().unwrap();
+    assert_eq!(first["state"], "pending");
+    assert_eq!(
+        store.change_group("issue", "req2", "create", None)?["binding_id"],
+        id
+    );
+    store.activate_group(id, "oc_test")?;
+    let binding = store.active_groups()?.pop().unwrap();
+    Ok((store, binding))
+}
+
+fn input<'a>(id: &'a str, owner: bool, text: &'a str, parent: Option<&'a str>) -> Incoming<'a> {
+    Incoming {
+        id,
+        author_id: if owner { "ou_owner" } else { "ou_member" },
+        author_name: "Member",
+        owner,
+        time: 42,
+        text,
+        parent,
+        thread: None,
+    }
+}
+fn count(db: &Connection, sql: &str) -> Result<i64> {
+    Ok(db.query_row(sql, [], |r| r.get(0))?)
+}
+
+#[test]
+fn group_discussion_batches_then_exact_owner_answer_flushes_the_prefix() -> Result<()> {
+    let (mut store, b) = setup()?;
+    attention::register(
+        &store.db,
+        "ask",
+        "issue",
+        "task",
+        1,
+        None,
+        &protocol::AttentionRequest {
+            question: "Proceed?".into(),
+            context: String::new(),
+            options: vec![],
+            priority: None,
+            due_at: None,
+        },
+    )?;
+    store
+        .db
+        .execute("UPDATE attentions SET question_seq=2 WHERE id='ask'", [])?;
+    let outgoing = store.group_outgoing(&b, "https://tend.example")?.unwrap();
+    assert!(outgoing.text.unwrap().contains("Proceed?"));
+    store.group_outcome(outgoing.seq, Some("om_question"))?;
+    store.ingest_group_message(
+        &b,
+        "oc_test",
+        input(
+            "om_member",
+            false,
+            "Look at the sample",
+            Some("om_question"),
+        ),
+    )?;
+    store.ingest_group_message(
+        &b,
+        "oc_test",
+        input(
+            "om_member",
+            false,
+            "Look at the sample",
+            Some("om_question"),
+        ),
+    )?;
+    store.ingest_group_message(
+        &b,
+        "oc_test",
+        input("om_other", false, "Here is another clue", Some("om_member")),
+    )?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_messages WHERE issue_id='issue' AND kind='user'"
+        )?,
+        2
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_messages WHERE reply_to IS NOT NULL"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(DISTINCT wake_at) FROM issue_inputs WHERE wake_at IS NOT NULL"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_inputs WHERE wake_at IS NOT NULL"
+        )?,
+        2
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM attentions WHERE answer IS NOT NULL"
+        )?,
+        0
+    );
+    assert!(store.group_outgoing(&b, "https://tend.example")?.is_none());
+    store.ingest_group_message(
+        &b,
+        "oc_test",
+        input(
+            "om_owner",
+            true,
+            "Use the second sample",
+            Some("om_question"),
+        ),
+    )?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_attention_replies WHERE attention_id='ask'"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_inputs WHERE wake_at IS NULL"
+        )?,
+        3
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(DISTINCT flush_id) FROM issue_input_flushes"
+        )?,
+        1
+    );
+    // Restart/overlap also replays the bot's self-echo and a prior owner answer.
+    store.ingest_group_message(&b, "oc_test", input("om_question", false, "Proceed?", None))?;
+    store.ingest_group_message(
+        &b,
+        "oc_test",
+        input(
+            "om_owner",
+            true,
+            "Use the second sample",
+            Some("om_question"),
+        ),
+    )?;
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn closed_issue_still_receives_until_stop_and_child_activity_stays_local() -> Result<()> {
+    let (mut store, b) = setup()?;
+    store.db.execute_batch("UPDATE issues SET state='closed' WHERE id='issue';
+        UPDATE tasks SET status='completed' WHERE id='task';
+        INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES ('private-child','child','agent','Elm','Child work'),('own','issue','agent','Pine','Public note');")?;
+    let next = store.group_outgoing(&b, "https://tend.example")?.unwrap();
+    assert!(next.text.unwrap().contains("Public note"));
+    store.group_outcome(next.seq, Some("om_note"))?;
+    assert!(store.group_outgoing(&b, "https://tend.example")?.is_none());
+    store.ingest_group_message(
+        &b,
+        "oc_test",
+        input("om_follow", false, "Follow-up", Some("om_note")),
+    )?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_inputs WHERE task_id='task' AND wake_at IS NOT NULL"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_messages WHERE reply_to='own'"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issues WHERE id='issue' AND state='closed'"
+        )?,
+        1
+    );
+    store.db.execute("UPDATE issue_inputs SET wake_at=1", [])?;
+    store.release_child_windows()?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM tasks WHERE previous_task_id='task'"
+        )?,
+        1
+    );
+    store.change_group("issue", "stop", "stop", None)?;
+    store.ingest_group_message(
+        &b,
+        "oc_test",
+        input("om_late", false, "After explicit stop", None),
+    )?;
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
+        1
+    );
+    assert_eq!(
+        store.change_group("issue", "req", "create", None)?["state"],
+        "stopped"
+    );
+    assert!(store.active_groups()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn quoted_approval_cannot_change_version_or_speak_for_the_owner() -> Result<()> {
+    let (mut store, b) = setup()?;
+    attention::register(
+        &store.db,
+        "ask",
+        "issue",
+        "task",
+        1,
+        None,
+        &protocol::AttentionRequest {
+            question: "Approve?".into(),
+            context: String::new(),
+            options: vec![],
+            priority: None,
+            due_at: None,
+        },
+    )?;
+    for version in 1..=2 {
+        let file = format!("file-{version}");
+        let report = format!("report-{version}");
+        let operation = format!("version-{version}");
+        for id in [&file, &report, &operation] {
+            store.db.execute(
+                "INSERT INTO runner_operations(id,runner_id,operation) VALUES(?,'runner','{}')",
+                [id],
+            )?;
+        }
+        store.db.execute(
+            "INSERT INTO artifacts(id,issue_id,task_id,runner_id,name,bytes,available,published)
+            VALUES(?,'issue','task','runner','proposal.md',42,1,1)",
+            [&file],
+        )?;
+        store.db.execute(
+            "INSERT INTO issue_reports(id,issue_id,summary) VALUES(?,'issue','Summary')",
+            [&report],
+        )?;
+        store.db.execute("INSERT INTO proposal_versions(attention_id,version,operation_id,report_id,artifact_id,question,title,highlights,action)
+            VALUES('ask',?,?,?,?,'Proceed?','Plan','[]','apply')",params![version,operation,report,file])?;
+        if version == 1 {
+            store
+                .db
+                .execute("UPDATE attentions SET question_seq=2 WHERE id='ask'", [])?;
+        }
+        let report = store.group_outgoing(&b, "https://tend.example")?.unwrap();
+        store.group_outcome(report.seq, Some(&format!("om_report_{version}")))?;
+        let ask = store.group_outgoing(&b, "https://tend.example")?.unwrap();
+        assert!(ask.text.unwrap().contains(&format!("方案 v{version}")));
+        store.group_outcome(ask.seq, Some(&format!("om_ask_{version}")))?;
+    }
+    store.ingest_group_message(
+        &b,
+        "oc_test",
+        input("om_expired", true, "同意", Some("om_ask_1")),
+    )?;
+    store.ingest_group_message(
+        &b,
+        "oc_test",
+        input("om_not_owner", false, "同意", Some("om_ask_2")),
+    )?;
+    store.ingest_group_message(
+        &b,
+        "oc_test",
+        input("om_feedback", true, "请补一个例子", Some("om_ask_2")),
+    )?;
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM proposal_decisions")?,
+        0
+    );
+    store.ingest_group_message(
+        &b,
+        "oc_test",
+        input("om_approval", true, "同意", Some("om_ask_2")),
+    )?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT version FROM proposal_decisions WHERE attention_id='ask'"
+        )?,
+        2
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_inputs WHERE wake_at IS NULL"
+        )?,
+        4
+    );
+    Ok(())
+}
+
+#[test]
+fn backlog_discussion_is_delivered_on_the_first_claim() -> Result<()> {
+    let (mut store, _) = setup()?;
+    let status = store.change_group("child", "bind-child", "bind", Some("oc_child"))?;
+    store.activate_group(status["binding_id"].as_str().unwrap(), "oc_child")?;
+    let binding = store
+        .active_groups()?
+        .into_iter()
+        .find(|b| b.issue == "child")
+        .unwrap();
+    store.ingest_group_message(
+        &binding,
+        "oc_child",
+        input("om_prestart", false, "First question", None),
+    )?;
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_unassigned")?,
+        1
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM tasks WHERE issue_id='child'"
+        )?,
+        0
+    );
+    store.db.execute_batch(
+        "INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+        VALUES('new-task','child','implementation','accepted','[]','[]');
+        INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+        VALUES('new-claim','new-task','runner','{}','accepted',0);",
+    )?;
+    deliver_unassigned(&store.db, "new-claim")?;
+    deliver_unassigned(&store.db, "new-claim")?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_inputs WHERE task_id='new-task'"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_unassigned")?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn recover_an_answer_received_before_the_question_send_receipt() -> Result<()> {
+    let (mut store, b) = setup()?;
+    attention::register(
+        &store.db,
+        "ask",
+        "issue",
+        "task",
+        1,
+        None,
+        &protocol::AttentionRequest {
+            question: "Proceed?".into(),
+            context: String::new(),
+            options: vec![],
+            priority: None,
+            due_at: None,
+        },
+    )?;
+    store
+        .db
+        .execute("UPDATE attentions SET question_seq=2 WHERE id='ask'", [])?;
+    let question = store.group_outgoing(&b, "https://tend.example")?.unwrap();
+    store.ingest_group_message(
+        &b,
+        "oc_test",
+        input("om_answer", true, "Go ahead", Some("om_question")),
+    )?;
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_attention_replies")?,
+        0
+    );
+    store.group_outcome(question.seq, Some("om_question"))?;
+    store.group_outcome(question.seq, Some("om_question"))?;
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_attention_replies")?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn withdrawing_a_published_question_is_visible_and_late_feishu_reply_stays_feedback() -> Result<()>
+{
+    let (mut store, binding) = setup()?;
+    attention::register(
+        &store.db,
+        "ask",
+        "issue",
+        "task",
+        1,
+        None,
+        &protocol::AttentionRequest {
+            question: "Approve deployment?".into(),
+            context: String::new(),
+            options: vec![],
+            priority: None,
+            due_at: None,
+        },
+    )?;
+    store
+        .db
+        .execute("UPDATE attentions SET question_seq=2 WHERE id='ask'", [])?;
+    let ask = store
+        .group_outgoing(&binding, "https://tend.example")?
+        .unwrap();
+    store.group_outcome(ask.seq, Some("om_old_question"))?;
+    let request = protocol::WithdrawAttention {
+        attention_id: "ask".into(),
+        reason: Some("superseded".into()),
+        feedback_message_id: None,
+    };
+    let op = protocol::WorkOperation {
+        operation_id: "withdraw".into(),
+        assignment_id: "assign".into(),
+        run_id: "run".into(),
+        action: protocol::WorkAction::WithdrawAttention {
+            request: request.clone(),
+        },
+        admission: None,
+    };
+    store.db.execute(
+        "INSERT INTO runner_operations(id,runner_id,operation) VALUES('withdraw','runner',?)",
+        [serde_json::to_string(&op)?],
+    )?;
+    store.db.execute("INSERT INTO task_runs(id,assignment_id,task_id,observation) VALUES('run','assign','task','{}')",[])?;
+    attention::withdraw(&store.db, "issue", &op, &request)?;
+    let notice = store
+        .group_outgoing(&binding, "https://tend.example")?
+        .unwrap();
+    assert!(
+        notice
+            .text
+            .unwrap()
+            .contains("已撤回待决定问题：Approve deployment?")
+    );
+    store.ingest_group_message(
+        &binding,
+        "oc_test",
+        input("om_late_approval", true, "同意", Some("om_old_question")),
+    )?;
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_attention_replies")?,
+        0
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_inputs WHERE wake_at IS NOT NULL"
+        )?,
+        1
+    );
+    Ok(())
+}

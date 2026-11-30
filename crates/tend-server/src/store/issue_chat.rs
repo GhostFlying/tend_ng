@@ -143,7 +143,7 @@ fn read_message(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Issu
     })
 }
 
-fn message(db: &Connection, id: &str) -> Result<IssueMessage> {
+pub(super) fn message(db: &Connection, id: &str) -> Result<IssueMessage> {
     Ok(db.query_row(
         &format!(
             "SELECT {MESSAGE_COLUMNS} FROM issue_messages m JOIN issues i ON i.id = m.issue_id
@@ -182,7 +182,7 @@ pub fn record_takeover(db: &Connection, assignment: &str) -> Result<()> {
         )? == 1,
         "takeover needs an accepted assignment"
     );
-    Ok(())
+    super::feishu_groups::deliver_unassigned(db, assignment)
 }
 
 pub fn record_run(db: &Connection, run: &str) -> Result<()> {

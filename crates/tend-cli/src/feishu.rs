@@ -23,6 +23,28 @@ Discuss attaches a reference without posting a message.
 Handoff shares context with Main Chat without adding implementation authorization.
 Keep the suggestion ID and revision to replay or check the original transfer.";
 
+pub fn issue_group_change(args: &[String]) -> Result<protocol::ChangeIssueFeishuGroup> {
+    use protocol::FeishuGroupAction::{Bind, Create, Stop};
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (action, chat_id, remaining) = match args.as_slice() {
+        ["create", rest @ ..] => (Create, None, rest),
+        ["bind", chat, rest @ ..] if valid_feishu_chat_id(chat) => {
+            (Bind, Some(chat.to_string()), rest)
+        }
+        ["stop", rest @ ..] => (Stop, None, rest),
+        _ => bail!("use create, bind <oc_chat_id> or stop"),
+    };
+    let operation_id = match remaining {
+        [] => protocol::new_id(),
+        [id] if valid_id(id) => id.to_string(),
+        _ => bail!("expected at most one valid operation ID"),
+    };
+    Ok(protocol::ChangeIssueFeishuGroup {
+        operation_id,
+        change: protocol::FeishuGroupChange { action, chat_id },
+    })
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     if matches!(args.as_slice(), [] | ["--help"]) {
@@ -123,4 +145,23 @@ fn positive(value: &str) -> Result<i64> {
         .context("expected a positive revision or generation")?;
     ensure!(value > 0, "expected a positive revision or generation");
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_group_command_preserves_replay_identity() -> Result<()> {
+        let args = ["bind", "oc_demo", "original"].map(String::from);
+        let wire = serde_json::to_value(issue_group_change(&args)?)?;
+        assert_eq!(
+            wire,
+            json!({"action":"bind","chat_id":"oc_demo","operation_id":"original"})
+        );
+        let request: protocol::ChangeIssueFeishuGroup = serde_json::from_value(wire)?;
+        assert!(request.change.valid());
+        assert!(issue_group_change(&["bind".into(), "unknown".into()]).is_err());
+        Ok(())
+    }
 }

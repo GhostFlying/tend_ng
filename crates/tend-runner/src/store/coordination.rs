@@ -449,12 +449,12 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let withdrawal = match &operation.action {
+        let owner_feature = match &operation.action {
+            WorkAction::RenameIssue { issue_id, .. } => Some(("issue_rename", issue_id)),
+            WorkAction::ManageFeishuGroup { .. } => {
+                Some(("issue_feishu_group", &run.assignment.issue_id))
+            }
             WorkAction::WithdrawAttention { request } => {
-                ensure!(
-                    super::server_feature(&tx, "attention_withdrawal")?,
-                    "The Server has not advertised Attention withdrawal"
-                );
                 ensure!(
                     !tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM local_task_intents o
@@ -469,17 +469,15 @@ impl Store {
                     )?,
                     "Only an unanswered ordinary Attention owned by this Issue can be withdrawn"
                 );
-                true
+                Some(("attention_withdrawal", &run.assignment.issue_id))
             }
-            _ => false,
+            _ => None,
         };
-        if matches!(operation.action, WorkAction::RenameIssue { .. }) || withdrawal {
-            if !withdrawal {
-                ensure!(
-                    super::issue_rename_supported(&tx)?,
-                    "The Server has not advertised Issue renaming"
-                );
-            }
+        if let Some((feature, issue_id)) = owner_feature {
+            ensure!(
+                super::server_feature(&tx, feature)?,
+                "Server has not advertised {feature}"
+            );
             ensure!(
                 tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM local_runs r
@@ -494,7 +492,7 @@ impl Store {
                         run.assignment.task_id,
                         call.thread_id,
                         call.turn_id,
-                        run.assignment.issue_id
+                        issue_id
                     ],
                     |row| row.get::<_, bool>(0),
                 )?,
@@ -750,4 +748,98 @@ pub(super) fn waiting_for_external(db: &Connection, assignment: &str) -> Result<
                 AND json_extract(i.payload, '$.watch_id') = o.id))",
         [assignment], |row| row.get(0),
     )?)
+}
+
+#[cfg(test)]
+mod feishu_group_tests {
+    use super::*;
+    use crate::{config::Config, tools};
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn claimed_turn_accepts_one_offline_group_operation() -> Result<()> {
+        let root = std::env::temp_dir().join(protocol::new_id());
+        std::fs::create_dir(&root)?;
+        let path = root.join("runner.json");
+        std::fs::write(
+            &path,
+            json!({
+                "host_id":"test-host", "runner_id":"test-runner", "slot_limit":1,
+                "repos":[], "agents":[{"id":"Pine","category":"implementation","revision":"v1"}]
+            })
+            .to_string(),
+        )?;
+        let db_path = root.join("runner.sqlite");
+        let launcher = crate::config::AppServer {
+            program: "fixture-app-server".into(),
+            args: vec![],
+            codex_home: None,
+        };
+        let config = Config::load(&path, &db_path, launcher, None)?;
+        let mut store = Store::open(&db_path, &config)?;
+        let contract = json!({
+            "placement":{"assignment_id":"assignment","host_id":"test-host","runner_id":"test-runner",
+                "agent":{"id":"Pine","category":"implementation","revision":"v1"}},
+            "task_id":"task","issue_id":"issue","source_message_id":"source","chat_id":"main",
+            "work":{"title":"Investigate","objective":"Coordinate with the group"}
+        });
+        store.0.execute(
+            "INSERT INTO received_assignments(id,task_id,contract,repositories,decision)
+             VALUES ('assignment','task',?1,'[]','{\"status\":\"accepted\"}')",
+            [contract.to_string()],
+        )?;
+        store.0.execute(
+            "INSERT INTO local_runs(id,assignment_id,state,thread_id,turn_id)
+             VALUES ('run','assignment','running','thread','turn')",
+            [],
+        )?;
+        let run = store.load_run("run")?;
+        let mut call = ToolCall {
+            call_id: "call".into(),
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            namespace: None,
+            tool: "tend_manage_feishu_group".into(),
+            arguments: json!({"action":"create"}),
+        };
+        let accept = |store: &mut Store, call: &ToolCall| {
+            store.accept_operation(&run, call, &config, |id| {
+                tools::action(&run, call, Path::new("."), Path::new("."), id, false, false)
+            })
+        };
+        let advertised = |enabled| {
+            tools::catalogue(&run.assignment, false, false, false, false, enabled)
+                .1
+                .iter()
+                .any(|tool| tool["name"] == "tend_manage_feishu_group")
+        };
+        assert!(!advertised(false));
+        assert!(accept(&mut store, &call).is_err());
+        let reply = serde_json::from_value(json!({
+            "assignments":[],"confirmed_receipts":[],"issue_feishu_group":true
+        }))?;
+        store.apply_sync(&config, reply, true)?;
+        assert!(advertised(store.server_feature("issue_feishu_group")?));
+        let saved = accept(&mut store, &call)?.unwrap();
+        assert_eq!(saved, accept(&mut store, &call)?.unwrap());
+        let outbox: String = store.0.query_row(
+            "SELECT observation FROM run_outbox WHERE record_kind='operation'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(saved, serde_json::from_str::<WorkOperation>(&outbox)?);
+        call.call_id = "stale".into();
+        call.turn_id = "prior-turn".into();
+        assert!(accept(&mut store, &call).is_err());
+        let count: u64 =
+            store
+                .0
+                .query_row("SELECT count(*) FROM local_work_operations", [], |r| {
+                    r.get(0)
+                })?;
+        assert_eq!(count, 1);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }
