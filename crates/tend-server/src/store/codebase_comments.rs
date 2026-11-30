@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 const NOW: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 const WINDOW: i64 = 300_000;
+const RECEIPT_BATCH_KEY: &str = "coalesce(b.receipt_batch_key, 'window:' || b.due_at)";
 
 #[derive(Clone)]
 pub(crate) struct SnapshotStart {
@@ -280,7 +281,7 @@ fn queue_window(db: &Connection, issue: &str) -> Result<()> {
         [issue],
     )?;
     db.execute(&format!(
-        "INSERT INTO codebase_comment_batches(issue_id, due_at, retry_at, ordinary_task_id, github_task_id)
+        "INSERT INTO codebase_comment_batches(issue_id, due_at, retry_at, ordinary_task_id, github_task_id, receipt_batch_key)
          WITH current_task(id) AS (
              SELECT t.id FROM tasks t WHERE t.issue_id=?1 AND ({CAN_RECEIVE})
                AND t.rowid=(SELECT max(latest.rowid) FROM tasks latest WHERE latest.issue_id=t.issue_id)
@@ -291,10 +292,10 @@ fn queue_window(db: &Connection, issue: &str) -> Result<()> {
              UNION ALL SELECT wake_at, task_id, NULL FROM issue_inputs
                WHERE task_id IN current_task AND run_id IS NULL AND wake_at > {NOW}
          )
-         SELECT ?1, at, at, ordinary, github FROM windows WHERE true
+         SELECT ?1, at, at, ordinary, github, ?3 FROM windows WHERE true
          ORDER BY at, ordinary IS NULL, github IS NULL LIMIT 1
          ON CONFLICT(issue_id) DO NOTHING"
-    ), params![issue, WINDOW])?;
+    ), params![issue, WINDOW, format!("codebase:{}", protocol::new_id())])?;
     // An already staged ordinary window retains its deadline across a
     // legitimate successor. Don't stage later members back onto a Task that
     // was stopped after its earlier inputs moved on.
@@ -310,16 +311,24 @@ fn queue_window(db: &Connection, issue: &str) -> Result<()> {
     )?;
     let ordinary = db
         .query_row(
-            "SELECT ordinary_task_id, due_at FROM codebase_comment_batches
-         WHERE issue_id=?1 AND ordinary_task_id IS NOT NULL",
+            &format!(
+                "SELECT ordinary_task_id, due_at, {RECEIPT_BATCH_KEY}
+              FROM codebase_comment_batches b WHERE issue_id=?1 AND ordinary_task_id IS NOT NULL"
+            ),
             [issue],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
         )
         .optional()?;
-    if let Some((task, due)) = ordinary {
+    if let Some((task, due, batch_key)) = ordinary {
         // An ordinary input becomes ready by time alone. Stage the comment in
         // this very transaction so there is no second visibility boundary.
-        if !stage(db, issue, &task, due)? {
+        if !stage(db, issue, &task, due, &batch_key)? {
             // New members weren't staged. Keep them in the independent
             // durable queue instead of letting ordinary cleanup discard them.
             db.execute(
@@ -457,14 +466,21 @@ pub(super) fn release_for_external_batch(
 }
 
 fn release_issue(db: &Connection, issue: &str) -> Result<Option<SharedWake>> {
-    let Some((due, staged)) = db
+    let Some((due, staged, batch_key)) = db
         .query_row(
             &format!(
-                "SELECT due_at, ordinary_task_id IS NOT NULL FROM codebase_comment_batches
+                "SELECT due_at, ordinary_task_id IS NOT NULL, {RECEIPT_BATCH_KEY}
+                  FROM codebase_comment_batches b
                   WHERE issue_id=?1 AND retry_at <= {NOW}"
             ),
             [issue],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
         )
         .optional()?
     else {
@@ -518,7 +534,7 @@ fn release_issue(db: &Connection, issue: &str) -> Result<Option<SharedWake>> {
         return Ok(None);
     };
     anyhow::ensure!(
-        stage(db, issue, &task, due)?,
+        stage(db, issue, &task, due, &batch_key)?,
         "Codebase recipient changed inside release"
     );
     db.execute(
@@ -528,7 +544,7 @@ fn release_issue(db: &Connection, issue: &str) -> Result<Option<SharedWake>> {
     Ok(Some(SharedWake { task, at: due }))
 }
 
-fn stage(db: &Connection, issue: &str, task: &str, due: i64) -> Result<bool> {
+fn stage(db: &Connection, issue: &str, task: &str, due: i64, batch_key: &str) -> Result<bool> {
     let eligible = db.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=?1 AND t.issue_id=?2 AND ({CAN_RECEIVE}))"),
         params![task, issue], |row| row.get::<_, bool>(0),
@@ -536,20 +552,21 @@ fn stage(db: &Connection, issue: &str, task: &str, due: i64) -> Result<bool> {
     if !eligible {
         return Ok(false);
     }
-    stage_inputs(db, issue, task, Some(due))?;
+    stage_inputs(db, issue, task, Some(due), batch_key)?;
     Ok(true)
 }
 
 pub(super) fn flush_for_task(db: &Connection, task: &str) -> Result<()> {
     // Only the latest Task can act as the inbox for an Issue. This path
     // records readiness even while scheduling is fenced or unassigned.
-    let issue = db.query_row(
-        "SELECT b.issue_id FROM codebase_comment_batches b JOIN tasks t ON t.issue_id=b.issue_id
-         WHERE t.id=?1 AND t.rowid=(SELECT max(latest.rowid) FROM tasks latest WHERE latest.issue_id=t.issue_id)",
-        [task], |r| r.get::<_, String>(0),
+    let batch = db.query_row(
+        &format!("SELECT b.issue_id, {RECEIPT_BATCH_KEY}
+         FROM codebase_comment_batches b JOIN tasks t ON t.issue_id=b.issue_id
+         WHERE t.id=?1 AND t.rowid=(SELECT max(latest.rowid) FROM tasks latest WHERE latest.issue_id=t.issue_id)"),
+        [task], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     ).optional()?;
-    if let Some(issue) = issue {
-        stage_inputs(db, &issue, task, None)?;
+    if let Some((issue, batch_key)) = batch {
+        stage_inputs(db, &issue, task, None, &batch_key)?;
         db.execute(
             "DELETE FROM codebase_comment_batches WHERE issue_id=?1",
             [&issue],
@@ -558,7 +575,13 @@ pub(super) fn flush_for_task(db: &Connection, task: &str) -> Result<()> {
     Ok(())
 }
 
-fn stage_inputs(db: &Connection, issue: &str, task: &str, due: Option<i64>) -> Result<()> {
+fn stage_inputs(
+    db: &Connection,
+    issue: &str,
+    task: &str,
+    due: Option<i64>,
+    batch_key: &str,
+) -> Result<()> {
     let mut rows = db.prepare(
         "SELECT s.input_id, f.fact FROM codebase_comment_sightings s JOIN codebase_comment_facts f
            ON f.url=s.url AND f.comment_key=s.comment_key
@@ -588,8 +611,15 @@ fn stage_inputs(db: &Connection, issue: &str, task: &str, due: Option<i64>) -> R
         // Equal task and wake_at keeps all comments in this batch together in
         // Runner sync even beyond the ordinary sync page size.
         db.execute(
-            "INSERT INTO issue_inputs(id, task_id, payload, wake_at) VALUES (?1,?2,?3,?4)",
-            params![input.input_id, task, serde_json::to_string(&input)?, due],
+            "INSERT INTO issue_inputs(id, task_id, payload, wake_at, review_comment_batch_key)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![
+                input.input_id,
+                task,
+                serde_json::to_string(&input)?,
+                due,
+                batch_key
+            ],
         )?;
         db.execute(
             "UPDATE codebase_comment_sightings SET queued_at=unixepoch() WHERE input_id=?1",
@@ -1288,7 +1318,12 @@ mod tests {
         let tx = store
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        stage(&tx, "root", "root-task", 1)?;
+        let batch_key: String = tx.query_row(
+            "SELECT receipt_batch_key FROM codebase_comment_batches WHERE issue_id='root'",
+            [],
+            |row| row.get(0),
+        )?;
+        stage(&tx, "root", "root-task", 1, &batch_key)?;
         let (ready, started) = std::sync::mpsc::channel();
         let (send, receive) = std::sync::mpsc::channel();
         let work = std::thread::spawn(move || {

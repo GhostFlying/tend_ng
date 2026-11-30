@@ -133,6 +133,7 @@ fn read_message(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Issu
         short_number: row.get(offset + 11)?,
         native_reply: None,
         attention_withdrawal: None,
+        review_comment_receipts: Vec::new(),
         dispatch_provenance: if kind == IssueMessageKind::Dispatch {
             let agent_name = row.get(offset + 13)?;
             let source_chat: Option<String> = row.get(offset + 12)?;
@@ -506,6 +507,7 @@ impl Store {
         for (_, message) in &mut page {
             super::feishu_groups::project_report_quote(&tx, message)?;
         }
+        super::issue_review_receipts::enrich_page(&tx, &mut page)?;
         // Only the bounded page of existing timeline rows is enriched.
         let ids = serde_json::to_string(&page.iter().map(|(_, m)| &m.id).collect::<Vec<_>>())?;
         let mut withdrawals = tx

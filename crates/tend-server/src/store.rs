@@ -20,6 +20,7 @@ mod handoff;
 pub(crate) mod implementation_usage;
 mod issue_chat;
 mod issue_receipts;
+mod issue_review_receipts;
 mod issue_title;
 pub(crate) mod maintenance;
 mod native_replies;
@@ -128,7 +129,8 @@ const BOARD_IDLE_BACKLOG_SCHEMA: i64 = 71;
 const ISSUE_ANSWER_PROVENANCE_SCHEMA: i64 = 72;
 const ISSUE_INPUT_RECEIPTS_SCHEMA: i64 = 73;
 const ISSUE_GROUP_REPORT_PARTS_SCHEMA: i64 = 74;
-pub(crate) const SCHEMA_VERSION: i64 = ISSUE_GROUP_REPORT_PARTS_SCHEMA;
+const ISSUE_REVIEW_COMMENT_RECEIPTS_SCHEMA: i64 = 75;
+pub(crate) const SCHEMA_VERSION: i64 = ISSUE_REVIEW_COMMENT_RECEIPTS_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -483,6 +485,9 @@ impl Store {
         }
         if version < ISSUE_GROUP_REPORT_PARTS_SCHEMA {
             feishu_groups::migrate_report_parts(&tx)?;
+        }
+        if version < ISSUE_REVIEW_COMMENT_RECEIPTS_SCHEMA {
+            issue_review_receipts::migrate(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

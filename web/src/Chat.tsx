@@ -41,6 +41,7 @@ import { Markdown } from "./Markdown";
 import { IssueAgentReply } from "./IssueAgentReply";
 import { ReceiptLines, reconcileReceipts } from "./IssueInputReceipt";
 import type { ReceiptSnapshot, TimedReceipt } from "./IssueInputReceipt";
+import { IssueReviewReceipts } from "./IssueReviewReceipts";
 
 function OrdinaryChatAttention({
   chat,
@@ -222,6 +223,7 @@ function RunRow({
   agentLink,
   agentPreview,
   issue,
+  children,
 }: {
   id: string;
   run: string;
@@ -229,6 +231,7 @@ function RunRow({
   agentLink?: IssueMessage["agent_link"];
   agentPreview?: IssueMessage["agent_preview"];
   issue?: string;
+  children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState<string | null>(null);
@@ -256,6 +259,7 @@ function RunRow({
   }
   return (
     <li className="run-row" id={`message-${id}`}>
+      {children}
       <div className="run-heading">
         <button
           type="button"
@@ -1119,7 +1123,9 @@ export function Chat({
               ? issueTitle(detail.issue_title, detail.short_number)
               : undefined
           }
-        />
+        >
+          <IssueReviewReceipts run={detail} />
+        </RunRow>
       );
     }
     const source = message.reply_to ? byId.get(message.reply_to) : undefined;

@@ -1016,12 +1016,7 @@ pub(super) fn flush_pending(db: &Connection, task: &str) -> Result<Option<String
 fn release_pending(db: &Connection, task: &str) -> Result<()> {
     super::codebase_comments::flush_for_task(db, task)?;
     super::external::release_task_deliveries(db, task, true, None)?;
-    flush_child_window(db, task)
-}
-
-fn flush_child_window(db: &Connection, task: &str) -> Result<()> {
-    db.execute("UPDATE issue_inputs SET wake_at = NULL WHERE task_id = ?1 AND run_id IS NULL AND wake_at IS NOT NULL", [task])?;
-    Ok(())
+    super::issue_review_receipts::release_window(db, task)
 }
 
 pub(super) fn record_intake(db: &Connection, input: &str) -> Result<()> {
@@ -1346,6 +1341,7 @@ mod tests {
                 dispatch_provenance: None,
                 native_reply: None,
                 attention_withdrawal: None,
+                review_comment_receipts: Vec::new(),
                 created_at: None,
             },
         }

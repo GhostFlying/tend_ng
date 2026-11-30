@@ -175,6 +175,9 @@ def exercise(args, root):
             assert batches() == {parent: due[parent]}
             wait_for(lambda: sql("SELECT run_id IS NOT NULL FROM issue_inputs WHERE id=?",
                                  first_delivery["input_id"]), lambda rows: rows == [(1,)])
+            [[first_batch]] = sql("SELECT review_comment_batch_key FROM issue_inputs WHERE id=?",
+                                  first_delivery["input_id"])
+            assert first_batch.startswith("codebase:")
             wait_for(lambda: sql("SELECT count(*) FROM tasks WHERE status='running'"), lambda rows: rows == [(0,)])
 
         # The Runner is offline from here to the next Server startup.
@@ -264,6 +267,14 @@ def exercise(args, root):
 
         wait_for(lambda: sql("SELECT count(DISTINCT run_id),count(run_id) FROM issue_inputs "
                              "WHERE payload->>'kind'=?", KIND), lambda rows: rows == [(3, 9)])
+        batches_by_run = sql(
+            "SELECT review_comment_batch_key,count(*) FROM issue_inputs WHERE payload->>'kind'=? "
+            "GROUP BY run_id,review_comment_batch_key",
+            KIND,
+        )
+        assert (first_batch, 1) in batches_by_run
+        assert sorted(count for _, count in batches_by_run) == [1, 4, 4], batches_by_run
+        assert len({batch for batch, _ in batches_by_run if batch and batch.startswith("codebase:")}) == 3
         for issue in (child, parent):
             assert cli("issue", "read", issue)["issue_id"] == issue
             assert sql("SELECT state FROM issues WHERE id=?", issue) == [("open",)]

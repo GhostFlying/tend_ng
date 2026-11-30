@@ -328,6 +328,8 @@ export type IssueMessage = {
   source_message_id: string | null;
   forwarded_from?: string;
   attention_withdrawal?: AttentionWithdrawal;
+  created_at?: number | null;
+  review_comment_receipts?: IssueReviewCommentReceipt[];
   native_reply?: {
     primary: "native" | "message" | "report" | "review";
     original_text?: string;
@@ -337,6 +339,19 @@ export type IssueMessage = {
   dispatch_provenance?:
     | { origin: "main_chat" | "issue_delegation"; agent_name?: string }
     | { origin: "other_chat" };
+};
+
+export type IssueReviewCommentReceipt = {
+  mr_number: number;
+  mr_url: string;
+  comments: {
+    input_id: string;
+    body: string;
+    username?: string;
+    display_name?: string;
+    created_at?: string;
+    comment_url?: string;
+  }[];
 };
 
 export type IssueInputReceipt = {

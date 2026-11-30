@@ -1,0 +1,50 @@
+.issue-review-receipts {
+  margin-block-end: 4px;
+}
+
+.issue-review-receipt {
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.issue-review-receipt > summary {
+  min-block-size: 28px;
+  padding-block: 4px;
+  cursor: pointer;
+}
+
+.issue-review-receipt-detail {
+  margin: 4px 0 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--input);
+}
+
+.issue-review-receipt-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+
+.issue-review-receipt-meta a {
+  color: inherit;
+  text-underline-offset: 3px;
+}
+
+.issue-review-comments {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.issue-review-comments > li {
+  margin-block-start: 8px;
+  padding-block-start: 8px;
+  border-block-start: 1px solid var(--border-soft);
+}
+
+.issue-review-comment-body {
+  color: var(--label);
+  white-space: pre-wrap;
+}

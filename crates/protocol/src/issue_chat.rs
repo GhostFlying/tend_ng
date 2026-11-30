@@ -148,7 +148,30 @@ pub struct IssueMessage {
     pub native_reply: Option<IssueNativeReply>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_withdrawal: Option<crate::AttentionWithdrawal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_comment_receipts: Vec<IssueReviewCommentReceipt>,
     pub created_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct IssueReviewCommentReceipt {
+    pub mr_number: i64,
+    pub mr_url: String,
+    pub comments: Vec<IssueReceivedReviewComment>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct IssueReceivedReviewComment {
+    pub input_id: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

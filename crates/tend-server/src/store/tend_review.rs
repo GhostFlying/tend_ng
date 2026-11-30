@@ -349,7 +349,7 @@ mod tests {
              CREATE TABLE runner_operations(id TEXT PRIMARY KEY);
              CREATE TABLE issue_inputs(id TEXT PRIMARY KEY, task_id TEXT, payload TEXT, run_id TEXT, wake_at INTEGER);
              CREATE TABLE external_batches(task_id TEXT PRIMARY KEY);
-             CREATE TABLE codebase_comment_batches(issue_id TEXT PRIMARY KEY);
+             CREATE TABLE codebase_comment_batches(issue_id TEXT PRIMARY KEY, due_at INTEGER NOT NULL);
              CREATE TABLE issue_input_order(seq INTEGER PRIMARY KEY, input_id TEXT NOT NULL UNIQUE);
              CREATE TABLE issue_input_flushes(input_id TEXT PRIMARY KEY, flush_id TEXT NOT NULL);
              INSERT INTO issues VALUES ('author-i'), ('review-i');
@@ -358,10 +358,11 @@ mod tests {
         )?;
         migrate(&db)?;
         db.execute_batch(
-            "INSERT INTO issue_inputs(id, task_id, payload) VALUES ('original-input', 'author-t', 'original');
+            "INSERT INTO issue_inputs(id, task_id, payload) VALUES ('original-input', 'author-t', '{}');
              INSERT INTO tend_reviews VALUES ('first','author-i','author-t','review-i','review-t','old','scope one','original-input');",
         )?;
         migrate_rounds(&db)?;
+        super::super::issue_review_receipts::migrate(&db)?;
         assert_eq!(binding(&db, "review-t")?.unwrap().candidate, "old");
         bind(
             &db,
