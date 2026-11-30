@@ -269,6 +269,7 @@ pub struct IssueDeliveryEntry {
     pub seq: i64,
     pub recorded_ms: Option<i64>,
     pub message_id: Option<String>,
+    pub message_in_scope: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     pub approval: Option<IssueApprovalEvent>,
@@ -308,6 +309,9 @@ pub struct IssueDeliveryEvidence {
     pub mode: Option<String>,
     pub watch_id: Option<String>,
     pub source_issue: IssueDeliveryIssue,
+    /// False when the legacy forwarding record proves where its message
+    /// lives, but not the Issue of the sender.
+    pub source_verified: bool,
     pub source_task: Option<String>,
     pub source_run: Option<String>,
     pub target_issue: IssueDeliveryIssue,
@@ -320,6 +324,9 @@ pub struct IssueDeliveryEvidence {
     pub received_ms: Option<i64>,
     pub due_ms: Option<i64>,
     pub batch: bool,
+    pub flush: bool,
+    /// The Issue containing the exact message_id, when present.
+    pub original_issue_id: String,
     pub state: IssueDeliveryEvidenceState,
 }
 

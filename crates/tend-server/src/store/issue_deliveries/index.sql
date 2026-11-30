@@ -14,29 +14,34 @@ CREATE TABLE IF NOT EXISTS issue_delivery_scope (
 CREATE TABLE IF NOT EXISTS issue_delivery_messages (
     message_id TEXT PRIMARY KEY,
     issue_id TEXT NOT NULL,
-    entry_seq INTEGER NOT NULL REFERENCES issue_delivery_entries(seq)
+    entry_seq INTEGER NOT NULL REFERENCES issue_delivery_entries(seq),
+    message_seq INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS issue_delivery_message_entries ON issue_delivery_messages(entry_seq, issue_id);
+CREATE INDEX IF NOT EXISTS issue_delivery_message_entries ON issue_delivery_messages(issue_id, entry_seq, message_seq);
 CREATE TABLE IF NOT EXISTS issue_delivery_inputs (
     seq INTEGER PRIMARY KEY,
     input_id TEXT NOT NULL UNIQUE,
     attention_source_message TEXT,
     entry_seq INTEGER NOT NULL REFERENCES issue_delivery_entries(seq),
     source_issue TEXT NOT NULL,
+    original_issue TEXT NOT NULL,
+    forward_run TEXT,
     target_issue TEXT NOT NULL,
     enqueued_task TEXT,
     enqueued_assignment TEXT,
     enqueued_ms INTEGER,
     batch_task TEXT NOT NULL,
     batch_key TEXT,
-    due_ms INTEGER
+    due_ms INTEGER,
+    wake_ms INTEGER,
+    flush_id TEXT
 );
-CREATE INDEX IF NOT EXISTS issue_delivery_input_batches ON issue_delivery_inputs(batch_task, batch_key, seq)
-    WHERE batch_key IS NOT NULL;
-
-
-CREATE INDEX IF NOT EXISTS issue_delivery_input_deadlines ON issue_delivery_inputs(batch_task, due_ms, seq)
-    WHERE due_ms IS NOT NULL;
+CREATE TABLE IF NOT EXISTS issue_delivery_batch_scope (
+    issue_id TEXT NOT NULL,
+    cohort TEXT NOT NULL,
+    input_seq INTEGER NOT NULL REFERENCES issue_delivery_inputs(seq),
+    PRIMARY KEY(issue_id,cohort,input_seq)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS issue_delivery_input_scope (
     issue_id TEXT NOT NULL,
     entry_seq INTEGER NOT NULL,

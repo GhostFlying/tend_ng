@@ -1,11 +1,11 @@
 """Exercise the original issue and main Chat receipt paths for GitHub facts."""
 
+import argparse
 import json
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
-import sys
 import tempfile
 from urllib.request import Request, urlopen
 
@@ -16,7 +16,12 @@ PULL = "https://github.com/example/guide/pull/"
 
 
 def main():
-    server_bin, cli_bin, _ = (Path(value).resolve() for value in sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    for field in ("server", "cli", "runner"):
+        parser.add_argument(field, type=lambda value: Path(value).resolve())
+    parser.add_argument("--early-flush", action="store_true")
+    args = parser.parse_args()
+    server_bin, cli_bin = args.server, args.cli
     with tempfile.TemporaryDirectory(prefix="tend-external-routing-") as directory:
         root = Path(directory)
         addr = free_port()
@@ -32,12 +37,15 @@ def main():
             with sqlite3.connect(root / f"{database}.sqlite") as db:
                 return db.execute(statement, values).fetchall()
 
-        def deliveries(issue):
-            request = Request(f"http://{addr}/api/v1/issues/{issue}/messages?timeline=deliveries",
+        def read(path):
+            request = Request(f"http://{addr}/api/v1/{path}",
                               headers={"Authorization": f"Bearer {env['TEND_TOKEN']}"})
             with urlopen(request, timeout=6) as response:
-                return [row for row in json.load(response)["delivery_entries"]
-                        if row["event"] and row["event"]["kind"] == "external_fact"]
+                return json.load(response)
+
+        def deliveries(issue):
+            return [row for row in read(f"issues/{issue}/messages?timeline=deliveries")["delivery_entries"]
+                    if row["event"] and row["event"]["kind"] == "external_fact"]
 
         def require(message, number, event, state, op, **fields):
             return cli("pr", "require", message, json.dumps({
@@ -58,8 +66,12 @@ def main():
             assert task == cli("issue", "read", issue["id"])["task_id"] and due > 0
             assert sql("SELECT COUNT(*) FROM external_deliveries") == [(2,)]
             assert deliveries(issue["id"]) == [], "A watch match is not yet a Task input"
-            sql("UPDATE external_batches SET due_at = 0")
-            rows = wait_for(lambda: sql("SELECT task_id,payload FROM issue_inputs"), lambda rows: len(rows) == 2)
+            if args.early_flush:
+                original_message = cli("issue", "message", issue["id"], "Please continue.")["message_id"]
+            else:
+                [[due]] = sql("UPDATE external_batches SET due_at = unixepoch()-1 RETURNING due_at")
+            rows = wait_for(lambda: sql("SELECT task_id,payload FROM issue_inputs WHERE payload->>'kind'='external_fact'"),
+                            lambda rows: len(rows) == 2)
             for target, raw in rows:
                 receipt = json.loads(raw)
                 assert target == task and receipt["child_issue_id"] == issue["id"]
@@ -69,7 +81,22 @@ def main():
             projected = deliveries(issue["id"])
             assert {row["event"]["fact"]["fact"]["event"] for row in projected} == {"pull", "ci"}
             assert all(row["receipts"]["receipts"][0]["mode"] == "required" for row in projected)
-            assert all(row["receipts"]["receipts"][0]["state"] == "queued" for row in projected)
+            proofs = [row["receipts"]["receipts"][0] for row in projected]
+            assert all(proof["state"] == "queued" and proof["batch"] and proof["due_ms"] == due * 1000 for proof in proofs)
+            expected = {p["id"] for p in proofs}
+            for proof in proofs:
+                members = read(f"issues/{issue['id']}/deliveries/batch/{proof['id']}")["receipts"]
+                assert {m["id"] for m in members} == expected
+            if args.early_flush:
+                kind = "issue_message"
+                [[trigger]] = sql("SELECT id FROM issue_inputs WHERE payload->>'kind'=?", kind)
+                expected.add(trigger)
+                for seed in expected:
+                    members = read(f"issues/{issue['id']}/deliveries/flush/{seed}")["receipts"]
+                    assert {m["id"] for m in members} == expected
+                    assert any(m["message_id"] == original_message for m in members)
+            else:
+                assert not any(proof["flush"] for proof in proofs)
 
             topic = cli("chat", "send", "main", "Subscribe to demo CI.")["message_id"]
             wait_for(lambda: sql("SELECT id FROM external_routes WHERE mode = 'optional'"), bool)

@@ -348,7 +348,7 @@ mod tests {
              CREATE TABLE tasks(id TEXT PRIMARY KEY, issue_id TEXT);
              CREATE TABLE runner_operations(id TEXT PRIMARY KEY);
              CREATE TABLE issue_inputs(id TEXT PRIMARY KEY, task_id TEXT, payload TEXT, run_id TEXT, wake_at INTEGER);
-             CREATE TABLE external_batches(task_id TEXT PRIMARY KEY);
+             CREATE TABLE external_batches(task_id TEXT PRIMARY KEY, due_at INTEGER NOT NULL);
              CREATE TABLE codebase_comment_batches(issue_id TEXT PRIMARY KEY, due_at INTEGER NOT NULL);
              CREATE TABLE issue_input_order(seq INTEGER PRIMARY KEY, input_id TEXT NOT NULL UNIQUE);
              CREATE TABLE issue_input_flushes(input_id TEXT PRIMARY KEY, flush_id TEXT NOT NULL);

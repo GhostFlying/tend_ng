@@ -33,6 +33,22 @@ pub(super) fn initialize(db: &Connection, migrate: bool) -> Result<()> {
     Ok(())
 }
 
+// The external matcher is still free to reroute to Router. Only after an
+// Issue input exists can its actual release cohort be attached.
+pub(super) fn record_external_window(
+    db: &Connection,
+    input: &str,
+    cohort: &str,
+    due_at: i64,
+) -> Result<()> {
+    db.execute(
+        "UPDATE issue_delivery_inputs SET batch_key=?2,due_ms=?3
+         WHERE input_id=?1 AND batch_key IS NULL",
+        params![input, cohort, due_at.saturating_mul(1000)],
+    )?;
+    Ok(())
+}
+
 // The provider message was already stored as an ordinary timeline original.
 // Keep its explicit application to the decision, without a second copy of text.
 pub(super) fn attach_feishu_decision(db: &Connection, input: &str, source: &str) -> Result<()> {
@@ -125,8 +141,11 @@ pub(super) fn page(
     let mut result = Vec::with_capacity(entries.len());
     for (seq, kind, key, recorded_ms, review) in entries.into_iter().rev() {
         let mut message_ids = message_index.remove(&seq).unwrap_or_default().into_iter();
-        let message_id = message_ids.next();
-        let aliases = message_ids.collect();
+        let (message_id, message_in_scope) = match message_ids.next() {
+            Some(message) => (Some(message.id), message.in_scope),
+            None => (None, true),
+        };
+        let aliases = message_ids.map(|m| m.id).collect();
         let mut receipt_rows = previews.remove(&seq).unwrap_or_default();
         let next_after = if receipt_rows.len() > PREVIEW {
             receipt_rows.pop();
@@ -217,6 +236,7 @@ pub(super) fn page(
             seq,
             recorded_ms,
             message_id,
+            message_in_scope,
             aliases,
             approval,
             event,
@@ -226,28 +246,54 @@ pub(super) fn page(
     Ok((result, next_before))
 }
 
-fn messages(db: &Connection, issue: &str, selected: &str) -> Result<HashMap<i64, Vec<String>>> {
+struct OriginalMessage {
+    id: String,
+    in_scope: bool,
+}
+
+fn messages(
+    db: &Connection,
+    issue: &str,
+    selected: &str,
+) -> Result<HashMap<i64, Vec<OriginalMessage>>> {
+    // Fetch a small ordered prefix per Issue using its own index. Never sort
+    // every alias of a high-fanout event. All other alias IDs are resolvable
+    // by primary key in the scoped anchor endpoint.
     let mut statement = db.prepare_cached(&format!(
-        "{TREE}
-         SELECT selected.value,local.value FROM json_each(?2) selected
-         CROSS JOIN json_each((SELECT json_group_array(id) FROM (
-             SELECT m.id FROM issue_delivery_messages l
-             CROSS JOIN issue_messages m ON m.id=l.message_id
-             WHERE l.entry_seq=selected.value AND (
-                    l.issue_id IN (SELECT id FROM tree)
-                    OR EXISTS(SELECT 1 FROM issue_delivery_reviews v
-                        WHERE v.entry_seq=l.entry_seq AND v.author_issue IN (SELECT id FROM tree))
-                 ) AND NOT EXISTS (SELECT 1 FROM issue_native_replies f
-                     WHERE f.message_id=m.id AND f.explicit_message_id IS NOT NULL)
-             ORDER BY m.seq LIMIT ?3
-         ))) local"
+        "{TREE}, ids(entry) AS MATERIALIZED (SELECT value FROM json_each(?2)),
+         local_messages AS (
+            SELECT ids.entry,local.value AS msg_seq FROM ids CROSS JOIN tree
+            CROSS JOIN json_each((SELECT json_group_array(message_seq) FROM (
+                SELECT l.message_seq FROM issue_delivery_messages l
+                WHERE l.issue_id=tree.id AND l.entry_seq=ids.entry
+                  AND NOT EXISTS(SELECT 1 FROM issue_native_replies f
+                      WHERE f.message_id=l.message_id AND f.explicit_message_id IS NOT NULL)
+                ORDER BY l.message_seq LIMIT ?3
+            ))) local
+         ), candidates AS (
+            SELECT entry,msg_seq,1 AS in_scope FROM local_messages
+            UNION ALL
+            SELECT ids.entry,l.message_seq,0 FROM ids
+            JOIN issue_delivery_reviews v ON v.entry_seq=ids.entry
+            JOIN issue_delivery_messages l ON l.message_id=v.request_id
+            WHERE v.author_issue IN (SELECT id FROM tree) AND l.issue_id NOT IN (SELECT id FROM tree)
+         ), ranked AS (
+            SELECT entry,msg_seq,in_scope,row_number() OVER(PARTITION BY entry ORDER BY in_scope DESC,msg_seq) AS n
+            FROM candidates
+         )
+         SELECT ranked.entry,m.id,ranked.in_scope FROM ranked
+         CROSS JOIN issue_messages m ON m.seq=ranked.msg_seq
+         WHERE ranked.n<=?3 ORDER BY ranked.entry,ranked.n"
     ))?;
-    let mut rows = statement.query(params![issue, selected, DETAILS + 1])?;
-    let mut messages = HashMap::<i64, Vec<String>>::new();
+    let mut rows = statement.query(params![issue, selected, PREVIEW + 1])?;
+    let mut result = HashMap::<i64, Vec<OriginalMessage>>::new();
     while let Some(r) = rows.next()? {
-        messages.entry(r.get(0)?).or_default().push(r.get(1)?);
+        result.entry(r.get(0)?).or_default().push(OriginalMessage {
+            id: r.get(1)?,
+            in_scope: r.get(2)?,
+        });
     }
-    Ok(messages)
+    Ok(result)
 }
 
 fn read_issue(r: &Row<'_>, n: usize) -> rusqlite::Result<IssueDeliveryIssue> {
@@ -263,7 +309,8 @@ fn read_issue(r: &Row<'_>, n: usize) -> rusqlite::Result<IssueDeliveryIssue> {
 const RECEIPT_COLUMNS: &str = "
     p.id,coalesce(p.payload->'message'->>'id',x.attention_source_message),p.payload->>'mode',p.payload->>'watch_id',
     source.id,sn.number,source.title,p.payload->>'child_task_id',
-    coalesce(p.payload->>'run_id',p.payload->'message'->>'run_id',op.operation->>'run_id'),
+    CASE WHEN p.payload->'message'->>'forwarded_from' IS NOT NULL THEN x.forward_run
+        ELSE coalesce(p.payload->>'run_id',p.payload->'message'->>'run_id',op.operation->>'run_id') END,
     target.id,tn.number,target.title,p.task_id,x.enqueued_task,a.id,
     a.contract->'placement'->'agent'->>'id',p.run_id,x.enqueued_ms,
     coalesce(received.recorded_ms,rm.created_at*1000),coalesce(x.due_ms,p.message_due_at),x.batch_key IS NOT NULL,
@@ -277,7 +324,9 @@ const RECEIPT_COLUMNS: &str = "
          ) THEN 'delayed'
          WHEN t.status IN ('cancelled','completed','failed') THEN 'unconfirmed'
          ELSE 'queued' END,
-    x.entry_seq,p.payload->>'kind'";
+    x.entry_seq,p.payload->>'kind',x.flush_id IS NOT NULL,
+    coalesce((SELECT issue_id FROM issue_delivery_messages WHERE message_id=x.attention_source_message),x.original_issue),
+    p.payload->'message'->>'forwarded_from' IS NULL OR x.forward_run IS NOT NULL";
 const RECEIPT_JOINS: &str = "
     CROSS JOIN issue_inputs p ON p.id=x.input_id
     CROSS JOIN tasks t ON t.id=p.task_id
@@ -299,7 +348,7 @@ const RECEIPT_JOINS: &str = "
         WHEN 'issue_closed' THEN p.id
         ELSE p.payload->'message'->>'id' END";
 const SCOPED_INPUT: &str = "(x.source_issue IN (SELECT id FROM tree)
-    OR x.target_issue IN (SELECT id FROM tree))";
+    OR x.target_issue IN (SELECT id FROM tree) OR x.original_issue IN (SELECT id FROM tree))";
 
 type ReceiptRows = Vec<(i64, IssueDeliveryEvidence)>;
 
@@ -402,6 +451,9 @@ fn read_receipt(r: &Row<'_>) -> rusqlite::Result<IssueDeliveryEvidence> {
         id: r.get(1)?,
         entry_seq: r.get(23)?,
         kind: r.get(24)?,
+        flush: r.get(25)?,
+        original_issue_id: r.get(26)?,
+        source_verified: r.get(27)?,
         message_id: r.get(2)?,
         mode: r.get(3)?,
         watch_id: r.get(4)?,
@@ -453,6 +505,7 @@ fn steer(db: &Connection, seq: i64, id: &str) -> Result<IssueDeliveryEvidence> {
                 mode: Some("steer".into()),
                 watch_id: None,
                 source_issue: read_issue(r, 0)?,
+                source_verified: true,
                 source_task: None,
                 source_run: None,
                 target_issue: read_issue(r, 0)?,
@@ -465,6 +518,8 @@ fn steer(db: &Connection, seq: i64, id: &str) -> Result<IssueDeliveryEvidence> {
                 received_ms: None,
                 due_ms: None,
                 batch: false,
+                flush: false,
+                original_issue_id: r.get(0)?,
                 state,
             })
         },
@@ -519,6 +574,7 @@ fn initial_review(db: &Connection, seq: i64) -> Result<Option<IssueDeliveryEvide
                 mode: Some("review_assignment".into()),
                 watch_id: None,
                 source_issue: read_issue(r, 1)?,
+                source_verified: true,
                 source_task: r.get(4)?,
                 source_run: r.get(5)?,
                 target_issue: read_issue(r, 6)?,
@@ -531,6 +587,8 @@ fn initial_review(db: &Connection, seq: i64) -> Result<Option<IssueDeliveryEvide
                 received_ms: r.get(13)?,
                 due_ms: None,
                 batch: false,
+                flush: false,
+                original_issue_id: r.get(6)?,
                 state,
             })
         }).optional()?)
@@ -570,49 +628,91 @@ impl super::Store {
         Ok(Some(page))
     }
 
+    pub fn issue_delivery_anchor(&self, issue: &str, message: &str) -> Result<Option<String>> {
+        let db = self.db.unchecked_transaction()?;
+        let entry: Option<i64> = db
+            .query_row(
+                &format!(
+                    "{TREE}
+                SELECT l.entry_seq FROM issue_delivery_messages l WHERE l.message_id=?2
+                AND (l.issue_id IN (SELECT id FROM tree)
+                    OR EXISTS(SELECT 1 FROM issue_delivery_reviews v WHERE v.request_id=l.message_id
+                              AND v.author_issue IN (SELECT id FROM tree)))"
+                ),
+                params![issue, message],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        if let Some(id) = db.query_row(
+            "SELECT explicit_message_id FROM issue_native_replies WHERE message_id=?1 AND explicit_message_id IS NOT NULL",
+            [message], |r|r.get::<_,String>(0),
+        ).optional()? {
+            return Ok(Some(id));
+        }
+        let mut rows = messages(&db, issue, &serde_json::to_string(&[entry])?)?;
+        Ok(rows
+            .remove(&entry)
+            .and_then(|rows| rows.into_iter().next())
+            .map(|m| m.id))
+    }
+
     pub fn issue_delivery_batch(
         &self,
         issue: &str,
         input: &str,
         after: i64,
+        flush: bool,
     ) -> Result<Option<IssueDeliveryEvidencePage>> {
         let db = self.db.unchecked_transaction()?;
-        let scoped = db.query_row(
-            &format!(
-                "{TREE} SELECT EXISTS(SELECT 1 FROM issue_delivery_inputs x
-                 WHERE x.input_id=?2 AND x.batch_key IS NOT NULL AND {SCOPED_INPUT})"
-            ),
-            params![issue, input],
-            |r| r.get::<_, bool>(0),
-        )?;
-        if !scoped {
+        let seed = db.query_row(
+            &format!("{TREE} SELECT x.seq FROM issue_delivery_inputs x
+                 WHERE x.input_id=?2 AND {SCOPED_INPUT}
+                 AND CASE WHEN ?3 THEN x.flush_id IS NOT NULL ELSE x.batch_key IS NOT NULL OR x.wake_ms IS NOT NULL END"),
+            params![issue,input,flush], |r|r.get::<_,i64>(0),
+        ).optional()?;
+        let Some(seed) = seed else {
             return Ok(None);
-        }
-        let sql = format!(
-            "{TREE}, by_batch AS (
-                 SELECT x.seq FROM issue_delivery_inputs seed
-                 CROSS JOIN issue_delivery_inputs x INDEXED BY issue_delivery_input_batches
-                   ON x.batch_task=seed.batch_task AND x.batch_key=seed.batch_key
-                 WHERE seed.input_id=?2 AND x.batch_key IS NOT NULL AND x.seq>?3 AND {SCOPED_INPUT}
-                 ORDER BY x.seq LIMIT ?5
-             ), by_deadline AS (
-                 SELECT x.seq FROM issue_delivery_inputs seed
-                 CROSS JOIN issue_delivery_inputs x INDEXED BY issue_delivery_input_deadlines
-                   ON x.batch_task=seed.batch_task AND x.due_ms=seed.due_ms
-                 WHERE seed.input_id=?2 AND x.due_ms IS NOT NULL AND x.seq>?3 AND {SCOPED_INPUT}
-                 ORDER BY x.seq LIMIT ?5
-             ), selected AS (
-                 SELECT seq FROM by_batch UNION SELECT seq FROM by_deadline ORDER BY seq LIMIT ?5
-             )
-             SELECT x.seq,{RECEIPT_COLUMNS} FROM selected
-             CROSS JOIN issue_delivery_inputs x ON x.seq=selected.seq
-             {RECEIPT_JOINS} ORDER BY x.seq"
-        );
+        };
+        let keys = db
+            .prepare_cached(
+                "SELECT cohort FROM issue_delivery_cohorts WHERE seq=?1
+             AND (cohort->>0='flush')=?2",
+            )?
+            .query_map(params![seed, flush], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let now = super::coordination::input_cutoff(&db)?;
+        let sql = cohort_query();
         Ok(Some(read_receipts(
-            &db, &sql, issue, input, after, now, DETAILS,
+            &db,
+            &sql,
+            issue,
+            serde_json::to_string(&keys)?,
+            after,
+            now,
+            DETAILS,
         )?))
     }
+}
+
+fn cohort_query() -> String {
+    format!(
+        "{TREE}, cohorts(key) AS (SELECT value FROM json_each(?2)),
+        selected AS (
+            SELECT DISTINCT local.value AS seq FROM tree CROSS JOIN cohorts
+            CROSS JOIN json_each((SELECT json_group_array(seq) FROM (
+                SELECT input_seq AS seq FROM issue_delivery_batch_scope s
+                WHERE s.issue_id=tree.id AND s.cohort=cohorts.key AND s.input_seq>?3
+                ORDER BY s.input_seq LIMIT ?5
+            ))) local
+            ORDER BY seq LIMIT ?5
+        )
+        SELECT x.seq,{RECEIPT_COLUMNS} FROM selected
+        CROSS JOIN issue_delivery_inputs x ON x.seq=selected.seq
+        {RECEIPT_JOINS} ORDER BY x.seq"
+    )
 }
 
 #[cfg(test)]

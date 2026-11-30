@@ -158,6 +158,8 @@ fn preserves_multi_level_sources_forward_aliases_windows_and_legacy_ambiguity() 
     assert_eq!(root[0].message_id.as_deref(), Some("original"));
     assert_eq!(root[0].aliases, ["forward", "forward-again"]);
     assert_eq!(root[0].receipts.receipts.len(), 3);
+    assert!(!root[0].receipts.receipts[1].source_verified);
+    assert!(root[0].receipts.receipts[1].source_run.is_none());
     let child = store
         .issue_delivery_page("child", i64::MAX)?
         .unwrap()
@@ -169,7 +171,7 @@ fn preserves_multi_level_sources_forward_aliases_windows_and_legacy_ambiguity() 
     assert!(matches!(root[1].receipts.receipts[0].state, State::Delayed));
     coordination::flush_pending(&store.db, "root-task")?;
     let batch = store
-        .issue_delivery_batch("leaf", "window-note", 0)?
+        .issue_delivery_batch("leaf", "window-note", 0, false)?
         .unwrap();
     assert_eq!(
         batch
@@ -187,7 +189,7 @@ fn preserves_multi_level_sources_forward_aliases_windows_and_legacy_ambiguity() 
     );
     assert!(
         store
-            .issue_delivery_batch("other", "window-note", 0)?
+            .issue_delivery_batch("other", "window-note", 0, false)?
             .is_none()
     );
     Ok(())
@@ -308,4 +310,82 @@ fn review_dispatch_and_steer_use_their_own_receipts_not_an_ordinary_queue_guess(
     ));
     assert!(matches!(after[0].receipts.receipts[1].state, State::Queued));
     Ok(())
+}
+
+#[test]
+fn exact_window_id_survives_real_recipient_split() -> Result<()> {
+    let store = fixture()?;
+    external(&store.db, "wait", "root", "root-task", "wait")?;
+    external(&store.db, "routed", "child", "child-task", "required")?;
+    for input in ["wait", "routed"] {
+        record_external_window(&store.db, input, "github:root-task:original-cohort", 500)?;
+    }
+    let page = store
+        .issue_delivery_batch("root", "wait", 0, false)?
+        .unwrap();
+    assert_eq!(
+        page.receipts
+            .iter()
+            .map(|r| r.task_id.as_str())
+            .collect::<Vec<_>>(),
+        ["root-task", "child-task"]
+    );
+    let child = store
+        .issue_delivery_batch("child", "routed", 0, false)?
+        .unwrap();
+    assert_eq!(child.receipts.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn batch_reads_seek_by_each_scoped_issue_before_limiting() -> Result<()> {
+    let store = fixture()?;
+    let db = &store.db;
+    // All rows are in one recipient window. Only one source belongs to the
+    // selected leaf. A limit after a global cohort scan does not bound work.
+    let add = |lo, hi| -> Result<()> {
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(?1) UNION ALL SELECT i+1 FROM n WHERE i<?2)
+             INSERT INTO issue_inputs(id,task_id,payload,wake_at)
+             SELECT 'batch-'||i,'root-task',json_object('kind','issue_closed','input_id','batch-'||i,
+                'child_issue_id', CASE i WHEN 1 THEN 'leaf' ELSE 'other' END,
+                'child_task_id','leaf-task','summary','Fixture'),1100 FROM n",
+            params![lo,hi],
+        )?;
+        Ok(())
+    };
+    let read = || -> Result<i32> {
+        let mut statement = db.prepare(&cohort_query())?;
+        let keys = serde_json::to_string(&[json_array_for_test()])?;
+        let rows = statement
+            .query_map(params!["leaf", keys, 0, 0, 31], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows, ["batch-1"]);
+        Ok(statement.get_status(rusqlite::StatementStatus::VmStep))
+    };
+    add(1, 100)?;
+    db.execute_batch("ANALYZE")?;
+    let before = read()?;
+    add(101, 10000)?;
+    let after = read()?;
+    assert_eq!(before, after);
+    eprintln!("Scoped cohort query VM steps: {before} then {after}");
+    assert_eq!(
+        store
+            .issue_delivery_batch("leaf", "batch-1", 0, false)?
+            .unwrap()
+            .receipts
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .issue_delivery_batch("leaf", "batch-9999", 0, false)?
+            .is_none()
+    );
+    Ok(())
+}
+
+fn json_array_for_test() -> String {
+    json!(["wake", "root-task", 1100]).to_string()
 }

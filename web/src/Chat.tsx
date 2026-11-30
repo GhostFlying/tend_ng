@@ -17,6 +17,7 @@ import {
   operationId,
   readAttentionStatus,
   readMessages,
+  readIssueDeliveryAnchor,
   readRollout,
   sendMessage,
 } from "./api";
@@ -970,7 +971,7 @@ export function Chat({
   }, [messages, readyForAnchor, anchor, timeline, beforeTimelinePosition]);
 
   const loadHistory = useCallback(
-    async (before: number, target?: string) => {
+    async (before: number | null, target?: string) => {
       // Manual loads and anchor searches exclusively own the same cursor.
       if (historyRequest.current) return;
       const controller = new AbortController();
@@ -981,22 +982,39 @@ export function Chat({
       let cursor: number | null = before;
       const history: Message[][] = [];
       try {
+        if (target && issue) {
+          const resolved = await readIssueDeliveryAnchor(issue, target, signal);
+          if (signal.aborted) return;
+          if (resolved && resolved !== target) {
+            // Keep the externally bookmarked hash. Resolve its exact local
+            // representative before the shared history cursor advances.
+            target = resolved;
+            setAnchor(resolved);
+          }
+          if (document.getElementById(`message-${target}`)) return;
+        }
+        const wanted = target;
+        let found = false;
         while (cursor !== null) {
           const page = await readMessages(cursor, signal, issue, chatId);
           if (signal.aborted) return;
           history.push(page.messages);
           cursor = page.next_before;
           if (
-            !target ||
-            handledAnchor.current === target ||
+            !wanted ||
+            handledAnchor.current === wanted ||
             page.messages.some(
               (message) =>
-                message.id === target ||
-                message.delivery?.aliases?.includes(target),
+                message.id === wanted ||
+                message.delivery?.aliases?.includes(wanted),
             )
           ) {
+            found = true;
             break;
           }
+        }
+        if (target && !found && handledAnchor.current !== target) {
+          setAnchorError("没有找到链接指向的原消息。");
         }
       } catch (error) {
         if (!signal.aborted) {
@@ -1037,12 +1055,20 @@ export function Chat({
       anchorError
     )
       return;
-    if (before === null) {
+    if (before === null && !issue) {
       setAnchorError("没有找到链接指向的原消息。");
     } else {
       void loadHistory(before, anchor);
     }
-  }, [anchor, readyForAnchor, before, historyMode, anchorError, loadHistory]);
+  }, [
+    anchor,
+    readyForAnchor,
+    before,
+    historyMode,
+    anchorError,
+    loadHistory,
+    issue,
+  ]);
 
   const byId = new Map<string, Message>();
   const linkedReplies = new Map<string, Set<string>>();
@@ -1091,12 +1117,13 @@ export function Chat({
   }
   let lastUser: string | null = null;
   const rows = messages.map((message) => {
-    const reply = canCompose
-      ? (question: Message) => {
-          setReplyId(question.id);
-          textarea.current?.focus({ preventScroll: true });
-        }
-      : undefined;
+    const reply =
+      canCompose && message.delivery?.message_in_scope !== false
+        ? (question: Message) => {
+            setReplyId(question.id);
+            textarea.current?.focus({ preventScroll: true });
+          }
+        : undefined;
     const imageGroup = groupsByFirst.get(message.id);
     if (imageGroup) {
       const first = imageGroup.messages[0];

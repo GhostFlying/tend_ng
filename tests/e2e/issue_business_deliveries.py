@@ -20,11 +20,84 @@ def restore_previous_projection_schema(db):
     db.executescript("""
         DROP TABLE issue_delivery_reviews;
         DROP TABLE issue_delivery_input_scope;
+        DROP TABLE issue_delivery_batch_scope;
         DROP TABLE issue_delivery_inputs;
         DROP TABLE issue_delivery_messages;
         DROP TABLE issue_delivery_scope;
         DROP TABLE issue_delivery_entries;
         PRAGMA user_version=75;
+    """)
+
+
+
+def seed_mixed(db):
+    for issue, title, agent, parent in (
+        ("mixed", "交付前复核", "Laurel", None),
+        ("mixed-child", "验证离线启动", "Cedar", "mixed"),
+        ("mixed-review", "独立审阅打包改动", "Elm", "mixed"),
+        ("approval-history", "历史批准位置", "Pine", None),
+    ):
+        db.execute("INSERT INTO issues(id,source_seq,title,objective,parent_issue_id) "
+                   "SELECT ?,seq,?,'核对发布候选。',? FROM chat_messages WHERE id='source'",
+                   (issue, title, parent))
+        task, claim = f"{issue}-task", f"{issue}-claim"
+        db.execute("INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities) "
+                   "VALUES(?,?,'implementation','accepted','[]','[]')", (task, issue))
+        contract = {"placement": {"assignment_id": claim, "runner_id": "fixture", "host_id": "fixture-host",
+                                    "agent": {"id": agent, "category": "implementation", "revision": "1"}},
+                    "task_id": task, "issue_id": issue, "source_message_id": "source", "chat_id": "main",
+                    "work": {"title": title, "objective": "核对发布候选。"}}
+        db.execute("INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at) "
+                   "VALUES(?,?,'fixture',?,'accepted',0)", (claim, task, json.dumps(contract)))
+        db.execute("UPDATE tasks SET current_assignment=? WHERE id=?", (claim, task))
+    for event, state, mode in (("pull", "merged", "required"), ("ci", "success", "wait")):
+        name = f"mixed-{event}"
+        fact = {"url": "https://github.com/example/release/pull/48", "event": event, "state": state,
+                "head_sha": "a"*40, "check": "linux-build" if event == "ci" else None,
+                "run_id": "328" if event == "ci" else None}
+        body = {"input_id": name, "child_issue_id": "mixed-child", "child_task_id": "mixed-task",
+                "summary": f"GitHub {event} {state}", "kind": "external_fact", "watch_id": name,
+                "fact_id": f"fact-{name}", "mode": mode, "fact": fact}
+        db.execute("INSERT INTO issue_inputs(id,task_id,payload) VALUES(?,'mixed-task',?)",
+                   (name, json.dumps(body)))
+
+    db.executescript("""
+    INSERT INTO issues(id,source_seq,title,objective)
+        SELECT 'aliases-root',seq,'高扇出转交','核对旧锚点' FROM chat_messages WHERE id='source';
+    INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at) VALUES
+        ('original-alias','aliases-root','user','user','多方采用同一个原说明。',1780000050);
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<35)
+        INSERT INTO issues(id,source_seq,title,objective,parent_issue_id)
+        SELECT 'alias-child-'||i,seq,'收件方 '||i,'沿用原说明','aliases-root' FROM n
+        CROSS JOIN chat_messages WHERE id='source';
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<35)
+        INSERT INTO issue_messages(id,issue_id,kind,author,text,forwarded_from,created_at)
+        SELECT 'alias-message-'||i,'alias-child-'||i,'relay','Laurel','多方采用同一个原说明。','original-alias',1780000050 FROM n;
+
+    INSERT INTO runner_operations(id,runner_id,operation) VALUES
+        ('historic-attention','fixture','{}'),('historic-report','fixture','{}'),('historic-artifact','fixture','{}'),
+        ('mixed-review-request','fixture','{}');
+    INSERT INTO child_dispatches(task_id,operation_id) VALUES('mixed-review-task','mixed-review-request');
+    INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at) VALUES
+        ('mixed-review-request','mixed-review','dispatch','Cedar','独立核对发布材料的变更范围。',1780000060),
+        ('approval-before','approval-history','agent','Pine','批准前的最后一条原消息。',1780000070);
+    INSERT INTO tend_reviews(request_id,author_issue_id,author_task_id,review_issue_id,review_task_id,candidate,scope)
+        VALUES('mixed-review-request','mixed-child','mixed-child-task','mixed-review','mixed-review-task','fixture','复核交付材料');
+    INSERT INTO issue_reports(id,issue_id,summary) VALUES('historic-report','approval-history','历史批准原报告');
+    INSERT INTO artifacts(id,issue_id,task_id,runner_id,name,bytes)
+        VALUES('historic-artifact','approval-history','approval-history-task','fixture','plan.md',10);
+    INSERT INTO attentions(id,issue_id,task_id,source_seq,request)
+        SELECT 'historic-attention','approval-history','approval-history-task',seq,'{"question":"批准吗？"}'
+        FROM chat_messages WHERE id='source';
+    INSERT INTO proposal_versions(attention_id,version,operation_id,report_id,artifact_id,question,title,highlights,action)
+        VALUES('historic-attention',1,'historic-attention','historic-report','historic-artifact','批准吗？','历史批准','[]','试验');
+    INSERT INTO issue_inputs(id,task_id,payload)
+        VALUES('historic-approval','approval-history-task',
+          '{"input_id":"historic-approval","kind":"attention_answered","attention_id":"historic-attention","answer":"同意","summary":"同意","child_issue_id":"approval-history","child_task_id":"approval-history-task"}');
+    INSERT INTO proposal_decisions(attention_id,version,input_id,decided_at,after_issue_seq)
+        SELECT 'historic-attention',1,'historic-approval',1780000070,seq FROM issue_messages WHERE id='approval-before';
+    INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at) VALUES
+        ('approval-after','approval-history','agent','Pine','批准后的下一条原消息。',1780000070);
     """)
 
 
@@ -64,6 +137,7 @@ def exercise(binary, screenshots, web):
                 VALUES('historical','grandchild','agent','Elm','早期历史记录。',1760000000),
                       ('discussion-only','child','user','飞书 · 示例成员','这条群讨论尚未送给 Agent。',1780000000);
             """)
+            seed_mixed(db)
             db.executemany(
                 "INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at) "
                 "VALUES(?,'grandchild','agent','Elm','分页历史记录。',1760000001)",
@@ -98,6 +172,37 @@ def exercise(binary, screenshots, web):
                 [row] = [item for item in rows if item["event"]
                          and item["event"]["fact"].get("comment", {}).get("body") == body]
                 return row
+
+            alias = get("issues/aliases-root/deliveries/message/alias-message-35")
+            assert alias["message_id"] == "original-alias"
+            assert get("issues/alias-child-1/deliveries/message/alias-message-35")["message_id"] is None
+            [alias_row] = collect("aliases-root")
+            assert "alias-message-35" not in alias_row["aliases"] and alias_row["message_id"] == "original-alias"
+            approval = collect("approval-history")
+            assert [(entry["message_id"], entry["approval"] is not None) for entry in approval] == [
+                ("approval-before", False), (None, True), ("approval-after", False)]
+            [review] = [row for row in collect("mixed-child") if row["message_id"] == "mixed-review-request"]
+            assert review["message_in_scope"] is False
+            api(address, "issues/mixed-child/messages",
+                {"operation_id": "x-review", "text": "Out of scope", "reply_to": "mixed-review-request"},
+                status=404)
+
+            def operate(name, action):
+                payload = {"operation_id": name, "assignment_id": "mixed-child-claim",
+                           "run_id": "mixed-child-verify", "action": action}
+                result = api(address, "runners/fixture/sync", sync_body({"kind": "operation", "data": payload}))
+                assert result["confirmed_operations"] == [name], result
+
+            child_start, child_stop = run_records("mixed-child", "verify", [])
+            sync(child_start)
+            operate("mixed-attention", {"kind": "ask_attention", "request": {"question": "离线启动已核对。请确认是否将缺少缓存时的提示列入发布说明？"}})
+            operate("mixed-close", {"kind": "close_issue", "summary": "离线启动复核完成。两种缓存状态均已记录。"})
+            sync(child_stop)
+            sync(*run_records("mixed", "received", ["mixed-ci", "mixed-attention"]))
+            mixed = {row["event"]["kind"]: row for row in collect("mixed")
+                     if row["event"] and row["event"]["kind"] in ("attention_requested", "issue_closed")}
+            assert mixed["attention_requested"]["receipts"]["receipts"][0]["state"] == "received"
+            assert mixed["issue_closed"]["receipts"]["receipts"][0]["state"] == "delayed"
 
             row = mr_comment(collect("parent"), FIRST)
             seq = row["seq"]
@@ -135,9 +240,12 @@ def exercise(binary, screenshots, web):
                 "TEND_OTHER_ENTRY": str(mr_comment(collect("parent"), SECOND)["seq"]),
                 "TEND_SYNC_BODY": json.dumps(sync_body(*followup)),
                 "TEND_NATIVE_MESSAGE": posted["message_id"],
+                "TEND_MIXED": str(page("mixed")["short_number"]),
+                "TEND_MIXED_AUTHOR": str(page("mixed-child")["short_number"]),
+                "TEND_ALIASES": str(page("aliases-root")["short_number"]),
             }
             if screenshots:
-                browser_env["TEND_SCREENSHOTS"] = str(screenshots)
+                browser_env["TEND_MIXED_SCREENSHOTS"] = str(screenshots)
             if web:
                 subprocess.run(["node", WEB / "tests/issue-business-deliveries.mjs"],
                                env=browser_env, check=True, timeout=110)

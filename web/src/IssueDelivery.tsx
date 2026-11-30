@@ -82,14 +82,20 @@ function EvidenceList({
           </div>
           <div className="issue-delivery-meta">
             <span>
-              来源 <IssueRef issue={receipt.source_issue} />
+              {receipt.source_verified === false ? "记录归属" : "来源"}{" "}
+              <IssueRef issue={receipt.source_issue} />
+              {receipt.source_verified === false && " · 发件 Issue 未核实"}
             </span>
             {receipt.source_run && (
               <RunRef run={receipt.source_run} issue={receipt.source_issue} />
             )}
             {inBatch && (
               <a
-                href={`#message-${encodeURIComponent(receipt.message_id ?? `delivery-${receipt.entry_seq}`)}`}
+                href={
+                  receipt.message_id
+                    ? `${issueLink(receipt.original_issue_id)}#message-${encodeURIComponent(receipt.message_id)}`
+                    : `#message-delivery-${receipt.entry_seq}`
+                }
               >
                 原消息 / 事实
               </a>
@@ -100,7 +106,9 @@ function EvidenceList({
             {!receipt.mode &&
               receipt.kind === "issue_message" &&
               receipt.message_id && (
-                <a href={`#message-${encodeURIComponent(receipt.message_id)}`}>
+                <a
+                  href={`${issueLink(receipt.original_issue_id)}#message-${encodeURIComponent(receipt.message_id)}`}
+                >
                   原留言 / 转交
                 </a>
               )}
@@ -180,6 +188,14 @@ function EvidenceList({
               label="查看同批次"
             />
           )}
+          {!inBatch && receipt.flush && (
+            <EvidenceDisclosure
+              issue={issue}
+              entry={receipt.id}
+              label="同次提前放行"
+              flush
+            />
+          )}
         </li>
       ))}
     </ul>
@@ -191,11 +207,13 @@ function EvidenceDisclosure({
   entry,
   preview,
   label,
+  flush = false,
 }: {
   issue: string;
   entry: number | string;
   preview?: IssueDeliveryEvidencePage;
   label: string | ((page: IssueDeliveryEvidencePage) => string);
+  flush?: boolean;
 }) {
   const [page, setPage] = useState<IssueDeliveryEvidencePage>();
   const [error, setError] = useState("");
@@ -208,7 +226,7 @@ function EvidenceDisclosure({
     const { signal } = request.current;
     setError("");
     setLoading(true);
-    void readIssueDeliveryEvidence(issue, entry, after, signal).then(
+    void readIssueDeliveryEvidence(issue, entry, after, signal, flush).then(
       (next) => {
         if (signal.aborted) return;
         setLoading(false);

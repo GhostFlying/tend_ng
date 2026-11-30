@@ -156,9 +156,9 @@ try {
   await event.getByText("你批准了 v2", { exact: true }).waitFor();
   assert.equal(await event.count(), 1);
   assert.equal(await event.locator(":scope > time").count(), 1);
-  await event.locator(".issue-delivery-details > summary").click();
+  await event.locator(":scope > .issue-delivery-details > summary").click();
   await event.getByText("已入队，未确认收件", { exact: true }).waitFor();
-  await event.locator(".issue-delivery-details > summary").click();
+  await event.locator(":scope > .issue-delivery-details > summary").click();
   assert.equal(await event.locator(".message-user").count(), 0);
   await desktop.getByRole("link", { name: "查看批准记录" }).click();
   assert.equal(

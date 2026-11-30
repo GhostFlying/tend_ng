@@ -13,6 +13,10 @@ const {
   TEND_SYNC_BODY: sync,
   TEND_NATIVE_MESSAGE: note,
   TEND_SCREENSHOTS: screenshots,
+  TEND_MIXED_SCREENSHOTS: mixedScreenshots,
+  TEND_MIXED: mixed,
+  TEND_MIXED_AUTHOR: author,
+  TEND_ALIASES: aliases,
 } = process.env;
 assert(url && token && parent && source && second && sync && note);
 
@@ -124,6 +128,95 @@ try {
     );
     await page.close();
   }
+  assert(mixed && author && aliases);
+  const mixedPage = await browser.newPage({
+    viewport: { width: 1440, height: 1000 },
+    locale: "zh-CN",
+    timezoneId: "Asia/Shanghai",
+  });
+  collectPageErrors(mixedPage, errors);
+  await mixedPage.goto(`${url}/issues/${mixed}`);
+  await mixedPage.getByLabel("访问令牌").fill(token);
+  await mixedPage.getByRole("button", { name: "连接", exact: true }).click();
+  for (const [title, state] of [
+    ["GitHub PR · merged", "queued"],
+    ["GitHub CI · success", "received"],
+    ["Attention 请求转交", "received"],
+    ["子 Issue 结算回传", "delayed"],
+  ]) {
+    const item = mixedPage
+      .locator(".issue-delivery-row")
+      .filter({ has: mixedPage.getByText(title, { exact: true }) });
+    await item.locator(":scope > .issue-delivery-details > summary").click();
+    await item.locator(`[data-state="${state}"]`).waitFor();
+    if (state === "received") {
+      assert.match(
+        await item
+          .getByRole("link", { name: "原 Run" })
+          .last()
+          .getAttribute("href"),
+        /#message-mixed-received$/,
+      );
+    }
+  }
+  assert.equal(
+    await mixedPage.evaluate(() => document.documentElement.scrollWidth),
+    1440,
+  );
+  if (mixedScreenshots) {
+    // Leave the CI evidence expanded. The other summary lines preserve their
+    // states while keeping the whole mixed timeline in one viewport.
+    for (const title of [
+      "GitHub PR · merged",
+      "Attention 请求转交",
+      "子 Issue 结算回传",
+    ]) {
+      const item = mixedPage
+        .locator(".issue-delivery-row")
+        .filter({ has: mixedPage.getByText(title, { exact: true }) });
+      await item.locator(":scope > .issue-delivery-details > summary").click();
+    }
+    await mkdir(mixedScreenshots, { recursive: true });
+    await mixedPage.evaluate(() => document.fonts.ready.then(() => undefined));
+    await mixedPage
+      .locator("#issue-discussion")
+      .evaluate((node) => node.scrollIntoView({ block: "start" }));
+    await mixedPage.screenshot({
+      path: join(mixedScreenshots, "issue-deliveries-mixed-1440.png"),
+    });
+  }
+  await mixedPage.goto(`${url}/issues/${author}#message-mixed-review-request`);
+  const review = mixedPage.locator("#message-mixed-review-request");
+  await review
+    .getByText("独立核对发布材料的变更范围。", { exact: true })
+    .waitFor();
+  assert.equal(
+    await review.getByRole("button", { name: "回复", exact: true }).count(),
+    0,
+  );
+  assert.equal(
+    await review.getByRole("link", { name: /独立审阅打包改动/ }).count(),
+    1,
+  );
+  await mixedPage.goto(`${url}/issues/${aliases}#message-alias-message-35`);
+  await mixedPage.locator("#message-original-alias").waitFor();
+  await mixedPage.waitForFunction(() => {
+    const original = document.getElementById("message-original-alias");
+    if (!original) return false;
+    const bounds = original.getBoundingClientRect();
+    return bounds.top >= 0 && bounds.bottom < globalThis.innerHeight;
+  });
+  assert.match(mixedPage.url(), /#message-alias-message-35$/);
+  assert.equal(
+    await mixedPage
+      .getByText("多方采用同一个原说明。", { exact: true })
+      .count(),
+    1,
+  );
+  await mixedPage.close();
+  console.log(
+    "PASS mixed GitHub PR/CI, Attention and child outcome states, cross-Issue review read-only, and high-fanout legacy anchor",
+  );
   assert.deepEqual(errors, []);
   console.log(
     "PASS Chromium desktop and mobile real rendering, lazy receipts, original anchors, late Run update",

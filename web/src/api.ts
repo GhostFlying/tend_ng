@@ -377,6 +377,7 @@ export type IssueDeliveryReceipt = {
   mode: string | null;
   watch_id: string | null;
   source_issue: IssueDeliveryIssue;
+  source_verified: boolean;
   source_task: string | null;
   source_run: string | null;
   target_issue: IssueDeliveryIssue;
@@ -389,6 +390,8 @@ export type IssueDeliveryReceipt = {
   received_ms: number | null;
   due_ms: number | null;
   batch: boolean;
+  flush: boolean;
+  original_issue_id: string;
   state:
     | "delayed"
     | "queued"
@@ -415,20 +418,41 @@ export type IssueDeliveryEntry = {
   seq: number;
   recorded_ms: number | null;
   message_id: string | null;
+  message_in_scope?: boolean;
   aliases?: string[];
   event: IssueDeliveryFact | null;
   approval: IssueApprovalEvent | null;
   receipts: IssueDeliveryEvidencePage;
 };
 
+export async function readIssueDeliveryAnchor(
+  issue: string,
+  message: string,
+  signal: AbortSignal,
+) {
+  const prefix = `/api/v1/issues/${encodeURIComponent(issue)}/deliveries/message/${encodeURIComponent(message)}`;
+  try {
+    const response = await request(prefix, { signal });
+    return ((await response.json()) as { message_id: string | null })
+      .message_id;
+  } catch (error) {
+    // Compatibility with a Server which has only the original messages API.
+    if (error instanceof ApiRequestError && error.status === 404) return null;
+    throw error;
+  }
+}
+
 export async function readIssueDeliveryEvidence(
   issue: string,
   entry: number | string,
   after: number | null,
   signal: AbortSignal,
+  flush = false,
 ): Promise<IssueDeliveryEvidencePage> {
   const key =
-    typeof entry === "string" ? `batch/${encodeURIComponent(entry)}` : entry;
+    typeof entry === "string"
+      ? `${flush ? "flush" : "batch"}/${encodeURIComponent(entry)}`
+      : entry;
   const prefix = `/api/v1/issues/${encodeURIComponent(issue)}/deliveries/${key}`;
   const response = await request(after ? `${prefix}?after=${after}` : prefix, {
     signal,

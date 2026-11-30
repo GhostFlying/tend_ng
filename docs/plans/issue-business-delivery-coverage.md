@@ -12,3 +12,10 @@
 | 独立审阅申请/回传 | 首轮经绑定审阅派发与接受回执；复审经 `ReviewRequested`；结论或未运行结果经 `ReviewFinished` 按 request ID 和原精确 Run | 首轮复用派发/接手；没有原生结果不显示通过；原作者与审阅 Issue 可为同级；原生自选审阅记录没有独立 Task 入队时不造收件 |
 | 普通报告 | reports 的原始记录与 Chat 发布时间、Router 输入、飞书分段回执 | 报告及原件仍按原语义展示。没有独立 Issue Input 时不造业务投递；同轮的真实留言/File/Review 各算原事实 |
 | Steer / 改排队 | control 的精确 control、目标 Assignment 和 Run。Runner 的原生 Steer ACK 给出 delivered / undelivered / unknown；改排队是新的真实 IssueMessage input | 独立真实 Steer 展示原生回执，改排队合并在普通原文行并保留两笔证据；Stop 命令、内部 payload 同步和单纯 Server offer 不等于 Agent 收到 |
+
+
+## 窗口、关联及历史判定
+
+- GitHub 一批从本次真实 Task 投递记录保存当时的调度截止及分组。与 MR 或普通窗口共用唤醒时使用实际保存的 Task 和 wake 时刻。提前放行从 `issue_input_flushes` 保留成员及触发留言，单独显示为「同次提前放行」。旧 GitHub 记录若只剩释放时间，不补推原截止或成员。
+- 一条父转子转达保留原文归属及子 Issue 的转交记录，发件 Issue 由原工具操作、原留言、Assignment 和来源 Run 核实。真实事件的源 Task/Run 和接收 Task/Run 分列，Agent 身份缺绑定保持未确认。树外同级审阅派发为只读引用。
+- 审批历史沿 `after_issue_seq` 恢复原先的前置留言关系，原决定时刻仍独立显示。已确认原生收件仅表示相符 Task 的原生开始/Steer 接受，不能据此说已读、执行完毕或通过。

@@ -16,7 +16,8 @@ LEFT JOIN task_controls c ON c.id=substr(m.operation_id, 7)
 LEFT JOIN chat_messages original ON original.id=m.source_message_id;
 
 CREATE TEMP VIEW issue_delivery_input_keys AS
-SELECT p.id, t.issue_id AS target_issue, source.id AS source_issue, p.task_id,
+SELECT p.id, t.issue_id AS target_issue, coalesce(sender.issue_id,source.id) AS source_issue,
+    source.id AS original_issue, CASE WHEN sender.id IS NOT NULL THEN sent.id END AS forward_run, p.task_id,
     a.id AS assignment_id, p.wake_at,
     CASE WHEN m.entry_seq IS NOT NULL THEN e.kind ELSE 'input' END AS entry_kind,
     CASE WHEN m.entry_seq IS NOT NULL THEN e.source_key
@@ -37,6 +38,16 @@ JOIN issues source ON source.id=p.payload->>'child_issue_id'
 LEFT JOIN runner_assignments a ON a.id=t.current_assignment AND a.state='accepted'
 LEFT JOIN issue_delivery_messages m ON m.message_id=p.payload->'message'->>'id'
     AND m.issue_id=source.id AND p.payload->>'kind'='issue_message'
+LEFT JOIN issue_messages relay ON relay.id=m.message_id AND relay.forwarded_from IS NOT NULL
+LEFT JOIN issue_messages original ON original.id=relay.forwarded_from
+LEFT JOIN runner_operations op ON op.id=relay.id
+    AND op.operation->'action'->>'kind'='forward_issue_message'
+    AND op.operation->'action'->>'message_id'=original.id
+    AND op.operation->'action'->>'child_issue_id'=relay.issue_id
+LEFT JOIN runner_assignments author ON author.id=op.operation->>'assignment_id' AND author.runner_id=op.runner_id
+LEFT JOIN task_runs sent ON sent.id=op.operation->>'run_id' AND sent.assignment_id=author.id
+    AND sent.task_id=p.payload->>'child_task_id' AND sent.task_id=author.task_id
+LEFT JOIN tasks sender ON sender.id=sent.task_id AND sender.issue_id=original.issue_id
 LEFT JOIN issue_delivery_entries e ON e.seq=m.entry_seq
 WHERE p.payload->>'kind' IN ('external_fact','codebase_review_comment','issue_closed',
     'issue_message','attention_requested','attention_answered','artifact_available',
@@ -48,3 +59,17 @@ CREATE TEMP VIEW issue_delivery_steer_keys AS
 SELECT c.id, t.issue_id FROM task_controls c
 JOIN tasks t ON t.id=c.task_id
 WHERE c.action->>'kind'='steer' AND c.run_id IS NOT NULL;
+
+
+-- Keys distinguish an actual scheduling window from an explicit early flush.
+-- A shared wake connects separately named batches only when the scheduler
+-- stored the exact same Task and wake timestamp on their inputs.
+CREATE TEMP VIEW issue_delivery_cohorts AS
+SELECT seq,CASE WHEN batch_key GLOB 'github:*' OR batch_key GLOB 'mr:codebase:*'
+                THEN json_array('batch',batch_key)
+                ELSE json_array('batch',batch_task,batch_key) END AS cohort
+FROM issue_delivery_inputs WHERE batch_key IS NOT NULL
+UNION ALL
+SELECT seq,json_array('wake',batch_task,wake_ms) FROM issue_delivery_inputs WHERE wake_ms IS NOT NULL
+UNION ALL
+SELECT seq,json_array('flush',flush_id) FROM issue_delivery_inputs WHERE flush_id IS NOT NULL;

@@ -1131,16 +1131,30 @@ fn handle(
         let Some(after) = after else {
             return Ok(api_error(400, "invalid delivery evidence cursor"));
         };
-        let evidence = if let Some(seed) = rest
-            .strip_prefix("batch/")
+        if let Some(id) = rest
+            .strip_prefix("message/")
             .filter(|id| protocol::valid_id(id))
         {
-            store.issue_delivery_batch(issue, seed, after)?
-        } else if let Ok(entry) = rest.parse::<i64>() {
-            store.issue_delivery_evidence(issue, entry, after)?
-        } else {
-            None
-        };
+            if !query.is_empty() {
+                return Ok(api_error(400, "invalid message anchor"));
+            }
+            return Ok((
+                200,
+                json!({"message_id":store.issue_delivery_anchor(issue,id)?}),
+            ));
+        }
+        let cohort = rest
+            .strip_prefix("batch/")
+            .map(|seed| (seed, false))
+            .or_else(|| rest.strip_prefix("flush/").map(|seed| (seed, true)));
+        let evidence =
+            if let Some((seed, flush)) = cohort.filter(|(seed, _)| protocol::valid_id(seed)) {
+                store.issue_delivery_batch(issue, seed, after, flush)?
+            } else if let Ok(entry) = rest.parse::<i64>() {
+                store.issue_delivery_evidence(issue, entry, after)?
+            } else {
+                None
+            };
         return Ok(match evidence {
             Some(evidence) => (200, serde_json::to_value(evidence)?),
             None => api_error(404, "Issue delivery not found"),

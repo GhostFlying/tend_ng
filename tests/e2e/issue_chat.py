@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from urllib.request import Request, urlopen
 
 from child_windows import expire_child_window
 from chat import lose_first_response, seed_archived_input, server, wait_for
@@ -203,6 +204,19 @@ def main():
                     assert forwarded["source_message_id"] == relayed
                     assert forwarded["forwarded_from"] == relay["id"]
                     assert forwarded["author"] == "coordinator"
+                    def read_mixed():
+                        path = f"http://{address}/api/v1/issues/{parent}/messages?timeline=deliveries"
+                        request = Request(path, headers={"Authorization": f"Bearer {env['TEND_TOKEN']}"})
+                        with urlopen(request, timeout=6) as response:
+                            return json.load(response)["delivery_entries"]
+                    [thread] = [entry for entry in read_mixed() if entry["message_id"] == relay["id"]]
+                    assert forwarded["id"] in thread["aliases"]
+                    [edge] = [r for r in thread["receipts"]["receipts"] if r["message_id"] == forwarded["id"]]
+                    assert edge["source_verified"] and edge["source_issue"]["id"] == parent and edge["target_issue"]["id"] == child
+                    assert edge["original_issue_id"] == child and edge["source_run"]
+                    assert sql("server", "SELECT t.issue_id,t.id FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE r.id=?",
+                               edge["source_run"]) == [(parent, edge["source_task"])]
+
                     assert wait_message(child, "常见问题已补进指南。")["reply_to"] == forwarded["id"]
                     assert len([row for row in rows(parent) if row["text"] == RELAY]) == 2
                     assert len([row for row in rows(child) if row["text"] == RELAY]) == 1

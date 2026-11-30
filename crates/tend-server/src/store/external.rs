@@ -407,13 +407,17 @@ pub(super) fn release_task_deliveries(
     force: bool,
     shared: Option<&super::codebase_comments::SharedWake>,
 ) -> Result<()> {
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM external_batches WHERE task_id = ?1)",
-        [task],
-        |row| row.get::<_, bool>(0),
-    )? {
+    let Some(due_at) = db
+        .query_row(
+            "SELECT due_at FROM external_batches WHERE task_id=?1",
+            [task],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    else {
         return Ok(());
-    }
+    };
+    let cohort = format!("github:{task}:{}", protocol::new_id());
     let deliveries = {
         let mut statement = db.prepare(
             "SELECT d.id, coalesce(w.route_id, w.id), w.issue_id, w.mode, w.state, f.id, f.fact, f.error,
@@ -498,6 +502,7 @@ pub(super) fn release_task_deliveries(
                     },
                 },
             )?;
+            super::issue_deliveries::record_external_window(db, &id, &cohort, due_at)?;
             if let Some(shared) = shared
                 && shared.task == target
             {
