@@ -4,9 +4,8 @@ use super::{
 };
 use anyhow::{Result, ensure};
 use protocol::{
-    AgentCandidate, AgentQuery, AgentRole, ClaimDecision, CoordinationFollowup, IssueDispatch,
-    Placement, RunnerProfile, RunnerRecord, RunnerSync, RunnerSyncReply, TaskAssignment,
-    matching_agents,
+    AgentCandidate, AgentQuery, AgentRole, ClaimDecision, IssueDispatch, Placement, RunnerProfile,
+    RunnerRecord, RunnerSync, RunnerSyncReply, TaskAssignment, matching_agents,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -418,6 +417,18 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
         } else {
             workspace_key
         };
+        let followup = previous
+            .map(|id| {
+                super::followup::context(
+                    db,
+                    &dispatch.issue_id,
+                    &dispatch.task_id,
+                    id,
+                    dispatch.issue_state,
+                    &placement,
+                )
+            })
+            .transpose()?;
         let assignment = TaskAssignment {
             placement,
             agent_role: protocol::legacy_agent_role(&category.id)
@@ -433,10 +444,7 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()?,
-            followup: previous.map(|previous_task_id| CoordinationFollowup {
-                previous_task_id,
-                issue_state: dispatch.issue_state,
-            }),
+            followup,
             review,
             review_history,
             work: dispatch.work,

@@ -186,7 +186,7 @@ def main():
                     assert native == wait_message(child, FOLLOWUP_ANSWER)
                     assert sql("server", "SELECT COUNT(*) FROM issue_inputs WHERE json_extract(payload, '$.message.id')=?",
                                native["id"]) == [(0,)]
-                    assert cli("issue", "read", child)["issue_state"] == "closed"
+                    assert cli("issue", "read", child)["issue_state"] == "open"
                     assert len((root / "inspection.jsonl").read_text().splitlines()) == 1
                     assert not any(row["text"] == DETAIL for row in rows(parent))
                     wait_for(lambda: cli("issue", "read", child),

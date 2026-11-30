@@ -43,6 +43,87 @@ fn front(store: &Store) -> Result<Vec<(String, BoardStage)>> {
 }
 
 #[test]
+fn child_run_reopens_only_its_own_issue_and_preserves_tree_aggregation() -> Result<()> {
+    for (parent_state, expected) in [
+        ("closed", BoardStage::Done),
+        ("open", BoardStage::InProgress),
+        ("cancelled", BoardStage::Cancelled),
+    ] {
+        let mut store = fixture()?;
+        write(&mut store, 100, &format!(
+            "INSERT INTO issues (id, source_seq, title, objective, state, parent_issue_id) VALUES
+                  ('root', 1, 'Parent', '', '{parent_state}', NULL),
+                  ('child', 1, 'Child', '', 'closed', 'root'),
+                  ('cancelled', 1, 'Cancelled', '', 'cancelled', NULL);
+             INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities) VALUES
+                  ('owner', 'root', 'implementation', 'completed', '[]', '[]'),
+                  ('worker', 'child', 'implementation', 'accepted', '[]', '[]'),
+                  ('cancelled-owner', 'cancelled', 'implementation', 'accepted', '[]', '[]');
+             INSERT INTO runner_assignments (id, task_id, runner_id, contract, state, expires_at) VALUES
+                  ('a', 'worker', 'runner', '{{\"placement\":{{\"agent\":{{\"id\":\"worker\"}}}}}}', 'accepted', 0),
+                  ('c', 'cancelled-owner', 'runner', '{{\"placement\":{{\"agent\":{{\"id\":\"worker\"}}}}}}', 'accepted', 0);
+             UPDATE tasks SET current_assignment = CASE id WHEN 'worker' THEN 'a' ELSE 'c' END
+             WHERE id IN ('worker', 'cancelled-owner');"
+        ))?;
+        let mut run = protocol::RunObservation {
+            event_id: "start".into(),
+            assignment_id: "a".into(),
+            task_id: "worker".into(),
+            run_id: "run".into(),
+            thread_id: Some("thread".into()),
+            turn_id: Some("turn".into()),
+            input_ids: vec![],
+            branches: vec![],
+            started_at: None,
+            final_reply: None,
+            stopped_execution: None,
+            phase: protocol::RunPhase::Started,
+        };
+        let tx = store.db.transaction_with_behavior(Immediate)?;
+        assert!(crate::store::run::apply(&tx, "runner", &run)?);
+        run.event_id = "cancelled-start".into();
+        run.assignment_id = "c".into();
+        run.task_id = "cancelled-owner".into();
+        run.run_id = "cancelled-run".into();
+        assert!(crate::store::run::apply(&tx, "runner", &run)?);
+        commit(tx)?;
+
+        let board = store.issue_board(None, None, false)?;
+        let card = |id| board.issues.iter().find(|card| card.id == id).unwrap();
+        let root = card("root");
+        assert_eq!(
+            (&*root.issue_state, root.stage, root.running),
+            (parent_state, expected, 1)
+        );
+        let child = card("child");
+        assert_eq!(
+            (&*child.issue_state, child.stage),
+            ("open", BoardStage::InProgress)
+        );
+        let cancelled = card("cancelled");
+        assert_eq!(
+            (&*cancelled.issue_state, cancelled.stage),
+            ("cancelled", BoardStage::Cancelled)
+        );
+        let activities = store.notifications("main", i64::MAX)?.activities;
+        let reopens = activities
+            .iter()
+            .filter(|a| a.current == "open")
+            .collect::<Vec<_>>();
+        assert_eq!(reopens.len(), 1);
+        assert_eq!(
+            (&*reopens[0].issue_id, reopens[0].run_id.as_deref()),
+            ("child", Some("run"))
+        );
+        assert_eq!(
+            saved(&store, "root")?.1 == Some(100),
+            parent_state != "open"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn reentry_moves_the_card_but_messages_attention_and_pr_ci_do_not() -> Result<()> {
     let mut store = fixture()?;
     write(

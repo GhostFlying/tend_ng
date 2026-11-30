@@ -167,6 +167,27 @@ impl TaskAssignment {
 pub struct CoordinationFollowup {
     pub previous_task_id: String,
     pub issue_state: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_candidates: Vec<FollowupNativeTurn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_report: Option<FollowupReport>,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct FollowupNativeTurn {
+    pub run_id: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    /// Older stop receipts can be checked against the exact original local Run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::NativeExecutionStamp>,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct FollowupReport {
+    pub report_id: String,
+    pub summary: String,
+    pub artifact_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -474,6 +495,9 @@ pub struct RunObservation {
     /// Final assistant text from the completed native turn, carried by its stop receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_reply: Option<String>,
+    /// Private resume provenance, present only after a verified native stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_execution: Option<crate::NativeExecutionStamp>,
     pub phase: RunPhase,
 }
 

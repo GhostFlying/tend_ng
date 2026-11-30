@@ -31,31 +31,56 @@ fn completed(run: &RunObservation) -> bool {
     ) && run.turn_id.is_some()
 }
 
-/// Older Servers decoded the receipt without the optional final text. A replay
-/// may add this one field to identical completed evidence, even after handoff.
+/// Older peers can omit newer optional stop evidence. Enrich the same durable
+/// receipt after an upgrade without applying the Run or its lifecycle again.
 pub(super) fn reconcile_stop(
     db: &Connection,
     prior: &str,
     supplied: &RunObservation,
-    serialized: &str,
 ) -> Result<bool> {
     let mut old: RunObservation = serde_json::from_str(prior)?;
-    if !completed(&old) || old.final_reply.is_some() == supplied.final_reply.is_some() {
+    if old.phase == RunPhase::Started
+        || (old.final_reply.is_some() != supplied.final_reply.is_some() && !completed(&old))
+    {
         return Ok(false);
     }
-    if old.final_reply.is_some() {
-        old.final_reply = None;
-        return Ok(old == *supplied);
+    let mut comparable: RunObservation = serde_json::from_value(serde_json::to_value(supplied)?)?;
+    if comparable.final_reply.is_none() {
+        comparable.final_reply.clone_from(&old.final_reply);
     }
-    old.final_reply.clone_from(&supplied.final_reply);
-    if old != *supplied {
+    if comparable.stopped_execution.is_none() {
+        comparable
+            .stopped_execution
+            .clone_from(&old.stopped_execution);
+    }
+    let new_reply = old.final_reply.is_none() && comparable.final_reply.is_some();
+    let new_execution = old.stopped_execution.is_none() && comparable.stopped_execution.is_some();
+    if new_reply {
+        old.final_reply.clone_from(&comparable.final_reply);
+    }
+    if new_execution {
+        old.stopped_execution
+            .clone_from(&comparable.stopped_execution);
+    }
+    if old != comparable {
         return Ok(false);
     }
-    db.execute(
-        "UPDATE runner_run_events SET observation = ?2 WHERE id = ?1",
-        params![supplied.event_id, serialized],
-    )?;
-    record(db, supplied)?;
+    if new_reply || new_execution {
+        db.execute(
+            "UPDATE runner_run_events SET observation = ?2 WHERE id = ?1",
+            params![old.event_id, serde_json::to_string(&old)?],
+        )?;
+    }
+    if new_execution {
+        db.execute(
+            "UPDATE task_runs SET observation = json_set(observation, '$.stopped_execution', json(?2))
+             WHERE id = ?1 AND json_extract(observation, '$.event_id') = ?3",
+            params![old.run_id, serde_json::to_string(&old.stopped_execution)?, old.event_id],
+        )?;
+    }
+    if new_reply {
+        record(db, &old)?;
+    }
     Ok(true)
 }
 
@@ -262,6 +287,7 @@ mod tests {
             branches: vec![],
             started_at: None,
             final_reply: None,
+            stopped_execution: None,
             phase: RunPhase::Started,
         };
         assert!(run::apply(db, "runner", &observation)?);
@@ -290,8 +316,40 @@ mod tests {
         let old = serde_json::to_string(&observation)?;
         observation.final_reply = Some("Native final".into());
         assert!(run::apply(db, "runner", &observation)?);
+        let stamp = protocol::NativeExecutionStamp {
+            host_id: "local".into(),
+            workspace: protocol::WorkspaceStamp {
+                path: "/fixture/workspace".into(),
+                device: 1,
+                inode: 2,
+            },
+            codex_home: protocol::WorkspaceStamp {
+                path: "/fixture/codex".into(),
+                device: 1,
+                inode: 3,
+            },
+            compatibility: "fixture".into(),
+        };
+        observation.stopped_execution = Some(stamp.clone());
+        // Evidence can arrive after the original stop, but must not create a
+        // second final answer or reopen an Issue that was already settled.
+        db.execute("UPDATE issues SET state = 'closed' WHERE id = 'child'", [])?;
         assert!(run::apply(db, "runner", &observation)?);
         assert!(run::apply(db, "runner", &serde_json::from_str(&old)?)?);
+        let saved: (String, String) = db.query_row(
+            "SELECT i.state, r.observation FROM issues i JOIN tasks t ON t.issue_id = i.id
+             JOIN task_runs r ON r.task_id = t.id WHERE r.id = 'run'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(saved.0, "closed");
+        assert_eq!(
+            serde_json::from_str::<RunObservation>(&saved.1)?.stopped_execution,
+            Some(stamp)
+        );
+        observation.stopped_execution.as_mut().unwrap().host_id = "other".into();
+        assert!(!run::apply(db, "runner", &observation)?);
+        observation.stopped_execution = None;
         observation.final_reply = Some("Conflict".into());
         assert!(!run::apply(db, "runner", &observation)?);
 

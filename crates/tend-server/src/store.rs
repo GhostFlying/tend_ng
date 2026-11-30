@@ -14,6 +14,7 @@ mod external;
 pub(crate) mod external_routing;
 pub mod feishu;
 pub(crate) mod feishu_usage;
+mod followup;
 mod handoff;
 pub(crate) mod implementation_usage;
 mod issue_chat;
@@ -117,7 +118,8 @@ const IMPLEMENTATION_USAGE_SCHEMA: i64 = 64;
 const FEISHU_ASSESSMENT_ATTEMPT_SCHEMA: i64 = 65;
 const FEISHU_SOURCE_ORDER_SCHEMA: i64 = 66;
 const FEISHU_ASSESSMENT_SESSIONS_SCHEMA: i64 = 67;
-pub(crate) const SCHEMA_VERSION: i64 = FEISHU_ASSESSMENT_SESSIONS_SCHEMA;
+const ISSUE_RUN_REOPENS_SCHEMA: i64 = 68;
+pub(crate) const SCHEMA_VERSION: i64 = ISSUE_RUN_REOPENS_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -450,6 +452,9 @@ impl Store {
         }
         if version < FEISHU_ASSESSMENT_SESSIONS_SCHEMA {
             feishu::migrate_assessment_sessions(&tx)?;
+        }
+        if version < ISSUE_RUN_REOPENS_SCHEMA {
+            notification::migrate_run_reopens(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

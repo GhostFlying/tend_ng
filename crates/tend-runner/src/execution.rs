@@ -365,7 +365,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
     let planned_cwd = workspace::directory(&runtime.root, run);
     let is_review = run.assignment.review.is_some();
     let handoff = store.incoming_thread(run)?;
-    let incoming = handoff.is_some();
+    let incoming = handoff.is_some() || run.assignment.followup.is_some();
     let started = (|| {
         let agent = &run.assignment.placement.agent;
         let app_server = run.app_server.as_ref();
@@ -435,16 +435,23 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         }
         Err(error) => return settle(store, run, &cwd, Err(error), false),
     };
-    let handoff = handoff.filter(|binding| {
-        if let Some(reason) = incompatible_handoff(&binding.execution, &execution) {
-            if run.resume_guard.is_none() {
-                log_handoff_fallback(run, &binding.run_id, reason);
+    let followup = if handoff.is_none() && local.is_none() && !is_review {
+        store.followup_thread(run, &execution)?
+    } else {
+        None
+    };
+    let handoff = handoff
+        .filter(|binding| {
+            if let Some(reason) = incompatible_handoff(&binding.execution, &execution) {
+                if run.resume_guard.is_none() {
+                    log_handoff_fallback(run, &binding.run_id, reason);
+                }
+                false
+            } else {
+                true
             }
-            false
-        } else {
-            true
-        }
-    });
+        })
+        .or(followup.as_ref());
     let previous = handoff.map(|binding| binding.thread_id.clone()).or(local);
     if let Some(guarded) = &run.resume_guard
         && previous.as_ref() != Some(guarded)
@@ -577,6 +584,13 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             .and_then(serde_json::Value::as_object_mut)
         {
             handoff.remove("native_thread");
+        }
+        if let Some(followup) = input
+            .get_mut("followup")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            followup.remove("native_candidates");
+            followup.remove("latest_report");
         }
         let input = serde_json::to_string(&input)?;
         let context = store.coordination_context(run, reused, artifact.as_deref())?;

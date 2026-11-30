@@ -43,7 +43,7 @@ pub(super) const DISPATCH_QUERY: &str =
             m.id, m.chat_id, t.category, t.status,
             i.title, i.objective, t.repo_ids, t.required_capabilities, d.request, a.contract,
             i.state,
-            (SELECT run.observation FROM task_runs run
+            (SELECT json_remove(run.observation, '$.stopped_execution') FROM task_runs run
               WHERE run.task_id = t.id ORDER BY run.rowid DESC LIMIT 1),
             i.parent_issue_id, t.base_refs, t.requested_agent, n.number
        FROM tasks t

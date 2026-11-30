@@ -16,7 +16,7 @@ use std::collections::HashMap;
 mod order;
 #[cfg(test)]
 pub(super) use order::remove_projection_schema;
-pub(super) use order::{commit, install_tracking, migrate, refresh};
+pub(super) use order::{commit, install_tracking, migrate, record_reopen, refresh};
 
 const TREE: &str =
     "WITH RECURSIVE tree(root, issue) AS (

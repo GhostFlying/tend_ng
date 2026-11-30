@@ -8,6 +8,8 @@ pub struct IssueActivity {
     pub short_number: Option<i64>,
     pub issue_title: String,
     pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub previous: String,
     pub current: String,
     pub changed_at: i64,

@@ -275,6 +275,7 @@ fn run_evidence(store: &Store, id: &str, outcome: RunOutcome, wait: bool) -> Res
         branches: Vec::new(),
         started_at: Some(NOW),
         final_reply: None,
+        stopped_execution: None,
         phase: RunPhase::Started,
     };
     assert!(super::super::run::apply(&store.db, "runner", &run)?);

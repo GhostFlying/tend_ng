@@ -29,7 +29,6 @@ PROXY = TESTS / "fixtures/native_handoff_app_proxy.py"
 
 @contextmanager
 def provider():
-    calls = []
     finish_original = Event()
     steps = [
         ("tend_submit_artifact", {"path": "repos/example/README.md"}),
@@ -38,6 +37,13 @@ def provider():
         ORIGINAL,
         CONTINUED,
     ]
+    with native_provider(steps, {3: finish_original}) as (url, calls):
+        yield url, calls, finish_original
+
+
+@contextmanager
+def native_provider(steps, gates):
+    calls = []
 
     class Responses(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -47,9 +53,11 @@ def provider():
             assert request["model"] == MODEL
             index = len(calls)
             calls.append(request)
-            if index == 3:
-                assert finish_original.wait(45)
+            if index in gates:
+                assert gates[index].wait(45)
             step = steps[index]
+            if callable(step):
+                step = step(request)
             response = f"isolated-{index}"
             if isinstance(step, tuple):
                 name, arguments = step
@@ -81,9 +89,10 @@ def provider():
         thread = Thread(target=listener.serve_forever)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{listener.server_port}/v1", calls, finish_original
+            yield f"http://127.0.0.1:{listener.server_port}/v1", calls
         finally:
-            finish_original.set()
+            for gate in gates.values():
+                gate.set()
             listener.shutdown()
             thread.join()
 

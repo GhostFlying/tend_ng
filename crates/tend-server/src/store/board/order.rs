@@ -126,6 +126,12 @@ pub(crate) fn refresh(tx: &Transaction<'_>) -> Result<()> {
     refresh_using(tx, || now(tx))
 }
 
+pub(crate) fn record_reopen(db: &Connection, issue: String) -> Result<()> {
+    // Preserve this Issue's new entry even if the same receipt batch stops
+    // the Run and closes it again. Other cards are projected only at commit.
+    project(db, &[(issue, false)], now(db)?)
+}
+
 fn refresh_using(
     tx: &Transaction<'_>,
     clock: impl FnOnce() -> rusqlite::Result<i64>,

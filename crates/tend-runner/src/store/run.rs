@@ -441,6 +441,67 @@ impl Store {
         Ok(binding.filter(|_| !earlier))
     }
 
+    /// An Owner follow-up starts with a new assignment but can extend a
+    /// verified thread from this Issue. A later Run of this assignment uses
+    /// the ordinary same-Task path, never a stale cross-Task snapshot.
+    pub fn followup_thread(
+        &self,
+        run: &LocalRun,
+        current: &protocol::NativeExecutionStamp,
+    ) -> Result<Option<protocol::NativeThreadBinding>> {
+        let Some(followup) = &run.assignment.followup else {
+            return Ok(None);
+        };
+        let earlier: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_runs WHERE assignment_id = ?1 AND id != ?2)",
+            params![run.assignment.placement.assignment_id, run.id],
+            |row| row.get(0),
+        )?;
+        if earlier || run.assignment.review.is_some() {
+            return Ok(None);
+        }
+        let mut local = self.0.prepare_cached(
+            "SELECT r.native_execution FROM local_runs r
+             JOIN received_assignments a ON a.id = r.assignment_id
+             WHERE r.id = ?1 AND r.thread_id = ?2 AND r.turn_id = ?3
+               AND r.state = 'stopped' AND r.native_terminal = 1
+               AND json_extract(a.contract, '$.issue_id') = ?4
+               AND json_extract(a.contract, '$.placement.agent.id') = ?5",
+        )?;
+        for candidate in &followup.native_candidates {
+            let execution = match &candidate.execution {
+                Some(execution) => Some(execution.clone()),
+                None => {
+                    // A pre-upgrade stop receipt carries no stamp. Accept
+                    // only the exact, natively stopped original on this Runner.
+                    let raw: Option<String> = local
+                        .query_row(
+                            params![
+                                candidate.run_id,
+                                candidate.thread_id,
+                                candidate.turn_id,
+                                run.assignment.issue_id,
+                                run.assignment.placement.agent.id,
+                            ],
+                            |row| row.get::<_, Option<String>>(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    raw.as_deref().map(serde_json::from_str).transpose()?
+                }
+            };
+            if execution.as_ref() == Some(current) {
+                return Ok(Some(protocol::NativeThreadBinding {
+                    run_id: candidate.run_id.clone(),
+                    thread_id: candidate.thread_id.clone(),
+                    turn_id: candidate.turn_id.clone(),
+                    execution: execution.expect("compatible execution"),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn retry_native_turn(&self, run_id: &str) -> Result<()> {
         ensure!(
             self.0.execute(
@@ -732,13 +793,17 @@ fn save_event(
     started_at: Option<i64>,
     final_reply: Option<String>,
 ) -> Result<()> {
-    let (thread_id, turn_id) = db.query_row(
-        "SELECT thread_id, turn_id FROM local_runs WHERE id = ?1",
+    let (thread_id, turn_id, stopped_execution) = db.query_row(
+        "SELECT thread_id, turn_id,
+                CASE WHEN state = 'stopped' AND native_terminal = 1 AND turn_id IS NOT NULL
+                     THEN native_execution END
+         FROM local_runs WHERE id = ?1",
         [&run.id],
         |row| {
             Ok((
                 row.get::<_, Option<String>>(0)?,
                 row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
             ))
         },
     )?;
@@ -757,6 +822,10 @@ fn save_event(
         branches: branches.to_vec(),
         started_at,
         final_reply,
+        stopped_execution: stopped_execution
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?,
         phase,
     };
     db.execute(

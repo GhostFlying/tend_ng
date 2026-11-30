@@ -22,6 +22,13 @@ pub fn create_tables(db: &Connection) -> Result<()> {
 }
 
 pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Result<bool> {
+    if observation.stopped_execution.is_some()
+        && (observation.phase == RunPhase::Started
+            || observation.thread_id.is_none()
+            || observation.turn_id.is_none())
+    {
+        return Ok(false);
+    }
     let original = serde_json::to_string(observation)?;
     let prior = db
         .query_row(
@@ -40,7 +47,7 @@ pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Res
         return if observation.phase == RunPhase::Started {
             compatible_start_receipt(&prior, &original)
         } else {
-            super::native_replies::reconcile_stop(db, &prior, observation, &original)
+            super::native_replies::reconcile_stop(db, &prior, observation)
         };
     }
 
@@ -156,6 +163,11 @@ pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Res
     }
     if observation.phase == RunPhase::Started {
         super::issue_chat::record_run(db, &observation.run_id)?;
+        if let Some(issue) =
+            super::notification::reopen_on_start(db, &observation.task_id, &observation.run_id)?
+        {
+            super::board::record_reopen(db, issue)?;
+        }
     } else {
         super::native_replies::record(db, observation)?;
     }
@@ -240,6 +252,7 @@ mod tests {
             branches: vec![],
             started_at: None,
             final_reply: None,
+            stopped_execution: None,
             phase: RunPhase::Started,
         };
         let legacy = serde_json::to_string(&run)?;

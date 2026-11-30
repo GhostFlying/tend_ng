@@ -52,6 +52,16 @@ def requests():
                 if method in {"thread/start", "thread/resume", "turn/start", "thread/turns/list"}:
                     trace(method, thread=frame["params"].get("threadId"),
                           client=frame["params"].get("clientUserMessageId"))
+                if mode == "closed-followup" and method == "turn/start":
+                    client = frame["params"]["clientUserMessageId"]
+                    (root / f"native-input-{client}.json").write_text(json.dumps(frame["params"]["input"]))
+                    block = root / "block-followup-turn"
+                    if block.exists():
+                        (root / "before-native-start").touch()
+                        deadline = time.monotonic() + 45
+                        while block.exists():
+                            assert time.monotonic() < deadline
+                            time.sleep(.02)
             app.stdin.write(raw)
             app.stdin.flush()
     except (BrokenPipeError, ValueError):

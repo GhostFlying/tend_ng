@@ -170,7 +170,11 @@ pub enum ProofReceipt {
     Rejected,
 }
 
-fn verified_native_thread(db: &Connection, proof: &HandoffProof, contract: &str) -> Result<bool> {
+pub(super) fn verified_native_thread(
+    db: &Connection,
+    proof: &HandoffProof,
+    contract: &str,
+) -> Result<bool> {
     let Some(native) = proof.context.native_thread.as_ref() else {
         return Ok(false);
     };
