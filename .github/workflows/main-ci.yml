@@ -101,6 +101,8 @@ jobs:
         run: |
           python3 -B tests/e2e/board_order.py target/release/tend-server target/release/tend
           python3 -B tests/e2e/issue_input_order.py target/release/tend-server
+          python3 -B tests/e2e/issue_input_receipts.py target/release/tend-server
+          cargo test --release --locked -p tend-server timeline_receipts
           python3 -B tests/e2e/issue_stop_races.py target/release/tend-server target/release/tend-runner
           python3 -B tests/e2e/control.py target/release/tend-server target/release/tend target/release/tend-runner --backlog
           python3 -B tests/e2e/external_wait.py target/release/tend-server target/release/tend target/release/tend-runner --backlog

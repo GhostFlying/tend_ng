@@ -1,5 +1,5 @@
 import { AgentName } from "./AgentName";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
   issueLink,
   issueTitle,
@@ -44,6 +44,7 @@ export function IssueAgentReply({
   descendant,
   messagesById,
   onReply,
+  receipts,
 }: {
   message: IssueMessage;
   nativeReply: NativeReply;
@@ -51,6 +52,7 @@ export function IssueAgentReply({
   descendant: boolean;
   messagesById: ReadonlyMap<string, Message>;
   onReply?: () => void;
+  receipts?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const label = primaryLabels[nativeReply.primary];
@@ -124,6 +126,7 @@ export function IssueAgentReply({
             )}
           </div>
         </div>
+        {receipts}
       </li>
     );
   }
@@ -142,6 +145,7 @@ export function IssueAgentReply({
         {descendant && source}
       </div>
       {body}
+      {receipts}
     </li>
   );
 }

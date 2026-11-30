@@ -47,6 +47,91 @@ fn count(db: &Connection, sql: &str) -> Result<i64> {
 }
 
 #[test]
+fn timeline_receipts_keep_the_child_deadline_and_owner_now_flushes_it() -> Result<()> {
+    use protocol::IssueInputReceiptState::{Delayed, Queued};
+
+    let (mut store, binding) = setup()?;
+    let start = coordination::input_cutoff(&store.db)?;
+    let post_child_note = |id: &str, now: i64| -> Result<()> {
+        store.db.execute(
+            "INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at)
+             VALUES(?1,'child','agent','Cedar',?1,1)",
+            [id],
+        )?;
+        coordination::enqueue_with_window(
+            &store.db,
+            "task",
+            IssueInput {
+                input_id: protocol::new_id(),
+                child_issue_id: "child".into(),
+                child_task_id: "fixture-child-task".into(),
+                summary: id.into(),
+                cause: IssueInputCause::IssueMessage {
+                    message: issue_chat::message(&store.db, id)?,
+                },
+            },
+            now,
+            true,
+        )
+    };
+    post_child_note("first", start)?;
+    let first = store.issue_messages("issue", i64::MAX)?.unwrap();
+    let [batch] = first.receipts.unwrap().batches.try_into().ok().unwrap();
+    assert_eq!(batch.task_id, "task");
+    assert_eq!(batch.recipient_name.as_deref(), Some("Pine"));
+    assert_eq!(batch.message_count, 1);
+    assert_eq!(batch.after_message_id, first.messages[0].id);
+    assert!(matches!(batch.state, Delayed));
+    assert_eq!(batch.due_at_ms, start + 300_000);
+
+    post_child_note("later", start + 60_000)?;
+    let second = store.issue_messages("issue", i64::MAX)?.unwrap();
+    let [next] = second.receipts.unwrap().batches.try_into().ok().unwrap();
+    assert_eq!(next.batch_id, batch.batch_id);
+    assert_eq!(next.due_at_ms, batch.due_at_ms);
+    assert_eq!(next.message_count, 2);
+    assert_eq!(next.after_message_id, "later");
+
+    // Reopening a v72 ledger can recover a still-present deadline, but an
+    // independent PR/CI input with the same timestamp is not a timeline note.
+    store.db.execute(
+        "INSERT INTO issue_inputs(id,task_id,payload,wake_at)
+         VALUES('pr','task','{\"kind\":\"external_fact\",\"child_issue_id\":\"child\",
+                             \"message\":{\"id\":\"later\"}}',?1)",
+        [batch.due_at_ms],
+    )?;
+    store.db.execute_batch(
+        "DROP INDEX pending_message_receipts;
+         ALTER TABLE issue_inputs DROP COLUMN message_batch_id;
+         ALTER TABLE issue_inputs DROP COLUMN message_due_at;
+         ALTER TABLE issue_inputs DROP COLUMN message_source_issue;",
+    )?;
+    crate::store::issue_receipts::migrate(&store.db)?;
+    let migrated = store.issue_messages("issue", i64::MAX)?.unwrap();
+    let [migrated] = migrated.receipts.unwrap().batches.try_into().ok().unwrap();
+    assert_eq!(migrated.due_at_ms, batch.due_at_ms);
+    assert_eq!(migrated.message_count, 2);
+    assert_eq!(migrated.after_message_id, "later");
+    assert!(matches!(migrated.state, Delayed));
+
+    store.ingest_group_message(
+        &binding,
+        "oc_test",
+        input("om_2", true, "/now Please review", None),
+    )?;
+    let flushed = store.issue_messages("issue", i64::MAX)?.unwrap();
+    assert_eq!(flushed.messages.len(), 3);
+    assert_eq!(flushed.messages.last().unwrap().text, "/now Please review");
+    let [queued] = flushed.receipts.unwrap().batches.try_into().ok().unwrap();
+    assert!(matches!(queued.state, Queued));
+    assert_eq!(queued.batch_id, migrated.batch_id);
+    assert_eq!(queued.due_at_ms, batch.due_at_ms);
+    assert_eq!(queued.message_count, 2);
+    assert_eq!(queued.after_message_id, "later");
+    Ok(())
+}
+
+#[test]
 fn pull_notices_follow_the_current_binding_and_ignore_observations() -> Result<()> {
     let (mut store, parent) = setup()?;
     let child = store.change_group("child", "child-group", "create", None)?;

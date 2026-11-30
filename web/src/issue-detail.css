@@ -498,6 +498,24 @@ p.issue-objective {
   gap: 20px;
 }
 
+.issue-input-receipts {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  padding-inline-start: 9px;
+  border-inline-start: 2px solid var(--border);
+}
+
+.issue-input-receipt {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
 .markdown {
   min-width: 0;
   font-size: 14px;

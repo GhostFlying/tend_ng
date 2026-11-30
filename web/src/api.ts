@@ -339,6 +339,21 @@ export type IssueMessage = {
     | { origin: "other_chat" };
 };
 
+export type IssueInputReceipt = {
+  task_id: string;
+  batch_id: string;
+  after_message_id: string;
+  message_count: number;
+  recipient_name?: string;
+  due_at_ms: number;
+  state: "delayed" | "queued";
+};
+
+export type IssueInputReceipts = {
+  observed_at_ms: number;
+  batches: IssueInputReceipt[];
+};
+
 export type Page = {
   messages: Message[];
   next_before: number | null;
@@ -348,6 +363,7 @@ export type Page = {
   chat_id?: string;
   awaiting_start?: boolean;
   chat_kind?: "main" | "discussion" | "archived";
+  receipts?: IssueInputReceipts;
 };
 
 export function chatLink(chat: string, message?: string) {
@@ -477,6 +493,7 @@ export async function readMessages(
     next_before: number | null;
     messages: IssueMessage[];
     approvals?: IssueApprovalEvent[];
+    receipts?: IssueInputReceipts;
   } = await response.json();
   const eventsBefore = new Map<string | null, Message[]>();
   for (const approval of page.approvals ?? []) {
@@ -499,6 +516,7 @@ export async function readMessages(
     short_number: page.short_number,
     chat_id: page.chat_id,
     awaiting_start: page.awaiting_start,
+    receipts: page.receipts,
     next_before: page.next_before,
     messages: [
       ...page.messages.flatMap((message): Message[] => [

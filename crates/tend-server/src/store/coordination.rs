@@ -1102,6 +1102,9 @@ pub(super) fn enqueue_with_window(
         ],
     )? > 0
     {
+        if ordinary && let IssueInputCause::IssueMessage { message } = &input.cause {
+            super::issue_receipts::record(db, &input.input_id, &message.issue_id)?;
+        }
         record_intake(db, &input.input_id)?;
         if let Some(group) = group {
             db.execute(

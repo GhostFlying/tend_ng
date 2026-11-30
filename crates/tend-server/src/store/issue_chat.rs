@@ -8,7 +8,7 @@ use protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-const TREE: &str = "WITH RECURSIVE tree(id) AS (
+pub(super) const TREE: &str = "WITH RECURSIVE tree(id) AS (
     SELECT id FROM issues WHERE id = ?1
     UNION ALL SELECT i.id FROM issues i JOIN tree p ON i.parent_issue_id = p.id
 )";
@@ -532,6 +532,7 @@ impl Store {
                     event
                 })
                 .collect();
+        let receipts = super::issue_receipts::outstanding(&tx, issue)?;
         drop(statement);
         tx.commit()?;
         Ok(Some(IssueMessagePage {
@@ -543,6 +544,7 @@ impl Store {
             messages: page.into_iter().rev().map(|(_, message)| message).collect(),
             next_before,
             approvals,
+            receipts,
         }))
     }
 

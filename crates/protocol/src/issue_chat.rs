@@ -156,6 +156,35 @@ pub struct IssueMessagePage {
     pub next_before: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approvals: Vec<IssueApprovalEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipts: Option<IssueInputReceipts>,
+}
+
+/// Outstanding delayed Issue messages in the selected timeline, independent of
+/// the message page cursor. A bound input is represented by its normal Run.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct IssueInputReceipts {
+    pub observed_at_ms: i64,
+    pub batches: Vec<IssueInputReceipt>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct IssueInputReceipt {
+    pub task_id: String,
+    pub batch_id: String,
+    pub after_message_id: String,
+    pub message_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_name: Option<String>,
+    pub due_at_ms: i64,
+    pub state: IssueInputReceiptState,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueInputReceiptState {
+    Delayed,
+    Queued,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

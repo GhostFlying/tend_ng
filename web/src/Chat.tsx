@@ -39,6 +39,8 @@ import type { ImageMessageGroup } from "./imageMessageGroups";
 import { DispatchAuthor, IssueTakeoverEvent } from "./IssueTimelineEvent";
 import { Markdown } from "./Markdown";
 import { IssueAgentReply } from "./IssueAgentReply";
+import { ReceiptLines, reconcileReceipts } from "./IssueInputReceipt";
+import type { ReceiptSnapshot, TimedReceipt } from "./IssueInputReceipt";
 
 function OrdinaryChatAttention({
   chat,
@@ -359,6 +361,7 @@ function MessageRow({
   onRefresh,
   historical,
   discussion,
+  receipts,
 }: {
   message: Message;
   source?: Message;
@@ -370,6 +373,7 @@ function MessageRow({
   onRefresh: () => void;
   historical: boolean;
   discussion: boolean;
+  receipts?: ReactNode;
 }) {
   const [error, setError] = useState("");
   const [downloading, setDownloading] = useState<string | null>(null);
@@ -535,6 +539,7 @@ function MessageRow({
           {error}
         </span>
       )}
+      {receipts}
     </li>
   );
 }
@@ -543,10 +548,12 @@ function ImageGalleryRow({
   group,
   descendant,
   onReply,
+  receipts,
 }: {
   group: ImageMessageGroup;
   descendant: boolean;
   onReply?: () => void;
+  receipts?: ReactNode;
 }) {
   const first = group.messages[0];
   if (!first) return null;
@@ -581,6 +588,7 @@ function ImageGalleryRow({
           回复
         </button>
       )}
+      {receipts}
     </li>
   );
 }
@@ -787,6 +795,7 @@ export function Chat({
   };
 }) {
   const [messages, setMessages] = useState<Message[]>([]);
+  const [receiptSnapshot, setReceiptSnapshot] = useState<ReceiptSnapshot>();
   const [latestIds, setLatestIds] = useState(() => new Set<string>());
   const [sourceChat, setSourceChat] = useState(chatId);
   const [chatKind, setChatKind] = useState<Page["chat_kind"] | "missing">();
@@ -849,6 +858,10 @@ export function Chat({
         const page = await readMessages(undefined, signal, issue, chatId);
         if (signal.aborted) return;
         setMessages((current) => mergeMessages(current, page.messages));
+        const observedMs = performance.now();
+        setReceiptSnapshot((previous) =>
+          reconcileReceipts(previous, page.receipts, observedMs),
+        );
         if (!issue) setLatestIds(new Set(page.messages.map(({ id }) => id)));
         setBefore((cursor) =>
           cursor === undefined ? page.next_before : cursor,
@@ -1021,6 +1034,15 @@ export function Chat({
   const groupsByFirst = new Map(
     imageGrouping.groups.map((group) => [group.messages[0]?.id, group]),
   );
+  function receiptLines(receipts: readonly TimedReceipt[] | undefined) {
+    if (!receiptSnapshot || !receipts?.length) return undefined;
+    return (
+      <ReceiptLines
+        receipts={receipts}
+        observedMs={receiptSnapshot.observedMs}
+      />
+    );
+  }
   let lastUser: string | null = null;
   const rows = messages.map((message) => {
     const reply = canCompose
@@ -1041,6 +1063,12 @@ export function Chat({
           group={imageGroup}
           descendant={descendant}
           onReply={detail && first && reply ? () => reply(first) : undefined}
+          receipts={receiptLines(
+            receiptSnapshot &&
+              imageGroup.messages.flatMap(
+                ({ id }) => receiptSnapshot.byAnchor.get(id) ?? [],
+              ),
+          )}
         />
       );
     }
@@ -1107,6 +1135,7 @@ export function Chat({
           descendant={descendant}
           messagesById={byId}
           onReply={reply && (() => reply(message))}
+          receipts={receiptLines(receiptSnapshot?.byAnchor.get(message.id))}
         />
       );
     }
@@ -1123,6 +1152,7 @@ export function Chat({
         historical={!latestIds.has(message.id)}
         discussion={!!standalone && !issue}
         onReply={reply}
+        receipts={receiptLines(receiptSnapshot?.byAnchor.get(message.id))}
       />
     );
   });
