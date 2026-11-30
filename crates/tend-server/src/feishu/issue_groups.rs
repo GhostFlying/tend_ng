@@ -2,7 +2,7 @@ use super::issue_group_provider::GroupBot;
 use super::{Reader, now};
 use crate::store::{
     Store,
-    feishu_groups::{Binding, Incoming},
+    feishu_groups::{Binding, Incoming, OutgoingBody},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+mod report;
+
 pub(super) fn spawn(db: &Path, reader: Option<Reader>, origin: Option<&str>) -> Result<()> {
     let mut store = Store::open(db)?;
     store.configure_issue_groups(reader.is_some() && origin.is_some())?;
@@ -20,11 +22,12 @@ pub(super) fn spawn(db: &Path, reader: Option<Reader>, origin: Option<&str>) -> 
         return Ok(());
     };
     let origin = origin.trim_end_matches('/').to_owned();
+    let artifacts = db.with_extension("artifacts");
     thread::Builder::new()
         .name("feishu-issue-groups".into())
         .spawn(move || {
             loop {
-                if cycle(&mut store, &reader, &origin).is_err() {
+                if cycle(&mut store, &reader, &origin, &artifacts).is_err() {
                     eprintln!("Feishu Issue group worker could not complete its cycle");
                 }
                 thread::sleep(Duration::from_secs(30));
@@ -33,7 +36,7 @@ pub(super) fn spawn(db: &Path, reader: Option<Reader>, origin: Option<&str>) -> 
     Ok(())
 }
 
-fn cycle(store: &mut Store, reader: &Reader, origin: &str) -> Result<()> {
+fn cycle(store: &mut Store, reader: &Reader, origin: &str, artifacts: &Path) -> Result<()> {
     let groups = store.active_groups()?;
     if groups.is_empty() {
         return Ok(());
@@ -80,7 +83,7 @@ fn cycle(store: &mut Store, reader: &Reader, origin: &str) -> Result<()> {
             .context("active Feishu group missing chat ID")?;
         // Failures in a send or pin do not disable inbound discussions.
         let nav = sync_navigation(store, reader, origin, &g, chat);
-        let send = sync_outbox(store, reader, origin, &g, chat);
+        let send = sync_outbox(store, reader, origin, &g, chat, artifacts);
         let receive = sync_history(store, reader, &g, chat, user_count == Some(1), &bot);
         let error = if receive.is_err() {
             Some("read_group_history_failed")
@@ -142,6 +145,7 @@ fn sync_outbox(
     origin: &str,
     g: &Binding,
     chat: &str,
+    artifacts: &Path,
 ) -> Result<()> {
     for _ in 0..32 {
         if !store.group_live(&g.id)? {
@@ -150,11 +154,44 @@ fn sync_outbox(
         let Some(out) = store.group_outgoing(g, origin)? else {
             break;
         };
-        let receipt = out
-            .text
+        let text = match out.body {
+            OutgoingBody::Report(source) => {
+                let (part, content) = match store.next_group_report_part(out.seq)? {
+                    Some(pending) => pending,
+                    None => {
+                        let (summary, files) = store.group_report(&source)?;
+                        let issue_link = format!("{origin}/issues/{}", g.number);
+                        let parts = report::render(
+                            &source,
+                            &summary,
+                            &issue_link,
+                            origin,
+                            artifacts,
+                            &files,
+                        );
+                        store.prepare_group_report(out.seq, &parts)?;
+                        store
+                            .next_group_report_part(out.seq)?
+                            .context("missing prepared report")?
+                    }
+                };
+                if !store.group_live(&g.id)? {
+                    break;
+                }
+                let receipt = reader.group_send_report(
+                    chat,
+                    &format!("{}-part-{part}", out.key),
+                    &content,
+                )?;
+                store.group_report_receipt(out.seq, part, &receipt)?;
+                continue;
+            }
+            OutgoingBody::Text(text) => text,
+        };
+        let receipt = text
             .map(|text| {
-                // Provider limits apply to bytes of the serialized content. Keep a
-                // working link to the complete local record even for a long report.
+                // Keep the existing wire format for ordinary messages and
+                // in-flight legacy deliveries (which may already have been sent).
                 let text = if text.len() > 15_000 {
                     format!(
                         "{}…\n{origin}/issues/{}",

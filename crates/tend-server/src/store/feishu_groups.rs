@@ -1,11 +1,19 @@
 use super::{Store, attention, coordination, issue_chat};
 use anyhow::Result;
-use protocol::{AnswerIssueAttention, IssueInput, IssueInputCause};
+use protocol::{
+    AnswerIssueAttention, Artifact, FeishuReportQuote, IssueInput, IssueInputCause, IssueMessage,
+    IssueMessageKind,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
 pub(super) fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("feishu_groups/schema.sql"))?;
+    Ok(())
+}
+
+pub(super) fn migrate_report_parts(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("feishu_groups/report_parts.sql"))?;
     Ok(())
 }
 
@@ -152,7 +160,12 @@ pub(crate) struct Incoming<'a> {
 pub(crate) struct Outgoing {
     pub seq: i64,
     pub key: String,
-    pub text: Option<String>,
+    pub body: OutgoingBody,
+}
+
+pub(crate) enum OutgoingBody {
+    Text(Option<String>),
+    Report(String),
 }
 
 impl Store {
@@ -269,8 +282,11 @@ impl Store {
         let echo_or_seen:bool=tx.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM issue_group_bindings WHERE id=?1 AND state='active' AND chat_id=?2)
              OR EXISTS(SELECT 1 FROM issue_group_inbox WHERE chat=?2 AND provider_id=?3)
-             OR EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.chat_id=?2 AND (EXISTS(SELECT 1 FROM issue_group_navigation n WHERE n.binding=b.id AND n.provider_id=?3) OR EXISTS
-                 (SELECT 1 FROM issue_group_outbox o WHERE o.binding=b.id AND o.provider_id=?3)))",
+             OR EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.chat_id=?2 AND (
+                 EXISTS(SELECT 1 FROM issue_group_navigation n WHERE n.binding=b.id AND n.provider_id=?3)
+                 OR EXISTS(SELECT 1 FROM issue_group_outbox o WHERE o.binding=b.id AND o.provider_id=?3)))
+             OR EXISTS(SELECT 1 FROM issue_group_report_parts p JOIN issue_group_outbox o ON o.seq=p.seq
+                JOIN issue_group_bindings b ON b.id=o.binding WHERE p.provider_id=?3 AND b.chat_id=?2)",
             params![binding.id,chat,m.id],|r|r.get(0))?;
         if echo_or_seen {
             return Ok(());
@@ -363,6 +379,13 @@ impl Store {
         let Some((seq, key, kind, source)) = next else {
             return Ok(None);
         };
+        if kind == "report_parts" {
+            return Ok(Some(Outgoing {
+                seq,
+                key,
+                body: OutgoingBody::Report(source),
+            }));
+        }
         let link = format!("{origin}/issues/{}", binding.number);
         let text=match kind.as_str(){
             "message"=>self.db.query_row("SELECT author,CASE WHEN EXISTS(
@@ -401,7 +424,70 @@ impl Store {
             }
             _=>anyhow::bail!("unknown issue group delivery kind"),
         };
-        Ok(Some(Outgoing { seq, key, text }))
+        Ok(Some(Outgoing {
+            seq,
+            key,
+            body: OutgoingBody::Text(text),
+        }))
+    }
+    pub fn group_report(&self, source: &str) -> Result<(String, Vec<Artifact>)> {
+        let summary = self.db.query_row(
+            "SELECT summary FROM issue_reports WHERE id=?",
+            [source],
+            |r| r.get(0),
+        )?;
+        let mut stmt = self.db.prepare_cached(
+            "SELECT a.id,a.name,a.bytes,a.available FROM report_artifacts f
+             JOIN artifacts a ON a.id=f.artifact_id WHERE f.report_id=? ORDER BY f.rowid",
+        )?;
+        let files = stmt
+            .query_map([source], super::artifacts::artifact)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((summary, files))
+    }
+    pub fn prepare_group_report(&self, seq: i64, parts: &[String]) -> Result<()> {
+        anyhow::ensure!(!parts.is_empty(), "report must contain at least one part");
+        let tx = self.db.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO issue_group_report_parts(seq,part,content) VALUES(?,?,?)",
+            )?;
+            for (idx, content) in parts.iter().enumerate() {
+                stmt.execute(params![seq, idx + 1, content])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn next_group_report_part(&self, seq: i64) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT part,content FROM issue_group_report_parts
+             WHERE seq=? AND provider_id IS NULL ORDER BY part LIMIT 1",
+                [seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+    pub fn group_report_receipt(&self, seq: i64, part: i64, provider: &str) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        anyhow::ensure!(
+            tx.execute(
+                "UPDATE issue_group_report_parts SET content=NULL,provider_id=?3
+                 WHERE seq=?1 AND part=?2 AND provider_id IS NULL",
+                params![seq, part, provider],
+            )? == 1,
+            "missing pending report part",
+        );
+        // Set the parent receipt in the same transaction as the final part.
+        tx.execute(
+            "UPDATE issue_group_outbox SET provider_id=?2 WHERE seq=?1
+             AND NOT EXISTS(SELECT 1 FROM issue_group_report_parts WHERE seq=?1 AND provider_id IS NULL)",
+            params![seq, provider],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn group_outcome(&self, seq: i64, provider: Option<&str>) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
@@ -439,18 +525,47 @@ impl Store {
 
 type QuotedDelivery = (String, String, Option<u32>, Option<String>, Option<String>);
 
+pub(super) fn project_report_quote(db: &Connection, message: &mut IssueMessage) -> Result<()> {
+    if message.kind != IssueMessageKind::User {
+        return Ok(());
+    }
+    // A late receipt adds read-side context to the same inbound message.
+    // Never rewrite its original payload, move the wake or enqueue it again.
+    message.feishu_report_quote = db
+        .prepare_cached(
+            "SELECT o.source,p.part,p.provider_id
+         FROM issue_group_inbox f JOIN issue_group_report_parts p ON p.provider_id=f.parent_id
+         JOIN issue_group_outbox o ON o.seq=p.seq
+         JOIN issue_group_bindings b ON b.id=o.binding AND b.chat_id=f.chat
+         WHERE f.local_id=?1 AND b.issue_id=?2",
+        )?
+        .query_row(params![message.id, message.issue_id], |row| {
+            Ok(FeishuReportQuote {
+                report_id: row.get(0)?,
+                part: row.get(1)?,
+                provider_message_id: row.get(2)?,
+            })
+        })
+        .optional()?;
+    Ok(())
+}
+
 fn quoted_delivery(
     db: &Connection,
     chat: &str,
     parent: Option<&str>,
 ) -> Result<Option<QuotedDelivery>> {
     db.query_row(
-            "SELECT o.kind, o.source, o.proposal_version, a.id, origin.chat_id
+            "SELECT CASE o.kind WHEN 'report_parts' THEN 'report' ELSE o.kind END,
+                    o.source, o.proposal_version, a.id, origin.chat_id
              FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
              LEFT JOIN attentions a ON a.id=CASE WHEN o.kind='attention' THEN o.source
                WHEN o.kind='proposal_revision' THEN (SELECT attention_id FROM proposal_versions WHERE operation_id=o.source) END
              LEFT JOIN chat_messages origin ON origin.seq=a.source_seq
-             WHERE b.chat_id=? AND o.provider_id=?",
+             WHERE b.chat_id=?1 AND o.seq IN (
+                 SELECT seq FROM issue_group_outbox
+                    WHERE binding IN (SELECT id FROM issue_group_bindings WHERE chat_id=?1) AND provider_id=?2
+                 UNION ALL SELECT seq FROM issue_group_report_parts WHERE provider_id=?2)",
             params![chat,parent], |row| Ok((
                 row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<u32>>(2)?,
                 row.get::<_,Option<String>>(3)?,row.get::<_,Option<String>>(4)?,

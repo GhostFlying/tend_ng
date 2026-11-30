@@ -120,6 +120,7 @@ fn read_message(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Issu
         kind,
         author: row.get(offset + 4)?,
         owner_source: None,
+        feishu_report_quote: None,
         agent_link: None,
         agent_preview: None,
         artifacts: Vec::new(),
@@ -169,6 +170,7 @@ pub(super) fn project_owner_source(db: &Connection, input: &mut IssueInput) -> R
     ) {
         return Ok(());
     }
+    super::feishu_groups::project_report_quote(db, message)?;
     message.owner_source = db
         .prepare_cached(
             "WITH RECURSIVE chain(id, forwarded_from) AS (
@@ -501,6 +503,9 @@ impl Store {
         };
         super::native_replies::enrich_page(&tx, &mut page)?;
         project_agent_attribution(&tx, &mut page)?;
+        for (_, message) in &mut page {
+            super::feishu_groups::project_report_quote(&tx, message)?;
+        }
         // Only the bounded page of existing timeline rows is enriched.
         let ids = serde_json::to_string(&page.iter().map(|(_, m)| &m.id).collect::<Vec<_>>())?;
         let mut withdrawals = tx

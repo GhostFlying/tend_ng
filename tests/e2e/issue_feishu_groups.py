@@ -16,13 +16,17 @@ from discussions import sql
 from issue_chat import REQUEST, TESTS, free_port, prepare
 
 
+def runner_command(binary, root, *flags):
+    return [
+        binary, "--config", root / "runner.json", "--db", root / "runner.sqlite", *flags,
+        "--app-server", sys.executable, TESTS / "fixtures/issue_feishu_owner.py", root,
+    ]
+
+
 @contextmanager
 def running_runner(binary, root, env):
     with (root / "runner.log").open("w+") as log:
-        runner = subprocess.Popen([
-            binary, "--config", root / "runner.json", "--db", root / "runner.sqlite",
-            "--app-server", sys.executable, TESTS / "fixtures/issue_feishu_owner.py", root,
-        ], stderr=log, env=env)
+        runner = subprocess.Popen(runner_command(binary, root), stderr=log, env=env)
         try:
             yield
         except BaseException:
@@ -47,6 +51,7 @@ def setup_provider(root, address):
             CREATE TABLE message_meta(id PRIMARY KEY, fields);
             CREATE TABLE creations(key PRIMARY KEY,owner,type,avatar);
             CREATE TABLE attempts(key,text);
+            CREATE TABLE posts(id PRIMARY KEY,content);
         """)
     lark = root / "fixture-lark"
     lark.write_text(f"#!{sys.executable}\n" + (TESTS / "fixtures/issue_feishu_group_cli.py").read_text())

@@ -43,8 +43,122 @@ fn input<'a>(id: &'a str, owner: bool, text: &'a str, parent: Option<&'a str>) -
         thread: None,
     }
 }
+fn text(out: &Outgoing) -> &str {
+    match &out.body {
+        OutgoingBody::Text(Some(text)) => text,
+        _ => panic!("expected ordinary group text"),
+    }
+}
 fn count(db: &Connection, sql: &str) -> Result<i64> {
     Ok(db.query_row(sql, [], |r| r.get(0))?)
+}
+
+#[test]
+fn formal_report_parts_migrate_forward_and_keep_the_original_binding_and_quote() -> Result<()> {
+    let (mut store, binding) = setup()?;
+    store.db.execute_batch(
+        "DROP TRIGGER issue_group_report;
+         DROP TABLE issue_group_report_parts;",
+    )?;
+    migrate(&store.db)?;
+    let add_report = |store: &Store, id, issue| -> Result<()> {
+        store.db.execute(
+            "INSERT INTO runner_operations(id,runner_id,operation) VALUES(?,'runner','{}')",
+            [id],
+        )?;
+        store.db.execute(
+            "INSERT INTO issue_reports(id,issue_id,summary) VALUES(?,?,'Original')",
+            params![id, issue],
+        )?;
+        Ok(())
+    };
+    let origin = "https://tend.example";
+    add_report(&store, "legacy-delivered", "issue")?;
+    let sent = store.group_outgoing(&binding, origin)?.unwrap();
+    store.group_outcome(sent.seq, Some("om_legacy"))?;
+    add_report(&store, "legacy-pending", "issue")?;
+    let legacy = store.group_outgoing(&binding, origin)?.unwrap();
+    migrate_report_parts(&store.db)?;
+    let pending = store.group_outgoing(&binding, origin)?.unwrap();
+    assert_eq!((pending.seq, &pending.key), (legacy.seq, &legacy.key));
+    assert_eq!(text(&pending), text(&legacy));
+    store.group_outcome(legacy.seq, Some("om_legacy_pending"))?;
+    assert!(store.group_outgoing(&binding, origin)?.is_none());
+    add_report(&store, "child-only", "child")?;
+    assert!(store.group_outgoing(&binding, origin)?.is_none());
+    add_report(&store, "new-report", "issue")?;
+    let report = store.group_outgoing(&binding, origin)?.unwrap();
+    assert!(matches!(report.body, OutgoingBody::Report(id) if id == "new-report"));
+    store.prepare_group_report(report.seq, &["part one".into(), "part two".into()])?;
+    store.group_report_receipt(report.seq, 1, "om_first")?;
+    assert_eq!(
+        store.next_group_report_part(report.seq)?,
+        Some((2, "part two".into()))
+    );
+    assert_eq!(
+        store.group_outgoing(&binding, origin)?.unwrap().seq,
+        report.seq
+    );
+    store.ingest_group_message(&binding, "oc_test", input("om_first", false, "echo", None))?;
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
+        0
+    );
+    store.ingest_group_message(
+        &binding,
+        "oc_test",
+        input("om_early_quote", false, "feedback", Some("om_second")),
+    )?;
+    let owner_input = |store: &Store| -> Result<IssueInput> {
+        let [delivery]: [protocol::IssueDelivery; 1] = coordination::pending_inputs_at(
+            &store.db,
+            "runner",
+            Some("task"),
+            2,
+            false,
+            false,
+            i64::MAX,
+        )?
+        .try_into()
+        .ok()
+        .unwrap();
+        Ok(delivery.input)
+    };
+    let before = owner_input(&store)?;
+    assert!(
+        before
+            .summary
+            .ends_with("In reply to Feishu message om_second.")
+    );
+    store.group_report_receipt(report.seq, 2, "om_second")?;
+    let mut after = owner_input(&store)?;
+    let IssueInputCause::IssueMessage { message } = &mut after.cause else {
+        panic!("expected the original feedback");
+    };
+    assert_eq!(
+        message.feishu_report_quote.take(),
+        Some(FeishuReportQuote {
+            report_id: "new-report".into(),
+            part: 2,
+            provider_message_id: "om_second".into(),
+        })
+    );
+    assert_eq!(after, before);
+    assert!(store.group_outgoing(&binding, origin)?.is_none());
+    for receipt in ["om_first", "om_second"] {
+        let (kind, source, version, attention, _) =
+            quoted_delivery(&store.db, "oc_test", Some(receipt))?.unwrap();
+        assert_eq!((kind.as_str(), source.as_str()), ("report", "new-report"));
+        assert!(version.is_none() && attention.is_none());
+        assert!(quoted_delivery(&store.db, "oc_other", Some(receipt))?.is_none());
+    }
+    store.change_group("issue", "stop", "stop", None)?;
+    add_report(&store, "after-stop", "issue")?;
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_outbox")?,
+        3
+    );
+    Ok(())
 }
 
 #[test]
@@ -163,10 +277,7 @@ fn pull_notices_follow_the_current_binding_and_ignore_observations() -> Result<(
     let notice = store
         .group_outgoing(&child, "https://tend.example")?
         .unwrap();
-    assert_eq!(
-        notice.text.unwrap().lines().last(),
-        Some(later.url().as_str())
-    );
+    assert_eq!(text(&notice).lines().last(), Some(later.url().as_str()));
     store.group_outcome(notice.seq, Some("om_pull"))?;
     for ci in ["pending", "success"] {
         let facts = protocol::PullFacts {
@@ -217,7 +328,7 @@ fn group_discussion_batches_then_exact_owner_answer_flushes_the_prefix() -> Resu
         .db
         .execute("UPDATE attentions SET question_seq=2 WHERE id='ask'", [])?;
     let outgoing = store.group_outgoing(&b, "https://tend.example")?.unwrap();
-    assert!(outgoing.text.unwrap().contains("Proceed?"));
+    assert!(text(&outgoing).contains("Proceed?"));
     store.group_outcome(outgoing.seq, Some("om_question"))?;
     store.ingest_group_message(
         &b,
@@ -433,7 +544,7 @@ fn closed_issue_still_receives_until_stop_and_child_activity_stays_local() -> Re
         UPDATE tasks SET status='completed' WHERE id='task';
         INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES ('private-child','child','agent','Elm','Child work'),('own','issue','agent','Pine','Public note');")?;
     let next = store.group_outgoing(&b, "https://tend.example")?.unwrap();
-    assert!(next.text.unwrap().contains("Public note"));
+    assert!(text(&next).contains("Public note"));
     store.group_outcome(next.seq, Some("om_note"))?;
     assert!(store.group_outgoing(&b, "https://tend.example")?.is_none());
     store.ingest_group_message(
@@ -534,9 +645,13 @@ fn quoted_approval_cannot_change_version_or_speak_for_the_owner() -> Result<()> 
                 .execute("UPDATE attentions SET question_seq=2 WHERE id='ask'", [])?;
         }
         let report = store.group_outgoing(&b, "https://tend.example")?.unwrap();
-        store.group_outcome(report.seq, Some(&format!("om_report_{version}")))?;
+        assert!(
+            matches!(report.body, OutgoingBody::Report(id) if id == format!("report-{version}"))
+        );
+        store.prepare_group_report(report.seq, &["Summary".into()])?;
+        store.group_report_receipt(report.seq, 1, &format!("om_report_{version}"))?;
         let ask = store.group_outgoing(&b, "https://tend.example")?.unwrap();
-        assert!(ask.text.unwrap().contains(&format!("方案 v{version}")));
+        assert!(text(&ask).contains(&format!("方案 v{version}")));
         store.group_outcome(ask.seq, Some(&format!("om_ask_{version}")))?;
     }
     store.ingest_group_message(
@@ -715,12 +830,7 @@ fn withdrawing_a_published_question_is_visible_and_late_feishu_reply_stays_feedb
     let notice = store
         .group_outgoing(&binding, "https://tend.example")?
         .unwrap();
-    assert!(
-        notice
-            .text
-            .unwrap()
-            .contains("已撤回待决定问题：Approve deployment?")
-    );
+    assert!(text(&notice).contains("已撤回待决定问题：Approve deployment?"));
     store.ingest_group_message(
         &binding,
         "oc_test",

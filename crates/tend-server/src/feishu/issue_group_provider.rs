@@ -79,6 +79,12 @@ fn text_body(text: &str) -> Value {
     json!({"msg_type":"text", "content":json!({"text":text}).to_string()})
 }
 
+pub(super) const REPORT_REQUEST_LIMIT: usize = 30_000;
+
+pub(super) fn report_body(chat: &str, uuid: &str, content: &str) -> Value {
+    json!({"msg_type":"post", "content":content, "uuid":uuid, "receive_id":chat})
+}
+
 impl Reader {
     fn group_identity(&self) -> Result<()> {
         self.access()
@@ -368,10 +374,23 @@ impl Reader {
     }
 
     pub(super) fn group_send(&self, chat: &str, key: &str, text: &str) -> Result<String> {
-        ensure!(provider_id(chat, "oc_"), "invalid Feishu group ID");
         let mut body = text_body(text);
         body["uuid"] = json!(request_key(key)?);
         body["receive_id"] = json!(chat);
+        self.send_group_body(chat, body)
+    }
+
+    pub(super) fn group_send_report(&self, chat: &str, key: &str, content: &str) -> Result<String> {
+        let body = report_body(chat, &request_key(key)?, content);
+        ensure!(
+            body.to_string().len() < REPORT_REQUEST_LIMIT,
+            "Feishu report part exceeds request budget"
+        );
+        self.send_group_body(chat, body)
+    }
+
+    fn send_group_body(&self, chat: &str, body: Value) -> Result<String> {
+        ensure!(provider_id(chat, "oc_"), "invalid Feishu group ID");
         let data = self.group_bot_api(
             "POST",
             "/open-apis/im/v1/messages",

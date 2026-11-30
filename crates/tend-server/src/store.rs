@@ -127,7 +127,8 @@ const ISSUE_GROUP_SCHEMA: i64 = 70;
 const BOARD_IDLE_BACKLOG_SCHEMA: i64 = 71;
 const ISSUE_ANSWER_PROVENANCE_SCHEMA: i64 = 72;
 const ISSUE_INPUT_RECEIPTS_SCHEMA: i64 = 73;
-pub(crate) const SCHEMA_VERSION: i64 = ISSUE_INPUT_RECEIPTS_SCHEMA;
+const ISSUE_GROUP_REPORT_PARTS_SCHEMA: i64 = 74;
+pub(crate) const SCHEMA_VERSION: i64 = ISSUE_GROUP_REPORT_PARTS_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -479,6 +480,9 @@ impl Store {
         }
         if version < ISSUE_INPUT_RECEIPTS_SCHEMA {
             issue_receipts::migrate(&tx)?;
+        }
+        if version < ISSUE_GROUP_REPORT_PARTS_SCHEMA {
+            feishu_groups::migrate_report_parts(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

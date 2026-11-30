@@ -801,7 +801,14 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
             (
                 IssueInputCause::IssueMessage { message: saved },
                 IssueInputCause::IssueMessage { message: supplied },
-            ) => compare_projection(&mut saved.owner_source, &supplied.owner_source),
+            ) => {
+                let source = compare_projection(&mut saved.owner_source, &supplied.owner_source);
+                let quote = compare_projection(
+                    &mut saved.feishu_report_quote,
+                    &supplied.feishu_report_quote,
+                );
+                (source.0 || quote.0, source.1 || quote.1)
+            }
             (
                 IssueInputCause::AttentionAnswered {
                     user_source: original_user,
@@ -1044,6 +1051,49 @@ mod feishu_group_tests {
     use crate::{config::Config, tools};
     use serde_json::json;
     use std::path::Path;
+
+    #[test]
+    fn report_quote_projection_can_arrive_after_the_original_input_receipt() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE received_assignments(id TEXT PRIMARY KEY, execution_state TEXT);
+             CREATE TABLE local_runs(id TEXT PRIMARY KEY);
+             CREATE TABLE local_attention_stop_fences(assignment_id TEXT);
+             INSERT INTO received_assignments VALUES('assignment','waiting');
+             INSERT INTO local_runs VALUES('run');",
+        )?;
+        create_tables(&db)?;
+        let original: IssueDelivery = serde_json::from_value(json!({
+            "assignment_id":"assignment", "input_id":"feedback", "child_issue_id":"issue",
+            "child_task_id":"task", "kind":"issue_message", "summary":"Original Feishu quote.",
+            "message":{"id":"feedback", "issue_id":"issue", "issue_title":"Fixture",
+                       "kind":"user", "author":"飞书 · Ada", "text":"feedback"}
+        }))?;
+        accept_input(&db, &original)?;
+        db.execute_batch(
+            "UPDATE local_issue_inputs SET run_id='run';
+             UPDATE received_assignments SET execution_state='finished';",
+        )?;
+        let mut projection = serde_json::to_value(&original)?;
+        projection["message"]["feishu_report_quote"] =
+            json!({"report_id":"report", "part":2, "provider_message_id":"om_second"});
+        let projected: IssueDelivery = serde_json::from_value(projection.clone())?;
+        accept_input(&db, &projected)?;
+        accept_input(&db, &original)?;
+        assert_eq!(run_inputs(&db, "run")?, [projected.input]);
+        assert_eq!(
+            db.query_row(
+                "SELECT execution_state FROM received_assignments",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "finished"
+        );
+        projection["message"]["feishu_report_quote"]["report_id"] = json!("wrong_report");
+        assert!(accept_input(&db, &serde_json::from_value(projection)?).is_err());
+        Ok(())
+    }
 
     #[test]
     fn claimed_turn_accepts_one_offline_group_operation() -> Result<()> {

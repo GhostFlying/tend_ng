@@ -45,6 +45,7 @@ DIRECT_CASES = {
     "Check stage support across a Server upgrade.": ("stage-compat", "issue-router"),
     "请设计任务摘要导出，等我批准对应版本后再实现。飞书 Queue fixture。": ("Feishu Queue fixture", "implementation"),
     "Hold the only slot for the Feishu Queue fixture.": ("Feishu Queue blocker", "implementation"),
+    "Deliver the formal report fixture to the bound Feishu group.": ("Formal report fixture", "implementation"),
 }
 DIRECT_REVIEW_REPLY = "Review the example candidate."
 DIRECT_STAGE_REPLY = "Close the delivered example plan."

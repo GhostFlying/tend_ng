@@ -103,16 +103,55 @@ elif method == "PUT" and path.startswith("/open-apis/im/v1/messages/om_"):
 elif method == "POST" and path.endswith("/messages"):
     chat = body["receive_id"]
     assert identity == "bot" and chat in chats
-    text = json.loads(body["content"])["text"]
+    content = json.loads(body["content"])
+    if body["msg_type"] == "post":
+        post = content["zh_cn"]
+        assert post["title"].startswith("交付报告")
+        rendered = [post["title"]]
+        for [node] in post["content"]:
+            # Structured post fields are not parsed as text-message markup.
+            # A raw text message or a Markdown/@ node is not a literal report.
+            assert node["tag"] in {"text", "a", "code_block"}
+            if node["tag"] == "text":
+                assert node == {"tag": "text", "text": node["text"], "un_escape": False}
+            elif node["tag"] == "a":
+                assert node["href"] == node["text"]
+            rendered.append(node["text"])
+        text = "\n".join(rendered)
+    else:
+        assert body["msg_type"] == "text"
+        text = content["text"]
     key = body["uuid"]
     mid = "om_" + key
+    if (root / "report-case.json").exists() and text.startswith("交付报告"):
+        assert body["msg_type"] == "post" and 0 < len(key) <= 50
+        assert len(args[args.index("--data") + 1].encode("utf-8")) < 30_000
     with db:
         db.execute("INSERT INTO attempts VALUES(?,?)", (key, text))
         db.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?,?,?,?,?,?)",
                    (mid, int(time.time() * 1000), "app", "cli_group", "Tend", text, None, chat))
+        assert tuple(db.execute("SELECT text,chat FROM messages WHERE id=?", (mid,)).fetchone()) == (text, chat)
+        if body["msg_type"] == "post":
+            db.execute("INSERT OR IGNORE INTO posts VALUES(?,?)", (mid, body["content"]))
+            assert db.execute("SELECT content FROM posts WHERE id=?", (mid,)).fetchone()[0] == body["content"]
         first = db.execute("SELECT count(*) FROM attempts WHERE key=?", (key,)).fetchone()[0] == 1
-    if first and ("OWNER-ANSWER" in text or text.startswith("已关联 PR / MR\n")):
+    lose_report = root / "lose-report-receipt"
+    lost_report = lose_report.exists() and text.startswith(lose_report.read_text())
+    if first and ("OWNER-ANSWER" in text or text.startswith("已关联 PR / MR\n")
+                  or lost_report):
         # Feishu accepted the message before the CLI lost its reply.
+        quote = root / "quote-lost-report"
+        if lost_report and quote.exists():
+            quote.unlink()
+            first_part = text.split(" · 正文 ", 1)[0] + " · 正文 1/"
+            [first_id] = db.execute("SELECT id FROM messages WHERE chat=? AND instr(text,?)=1",
+                                    (chat, first_part)).fetchone()
+            received = int(time.time()) * 1000 - 2
+            with db:
+                db.executemany("INSERT INTO messages VALUES(?,?,'user','ou_colleague','Ada',?,?,?)", [
+                    ("om_quote_part_1", received, "Quote confirmed report part", first_id, chat),
+                    ("om_quote_part_2", received + 1, "Quote unconfirmed report part", mid, chat),
+                ])
         sys.exit(4)
     data = {"message_id": mid}
 elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1/messages/mget"):
@@ -128,10 +167,12 @@ elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1
                           (chat, int(params["start_time"]) * 1000, int(params["end_time"]) * 1000)).fetchall()
     items = []
     for row in rows:
+        post = db.execute("SELECT content FROM posts WHERE id=?", (row["id"],)).fetchone()
         item = {"message_id": row["id"], "chat_id": row["chat"], "create_time": str(row["created"]),
-                "msg_type": "text", "sender": {"sender_type": row["author_type"], "id": row["author"],
+                "msg_type": "post" if post else "text",
+                "sender": {"sender_type": row["author_type"], "id": row["author"],
                 "id_type": "app_id" if row["author_type"] == "app" else "open_id", "sender_name": row["name"]},
-                "body": {"content": json.dumps({"text": row["text"]})}}
+                "body": {"content": post[0] if post else json.dumps({"text": row["text"]})}}
         if row["parent"]:
             item.update(parent_id=row["parent"], thread_id="omt_discussion")
         extra = db.execute("SELECT fields FROM message_meta WHERE id=?", (row["id"],)).fetchone()

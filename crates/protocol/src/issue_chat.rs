@@ -44,6 +44,14 @@ pub struct IssueNativeReply {
     pub user_message_ids: Vec<String>,
 }
 
+/// Read-side association with a formal report part in the same Feishu group.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct FeishuReportQuote {
+    pub report_id: String,
+    pub part: u64,
+    pub provider_message_id: String,
+}
+
 /// Exact directory target for a structured, named author on a user read.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -120,6 +128,8 @@ pub struct IssueMessage {
     /// Only projected on Owner delivery, never used to authorize a write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_source: Option<crate::OwnerMessageSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_report_quote: Option<FeishuReportQuote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_link: Option<AgentDefinitionLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

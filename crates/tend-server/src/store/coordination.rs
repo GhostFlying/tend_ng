@@ -1334,6 +1334,7 @@ mod tests {
                 kind,
                 author: "sender".into(),
                 owner_source: None,
+                feishu_report_quote: None,
                 agent_link: None,
                 agent_preview: None,
                 artifacts: Vec::new(),

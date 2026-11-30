@@ -24,10 +24,10 @@ def respond(request, result):
     send(id=request["id"], result=result)
 
 
-def call(tool, arguments):
+def call(tool, arguments, call_id=None):
     request_id = str(uuid.uuid4())
     send(id=request_id, method="item/tool/call", params={
-        "threadId": thread, "turnId": turn, "callId": request_id,
+        "threadId": thread, "turnId": turn, "callId": call_id or request_id,
         "tool": tool, "arguments": arguments,
     })
     reply = read()["result"]
@@ -68,6 +68,38 @@ def native_reply(question):
     return {"itemsView": "summary", "items": [answer]}, items
 
 
+def report_fixture(case):
+    def save(name, receipt):
+        (root / f"{name}-receipt").write_text(receipt["operation_id"])
+
+    def report(name, files=()):
+        arguments = {"summary": case[name], "artifact_ids": list(files)}
+        call_id = f"fixture-report-{name}"
+        receipt = call("tend_report_result", arguments, call_id)
+        assert call("tend_report_result", arguments, call_id)["operation_id"] == receipt["operation_id"]
+        save(name, receipt)
+
+    def file(name, content):
+        path = Path(name + ".txt")
+        path.write_bytes(content.encode("utf-8"))
+        receipt = call("tend_submit_artifact", {"path": str(path)})
+        save(name, receipt)
+        return receipt["operation_id"]
+
+    report("before")
+    wait_file("report-bound")
+    report("short")
+    report("short_literal")
+    available = file("available", case["original"])
+    wait_file("report-has-original")
+    missing = file("missing", "This upload is held by the fixture proxy.")
+    report("long", (available, missing))
+    wait_file("report-send-interrupted")
+    report("interrupted")
+    wait_file("report-stopped")
+    report("after")
+
+
 respond(read(), {})
 assert read()["method"] == "initialized"
 start = read()
@@ -92,7 +124,13 @@ inputs = work_context(items)["child_inputs"] if len(items) > 1 else []
 messages = [i for i in inputs if i["kind"] == "issue_message"]
 terminal = {}
 native_items = []
-if (root / "queue-mode").exists():
+if (root / "report-case.json").exists():
+    if messages:
+        with (root / "report-quotes.jsonl").open("a") as output:
+            output.write(json.dumps(messages) + "\n")
+    else:
+        report_fixture(json.loads((root / "report-case.json").read_text()))
+elif (root / "queue-mode").exists():
     task = assignment["task_id"]
     issue = assignment["issue_id"]
     with (root / "queue-inputs.jsonl").open("a") as output:

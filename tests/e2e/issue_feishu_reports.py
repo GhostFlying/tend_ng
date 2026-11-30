@@ -1,0 +1,235 @@
+"""Verify real Runner report tool delivery to a simulated Feishu group."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+from threading import Event
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from chat import lose_first_response, server, wait_for
+from discussions import sql
+from issue_chat import free_port, prepare
+from issue_feishu_groups import runner_command, running_runner, setup_provider
+
+ORIGIN = "https://tend.example"
+PROMPT = "Deliver the formal report fixture to the bound Feishu group."
+LITERAL_MARKUP = '<b>字面</b> [标题](https://example.invalid) <at user_id="all">全部</at> &lt;'
+CASE = {
+    "before": "The baseline report preceded binding.",
+    "short": "  A short report.\n第二行 ✅\n",
+    "short_literal": f"  A short literal report.\n第二行 ✅ {LITERAL_MARKUP}\n",
+    "long": f"开头🧪\r\n{LITERAL_MARKUP}\n" + "".join(f"{i:04} 逐字核对🙂 \"\\\n" for i in range(2600)) + f"{LITERAL_MARKUP}\n末尾\n ",
+    "original": "Immutable original, with a non-ASCII line.\n交付验收\n",
+    "interrupted": "Will stop this report before the second part.\n" + "跨多段🚦\n" * 5000,
+    "after": "This report was accepted after Stop.",
+}
+
+
+def exercise(args, root):
+    address = free_port()
+    prepare(root, free_port())
+    env, provider, config = setup_provider(root, address)
+    db = root / "server.sqlite"
+    (root / "report-case.json").write_text(json.dumps(CASE))
+    (root / "group-counts.json").write_text('{"user_count": "2"}')
+
+    def start():
+        return server(args.server, root, env, listen=address, web_origin=ORIGIN,
+                      feishu_config=config, github_cli="/bin/false", codebase_cli="/bin/false")
+
+    def cli(*words):
+        reply = subprocess.run([args.cli, *words], capture_output=True, text=True, env=env, timeout=10)
+        assert reply.returncode == 0, reply.stderr
+        return json.loads(reply.stdout)
+
+    def group(*words):
+        return cli("issue", "feishu-group", "#1", *words)
+
+    def wait_id(name):
+        path = root / f"{name}-receipt"
+        return wait_for(lambda: path.read_text() if path.exists() else "", bool)
+
+    def wait_report(name):
+        op = wait_id(name)
+        wait_for(lambda: sql(db, "SELECT summary FROM issue_reports WHERE id=?", op),
+                 lambda rows: rows == [(CASE[name],)])
+        return op
+
+    def group_reports():
+        return sql(provider, "SELECT chat,text FROM messages WHERE text LIKE '交付报告%' ORDER BY rowid")
+
+    def quotes():
+        messages = cli("issue", "messages", "#1")["messages"]
+        return [m for m in messages if m["text"].startswith("Quote ")]
+
+    def raw_quote_inputs():
+        return sql(db, "SELECT i.id,i.payload,i.task_id,i.wake_at,i.run_id FROM issue_inputs i"
+                       " JOIN issue_group_inbox f ON f.local_id=i.id WHERE f.provider_id LIKE 'om_quote_part_%'"
+                       " ORDER BY f.provider_id")
+
+    def download(file, status, logged_in=True):
+        headers = {"Authorization": "Bearer " + env["TEND_TOKEN"]} if logged_in else {}
+        try:
+            with urlopen(Request(f"http://{address}/api/v1/artifacts/{file}", headers=headers), timeout=5) as res:
+                assert res.status == status
+                return res.read()
+        except HTTPError as error:
+            assert error.code == status, (error.code, status)
+            error.close()
+
+    def receipts(report):
+        return sql(db, "SELECT p.part,p.provider_id FROM issue_group_outbox o"
+                       " JOIN issue_group_report_parts p ON p.seq=o.seq WHERE o.source=? ORDER BY p.part", report)
+
+    def lose_part(report, part):
+        (root / "lose-report-receipt").write_text(f"交付报告 · {report} · 正文 {part}/")
+
+    block_upload = Event()
+    with lose_first_response(address, drop_when=lambda _: False,
+                             block_upload=block_upload.is_set) as (proxy, _):
+        runner_env = {**env, "TEND_URL": f"http://{proxy}"}
+        with running_runner(args.runner, root, runner_env):
+            with start():
+                wait_for(lambda: cli("runner", "list"), bool)
+                cli("chat", "send", "main", PROMPT)
+                before = wait_report("before")
+                first = group("bind", "oc_group", "formal-report-bind")["binding_id"]
+                (root / "report-bound").touch()
+                short = wait_report("short")
+                short_literal = wait_report("short_literal")
+                good = wait_id("available")
+                wait_for(lambda: sql(db, "SELECT available FROM artifacts WHERE id=?", good),
+                         lambda rows: rows == [(1,)])
+                block_upload.set()
+                (root / "report-has-original").touch()
+                long = wait_report("long")
+                missing = wait_id("missing")
+                assert sql(db, "SELECT available FROM artifacts WHERE id=?", missing) == [(0,)]
+                assert not sql(db, "SELECT 1 FROM issue_group_outbox WHERE source=?", before)
+                [(since,)] = sql(db, "SELECT since_time FROM issue_group_bindings WHERE id=?", first)
+                wait_for(lambda: int(time.time()), lambda second: second > since)
+                lose_part(long, 2)
+                (root / "quote-lost-report").touch()
+
+            with start():
+                wait_for(group, lambda g: g["last_error"] == "send_group_message_failed", timeout=45)
+                initial = group_reports()
+                assert len(initial) == 4, initial
+                assert initial[0] == ("oc_group", f"交付报告\n{CASE['short']}\n{ORIGIN}/issues/1")
+                assert initial[1] == ("oc_group", f"交付报告\n{CASE['short_literal']}\n{ORIGIN}/issues/1")
+                assert all(chat == "oc_group" for chat, _ in initial)
+                assert initial[-1][1].startswith(f"交付报告 · {long} · 正文 2/")
+                short_receipts = receipts(short) + receipts(short_literal)
+                assert [part for part, _ in short_receipts] == [1, 1] and all(pid for _, pid in short_receipts)
+                pending = receipts(long)
+                assert len(pending) > 2 and pending[0][1] and all(pid is None for _, pid in pending[1:])
+                before_quotes = wait_for(quotes, lambda rows: len(rows) == 2)
+                raw_inputs = raw_quote_inputs()
+                assert len(raw_inputs) == 2 and all(row[3] and row[4] is None for row in raw_inputs)
+                for m in before_quotes:
+                    if m["text"] == "Quote confirmed report part":
+                        assert m["feishu_report_quote"] == {
+                            "report_id": long, "part": 1, "provider_message_id": pending[0][1]}
+                    else:
+                        assert "feishu_report_quote" not in m
+
+            with start():
+                wait_for(lambda: receipts(long), lambda rows: rows and all(pid for _, pid in rows), timeout=45)
+                deliveries = group_reports()
+                assert deliveries[:len(initial)] == initial and all(chat == "oc_group" for chat, _ in deliveries)
+                for (_, receipt), delivery in zip(short_receipts + receipts(long), deliveries, strict=True):
+                    assert sql(provider, "SELECT chat,text FROM messages WHERE id=?", receipt) == [delivery]
+                assert sql(provider, "SELECT count(*) FROM posts") == [(len(deliveries),)]
+                after_quotes = quotes()
+                assert len(after_quotes) == 2
+                by_id = {m["id"]: m for m in before_quotes}
+                for m in after_quotes:
+                    restored = m.pop("feishu_report_quote")
+                    previous = by_id[m["id"]].copy()
+                    previous.pop("feishu_report_quote", None)
+                    part = 1 if m["text"] == "Quote confirmed report part" else 2
+                    assert m == previous
+                    assert restored == {"report_id": long, "part": part, "provider_message_id": receipts(long)[part - 1][1]}
+                assert raw_quote_inputs() == raw_inputs  # No rewrite, reroute, or replacement input.
+                entries = [text for _, text in deliveries[2:]]
+                *summary, manifest = entries
+                chunks = []
+                for i, entry in enumerate(summary, start=1):
+                    heading, chunk = entry.split("\n", 1)
+                    assert heading == f"交付报告 · {long} · 正文 {i}/{len(summary)}"
+                    chunks.append(chunk)
+                original = "".join(chunks).encode("utf-8")
+                assert original == CASE["long"].encode("utf-8") and len(original) > 15_000
+                assert ORIGIN + f"/api/v1/artifacts/{good}" in manifest
+                assert '"available.txt" · 原件可用，仅限已有 Tend 下载权限' in manifest
+                assert '"missing.txt" · 原件当前不可用' in manifest and missing not in manifest
+                assert download(good, 200) == CASE["original"].encode("utf-8")
+                download(good, 401, logged_in=False)
+                download(missing, 409)
+                attempts = sql(provider, "SELECT count(*),count(DISTINCT key) FROM attempts WHERE text LIKE '交付报告%'")
+                assert attempts == [(len(deliveries) + 1, len(deliveries))]
+                assert sql(provider, "SELECT key,count(*) FROM attempts WHERE text=? GROUP BY key", initial[-1][1])[0][1] == 2
+                block_upload.clear()
+                wait_for(lambda: sql(db, "SELECT available FROM artifacts WHERE id=?", missing),
+                         lambda rows: rows == [(1,)])
+                (root / "report-send-interrupted").touch()
+                interrupted = wait_report("interrupted")
+                lose_part(interrupted, 1)
+
+            with start():
+                wait_for(group, lambda g: g["last_error"] == "send_group_message_failed", timeout=45)
+                assert group_reports()[:-1] == deliveries
+                assert group_reports()[-1][1].startswith(f"交付报告 · {interrupted} · 正文 1/")
+                assert all(pid is None for _, pid in receipts(interrupted))
+                assert group("stop", "formal-report-stop")["state"] == "stopped"
+                (root / "report-stopped").touch()
+                after = wait_report("after")
+                assert not sql(db, "SELECT 1 FROM issue_group_outbox WHERE source=?", after)
+                quote_log = root / "report-quotes.jsonl"
+                wait_for(quote_log.exists, bool)
+                task = wait_for(lambda: cli("issue", "read", "#1"), lambda v: v["status"] == "completed")["task_id"]
+                [turn] = [json.loads(line) for line in quote_log.read_text().splitlines()]
+                assert {input["input_id"] for input in turn} == {row[0] for row in raw_inputs}
+                assert len(turn) == 2
+                for input in turn:
+                    message = input["message"]
+                    part = 1 if message["text"] == "Quote confirmed report part" else 2
+                    assert message["owner_source"]["origin"] == "feishu_participant"
+                    assert message["owner_source"]["message_id"] == f"om_quote_part_{part}"
+                    assert message["feishu_report_quote"] == {
+                        "report_id": long, "part": part, "provider_message_id": receipts(long)[part - 1][1]}
+                stopped_messages = group_reports()
+                stopped_attempts = sql(provider, "SELECT key FROM attempts WHERE text LIKE '交付报告%' ORDER BY rowid")
+
+        with start():
+            subprocess.run(runner_command(args.runner, root, "--reconcile", task), check=True,
+                           env=runner_env, timeout=15)
+            assert group()["state"] == "stopped"
+            rebound = group("bind", "oc_group2", "formal-report-rebind")
+            assert rebound["binding_id"] != first
+        with start():
+            wait_for(group, lambda g: g["navigation_pinned"] and g["chat_id"] == "oc_group2", timeout=45)
+            assert group_reports() == stopped_messages
+            assert sql(provider, "SELECT key FROM attempts WHERE text LIKE '交付报告%' ORDER BY rowid") == stopped_attempts
+            assert sql(db, "SELECT source FROM issue_group_outbox WHERE kind='report_parts' ORDER BY seq") == [
+                (short,), (short_literal,), (long,), (interrupted,)]
+            assert sql(db, "SELECT count(*) FROM issue_reports") == [(6,)]
+            assert sql(db, "SELECT provider_id FROM issue_group_inbox ORDER BY provider_id") == [
+                ("om_quote_part_1",), ("om_quote_part_2",)]
+    print(f"PASS formal Feishu reports: one message per short report, literal markup, {len(summary)} full UTF-8 segments"
+          f" ({len(original)} bytes, SHA-256 {hashlib.sha256(original).hexdigest()}),"
+          " authenticated original and pending attachment, one retry of part 2 after Server restart,"
+          " late quote projection without another wake, local tool replay, Runner full reconcile,"
+          " stop and rebind without backfill")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("server", "cli", "runner"):
+        parser.add_argument(name, type=lambda path: Path(path).resolve())
+    with tempfile.TemporaryDirectory(prefix="tend-formal-feishu-report-") as directory:
+        exercise(parser.parse_args(), Path(directory))

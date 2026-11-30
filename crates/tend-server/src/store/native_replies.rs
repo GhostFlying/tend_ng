@@ -529,6 +529,7 @@ mod tests {
             kind: IssueMessageKind::Agent,
             author: "Laurel".into(),
             owner_source: None,
+            feishu_report_quote: None,
             agent_link: None,
             agent_preview: None,
             artifacts: Vec::new(),
