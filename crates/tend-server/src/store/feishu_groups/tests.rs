@@ -47,6 +47,63 @@ fn count(db: &Connection, sql: &str) -> Result<i64> {
 }
 
 #[test]
+fn pull_notices_follow_the_current_binding_and_ignore_observations() -> Result<()> {
+    let (mut store, parent) = setup()?;
+    let child = store.change_group("child", "child-group", "create", None)?;
+    let child_id = child["binding_id"].as_str().unwrap();
+    let pull = protocol::PullRef::parse("https://github.com/example/guide/pull/7").unwrap();
+    let later = protocol::PullRef::parse("https://github.com/example/guide/pull/8").unwrap();
+
+    // A pending group's initial navigation will include its pre-existing link.
+    crate::store::pull::bind(&store.db, "child", &pull, None)?;
+    store.activate_group(child_id, "oc_child")?;
+    let child = store
+        .active_groups()?
+        .into_iter()
+        .find(|b| b.id == child_id)
+        .unwrap();
+    crate::store::pull::bind(&store.db, "child", &later, None)?;
+    assert!(
+        store
+            .group_outgoing(&parent, "https://tend.example")?
+            .is_none()
+    );
+    let notice = store
+        .group_outgoing(&child, "https://tend.example")?
+        .unwrap();
+    assert_eq!(
+        notice.text.unwrap().lines().last(),
+        Some(later.url().as_str())
+    );
+    store.group_outcome(notice.seq, Some("om_pull"))?;
+    for ci in ["pending", "success"] {
+        let facts = protocol::PullFacts {
+            title: "Example".into(),
+            state: "open".into(),
+            draft: false,
+            head_sha: "head".into(),
+            ci: Some(ci.into()),
+            head_branch: None,
+            head_repository: None,
+            merge_commit_sha: None,
+        };
+        store.observe_pull(&later, Ok((facts, vec![])))?;
+    }
+    assert!(
+        store
+            .group_outgoing(&child, "https://tend.example")?
+            .is_none()
+    );
+    store.change_group("issue", "stop-parent", "stop", None)?;
+    crate::store::pull::bind(&store.db, "issue", &later, None)?;
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_outbox")?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn group_discussion_batches_then_exact_owner_answer_flushes_the_prefix() -> Result<()> {
     let (mut store, b) = setup()?;
     attention::register(

@@ -371,6 +371,7 @@ impl Store {
                 SELECT 1 FROM issue_native_replies f WHERE f.message_id=issue_messages.id AND (f.explicit_message_id IS NOT NULL OR f.result_id IS NOT NULL))",
                 [&source],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?
                 .map(|(author,text)|format!("{}\n{text}\n{link}#message-{source}",if author=="user" {"Issue 留言".to_owned()}else{author})),
+            "pull_link" => Some(format!("已关联 PR / MR\n{source}")),
             "artifact"=>Some(self.db.query_row("SELECT name FROM artifacts WHERE id=?",[&source],|r|r.get::<_,String>(0))?)
                 .map(|name|format!("交付 · {name}\n{origin}{}",protocol::artifact_path(&source))),
             "attention_answer" => Some(self.db.query_row(

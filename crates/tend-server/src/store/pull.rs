@@ -90,6 +90,14 @@ pub(super) fn bind(
         "INSERT INTO issue_pulls VALUES (?1, ?2) ON CONFLICT DO NOTHING",
         params![issue, url],
     )?;
+    if inserted != 0 {
+        // Existing links reach a new group in its initial navigation message.
+        db.execute(
+            "INSERT INTO issue_group_outbox(binding,kind,source)
+             SELECT id,'pull_link',?2 FROM issue_group_bindings WHERE issue_id=?1 AND state='active'",
+            params![issue, url],
+        )?;
+    }
     if pull.provider == PullProvider::Codebase {
         if inserted != 0 {
             super::codebase_comments::bind(db, issue, &url, prelink)?;

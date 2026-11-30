@@ -103,7 +103,7 @@ elif method == "POST" and path.endswith("/messages"):
         db.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?,?,?,?,?,?)",
                    (mid, int(time.time() * 1000), "app", "cli_group", "Tend", text, None, chat))
         first = db.execute("SELECT count(*) FROM attempts WHERE key=?", (key,)).fetchone()[0] == 1
-    if "OWNER-ANSWER" in text and first:
+    if first and ("OWNER-ANSWER" in text or text.startswith("已关联 PR / MR\n")):
         # Feishu accepted the message before the CLI lost its reply.
         sys.exit(4)
     data = {"message_id": mid}

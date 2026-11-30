@@ -57,7 +57,7 @@ def run(args, root):
 
     def start():
         return server(args.server, root, env, listen=address, web_origin="https://tend.example",
-                      feishu_config=config, github_cli="/bin/false")
+                      feishu_config=config, github_cli="/bin/false", codebase_cli="/bin/false")
 
     def cli(*words):
         raw = subprocess.run([args.cli, *words], capture_output=True, text=True, env=env, timeout=10)
@@ -78,6 +78,8 @@ def run(args, root):
                      lambda rows: any(m.get("reply_to") == original and m.get("issue_ids") for m in rows))
             wait_for(lambda: (root / "owner-ready").exists(), bool)
             assert group()["state"] == "unbound"
+            first_pull = "https://github.com/example/guide/pull/7"
+            cli("pr", "link", "#1", first_pull, "initial-pr")
             receipt = group("bind", "oc_group", "bind-once")
             assert receipt["chat_id"] == "oc_group" and receipt["state"] in {"active", "pending"}
             issue = receipt["issue_id"]
@@ -97,8 +99,11 @@ def run(args, root):
             assert colleague["author"] == "飞书 · Ada" and owner["author"] == "飞书 · 你"
             assert owner["reply_to"] == colleague["id"]
             assert group()["navigation_pinned"]
-            pull = "https://github.com/example/guide/pull/7"
-            cli("pr", "link", "#1", pull, "associate-pr")
+            [(nav_id, nav_text)] = sql(provider, "SELECT id,text FROM messages WHERE author_type='app' AND chat='oc_group'")
+            assert nav_text.splitlines()[-1] == first_pull
+            pull = "https://code.byted.org/example/guide/merge_requests/8"
+            for operation in ("associate-mr", "associate-mr", "associate-mr-again"):
+                assert cli("pr", "link", "#1", pull, operation)["url"] == pull
             # Only fast-forward this fixture ledger's existing five-minute wake.
             expire_child_window(root, "issue_message")
             answer = wait_for(timeline, lambda r: any(m["text"] == "OWNER-ANSWER" for m in r))
@@ -118,11 +123,19 @@ def run(args, root):
                     "author": message["author"], "author_id": author_id, "created_at": message["created_at"],
                 }
 
-        # The bot sends, the provider persists the write, but its first receipt is lost.
+        # Recover the newly linked MR after the provider accepted the send and lost its receipt.
+        notice = "已关联 PR / MR\n" + pull
         with start():
             wait_for(lambda: group()["last_error"], lambda s: s == "send_group_message_failed", timeout=45)
-            assert sql(provider, "SELECT count(*) FROM messages WHERE text LIKE '%OWNER-ANSWER%'") == [(1,)]
-            assert sql(provider, "SELECT count(*) FROM messages WHERE text LIKE ?", ("%" + pull + "%")) == [(1,)]
+            assert sql(provider, "SELECT chat,text FROM messages WHERE text=?", notice) == [("oc_group", notice)]
+            [(edited,)] = sql(provider, "SELECT text FROM messages WHERE id=?", nav_id)
+            assert edited.splitlines()[-2:] == [first_pull, pull]
+        # The bot sends the Owner's reply; its first receipt is also lost.
+        with start():
+            wait_for(lambda: sql(provider, "SELECT count(*) FROM messages WHERE text LIKE '%OWNER-ANSWER%'"),
+                     lambda r: r == [(1,)], timeout=45)
+            assert sql(provider, "SELECT count(*),count(DISTINCT key) FROM attempts WHERE text=?", notice) == [(2, 1)]
+            assert sql(provider, "SELECT count(*) FROM messages WHERE text=?", notice) == [(1,)]
         time.sleep(1.1)
         with start():
             wait_for(lambda: sql(provider, "SELECT count(*) FROM attempts WHERE text LIKE '%OWNER-ANSWER%'"),
@@ -160,6 +173,8 @@ def run(args, root):
         with start():
             created = wait_for(group, lambda g: g["state"] == "active" and g["navigation_pinned"], timeout=45)
             assert created["chat_id"] == "oc_group2"
+            [(new_nav,)] = sql(provider, "SELECT text FROM messages WHERE chat='oc_group2'")
+            assert new_nav.splitlines()[-2:] == [first_pull, pull]
             for operation in ("create-once", "confirm-existing"):
                 assert group("create", operation)["binding_id"] == created["binding_id"]
             assert sql(provider, "SELECT owner,type FROM creations") == [("ou_owner", "private")]
@@ -172,7 +187,7 @@ def run(args, root):
             fallback = wait_for(group, lambda g: g["state"] == "active" and g["navigation_pinned"], timeout=45)
             assert fallback["chat_id"] == "oc_group3"
             assert sql(provider, "SELECT avatar FROM creations ORDER BY rowid") == [("img_avatar_1",), (None,)]
-    print("PASS Issue Feishu group: private bot-created group with avatar, lost creation receipt and default avatar fallback, bound CLI, user history and thread replies, batched Owner turn, bot pin and reply, restart replay and stop")
+    print("PASS Issue Feishu group: private bot-created group with avatar, lost creation receipt and default avatar fallback, bound CLI, user history and thread replies, batched Owner turn, initial PR navigation, one new MR notice and updated pin after lost send receipt, bot reply, restart replay and stop")
 
 
 if __name__ == "__main__":
