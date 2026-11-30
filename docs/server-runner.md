@@ -154,6 +154,8 @@ PR #185 还处理过一条启动前检查。旧版会提交 Git 改动的任务�
 
 Runner 核实目标是自己管理的目录，相关 Task 已结束、目录占用已释放，且相关执行已停妥后才回收。回收和同一目录的新占用互斥，结果沿原操作 ID 保存与回传。尚有占用时，记录具体原因供 CLI 查询。
 
+普通 Attention 撤回以可选的 `attention_withdrawal` 回执能力协商。新 Runner 在本地持久受理，使用独立的 `withdraw_attention` 工作操作。Server 只用已领取的原 Run 和 Assignment 核对当前 Owner。在同一事务写入原操作和撤回历史，并从 `confirmed_operations` 中在 `applied_attention_withdrawals` 单独确认实际解除等待的操作。已答、已撤回、结构化或其他不适用的目标保留原事实，确认操作收件但不解除等待。丢响应时重传原操作，得到同一结果。接替时不再转交已经确认撤回的等待。来自 Task 全量对账的旧响应不会覆盖后继已收到的同一输入。Runner 按已领取 Assignment 的本地收件顺序，只向后续 Assignment 转移尚未消费的同一输入，不改写已记录的消费 Run。
+
 结构化方案批准的候选版本和决定仅由 Server 解释。同步响应可选地向 Runner 公告创作支持。跨 Runner 交接只传原等待义务，批准仍沿既有 `AttentionAnswered` 载荷传给原 Task，不要求旧 Runner 识别新输入种类。
 
 ## 一期同步 API

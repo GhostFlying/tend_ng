@@ -81,7 +81,30 @@ pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Res
             return Ok(false);
         }
     }
-    let status = match &observation.phase {
+    // The withdrawal record precedes this Run stop in the ordered outbox.
+    // The Runner may not yet have received its ACK when it observed the stop.
+    // Keep the raw receipt immutable, and reconcile only that wait bit in
+    // the current projection. An already recorded real answer remains owed.
+    let mut reconciled = None;
+    if let RunPhase::Stopped {
+        waiting_for_attention: true,
+        ..
+    } = &observation.phase
+        && super::attention::withdrawal_removes_last_wait(db, &observation.task_id)?
+    {
+        let mut copy = observation.clone();
+        if let RunPhase::Stopped {
+            waiting_for_attention,
+            ..
+        } = &mut copy.phase
+        {
+            *waiting_for_attention = false;
+        }
+        reconciled = Some(copy);
+    }
+    let effective = reconciled.as_ref().unwrap_or(observation);
+    let projection = reconciled.as_ref().map(serde_json::to_string).transpose()?;
+    let status = match &effective.phase {
         RunPhase::Started
             if previous.is_none()
                 && observation.thread_id.is_some()
@@ -148,7 +171,7 @@ pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Res
             observation.run_id,
             observation.assignment_id,
             observation.task_id,
-            original
+            projection.as_deref().unwrap_or(&original)
         ],
     )?;
     for input in &observation.input_ids {
@@ -178,7 +201,7 @@ pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Res
     if matches!(status, "completed" | "failed") && observation.turn_id.is_some() {
         super::discovery::queue_automatic(db, observation)?;
     }
-    super::coordination::report_task_stop(db, observation)?;
+    super::coordination::report_task_stop(db, effective)?;
     Ok(true)
 }
 

@@ -686,13 +686,29 @@ impl Store {
         let waiting_for_review =
             !cancelled && coordination::waiting_for_review(&tx, assignment_id)?;
         let waiting_for_children = !cancelled
-            && !waiting_for_attention
             && !queued_input
             && (waiting_for_review || coordination::has_followup(&tx, assignment_id)?);
+        // A successful stop can already prove same-Task queued input. Otherwise
+        // do not start another native Run solely on an Attention wait that the
+        // Server might already have removed. Store the raw stop and the fence
+        // together, so late inputs and recovery follow the same decision.
+        let fenced = waiting_for_attention
+            && !waiting_for_children
+            && !waiting_for_external
+            && !queued_input
+            && coordination::attention_wait_covered_by_withdrawals(&tx, assignment_id)?;
+        if fenced {
+            tx.execute(
+                "INSERT INTO local_attention_stop_fences (assignment_id, run_id) VALUES (?1, ?2)",
+                params![assignment_id, run.id],
+            )?;
+        }
         let next_state = if cancelled {
             "cancelled"
         } else if queued_input
-            || (waiting_for_attention || waiting_for_children || waiting_for_external) && has_unread
+            || !fenced
+                && (waiting_for_attention || waiting_for_children || waiting_for_external)
+                && has_unread
         {
             "queued"
         } else if waiting_for_external {

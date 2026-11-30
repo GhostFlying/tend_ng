@@ -15,6 +15,8 @@ Tend 托管的每个新会话都向 Codex App Server 请求持久化的原生 th
 
 缺少证据的旧合同正常走原业务接续。已证实的配置不兼容或原 thread 不存在允许回退，并记录原因。启动、传输、resume 应答或 native 状态暂时未知时不放弃原业务 thread。已验证 idle 但无法读取前沿时，保留原 Run 重试且允许 Stop 停妥尚未提交的后继 Run。仅在已允许 fallback 后，若只发出 thread/start 而不知是否分配了空 thread，确认原分配进程退出且从未提交 turn 后可用同一准备 Run 再分配。若新 turn 有可能已提交，按该 Run client ID 或已确认 turn ID 查证，不重发 turn/start，不把原 turn 或已落盘工具操作当作新执行。无法证明时保留原 Run 与独占权供继续查证。跨代的显式复审沿已有新轮次契约，从原审阅历史和新候选开工。
 
+当前工作工具目录参与同一 Runner 的原生接续指纹以及同机接替签章。Codex 的 `thread/resume` 不重新注入 `dynamicTools`。当更新使本地目录出现 `tend_withdraw_attention` 后，已有等待 Task 收到正常输入、实际开启下一轮时，工具目录不匹配会沿既有接续机制在同一 workspace 和专用 home 启动一个兼容的新 thread。旧 Run 和原件保留，不重新派发 Task，也不自动唤醒等待。新 thread 恢复当前输入、原回执及仍未结算的问题 ID（旧交接证据可标记类型未知），包括早于近期回执窗口的原问题。正在执行的旧回合不原地换工具。
+
 ## 配置与保留
 
 - 使用服务专用、权限受限且可写的持久目录。Router 不配置有效 `CODEX_HOME` 时 Server 拒绝启动。Runner 没有专用启动器 home 或服务 `CODEX_HOME` 时不会启动 App Server。没有默认回退到个人 `~/.codex`。启动器必须遵守传入的 `CODEX_HOME`。支持回报 `codexHome` 的 App Server 若回报其他目录，Tend 不会提交 turn。

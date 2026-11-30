@@ -423,6 +423,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         runtime.proposal_approval.load(Ordering::Relaxed),
         runtime.stage_attention.load(Ordering::Relaxed),
         store.issue_rename_supported()?,
+        store.attention_withdrawal_supported()?,
     );
     let native_context =
         native_context(runtime, run, agent, app_server, &cwd, instructions, &tools)?;

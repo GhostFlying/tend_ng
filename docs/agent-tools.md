@@ -13,6 +13,8 @@
 - **取消转达。** Agent 依据原取消范围向自己委派的子项传达取消，使用工具向明确的 Task 提交停止控制，并按原操作查询受理、送达及实际停妥证据。 [取消与逐级停止](task-lifecycle.md#取消与逐级停止)
 - **审阅记录。** Work Agent 在当前工作子 Issue 登记原生 subagent 审阅的候选、范围和结论，并关联 Runner 观察到的子 thread 和结果。Runner 依据 App Server 的原生终态或历史确认执行状态。 [独立审阅](task-lifecycle.md#独立审阅)
 
+- **撤回自己的普通问题。** 当本 Issue 已不需要原决定时，当前 Owner 用 `tend_withdraw_attention` 传原 `attention_id`，可附 `reason`（最多 4096 UTF-8 字节）或同一 Issue 已有反馈的 `feedback_message_id`。不传 Owner 身份，也不借用用户 CLI 的 Bearer。只在 Server 声明支持时提供工具。原生调用重传沿原 operation ID 查询，回执只说明本地受理。Server 同步后，用户可用原 Chat 的状态、`tend attention read <chat-id> <attention-id>` 或 `tend issue messages` 核对撤回事实。已答、已撤回、越界或结构化问题不发生变化。读取撤回状态须使用支持 `withdrawn` 的新版 CLI，旧 CLI 可能无法解析包含该状态的 Chat 或 Attention 列表。
+
 收到 `attention_answered` 不等于用户亲答。Work Agent 只有在输入中有 `user_message_id`、`user_text` 等直接证据时才将决定归因给用户，否则只报告决定本身。
 
 `tend_request_review` 由原作者提交非空候选和范围。Git 审阅只接受作者已分配 repo 的完整提交 SHA（`base_refs`），不把原目录的 HEAD 当作候选。提交文件可用 `artifact:<file_id>` 引用作者 Task 的不可变交付副本，Reviewer 从持久回合上下文的 `bound_review_artifact` 读取。作者取得回执后可以继续收尾，实际停妥后 Reviewer 才能取得同一目录。

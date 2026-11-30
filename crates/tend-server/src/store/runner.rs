@@ -772,6 +772,8 @@ impl Store {
                 proposal_approval: true,
                 stage_attention: true,
                 issue_rename: true,
+                attention_withdrawal: true,
+                applied_attention_withdrawals: Vec::new(),
                 agent_categories: profile
                     .dynamic_categories
                     .then(|| categories::read(&snapshot))
@@ -915,6 +917,7 @@ impl Store {
             observations.push(observation);
         }
         let mut confirmed_operations = Vec::new();
+        let mut applied_attention_withdrawals = Vec::new();
         for record in request.records {
             match record {
                 RunnerRecord::Run(observation) => {
@@ -945,6 +948,13 @@ impl Store {
                 RunnerRecord::Operation(operation) => {
                     if !coordination::apply(&tx, profile, &operation, &comment_baselines)? {
                         return Ok(None);
+                    }
+                    if matches!(
+                        operation.action,
+                        protocol::WorkAction::WithdrawAttention { .. }
+                    ) && super::attention::withdrawal_applied(&tx, &operation.operation_id)?
+                    {
+                        applied_attention_withdrawals.push(operation.operation_id.clone());
                     }
                     confirmed_operations.push(operation.operation_id);
                 }
@@ -1077,6 +1087,8 @@ impl Store {
             proposal_approval: true,
             stage_attention: true,
             issue_rename: true,
+            attention_withdrawal: true,
+            applied_attention_withdrawals,
             agent_categories: catalogue.filter(|_| profile.dynamic_categories),
             workspace_reclaims,
             confirmed_reclaims,

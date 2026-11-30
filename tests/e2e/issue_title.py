@@ -22,9 +22,10 @@ FIXTURE = TESTS / "fixtures/issue_title_app_server.py"
 
 
 class Fixture:
-    def __init__(self, args, root):
+    def __init__(self, args, root, app_fixture=FIXTURE):
         self.args = args
         self.root = root
+        self.app_fixture = app_fixture
         self.address = free_port()
         prepare(root, free_port())
         config = root / "runner.json"
@@ -38,19 +39,19 @@ class Fixture:
     def start_server(self, binary=None):
         return server(binary or self.args.server, self.root, self.env, listen=self.address,
                       web_dir=WEB / "dist" if self.args.web else None,
-                      router_fixture=FIXTURE, router_name="Tend")
+                      router_fixture=self.app_fixture, router_name="Tend")
 
-    def command(self, *flags, binary=None):
+    def command(self, *flags, binary=None, instance="runner"):
         # Registration and execution must freeze the same fixture launcher.
-        return [binary or self.args.runner, "--config", self.root / "runner.json",
-                "--db", self.root / "runner.sqlite", *flags,
-                "--app-server", sys.executable, FIXTURE, self.root]
+        return [binary or self.args.runner, "--config", self.root / f"{instance}.json",
+                "--db", self.root / f"{instance}.sqlite", *flags,
+                "--app-server", sys.executable, self.app_fixture, self.root]
 
     @contextmanager
-    def run(self, proxy=None, binary=None):
+    def run(self, proxy=None, binary=None, instance="runner"):
         env = {**self.env, "TEND_URL": f"http://{proxy or self.address}"}
-        with (self.root / "runner.log").open("w+") as log:
-            child = subprocess.Popen(self.command(binary=binary), env=env, stderr=log)
+        with (self.root / f"{instance}.log").open("w+") as log:
+            child = subprocess.Popen(self.command(binary=binary, instance=instance), env=env, stderr=log)
             try:
                 yield
             except BaseException:
@@ -58,7 +59,8 @@ class Fixture:
                 print(log.read(), file=sys.stderr)
                 raise
             finally:
-                child.terminate()
+                if child.poll() is None:
+                    child.terminate()
                 child.wait(timeout=8)
 
     def cli(self, *words, error=None):

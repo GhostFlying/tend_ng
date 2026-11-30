@@ -118,18 +118,21 @@ pub(super) fn record(db: &Connection, run: &RunObservation) -> Result<()> {
 }
 
 // The stop receipt and publishing operations can arrive in either order.
-// Only accepted reports/reviews and answers to the same question qualify.
+// Only accepted reports/reviews and explicit replies qualify. History
+// events that cite feedback do not replace the genuine native final reply.
 pub(super) fn refresh_primary(db: &Connection, run: &str) -> Result<()> {
     db.execute(
         "UPDATE issue_native_replies AS f SET
           explicit_message_id = (SELECT m.id FROM issue_messages m
             WHERE m.run_id = f.run_id AND m.kind = 'agent' AND m.id <> f.message_id
+              AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.withdrawal_operation_id = m.id)
               AND m.reply_to IN (SELECT value FROM json_each(f.user_message_ids))
               AND NOT EXISTS (
                   SELECT 1 FROM json_each(f.user_message_ids) question WHERE NOT EXISTS (
                       SELECT 1 FROM issue_messages answer
                       WHERE answer.run_id = f.run_id AND answer.kind = 'agent'
-                        AND answer.id <> f.message_id AND answer.reply_to = question.value))
+                        AND answer.id <> f.message_id AND answer.reply_to = question.value
+                        AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.withdrawal_operation_id = answer.id)))
             ORDER BY m.seq DESC LIMIT 1),
           result_id = CASE WHEN json_array_length(f.user_message_ids) = 0 THEN coalesce(
             (SELECT report.id FROM task_runs r JOIN tasks t ON t.id = r.task_id
@@ -533,6 +536,7 @@ mod tests {
             source_message_id: None,
             forwarded_from: None,
             dispatch_provenance: None,
+            attention_withdrawal: None,
             native_reply: Some(IssueNativeReply {
                 primary: IssueReplyPrimary::Report,
                 original_text: None,

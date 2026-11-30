@@ -88,9 +88,32 @@ impl Store {
                 })?
                 .map(|raw| Ok(serde_json::from_str::<WorkOperation>(&raw?)?))
                 .collect::<Result<Vec<_>>>()?;
-            (!prior.is_empty() || !receipts.is_empty()).then(|| {
+            // A tool catalogue change starts a replacement native thread.
+            // A still-unanswered question can be older than the recovery
+            // receipt window, so carry its stable ID separately.
+            let mut query = self.0.prepare(&format!(
+                "SELECT o.id, substr(o.operation->>'$.action.request.question', 1, 512), o.rowid < 0
+                 FROM local_task_intents o
+                 WHERE o.assignment_id = ?1 AND ({OPEN_ATTENTION_WAIT})
+                   AND json_extract(o.operation, '$.action.proposal') IS NULL
+                 ORDER BY o.rowid",
+            ))?;
+            let pending = query
+                .query_map([&run.assignment.placement.assignment_id], |row| {
+                    Ok(serde_json::json!({
+                        "attention_id": row.get::<_, String>(0)?,
+                        "question": row.get::<_, String>(1)?,
+                        // Older handoff proofs carry only the wait and omit
+                        // proposal details. Do not claim the kind is known.
+                        "kind": if row.get::<_, bool>(2)? { "unverified" } else { "ordinary" },
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            (!prior.is_empty() || !receipts.is_empty() || !pending.is_empty()).then(|| {
                 serde_json::json!({
-                    "prior_inputs_recent_first": prior, "prior_receipts_recent_first": receipts,
+                    "prior_inputs_recent_first": prior,
+                    "prior_receipts_recent_first": receipts,
+                    "pending_owned_attentions": pending,
                 })
             })
         } else {
@@ -426,11 +449,37 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let WorkAction::RenameIssue { issue_id, .. } = &operation.action {
-            ensure!(
-                super::issue_rename_supported(&tx)?,
-                "The Server has not advertised Issue renaming"
-            );
+        let withdrawal = match &operation.action {
+            WorkAction::WithdrawAttention { request } => {
+                ensure!(
+                    super::server_feature(&tx, "attention_withdrawal")?,
+                    "The Server has not advertised Attention withdrawal"
+                );
+                ensure!(
+                    !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM local_task_intents o
+                      JOIN received_assignments a ON a.id = o.assignment_id
+                      WHERE o.id = ?1 AND (a.contract->>'$.issue_id' != ?2
+                        OR o.operation->'$.action.proposal' IS NOT NULL))
+                     OR EXISTS(SELECT 1 FROM local_issue_inputs i
+                      WHERE i.payload->>'kind' = 'attention_answered'
+                        AND i.payload->>'attention_id' = ?1)",
+                        params![request.attention_id, run.assignment.issue_id],
+                        |row| row.get::<_, bool>(0),
+                    )?,
+                    "Only an unanswered ordinary Attention owned by this Issue can be withdrawn"
+                );
+                true
+            }
+            _ => false,
+        };
+        if matches!(operation.action, WorkAction::RenameIssue { .. }) || withdrawal {
+            if !withdrawal {
+                ensure!(
+                    super::issue_rename_supported(&tx)?,
+                    "The Server has not advertised Issue renaming"
+                );
+            }
             ensure!(
                 tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM local_runs r
@@ -445,11 +494,11 @@ impl Store {
                         run.assignment.task_id,
                         call.thread_id,
                         call.turn_id,
-                        issue_id
+                        run.assignment.issue_id
                     ],
                     |row| row.get::<_, bool>(0),
                 )?,
-                "Only the current Run of a claimed Issue can rename it"
+                "This operation requires the current native Run of a claimed Issue"
             );
         }
         tx.execute(
@@ -478,13 +527,16 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
         assignment_id,
         input,
     } = delivery;
-    let accepted: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM received_assignments WHERE id = ?1 AND execution_state != 'rejected')",
-        [assignment_id], |row| row.get(0),
-    )?;
-    if !accepted {
+    let received_order: Option<i64> = db
+        .query_row(
+            "SELECT rowid FROM received_assignments WHERE id = ?1 AND execution_state != 'rejected'",
+            [assignment_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(received_order) = received_order else {
         return Ok(());
-    }
+    };
     let payload = serde_json::to_string(input)?;
     let inserted = db.execute(
         "INSERT INTO local_issue_inputs (id, assignment_id, child_issue_id, payload)
@@ -492,8 +544,10 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
         params![input.input_id, assignment_id, input.child_issue_id, payload],
     )?;
     if inserted == 0 {
-        let (original, assignee, run_id): (String, String, Option<String>) = db.query_row(
-            "SELECT payload, assignment_id, run_id FROM local_issue_inputs WHERE id = ?1",
+        let (original, prior_order, run_id): (String, i64, Option<String>) = db.query_row(
+            "SELECT i.payload, a.rowid, i.run_id
+             FROM local_issue_inputs i JOIN received_assignments a ON a.id = i.assignment_id
+             WHERE i.id = ?1",
             [&input.input_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
@@ -501,7 +555,10 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
             *input == serde_json::from_str::<IssueInput>(&original)?,
             "parent input changes its original fact"
         );
-        if assignment_id == &assignee || run_id.is_some() {
+        // Only the ordered Runner-wide stream issues assignments. A Task-scoped
+        // reply can arrive after that stream has received a successor and moved
+        // this input. Use assignment receipt order, not delivery arrival order.
+        if received_order <= prior_order || run_id.is_some() {
             return Ok(());
         }
         db.execute(
@@ -511,7 +568,11 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
     }
     db.execute(
         "UPDATE received_assignments SET execution_state = 'queued'
-         WHERE id = ?1 AND (execution_state IN ('waiting', 'waiting_external')
+         WHERE id = ?1 AND (
+            execution_state = 'waiting_external'
+            OR (execution_state = 'waiting' AND NOT EXISTS(
+                SELECT 1 FROM local_attention_stop_fences WHERE assignment_id = ?1
+            ))
             OR (?2 AND execution_state = 'finished'))",
         params![
             assignment_id,
@@ -540,18 +601,106 @@ pub(super) fn has_unread_input(db: &Connection, assignment: &str) -> Result<bool
     )?)
 }
 
+pub(super) const OPEN_ATTENTION_WAIT: &str =
+    "json_extract(o.operation, '$.action.kind') IN ('ask_attention', 'ask_stage_attention')
+     AND json_extract(o.operation, '$.action.proposal.replaces') IS NULL
+     AND NOT EXISTS(SELECT 1 FROM local_attention_withdrawals w WHERE w.attention_id = o.id)
+     AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i
+          WHERE i.assignment_id = o.assignment_id AND i.run_id IS NOT NULL
+            AND json_extract(i.payload, '$.kind') = 'attention_answered'
+            AND json_extract(i.payload, '$.attention_id') = o.id)";
+
 pub(super) fn waiting_for_attention(db: &Connection, assignment: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM local_task_intents o
-         WHERE o.assignment_id = ?1 AND json_extract(o.operation, '$.action.kind') IN ('ask_attention', 'ask_stage_attention')
-           AND json_extract(o.operation, '$.action.proposal.replaces') IS NULL
-           AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i
-                WHERE i.assignment_id = o.assignment_id AND i.run_id IS NOT NULL
-                  AND json_extract(i.payload, '$.kind') = 'attention_answered'
-                  AND json_extract(i.payload, '$.attention_id') = o.id))",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM local_task_intents o
+                   WHERE o.assignment_id = ?1 AND ({OPEN_ATTENTION_WAIT}))"
+        ),
         [assignment],
         |row| row.get(0),
     )?)
+}
+
+// True only when the apparent wait depends entirely on unsettled withdrawals.
+// An unrelated request (or a pending request about some other question) cannot fence it.
+pub(super) fn attention_wait_covered_by_withdrawals(
+    db: &Connection,
+    assignment: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        &format!(
+            "WITH open_waits(id) AS MATERIALIZED (
+                SELECT o.id FROM local_task_intents o WHERE o.assignment_id = ?1 AND ({OPEN_ATTENTION_WAIT})
+             ), pending(target) AS MATERIALIZED (
+                SELECT w.operation->>'$.action.request.attention_id'
+                FROM local_work_operations w JOIN run_outbox b ON b.id = w.id
+                WHERE w.assignment_id = ?1 AND w.operation->>'$.action.kind' = 'withdraw_attention'
+                  AND b.acknowledged = 0
+             )
+             SELECT EXISTS(SELECT 1 FROM open_waits) AND NOT EXISTS(
+                SELECT 1 FROM open_waits o WHERE NOT EXISTS(SELECT 1 FROM pending p WHERE p.target = o.id)
+             )",
+        ),
+        [assignment],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn record_withdrawal(db: &Connection, operation: &str) -> Result<()> {
+    let attention: String = db.query_row(
+        "SELECT operation->>'$.action.request.attention_id'
+         FROM local_work_operations WHERE id = ?1 AND operation->>'$.action.kind' = 'withdraw_attention'",
+        [operation],
+        |row| row.get(0),
+    )?;
+    db.execute(
+        "INSERT INTO local_attention_withdrawals VALUES (?1, ?2) ON CONFLICT(attention_id) DO NOTHING",
+        params![attention, operation],
+    )?;
+    Ok(())
+}
+
+pub(super) fn settle_withdrawal_fences(db: &Connection, confirmed: &[String]) -> Result<()> {
+    if confirmed.is_empty() {
+        return Ok(());
+    }
+    let mut query = db.prepare(
+        "SELECT DISTINCT f.assignment_id
+         FROM json_each(?1) ack JOIN local_work_operations w ON w.id = ack.value
+         JOIN local_attention_stop_fences f ON f.assignment_id = w.assignment_id
+         WHERE w.operation->>'$.action.kind' = 'withdraw_attention'",
+    )?;
+    let assignments = query
+        .query_map([serde_json::to_string(confirmed)?], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for assignment in assignments {
+        if attention_wait_covered_by_withdrawals(db, &assignment)? {
+            continue;
+        }
+        db.execute(
+            "DELETE FROM local_attention_stop_fences WHERE assignment_id = ?1",
+            [&assignment],
+        )?;
+        let state = if !waiting_for_attention(db, &assignment)? {
+            // The Server no longer treats this stopped assignment as waiting.
+            // Preserve unread inputs for normal successor delivery even if the
+            // response also contains an earlier delivery to this assignment.
+            "finished"
+        } else if has_unread_input(db, &assignment)? {
+            // A no-effect receipt (e.g. an answer won) can leave a live wait
+            // and a real input which was durably received while fenced.
+            "queued"
+        } else {
+            "waiting"
+        };
+        db.execute(
+            "UPDATE received_assignments SET execution_state = ?2 WHERE id = ?1 AND execution_state = 'waiting'",
+            params![assignment, state],
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn has_followup(db: &Connection, assignment: &str) -> Result<bool> {

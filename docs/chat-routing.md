@@ -152,6 +152,8 @@ Agent 可以用 `tend_post_issue_message` 在当前回合中途留言、主动�
 
 Issue 详情也可逐项回答已在原 Chat 发布、仍待用户回答且原 Task 可接续的普通 Attention。显式答复用该 Attention ID 和独立操作 ID 提交原文，通过原 `AttentionAnswered` 交给原 Task。原 Chat 在同一问题下显示答复，看板沿原待决事实更新。该操作不新增 Chat 消息、Issue 留言或 Router 输入。普通 Chat 答复和普通 Issue 留言继续走各自原有路径。 [实现与验收](plans/ordinary-attention-issue-reply.md)
 
+同一 Issue 的已领取 Owner 可显式撤回一条未答普通 Attention，包括仍在路由的原问题。撤回保留原 ID、问题、实际操作者、时间、操作及可选理由或原反馈引用。已发布的问题在原 Chat 显示「问题已撤回」，Issue 对话保留历史条目，看板及 Issue 的待决项只移除这一条。已答问题继续保留原答复，结构化提案走原有版本与批准路径。普通留言只送达 Owner，不自动回答或撤回。撤回不是用户决定、批准、拒绝或新授权。 [Owner 工具](agent-tools.md#调用接口)
+
 ## 结构化方案批准
 
 正式上报的报告可以由原 Issue Owner 显式登记为版本化方案。原 Chat 发布对应 Attention，Issue 和原 Chat 共用一个按精确版本提交的批准入口。多个独立待决事项并存时，在可写的原 Chat 逐项批准，不在 Issue 流里默选。若原 Chat 已归档，批准入口随各份方案报告显示在原 Issue，仍必须指定对应的 Attention 和精确版本。CLI 可用 `tend attention approve <chat-id> <attention-id> <version> --from-issue`，API 使用原批准接口的 `from_issue: true`。自由文本不会批准任何结构化方案。结构化批准由 Server 持久记录并直接交给原 Task，不写用户留言或触发 Router。 [实现计划](plans/inline-proposal-approval.md)

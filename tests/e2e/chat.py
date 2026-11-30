@@ -71,7 +71,7 @@ def server(binary, root, env, listen="127.0.0.1:0", web_dir=None, github_cli=Non
 @contextmanager
 def lose_first_response(upstream, drop_when=lambda _reply: True, *, after_headers=False,
                         block_upload=lambda: False, block_requests=lambda _path: False,
-                        hold_response=lambda _request, _reply: False):
+                        hold_response=lambda _request, _reply: False, rewrite_reply=None):
     posted = []
     dropped = []
 
@@ -109,6 +109,9 @@ def lose_first_response(upstream, drop_when=lambda _reply: True, *, after_header
                 if drop:
                     reply = json.loads(body)
                     sent = json.loads(request)
+                    if rewrite_reply is not None:
+                        reply = rewrite_reply(reply)
+                        body = json.dumps(reply).encode()
                     posted.append((sent, response.status, reply))
                     if hold_response(sent, reply):
                         self.close_connection = True

@@ -243,6 +243,11 @@ pub struct RunnerSyncReply {
     pub stage_attention: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub issue_rename: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attention_withdrawal: bool,
+    /// Confirmed withdrawal operations that actually removed a question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_attention_withdrawals: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_reclaims: Vec<crate::WorkspaceReclaim>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -357,6 +362,9 @@ pub enum WorkAction {
     AskStageAttention {
         request: AttentionRequest,
         report_id: String,
+    },
+    WithdrawAttention {
+        request: crate::WithdrawAttention,
     },
     EscalateAttention {
         attention_id: String,
@@ -477,7 +485,7 @@ pub struct Artifact {
     pub available: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RunObservation {
     pub event_id: String,
     pub assignment_id: String,
@@ -501,7 +509,7 @@ pub struct RunObservation {
     pub phase: RunPhase,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RunPhase {
     Started,

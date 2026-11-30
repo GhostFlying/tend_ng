@@ -192,7 +192,7 @@ impl Store {
                  JOIN chat_messages origin ON origin.seq = a.source_seq
                  JOIN issues i ON i.id = a.issue_id
                  JOIN tasks t ON t.id = a.task_id AND t.issue_id = i.id
-                 WHERE a.answer_input_id IS NULL AND question.chat_id = ?2
+                 WHERE a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL AND question.chat_id = ?2
                    AND (a.issue_id != ?3 OR NOT EXISTS
                         (SELECT 1 FROM proposal_versions WHERE attention_id = a.id))
                  ORDER BY a.rowid"
@@ -462,7 +462,7 @@ fn read_attentions(db: &Connection, roots: &str) -> Result<HashMap<String, Board
         "{TREE}
          SELECT tree.root, m.chat_id, m.id FROM tree JOIN attentions a ON a.issue_id = tree.issue
          JOIN chat_messages m ON m.seq = a.question_seq
-         WHERE a.question_seq IS NOT NULL AND a.answer_input_id IS NULL
+         WHERE a.question_seq IS NOT NULL AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
          ORDER BY a.rowid"
     ))?;
     let mut rows = query.query([roots])?;

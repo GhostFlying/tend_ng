@@ -21,6 +21,7 @@ pub enum AttentionState {
     AwaitingUser,
     Answered,
     Delivered,
+    Withdrawn,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -31,6 +32,8 @@ pub struct AttentionStatus {
     pub proposal: Option<ProposalStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue_reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawal: Option<AttentionWithdrawal>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -44,6 +47,43 @@ pub struct Attention {
     pub user_message_id: Option<String>,
     pub answer: Option<String>,
     pub request: AttentionRequest,
+}
+
+pub const MAX_ATTENTION_WITHDRAWAL_REASON_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawAttention {
+    pub attention_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback_message_id: Option<String>,
+}
+
+impl WithdrawAttention {
+    pub fn valid(&self) -> bool {
+        crate::valid_id(&self.attention_id)
+            && self.reason.as_ref().is_none_or(|reason| {
+                !reason.trim().is_empty() && reason.len() <= MAX_ATTENTION_WITHDRAWAL_REASON_BYTES
+            })
+            && self
+                .feedback_message_id
+                .as_deref()
+                .is_none_or(crate::valid_id)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AttentionWithdrawal {
+    pub attention_id: String,
+    pub operation_id: String,
+    pub agent_id: String,
+    pub recorded_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback_message_id: Option<String>,
 }
 
 pub fn attentions_path(chat_id: &str) -> String {

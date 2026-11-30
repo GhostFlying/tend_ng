@@ -55,7 +55,7 @@ function OrdinaryChatAttention({
   const [visible, setVisible] = useState(false);
   const row = useRef<HTMLDivElement>(null);
   const status = historical ? (fresh ?? initial) : initial;
-  const { id, state, issue_reply: issueReply } = status;
+  const { id, state, issue_reply: issueReply, withdrawal } = status;
   const watch =
     historical && (state === "awaiting_user" || state === "answered");
   useEffect(() => {
@@ -77,7 +77,8 @@ function OrdinaryChatAttention({
         const current = await readAttentionStatus(chat, id, signal);
         if (signal.aborted) return;
         setFresh(current);
-        if (current.state === "delivered") return;
+        if (current.state === "delivered" || current.state === "withdrawn")
+          return;
       } catch {
         // Keep the last known status while the read is unavailable.
       }
@@ -94,15 +95,17 @@ function OrdinaryChatAttention({
     <div ref={row}>
       <div className="attention-actions">
         <span role="status">
-          {state === "delivered"
-            ? "Agent 已接续"
-            : state === "answered"
-              ? issueReply === undefined
-                ? "决定已转交"
-                : "答复已记录"
-              : onReply
-                ? "待你决定"
-                : "未记录答复"}
+          {state === "withdrawn"
+            ? "问题已撤回"
+            : state === "delivered"
+              ? "Agent 已接续"
+              : state === "answered"
+                ? issueReply === undefined
+                  ? "决定已转交"
+                  : "答复已记录"
+                : onReply
+                  ? "待你决定"
+                  : "未记录答复"}
         </span>
         {state === "awaiting_user" && onReply && (
           <button className="text-button" type="button" onClick={onReply}>
@@ -110,12 +113,22 @@ function OrdinaryChatAttention({
           </button>
         )}
       </div>
+      {withdrawal?.reason && <WithdrawalReason reason={withdrawal.reason} />}
       {issueReply !== undefined && (
         <div className="attention-recorded">
           <span>在 Issue 页答复</span>
           <p>{issueReply}</p>
         </div>
       )}
+    </div>
+  );
+}
+
+function WithdrawalReason({ reason }: { reason: string }) {
+  return (
+    <div className="attention-recorded">
+      <span>撤回原因</span>
+      <p>{reason}</p>
     </div>
   );
 }
@@ -316,6 +329,9 @@ function MessageHeading({
       {detail?.kind === "dispatch" && (
         <span className="message-state">派发</span>
       )}
+      {detail?.attention_withdrawal && (
+        <span className="message-state">撤回了问题</span>
+      )}
       {detail?.kind === "relay" && (
         <span className="message-state">
           {detail.forwarded_from ? "转达" : "来自主对话"}
@@ -421,6 +437,9 @@ function MessageRow({
           </a>
         );
       })}
+      {detail?.attention_withdrawal?.reason && (
+        <WithdrawalReason reason={detail.attention_withdrawal.reason} />
+      )}
       {detail?.source_message_id && (
         <a
           className="issue-link"

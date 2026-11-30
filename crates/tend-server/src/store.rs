@@ -119,7 +119,8 @@ const FEISHU_ASSESSMENT_ATTEMPT_SCHEMA: i64 = 65;
 const FEISHU_SOURCE_ORDER_SCHEMA: i64 = 66;
 const FEISHU_ASSESSMENT_SESSIONS_SCHEMA: i64 = 67;
 const ISSUE_RUN_REOPENS_SCHEMA: i64 = 68;
-pub(crate) const SCHEMA_VERSION: i64 = ISSUE_RUN_REOPENS_SCHEMA;
+const ATTENTION_WITHDRAWAL_SCHEMA: i64 = 69;
+pub(crate) const SCHEMA_VERSION: i64 = ATTENTION_WITHDRAWAL_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -456,6 +457,9 @@ impl Store {
         if version < ISSUE_RUN_REOPENS_SCHEMA {
             notification::migrate_run_reopens(&tx)?;
         }
+        if version < ATTENTION_WITHDRAWAL_SCHEMA {
+            attention::migrate_withdrawals(&tx)?;
+        }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -702,7 +706,9 @@ impl Store {
         JOIN report_artifacts link ON link.report_id = v.report_id
         JOIN artifacts a ON a.id = link.artifact_id
         WHERE v.attention_id = i.attention_id AND a.published = 0
-    )";
+    ) AND (a.withdrawal_operation_id IS NULL OR EXISTS(
+        SELECT 1 FROM router_attempts original WHERE original.seq = i.seq
+    ))";
 
     pub fn pending_chats(&self) -> Result<Vec<String>> {
         let mut statement = self.db.prepare(&format!(
@@ -794,6 +800,7 @@ impl Store {
             let mut payload = json!({
                 "attention_id": id,
                 "request": fact.request,
+                "state": fact.status.state,
                 "proposal": fact.status.proposal,
                 "issue_id": fact.issue_id,
                 "original_message_id": fact.source_message_id,

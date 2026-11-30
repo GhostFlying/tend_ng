@@ -128,6 +128,7 @@ fn read_message(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Issu
         forwarded_from: row.get(offset + 10)?,
         short_number: row.get(offset + 11)?,
         native_reply: None,
+        attention_withdrawal: None,
         dispatch_provenance: if kind == IssueMessageKind::Dispatch {
             let agent_name = row.get(offset + 13)?;
             let source_chat: Option<String> = row.get(offset + 12)?;
@@ -369,6 +370,25 @@ impl Store {
         };
         super::native_replies::enrich_page(&tx, &mut page)?;
         project_agent_links(&tx, &mut page)?;
+        // Only the bounded page of existing timeline rows is enriched.
+        let ids = serde_json::to_string(&page.iter().map(|(_, m)| &m.id).collect::<Vec<_>>())?;
+        let mut withdrawals = tx
+            .prepare(&format!(
+                "SELECT a.withdrawal_operation_id, {} FROM json_each(?1) ids
+             CROSS JOIN attentions a ON a.withdrawal_operation_id = ids.value {}",
+                super::attention::WITHDRAWAL_JSON,
+                super::attention::WITHDRAWAL_JOINS,
+            ))?
+            .query_map([ids], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    super::attention::read_withdrawal(row, 1)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+        for (_, message) in &mut page {
+            message.attention_withdrawal = withdrawals.remove(&message.id).flatten();
+        }
         let approvals =
             super::proposals::issue_events(&tx, issue, next_before.unwrap_or(0), before)?
                 .into_iter()

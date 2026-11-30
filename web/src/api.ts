@@ -264,11 +264,21 @@ export type DiscussionProgressItem = {
   text: string;
 };
 
+export type AttentionWithdrawal = {
+  attention_id: string;
+  operation_id: string;
+  agent_id: string;
+  recorded_at: number;
+  reason?: string;
+  feedback_message_id?: string;
+};
+
 export type AttentionStatus = {
   id: string;
-  state: "pending" | "awaiting_user" | "answered" | "delivered";
+  state: "pending" | "awaiting_user" | "answered" | "delivered" | "withdrawn";
   proposal?: ProposalStatus;
   issue_reply?: string;
+  withdrawal?: AttentionWithdrawal;
 };
 
 export type IssueMessage = {
@@ -285,6 +295,7 @@ export type IssueMessage = {
   run_id: string | null;
   source_message_id: string | null;
   forwarded_from?: string;
+  attention_withdrawal?: AttentionWithdrawal;
   native_reply?: {
     primary: "native" | "message" | "report" | "review";
     original_text?: string;

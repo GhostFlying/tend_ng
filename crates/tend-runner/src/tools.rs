@@ -13,6 +13,7 @@ const RENAME: &str = "tend_rename_issue";
 const CLOSE: &str = "tend_close_issue";
 const SUBMIT: &str = "tend_submit_artifact";
 const REPORT: &str = "tend_report_result";
+const WITHDRAW: &str = "tend_withdraw_attention";
 const ASK: &str = "tend_request_attention";
 const PROPOSE: &str = "tend_propose_approval";
 const ESCALATE: &str = "tend_escalate_attention";
@@ -27,6 +28,7 @@ pub fn catalogue(
     proposal_approval: bool,
     stage_attention: bool,
     issue_rename: bool,
+    attention_withdrawal: bool,
 ) -> (&'static str, Vec<Value>) {
     let role = assignment.role();
     let post = json!({
@@ -162,6 +164,17 @@ pub fn catalogue(
         record_review,
         review_handoff,
     ];
+    if attention_withdrawal {
+        catalogue.push(json!({
+            "type": "function", "name": WITHDRAW,
+            "description": "Withdraw one unanswered ordinary Attention owned by this Issue when it no longer needs a decision. Use the original Attention ID. Optionally give a reason or reference an existing feedback message in this Issue. This is Runner-local acceptance, not an answer, a change to a structured proposal, or authorization to proceed.",
+            "inputSchema": {"type":"object", "properties":{
+                "attention_id":{"type":"string"},
+                "reason":{"type":"string"},
+                "feedback_message_id":{"type":"string"}
+            }, "required":["attention_id"], "additionalProperties":false}
+        }));
+    }
     if issue_rename {
         catalogue.push(json!({
             "type": "function", "name": RENAME,
@@ -568,6 +581,16 @@ pub fn action(
                     }),
                 },
             })
+        }
+        WITHDRAW if call.namespace.is_none() => {
+            let request: protocol::WithdrawAttention =
+                serde_json::from_value(call.arguments.clone())?;
+            ensure!(
+                request.valid(),
+                "Provide the original Attention ID, an optional nonblank reason of at most {} UTF-8 bytes, and an optional original Issue feedback message ID",
+                protocol::MAX_ATTENTION_WITHDRAWAL_REASON_BYTES,
+            );
+            Ok(WorkAction::WithdrawAttention { request })
         }
         RENAME if call.namespace.is_none() => {
             #[derive(Deserialize)]

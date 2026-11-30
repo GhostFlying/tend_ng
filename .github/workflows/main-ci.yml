@@ -40,6 +40,8 @@ jobs:
         run: python3 -B tests/e2e/implementation_usage.py target/release/tend-server target/release/tend
       - name: Check Issue title changes and Runner replay
         run: python3 -B tests/e2e/issue_title.py target/release/tend-server target/release/tend target/release/tend-runner
+      - name: Check Owner withdrawal and waiting session compatibility
+        run: python3 -B tests/e2e/attention_withdrawal.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check live main Chat routing feedback
         run: python3 -B tests/e2e/router_feedback.py target/release/tend-server target/release/tend
       - name: Check Main Chat original file and design delivery

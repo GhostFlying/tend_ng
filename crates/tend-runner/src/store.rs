@@ -43,6 +43,10 @@ impl Store {
                  singleton INTEGER PRIMARY KEY CHECK(singleton = 1), slots INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS local_server_features (name TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS local_attention_withdrawals (
+                 attention_id TEXT PRIMARY KEY,
+                 operation_id TEXT NOT NULL UNIQUE
+             );
              CREATE TABLE IF NOT EXISTS local_agent_categories (
                  singleton INTEGER PRIMARY KEY CHECK(singleton = 1), catalogue TEXT NOT NULL
              );",
@@ -50,7 +54,11 @@ impl Store {
         run::create_tables(&tx)?;
         token_usage::create_tables(&tx)?;
         tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS records_by_assignment ON run_outbox(assignment_id);",
+            "CREATE INDEX IF NOT EXISTS records_by_assignment ON run_outbox(assignment_id);
+             CREATE TABLE IF NOT EXISTS local_attention_stop_fences (
+                 assignment_id TEXT PRIMARY KEY REFERENCES received_assignments(id),
+                 run_id TEXT NOT NULL REFERENCES local_runs(id)
+             );",
         )?;
         tx.execute(
             "INSERT INTO runner_instance VALUES (1, ?1, ?2) ON CONFLICT DO NOTHING",
@@ -100,6 +108,10 @@ impl Store {
             .collect()
     }
 
+    pub fn attention_withdrawal_supported(&self) -> Result<bool> {
+        server_feature(&self.0, "attention_withdrawal")
+    }
+
     pub fn issue_rename_supported(&self) -> Result<bool> {
         issue_rename_supported(&self.0)
     }
@@ -136,6 +148,8 @@ impl Store {
             .transpose()?;
         let categories_changed = ordered && self.saved_agent_categories()? != category_snapshot;
         let issue_rename_changed = ordered && self.issue_rename_supported()? != reply.issue_rename;
+        let withdrawal_changed =
+            ordered && self.attention_withdrawal_supported()? != reply.attention_withdrawal;
         let execution_limit = if let Some(slots) = reply.execution_slot_limit {
             let saved: Option<u32> = self
                 .0
@@ -160,6 +174,8 @@ impl Store {
             && reply.confirmed_reclaims.is_empty()
             && execution_limit.is_none()
             && !issue_rename_changed
+            && !withdrawal_changed
+            && reply.applied_attention_withdrawals.is_empty()
             && !categories_changed
         {
             return Ok(());
@@ -198,6 +214,19 @@ impl Store {
                 )?;
             }
         }
+        if withdrawal_changed {
+            if reply.attention_withdrawal {
+                tx.execute(
+                    "INSERT OR IGNORE INTO local_server_features VALUES ('attention_withdrawal')",
+                    [],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM local_server_features WHERE name = 'attention_withdrawal'",
+                    [],
+                )?;
+            }
+        }
         if let Some(target) = &reply.drain_to {
             handoff::accept_drain(&tx, target)?;
         }
@@ -225,8 +254,8 @@ impl Store {
         }
         for event in reply
             .confirmed_runs
-            .into_iter()
-            .chain(reply.confirmed_operations)
+            .iter()
+            .chain(&reply.confirmed_operations)
         {
             tx.execute(
                 "UPDATE run_outbox SET acknowledged = 1 WHERE id = ?1",
@@ -336,6 +365,10 @@ impl Store {
         for command in reply.controls {
             control::accept(&tx, &command)?;
         }
+        for id in reply.applied_attention_withdrawals {
+            coordination::record_withdrawal(&tx, &id)?;
+        }
+        coordination::settle_withdrawal_fences(&tx, &reply.confirmed_operations)?;
         for input in reply.inputs {
             coordination::accept_input(&tx, &input)?;
         }
@@ -345,9 +378,13 @@ impl Store {
 }
 
 fn issue_rename_supported(db: &Connection) -> Result<bool> {
+    server_feature(db, "issue_rename")
+}
+
+fn server_feature(db: &Connection, name: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM local_server_features WHERE name = 'issue_rename')",
-        [],
+        "SELECT EXISTS(SELECT 1 FROM local_server_features WHERE name = ?1)",
+        [name],
         |row| row.get(0),
     )?)
 }

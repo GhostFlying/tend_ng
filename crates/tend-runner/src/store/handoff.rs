@@ -99,7 +99,7 @@ impl Store {
             let operations = if phase == HandoffPhase::Finished {
                 Vec::new()
             } else {
-                let mut query = tx.prepare(
+                let mut query = tx.prepare(&format!(
                     "SELECT o.operation FROM local_task_intents o
                      WHERE o.assignment_id = ?1 AND (
                        json_extract(o.operation, '$.action.kind') = 'delegate'
@@ -112,17 +112,15 @@ impl Store {
                          AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i WHERE i.assignment_id = ?1
                            AND i.run_id IS NOT NULL AND json_extract(i.payload, '$.kind') = 'review_finished'
                            AND json_extract(i.payload, '$.review.request_id') = o.id))
-                       OR (json_extract(o.operation, '$.action.kind') IN ('ask_attention', 'ask_stage_attention')
-                         AND json_extract(o.operation, '$.action.proposal.replaces') IS NULL
-                         AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i WHERE i.assignment_id = ?1 AND i.run_id IS NOT NULL
-                           AND json_extract(i.payload, '$.kind') = 'attention_answered' AND json_extract(i.payload, '$.attention_id') = o.id))
+                       OR ({open_attention_wait})
                        OR (json_extract(o.operation, '$.action.kind') = 'watch_external' AND json_extract(o.operation, '$.action.mode') = 'wait'
                          AND o.rowid > coalesce((SELECT MAX(c.rowid) FROM local_task_intents c WHERE c.assignment_id = ?1
                            AND json_extract(c.operation, '$.action.kind') IN ('clear_external_waits','close_issue')), -2000000000)
                          AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i WHERE i.assignment_id = ?1 AND i.run_id IS NOT NULL
                            AND json_extract(i.payload, '$.kind') = 'external_fact' AND json_extract(i.payload, '$.watch_id') = o.id))
                      ) ORDER BY o.rowid",
-                )?;
+                    open_attention_wait = super::coordination::OPEN_ATTENTION_WAIT,
+                ))?;
                 query
                     .query_map([&id], |row| row.get::<_, String>(0))?
                     .map(|raw| {

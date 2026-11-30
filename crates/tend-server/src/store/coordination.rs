@@ -249,6 +249,30 @@ pub fn apply(
     {
         return Ok(false);
     }
+    if let WorkAction::WithdrawAttention { request } = &operation.action {
+        let claimed: TaskAssignment = serde_json::from_str(&contract)?;
+        let current_owner = db.query_row(
+            "SELECT current_assignment = ?2 AND NOT EXISTS(
+                 SELECT 1 FROM tasks newer WHERE newer.issue_id = t.issue_id AND newer.rowid > t.rowid
+             ) FROM tasks t WHERE t.id = ?1",
+            params![source_task, operation.assignment_id],
+            |row| row.get::<_, Option<bool>>(0),
+        )? == Some(true);
+        if !has_turn
+            || !current_owner
+            || !request.valid()
+            || !protocol::valid_id(&operation.operation_id)
+            || claimed.role() != Some(role)
+            || claimed.issue_id != source_issue
+            || claimed.task_id != source_task
+            || claimed.placement.assignment_id != operation.assignment_id
+            || claimed.placement.runner_id != runner_id
+            || claimed.placement.agent.category != category
+            || !protocol::valid_id(&claimed.placement.agent.id)
+        {
+            return Ok(false);
+        }
+    }
     let rename_agent = if let WorkAction::RenameIssue { issue_id, title } = &operation.action {
         if issue_id != &source_issue
             || !has_turn
@@ -486,6 +510,9 @@ pub fn apply(
                     super::reports::publish_fallback(db, input)?;
                 }
             }
+        }
+        WorkAction::WithdrawAttention { request } => {
+            super::attention::withdraw(db, &source_issue, operation, request)?;
         }
         WorkAction::EscalateAttention { attention_id } => {
             super::attention::apply_parent(db, &source_issue, attention_id, None)?;
@@ -1265,6 +1292,7 @@ mod tests {
                 forwarded_from: None,
                 dispatch_provenance: None,
                 native_reply: None,
+                attention_withdrawal: None,
                 created_at: None,
             },
         }

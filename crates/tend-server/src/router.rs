@@ -98,6 +98,7 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     "to ask the question in the original Chat when warranted by priority and timing. Do not guess a decision. ",
     "Use tend_read_attentions to inspect open decisions and tend_answer_attention only when the current user message ",
     "actually answers an identified ordinary question. When the answer is unclear, ask the user to clarify. ",
+    "If an ordinary Attention is withdrawn, preserve the original question as history and do not publish it or accept an answer for it, even if an earlier input mentioned it. Withdrawal is not a user decision. ",
     "For a structured proposal, publish its current concrete question using tend_publish_attention. ",
     "Direct the user to the exact version approval action in this Chat or the Issue. Do not turn prose into ",
     "proposal approval or relay an apparent approval as instructions to begin. ",

@@ -3,7 +3,8 @@ use anyhow::Result;
 use codex_app::ToolCall;
 use protocol::{
     AnswerIssueAttention, Attention, AttentionRequest, AttentionState, AttentionStatus,
-    IssueAttentionReceipt, IssueInput, IssueInputCause,
+    AttentionWithdrawal, IssueAttentionReceipt, IssueInput, IssueInputCause, WithdrawAttention,
+    WorkOperation,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -52,6 +53,118 @@ pub(super) fn migrate_report_dependencies(db: &Connection) -> Result<()> {
          );",
     )?;
     Ok(())
+}
+
+pub(super) fn migrate_withdrawals(db: &Connection) -> Result<()> {
+    let already_present = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attentions') WHERE name = 'withdrawal_operation_id')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if already_present {
+        // Historical migration fixtures can rewind only unrelated schemas.
+        return Ok(());
+    }
+    db.execute_batch(
+        "ALTER TABLE attentions ADD COLUMN withdrawal_operation_id TEXT REFERENCES runner_operations(id);
+         CREATE UNIQUE INDEX attention_withdrawal_by_operation ON attentions(withdrawal_operation_id)
+            WHERE withdrawal_operation_id IS NOT NULL;
+         DROP INDEX board_open_attentions;
+         CREATE INDEX board_open_attentions ON attentions(issue_id)
+            WHERE question_seq IS NOT NULL AND answer_input_id IS NULL AND withdrawal_operation_id IS NULL;
+         CREATE INDEX attention_waits_by_task ON attentions(task_id);",
+    )?;
+    Ok(())
+}
+
+// Applied after authenticating the originating Run and saving its immutable
+// operation. A competing answer or stale target is a settled no-op, not a
+// malformed operation that blocks every later record in the sync batch.
+pub(super) fn withdraw(
+    db: &Connection,
+    issue: &str,
+    operation: &WorkOperation,
+    request: &WithdrawAttention,
+) -> Result<()> {
+    let changed = db.execute(
+        "UPDATE attentions AS a SET withdrawal_operation_id = ?1
+          WHERE a.id = ?2 AND a.issue_id = ?3
+            AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM proposal_versions v WHERE v.attention_id = a.id)
+            AND (?4 IS NULL OR EXISTS (SELECT 1 FROM issue_messages m
+                  WHERE m.id = ?4 AND m.issue_id = a.issue_id AND m.kind IN ('user', 'relay')))",
+        params![
+            operation.operation_id,
+            request.attention_id,
+            issue,
+            request.feedback_message_id
+        ],
+    )?;
+    if changed != 0 {
+        // A paginated work-history entry, not an Issue message input or an
+        // ancestor wake. Its actor and Run are the actual assignment's.
+        db.execute(
+            "INSERT INTO issue_messages (id, issue_id, kind, author, text, reply_to, run_id)
+             SELECT ?1, a.issue_id, 'agent', assigned.contract->>'$.placement.agent.id',
+                    a.request->>'question', ?3, r.id
+             FROM attentions a
+             JOIN task_runs r ON r.id = ?2
+             JOIN runner_assignments assigned ON assigned.id = r.assignment_id
+             WHERE a.withdrawal_operation_id = ?1",
+            params![
+                operation.operation_id,
+                operation.run_id,
+                request.feedback_message_id
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn withdrawal_applied(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM attentions WHERE withdrawal_operation_id = ?1)",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn withdrawal_removes_last_wait(db: &Connection, task: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attentions WHERE task_id = ?1 AND withdrawal_operation_id IS NOT NULL)
+         AND NOT EXISTS (
+             SELECT 1 FROM attentions a LEFT JOIN issue_inputs i ON i.id = a.answer_input_id
+             WHERE a.task_id = ?1 AND a.withdrawal_operation_id IS NULL AND i.run_id IS NULL
+         )",
+        [task],
+        |row| row.get(0),
+    )?)
+}
+
+// Decode the same immutable record for both Chat and Issue history.
+pub(super) const WITHDRAWAL_JSON: &str = "CASE WHEN wo.id IS NOT NULL THEN json_object(
+        'attention_id', a.id, 'operation_id', wo.id, 'agent_id', wm.author,
+        'recorded_at', wm.created_at, 'reason', wo.operation->>'$.action.request.reason',
+        'feedback_message_id', wm.reply_to) END";
+pub(super) const WITHDRAWAL_JOINS: &str =
+    "LEFT JOIN runner_operations wo ON wo.id = a.withdrawal_operation_id
+     LEFT JOIN issue_messages wm ON wm.id = wo.id";
+
+pub(super) fn read_withdrawal(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<AttentionWithdrawal>> {
+    row.get::<_, Option<String>>(column)?
+        .map(|raw| {
+            serde_json::from_str(&raw).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    column,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .transpose()
 }
 
 // The exact linked report has reached the Chat. Questions with no dependency
@@ -116,7 +229,7 @@ fn enqueue_router(db: &Connection, id: &str) -> Result<()> {
         "INSERT INTO router_inputs (chat_id, message_seq, attention_id)
          SELECT m.chat_id, a.source_seq, a.id FROM attentions a
          JOIN chat_messages m ON m.seq = a.source_seq
-         WHERE a.id = ?1 AND a.answer_input_id IS NULL ON CONFLICT(attention_id) DO NOTHING",
+         WHERE a.id = ?1 AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL ON CONFLICT(attention_id) DO NOTHING",
         [id],
     )?;
     Ok(())
@@ -132,7 +245,7 @@ pub fn apply_parent(
         .query_row(
             "SELECT a.issue_id, a.task_id FROM attentions a JOIN issues i ON i.id = a.issue_id
          WHERE a.id = ?1 AND i.parent_issue_id = ?2 AND a.answer_input_id IS NULL
-           AND a.question_seq IS NULL
+           AND a.question_seq IS NULL AND a.withdrawal_operation_id IS NULL
            AND NOT EXISTS (SELECT 1 FROM proposal_versions WHERE attention_id = a.id)",
             params![id, actor],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
@@ -180,20 +293,26 @@ pub(super) fn answer_task(
     Ok(())
 }
 
-const VIEW: &str =
-    "SELECT a.id, a.issue_id, a.task_id, a.request, origin.id, q.id, answer.id, a.answer,
-   CASE WHEN json_extract(r.observation, '$.turn_id') IS NOT NULL THEN 3
+fn view_query() -> String {
+    format!(
+        "SELECT a.id, a.issue_id, a.task_id, a.request, origin.id, q.id, answer.id, a.answer,
+   CASE WHEN a.withdrawal_operation_id IS NOT NULL THEN 4
+        WHEN json_extract(r.observation, '$.turn_id') IS NOT NULL THEN 3
         WHEN a.answer_input_id IS NOT NULL THEN 2 WHEN a.question_seq IS NOT NULL THEN 1 ELSE 0 END,
-   CASE WHEN direct.input_id IS NOT NULL THEN a.answer END
+   CASE WHEN direct.input_id IS NOT NULL THEN a.answer END, {WITHDRAWAL_JSON}
    FROM attentions a JOIN chat_messages origin ON origin.seq = a.source_seq
    JOIN router_inputs route ON route.attention_id = a.id
    LEFT JOIN chat_messages q ON q.seq = a.question_seq
    LEFT JOIN chat_messages answer ON answer.seq = a.answer_seq
    LEFT JOIN issue_inputs i ON i.id = a.answer_input_id LEFT JOIN task_runs r ON r.id = i.run_id
-   LEFT JOIN issue_attention_replies direct ON direct.input_id = a.answer_input_id";
+   LEFT JOIN issue_attention_replies direct ON direct.input_id = a.answer_input_id
+   {WITHDRAWAL_JOINS}"
+    )
+}
 
 fn state(code: i64) -> AttentionState {
     match code {
+        4 => AttentionState::Withdrawn,
         3 => AttentionState::Delivered,
         2 => AttentionState::Answered,
         1 => AttentionState::AwaitingUser,
@@ -209,6 +328,7 @@ fn view(row: &rusqlite::Row<'_>) -> rusqlite::Result<Attention> {
             state: state(row.get(8)?),
             proposal: None,
             issue_reply: row.get(9)?,
+            withdrawal: read_withdrawal(row, 10)?,
         },
         issue_id: row.get(1)?,
         task_id: row.get(2)?,
@@ -229,7 +349,7 @@ fn view(row: &rusqlite::Row<'_>) -> rusqlite::Result<Attention> {
 pub(super) fn lookup(db: &Connection, chat: &str, id: &str) -> Result<Option<Attention>> {
     let mut fact = db
         .query_row(
-            &format!("{VIEW} WHERE origin.chat_id = ?1 AND a.id = ?2"),
+            &format!("{} WHERE origin.chat_id = ?1 AND a.id = ?2", view_query()),
             params![chat, id],
             view,
         )
@@ -291,8 +411,8 @@ impl Store {
 
     pub fn attentions(&self, chat: &str, open_only: bool) -> Result<Vec<Attention>> {
         let mut statement = self.db.prepare(&format!(
-            "{VIEW} WHERE origin.chat_id = ?1 AND (NOT ?2 OR a.answer_input_id IS NULL)
-                     ORDER BY a.rowid DESC LIMIT 50"
+            "{} WHERE origin.chat_id = ?1 AND (NOT ?2 OR (a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL))
+                     ORDER BY a.rowid DESC LIMIT 50", view_query()
         ))?;
         let mut rows = statement
             .query_map(params![chat, open_only], view)?
@@ -358,7 +478,7 @@ impl Store {
                     UNION ALL SELECT p.id, p.parent_issue_id, p.source_seq FROM issues p
                     JOIN ancestors child ON child.parent_issue_id = p.id
                  )
-                 SELECT a.issue_id, a.task_id, ({LIVE_TARGET}) AND a.answer_input_id IS NULL
+                 SELECT a.issue_id, a.task_id, ({LIVE_TARGET}) AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
                  FROM attentions a JOIN issues i ON i.id = a.issue_id
                  JOIN tasks t ON t.id = a.task_id AND t.issue_id = i.id
                  JOIN chat_messages question ON question.seq = a.question_seq
@@ -374,7 +494,7 @@ impl Store {
         };
         if !eligible {
             return Ok(IssueReply::Conflict(
-                "the Attention is already answered or its original Task can no longer receive a reply",
+                "the Attention is already answered, withdrawn, or its original Task can no longer receive a reply",
             ));
         }
         let input = protocol::new_id();
@@ -405,6 +525,9 @@ impl Store {
         let Some(existing) = lookup(&tx, &input.chat, id)? else {
             return Ok(None);
         };
+        if existing.status.state == AttentionState::Withdrawn {
+            return Ok(None);
+        }
         if existing.question_message_id.is_some() {
             return Ok(Some(existing));
         }
@@ -503,16 +626,18 @@ pub(super) fn on_page(
     oldest: i64,
     before: i64,
 ) -> Result<std::collections::HashMap<i64, AttentionStatus>> {
-    let mut query = db.prepare(
+    let mut query = db.prepare(&format!(
         "SELECT a.question_seq, a.id,
-            CASE WHEN json_extract(r.observation, '$.turn_id') IS NOT NULL THEN 3
+            CASE WHEN a.withdrawal_operation_id IS NOT NULL THEN 4
+            WHEN json_extract(r.observation, '$.turn_id') IS NOT NULL THEN 3
             WHEN a.answer_input_id IS NOT NULL THEN 2 ELSE 1 END,
-            CASE WHEN direct.input_id IS NOT NULL THEN a.answer END
+            CASE WHEN direct.input_id IS NOT NULL THEN a.answer END, {WITHDRAWAL_JSON}
          FROM chat_messages q JOIN attentions a ON a.question_seq = q.seq
          LEFT JOIN issue_inputs i ON i.id = a.answer_input_id LEFT JOIN task_runs r ON r.id = i.run_id
          LEFT JOIN issue_attention_replies direct ON direct.input_id = a.answer_input_id
-         WHERE q.chat_id = ?1 AND q.seq >= ?2 AND q.seq < ?3",
-    )?;
+         {WITHDRAWAL_JOINS}
+         WHERE q.chat_id = ?1 AND q.seq >= ?2 AND q.seq < ?3"
+    ))?;
     let mut statuses = query
         .query_map(params![chat, oldest, before], |row| {
             Ok((
@@ -522,6 +647,7 @@ pub(super) fn on_page(
                     state: state(row.get(2)?),
                     proposal: None,
                     issue_reply: row.get(3)?,
+                    withdrawal: read_withdrawal(row, 4)?,
                 },
             ))
         })?
@@ -535,7 +661,7 @@ pub(super) fn on_page(
 pub(super) fn quoted(db: &Connection, chat: &str, message: &str) -> Result<Option<Attention>> {
     let mut fact = db
         .query_row(
-            &format!("{VIEW} WHERE origin.chat_id = ?1 AND q.id = ?2"),
+            &format!("{} WHERE origin.chat_id = ?1 AND q.id = ?2", view_query()),
             params![chat, message],
             view,
         )
