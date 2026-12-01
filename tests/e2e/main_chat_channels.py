@@ -83,6 +83,11 @@ def exercise(root, binary, tg):
     env = {**os.environ, "TEND_TOKEN": "fixture-local", "CODEX_HOME": str(root / "codex")}
     path = "/api/v1/chats/main/messages"
     with server(binary, root, env, main_channels_config=bridge.file) as address:
+        # A deep link's pairing argument is local even if Telegram redelivers the command.
+        start = "/start@fixture_bot private-pairing-fixture"
+        tg.input(30, text=start)
+        tg.input(30, text=start)
+        eventually(lambda: bridge.telegram_text("已连接 Tend 主会话"))
         first = api(address, path, {"operation_id": "original-web-op", "text": "Hello, Tend."})["message_id"]
         for channel in (bridge.feishu_text, bridge.telegram_text):
             eventually(lambda: channel("Hello, Tend."))
@@ -100,6 +105,9 @@ def exercise(root, binary, tg):
         assert seen["parent_id"] == "om_user_one", seen
         eventually(lambda: bridge.feishu_text("The queue continued."))
         eventually(lambda: bridge.telegram_text("The queue continued."))
+        assert not bridge.feishu_text("private-pairing-fixture")
+        assert not bridge.telegram_text("private-pairing-fixture")
+        assert sum("已连接 Tend 主会话" in fields.get("text", "") for _, fields in tg.sent) == 1
         assert not bridge.telegram_text("Keep going.")
 
         # A platform redelivery of the same human message with a distinct update ID cannot rerun it.

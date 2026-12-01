@@ -38,7 +38,7 @@ struct Telegram {
     token: String,
     http: ureq::Agent,
     bot_id: i64,
-    ready: bool,
+    verified_username: Option<String>,
 }
 
 pub(super) fn connect(config: Config) -> Result<Box<dyn Provider>> {
@@ -83,7 +83,7 @@ pub(super) fn connect(config: Config) -> Result<Box<dyn Provider>> {
         token: token.trim().to_owned(),
         http,
         bot_id,
-        ready: false,
+        verified_username: None,
     }))
 }
 
@@ -116,7 +116,7 @@ fn telegram_http(local: bool, proxy_url: Option<&str>) -> Result<ureq::Agent> {
 
 impl Telegram {
     fn verify(&mut self) -> Result<()> {
-        if !self.ready {
+        if self.verified_username.is_none() {
             let identity = self.call("getMe", json!({}))?;
             ensure!(
                 identity["is_bot"] == true && identity["id"].as_i64() == Some(self.bot_id),
@@ -127,7 +127,13 @@ impl Telegram {
                 webhook["url"].as_str() == Some(""),
                 "Telegram bot already uses a webhook; use a dedicated bot"
             );
-            self.ready = true;
+            self.verified_username = Some(
+                identity["username"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .context("Telegram bot username unavailable")?
+                    .to_owned(),
+            );
         }
         Ok(())
     }
@@ -213,6 +219,31 @@ impl Telegram {
         Ok(response)
     }
 
+    // Telegram appends the deep-link argument to this command. Only inspect its first word.
+    fn start_action(&self, text: &str) -> Option<IncomingKind> {
+        let command = text.split_whitespace().next()?;
+        if command != "/start" {
+            let handle = command.strip_prefix("/start@")?;
+            if handle.is_empty()
+                || !handle
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                return None;
+            }
+            if !self
+                .verified_username
+                .as_deref()?
+                .eq_ignore_ascii_case(handle)
+            {
+                return Some(IncomingKind::Ignore);
+            }
+        }
+        Some(IncomingKind::LocalNotice {
+            text: "已连接 Tend 主会话。在这里发消息或引用回复，即可接着聊。".to_owned(),
+        })
+    }
+
     fn read_message(&self, message: &Value) -> Result<IncomingKind> {
         let text = message
             .get("text")
@@ -220,11 +251,8 @@ impl Telegram {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        // The private chat's Start control sends this command as a regular Telegram message.
-        if message.get("text").is_some() && text == "/start" {
-            return Ok(IncomingKind::LocalNotice {
-                text: "已连接 Tend 主会话。在这里发消息或引用回复，即可接着聊。".to_owned(),
-            });
+        if let Some(control) = message["text"].as_str().and_then(|s| self.start_action(s)) {
+            return Ok(control);
         }
         let mut files = Vec::new();
         let photo = message["photo"].as_array().and_then(|list| {
@@ -622,7 +650,7 @@ mod tests {
             token: "12:fixture".into(),
             http: ureq::AgentBuilder::new().build(),
             bot_id: 12,
-            ready: true,
+            verified_username: Some("fixture_bot".into()),
         }
     }
 
@@ -694,11 +722,35 @@ mod tests {
 
     #[test]
     fn start_acknowledges_binding_without_creating_a_router_turn() {
-        let message = json!({"update_id":1,"message":{"message_id":1,"date":1,"from":{"id":7,"is_bot":false},"chat":{"id":7,"type":"private"},"text":"/start"}});
+        let bot = client();
+        let mut event = json!({"update_id":1,"message":{"message_id":1,"date":1,"from":{"id":7,"is_bot":false},"chat":{"id":7,"type":"private"}}});
+        for text in [
+            "/start",
+            "/start pairing-fixture",
+            "/start@Fixture_Bot",
+            "/start@fixture_bot pairing-fixture",
+        ] {
+            event["message"]["text"] = json!(text);
+            assert!(
+                matches!(bot.parse(&event,0,1).unwrap().kind,IncomingKind::LocalNotice{text} if !text.contains("pairing-fixture"))
+            );
+        }
+        event["message"]["text"] = json!("/start@elsewhere_bot pairing-fixture");
         assert!(matches!(
-            client().parse(&message, 0, 1).unwrap().kind,
-            IncomingKind::LocalNotice { .. }
+            bot.parse(&event, 0, 1).unwrap().kind,
+            IncomingKind::Ignore
         ));
+        for original in [
+            "explain /start please",
+            "/starter",
+            "/start.txt file",
+            "示例：/start@fixture_bot 参数",
+        ] {
+            event["message"]["text"] = json!(original);
+            assert!(
+                matches!(bot.parse(&event,0,1).unwrap().kind,IncomingKind::Message{text,..} if text==original)
+            );
+        }
     }
 
     #[test]
