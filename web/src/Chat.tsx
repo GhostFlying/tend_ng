@@ -927,7 +927,13 @@ function Composer({
               setText((value) => value.replace(/(^|\s)@[^\s@]*$/, "$1"));
               textarea.current?.focus();
             })}
-          <div className="compose-actions">
+          <div
+            className={
+              acceptsFiles
+                ? "compose-actions compose-actions-main"
+                : "compose-actions"
+            }
+          >
             {acceptsFiles && (
               <>
                 <input
@@ -944,8 +950,6 @@ function Composer({
                 <button
                   type="button"
                   className="attach-file"
-                  aria-label="添加图片或文件"
-                  title="添加图片或文件"
                   disabled={sending}
                   onClick={() => filePicker.current?.click()}
                 >
@@ -961,12 +965,17 @@ function Composer({
                     <path d="m8 13 7.8-7.8a3.5 3.5 0 0 1 5 5l-10 10a5.5 5.5 0 0 1-7.8-7.8l10-10" />
                     <path d="m8 13 7-7a1.6 1.6 0 0 1 2.3 2.3l-7 7a1.6 1.6 0 0 1-2.3-2.3Z" />
                   </svg>
+                  添加图片或文件
                 </button>
               </>
             )}
-            <span>
-              {uploading ? "正在上传附件…" : "Enter 发送 · Shift+Enter 换行"}
-            </span>
+            {uploading ? (
+              <span role="status">正在上传附件…</span>
+            ) : (
+              <span className="composer-shortcut">
+                Enter 发送 · Shift+Enter 换行
+              </span>
+            )}
             <button
               type="submit"
               className="send"

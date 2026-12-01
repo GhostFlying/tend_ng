@@ -944,6 +944,33 @@ a {
   color: var(--muted);
   font-size: 12px;
 }
+.compose-actions-main {
+  justify-content: flex-end;
+  padding-left: 0;
+}
+.attach-file {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  margin-inline-end: auto;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bubble);
+  color: var(--label);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.attach-file:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+.attach-file svg {
+  width: 16px;
+  height: 16px;
+}
 .send,
 .primary {
   background: var(--accent);
@@ -1101,6 +1128,9 @@ a {
     width: 44px;
     height: 44px;
   }
+  .attach-file {
+    min-height: 44px;
+  }
   .artifact-image-dialog-stage {
     padding: 12px;
   }
@@ -1124,6 +1154,12 @@ a {
   }
   .artifact-image-viewer-zoom {
     bottom: max(12px, env(safe-area-inset-bottom));
+  }
+}
+
+@media (max-width: 480px) {
+  .compose-actions-main .composer-shortcut {
+    display: none;
   }
 }
 
@@ -1895,8 +1931,7 @@ a.agent-name-link:focus-visible {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.composer-files button,
-.compose-actions .attach-file {
+.composer-files button {
   display: inline-grid;
   place-items: center;
   background: transparent;
@@ -1904,18 +1939,4 @@ a.agent-name-link:focus-visible {
   border: 0;
   padding: 0.25rem;
   cursor: pointer;
-}
-.compose-actions .attach-file {
-  width: 32px;
-  height: 32px;
-}
-.attach-file svg {
-  width: 19px;
-  height: 19px;
-}
-.compose-actions:has(.attach-file) {
-  gap: 0.5rem;
-}
-.compose-actions:has(.attach-file) .send {
-  margin-left: auto;
 }
