@@ -2,7 +2,7 @@ use super::issue_group_provider::{GroupBot, ReviewMembership};
 use super::{Reader, now};
 use crate::store::{
     Store,
-    feishu_groups::{Binding, Incoming, OutgoingBody},
+    feishu_groups::{Binding, Incoming, Outgoing, OutgoingBody},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -39,14 +39,18 @@ pub(super) fn load(path: &Path) -> Result<(Reader, String, std::path::PathBuf)> 
             && super::provider_id(&config.owner_open_id, "ou_"),
         "Feishu Issue group config requires the app and owner open IDs"
     );
-    let cli = if config.cli.components().count() > 1 {
-        path.parent()
-            .context("invalid Feishu config path")?
-            .join(config.cli)
-            .canonicalize()?
-    } else {
-        config.cli
+    let resolve_cli = |cli: std::path::PathBuf| -> Result<std::path::PathBuf> {
+        if cli.components().count() > 1 {
+            Ok(path
+                .parent()
+                .context("invalid Feishu config path")?
+                .join(cli)
+                .canonicalize()?)
+        } else {
+            Ok(cli)
+        }
     };
+    let cli = resolve_cli(config.cli)?;
     let reader = Reader {
         deadline: None,
         owner_open_id: config.owner_open_id,
@@ -57,7 +61,7 @@ pub(super) fn load(path: &Path) -> Result<(Reader, String, std::path::PathBuf)> 
     Ok((
         reader,
         config.app_id,
-        config.cq_cli.unwrap_or_else(|| "dev-lynx".into()),
+        resolve_cli(config.cq_cli.unwrap_or_else(|| "dev-lynx".into()))?,
     ))
 }
 
@@ -166,11 +170,17 @@ fn cycle(
             let linked = if let Some(chat) = &g.chat {
                 reader.group_check(chat).map(|count| (chat.clone(), count))
             } else {
+                let key = g.creation_key.as_deref().unwrap_or(&g.id);
+                let Some(app) = bot.get_or_init(|| reader.group_bot()).app_id.as_deref() else {
+                    store.group_error(&g.id, Some("bot_identity_unavailable"))?;
+                    continue;
+                };
+                if !store.can_attempt_group_create(key, &reader.owner_open_id, app)? {
+                    store.group_error(&g.id,Some("creation outcome unknown outside original provider identity or ten-hour retry window; verify and bind the original group"))?;
+                    continue;
+                }
                 reader
-                    .group_create(
-                        g.creation_key.as_deref().unwrap_or(&g.id),
-                        &format!("Tend #{} · {}", g.number, g.title),
-                    )
+                    .group_create(key, &format!("Tend #{} · {}", g.number, g.title))
                     .map(|chat| {
                         let count = reader.group_user_count(&chat);
                         (chat, count)
@@ -276,6 +286,7 @@ fn sync_outbox(
     chat: &str,
     artifacts: &Path,
 ) -> Result<()> {
+    let mut failed = false;
     for _ in 0..32 {
         if !store.group_live(&g.id)? {
             break;
@@ -283,66 +294,82 @@ fn sync_outbox(
         let Some(out) = store.group_outgoing(g, origin)? else {
             break;
         };
-        let text = match out.body {
-            OutgoingBody::Report(source) => {
-                let (part, content) = match store.next_group_report_part(out.seq)? {
-                    Some(pending) => pending,
-                    None => {
-                        let (summary, files) = store.group_report(&source)?;
-                        let issue_link = format!("{origin}/issues/{}", g.number);
-                        let parts = report::render(
-                            &source,
-                            &summary,
-                            &issue_link,
-                            origin,
-                            artifacts,
-                            &files,
-                        );
-                        store.prepare_group_report(out.seq, &parts)?;
-                        store
-                            .next_group_report_part(out.seq)?
-                            .context("missing prepared report")?
-                    }
-                };
-                if !store.group_live(&g.id)? {
-                    break;
-                }
-                let receipt = reader.group_send_post(
-                    chat,
-                    out.reply_id.as_deref(),
-                    &format!("{}-part-{part}", out.key),
-                    &content,
-                )?;
-                store.group_report_receipt(out.seq, part, &receipt)?;
-                continue;
+        let seq = out.seq;
+        let threaded = out.reply_id.is_some();
+        if let Err(err) = send_outgoing(store, reader, origin, g, chat, artifacts, out) {
+            if !threaded {
+                return Err(err);
             }
-            OutgoingBody::Message { author, text, link } => {
-                let content = post::message(&author, &text, &link);
-                let receipt =
-                    reader.group_send_post(chat, out.reply_id.as_deref(), &out.key, &content)?;
-                store.group_outcome(out.seq, Some(&receipt))?;
-                continue;
-            }
-            OutgoingBody::Text(text) => text,
-        };
-        let receipt = text
-            .map(|text| {
-                // Keep the existing wire format for ordinary messages and
-                // in-flight legacy deliveries (which may already have been sent).
-                let text = if text.len() > 15_000 {
-                    format!(
-                        "{}…\n{origin}/issues/{}",
-                        text.chars().take(3000).collect::<String>(),
-                        g.number
-                    )
-                } else {
-                    text
-                };
-                reader.group_send(chat, out.reply_id.as_deref(), &out.key, &text)
-            })
-            .transpose()?;
-        store.group_outcome(out.seq, receipt.as_deref())?;
+            store.retry_group_thread(seq)?;
+            failed = true;
+        }
     }
+    ensure!(!failed, "review thread send failed");
+    Ok(())
+}
+
+fn send_outgoing(
+    store: &Store,
+    reader: &Reader,
+    origin: &str,
+    g: &Binding,
+    chat: &str,
+    artifacts: &Path,
+    out: Outgoing,
+) -> Result<()> {
+    let text = match out.body {
+        OutgoingBody::Report(source) => {
+            let (part, content) = match store.next_group_report_part(out.seq)? {
+                Some(pending) => pending,
+                None => {
+                    let (summary, files) = store.group_report(&source)?;
+                    let issue_link = format!("{origin}/issues/{}", g.number);
+                    let parts =
+                        report::render(&source, &summary, &issue_link, origin, artifacts, &files);
+                    store.prepare_group_report(out.seq, &parts)?;
+                    store
+                        .next_group_report_part(out.seq)?
+                        .context("missing prepared report")?
+                }
+            };
+            if !store.group_live(&g.id)? {
+                return Ok(());
+            }
+            let receipt = reader.group_send_post(
+                chat,
+                out.reply_id.as_deref(),
+                &format!("{}-part-{part}", out.key),
+                &content,
+            )?;
+            store.group_report_receipt(out.seq, part, &receipt)?;
+            return Ok(());
+        }
+        OutgoingBody::Message { author, text, link } => {
+            let content = post::message(&author, &text, &link);
+            let receipt =
+                reader.group_send_post(chat, out.reply_id.as_deref(), &out.key, &content)?;
+            store.group_outcome(out.seq, Some(&receipt))?;
+            return Ok(());
+        }
+        OutgoingBody::Text(text) => text,
+    };
+    let receipt = text
+        .map(|text| {
+            // Keep the existing wire format for ordinary messages and
+            // in-flight legacy deliveries (which may already have been sent).
+            let text = if text.len() > 15_000 {
+                format!(
+                    "{}…\n{origin}/issues/{}",
+                    text.chars().take(3000).collect::<String>(),
+                    g.number
+                )
+            } else {
+                text
+            };
+            reader.group_send(chat, out.reply_id.as_deref(), &out.key, &text)
+        })
+        .transpose()?;
+    store.group_outcome(out.seq, receipt.as_deref())?;
     Ok(())
 }
 
@@ -385,6 +412,14 @@ fn sync_history(
             };
             ensure!(tokens.insert(next.clone()), "Feishu repeated a page cursor");
             page = Some(next);
+        }
+        if g.review_url.is_some() {
+            let ids = store.due_review_originals(g, chat)?;
+            for original in reader.review_originals(chat, &ids, bot)? {
+                if original.created_at >= g.since && original.created_at < until {
+                    window.insert(original.id.clone(), original);
+                }
+            }
         }
         let mut window: Vec<_> = window.into_values().collect();
         window.sort_by(|a, b| {

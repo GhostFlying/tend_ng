@@ -81,8 +81,13 @@ pub struct OwnerMessageHistory {
 
 impl OwnerMessageHistory {
     pub fn from_input(input: &IssueInput) -> Option<Self> {
-        let IssueInputCause::IssueMessage { message } = &input.cause else {
-            return None;
+        let message = match &input.cause {
+            IssueInputCause::IssueMessage { message } => message,
+            IssueInputCause::CodebaseReviewComment {
+                review_message: Some(message),
+                ..
+            } => message.as_ref(),
+            _ => return None,
         };
         Some(Self {
             input_id: input.input_id.clone(),

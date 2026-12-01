@@ -273,7 +273,7 @@ fn evidence(
     // A pasted comment URL, an author name, or identical prose cannot.
     let feishu_source = row["FeishuChatId"]
         .as_str()
-        .filter(|s| protocol::valid_feishu_chat_id(s))
+        .filter(|s| pull.repository.starts_with("lynx/") && protocol::valid_feishu_chat_id(s))
         .zip(
             row["FeishuMessageId"]
                 .as_str()

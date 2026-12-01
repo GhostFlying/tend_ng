@@ -576,12 +576,14 @@ impl Store {
             let known: bool = self.0.query_row(
                 "SELECT EXISTS(
                    SELECT 1 FROM local_issue_inputs i JOIN received_assignments a ON a.id = i.assignment_id
-                   WHERE json_extract(i.payload, '$.message.id') = ?1 AND json_extract(a.contract, '$.issue_id') = ?2
+                   WHERE (i.payload->'message'->>'id'=?1 OR i.payload->'review_message'->>'id'=?1
+                        OR (i.id=?1 AND i.payload->'comment'->'feishu_source' IS NOT NULL AND ?3))
+                      AND json_extract(a.contract, '$.issue_id') = ?2
                    UNION ALL
                    SELECT 1 FROM local_task_intents o JOIN received_assignments a ON a.id = o.assignment_id
                    WHERE o.id = ?1 AND json_extract(o.operation, '$.action.kind') = 'post_issue_message'
                      AND json_extract(a.contract, '$.issue_id') = ?2
-                )", params![reply, run.assignment.issue_id], |row| row.get(0),
+                )", params![reply, run.assignment.issue_id,self.server_feature("review_group_replies")?], |row| row.get(0),
             )?;
             ensure!(known, "Reply to a message received or posted by this Issue");
         }
@@ -597,8 +599,11 @@ impl Store {
                 "Server has not advertised review group replies"
             );
             let known=self.0.query_row("SELECT EXISTS(SELECT 1 FROM local_issue_inputs i JOIN received_assignments a ON a.id=i.assignment_id
-                WHERE i.payload->'message'->>'id'=?1 AND i.payload->'message'->>'issue_id'=?2 AND a.contract->>'issue_id'=?2
-                AND i.payload->'message'->'feishu_review_source' IS NOT NULL)",params![id,run.assignment.issue_id],|r|r.get::<_,bool>(0))?;
+                WHERE a.contract->>'issue_id'=?2 AND (
+                    (coalesce(i.payload->'message',i.payload->'review_message')->>'id'=?1
+                     AND coalesce(i.payload->'message',i.payload->'review_message')->>'issue_id'=?2
+                     AND coalesce(i.payload->'message',i.payload->'review_message')->'feishu_review_source' IS NOT NULL)
+                    OR (i.id=?1 AND i.payload->>'child_issue_id'=?2 AND i.payload->'comment'->'feishu_source' IS NOT NULL)))",params![id,run.assignment.issue_id],|r|r.get::<_,bool>(0))?;
             ensure!(
                 known,
                 "Use the original review message received by this Issue"
@@ -871,6 +876,16 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
                 let decision = compare_projection(original_approval, approval);
                 (user.0 || decision.0, user.1 || decision.1)
             }
+            (
+                IssueInputCause::CodebaseReviewComment {
+                    review_message: saved,
+                    ..
+                },
+                IssueInputCause::CodebaseReviewComment {
+                    review_message: supplied,
+                    ..
+                },
+            ) => compare_projection(saved, supplied),
             _ => (false, false),
         };
         ensure!(*input == original, "parent input changes its original fact");

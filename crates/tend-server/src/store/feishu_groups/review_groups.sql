@@ -21,24 +21,51 @@ CREATE INDEX IF NOT EXISTS issue_group_thread ON issue_group_inbox(chat,thread_i
 
 -- A NULL local_id records mixed origins. Such an output stays in Tend.
 CREATE TABLE IF NOT EXISTS issue_review_routes (
-    source TEXT PRIMARY KEY, local_id TEXT REFERENCES issue_group_inbox(local_id)
+    source TEXT PRIMARY KEY, local_id TEXT REFERENCES issue_group_inbox(local_id), native_input TEXT
 );
+CREATE INDEX IF NOT EXISTS review_route_native ON issue_review_routes(native_input) WHERE native_input IS NOT NULL;
+CREATE TABLE IF NOT EXISTS issue_review_deferred (
+    issue TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, origin TEXT NOT NULL, version INTEGER,
+    PRIMARY KEY(kind,source)
+);
+CREATE INDEX IF NOT EXISTS review_deferred_origin ON issue_review_deferred(origin);
+CREATE TABLE IF NOT EXISTS issue_review_native (
+    input_id TEXT PRIMARY KEY,issue_id TEXT NOT NULL,url TEXT NOT NULL,chat TEXT NOT NULL,provider_id TEXT NOT NULL,
+    retry_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS review_native_lookup ON issue_review_native(chat,provider_id,url,issue_id);
+CREATE INDEX IF NOT EXISTS review_native_recovery ON issue_review_native(issue_id,url,chat,retry_at);
+CREATE TABLE IF NOT EXISTS issue_group_creation_attempts (
+    key TEXT PRIMARY KEY, owner TEXT, app TEXT, started INTEGER NOT NULL
+);
+-- A legacy pending create can already have succeeded without a local receipt.
+INSERT OR IGNORE INTO issue_group_creation_attempts(key,started)
+SELECT creation_key,0 FROM issue_group_bindings WHERE creation_key IS NOT NULL AND chat_id IS NULL;
+CREATE INDEX IF NOT EXISTS review_outbox_thread ON issue_group_outbox(binding,reply_thread,seq)
+    WHERE provider_id IS NULL AND skipped=0;
 CREATE VIEW IF NOT EXISTS issue_group_dispatch(issue,kind,source,origin,version) AS SELECT NULL,NULL,NULL,NULL,NULL WHERE 0;
 CREATE TRIGGER IF NOT EXISTS dispatch_to_issue_group INSTEAD OF INSERT ON issue_group_dispatch BEGIN
-    INSERT INTO issue_group_outbox(binding,kind,source,proposal_version,reply_id)
-    SELECT b.id,NEW.kind,NEW.source,NEW.version,f.provider_id
+    INSERT OR IGNORE INTO issue_review_deferred SELECT NEW.issue,NEW.kind,NEW.source,NEW.origin,NEW.version
+    FROM issue_review_routes WHERE source=NEW.origin AND local_id IS NULL AND native_input IS NOT NULL;
+    INSERT INTO issue_group_outbox(binding,kind,source,proposal_version,reply_id,reply_thread)
+    SELECT b.id,NEW.kind,NEW.source,NEW.version,f.provider_id,coalesce(f.thread_id,f.root_id,f.provider_id)
     FROM issue_group_bindings b
     LEFT JOIN issue_review_routes r ON r.source=NEW.origin
     LEFT JOIN issue_group_inbox f ON f.local_id=r.local_id
     WHERE b.issue_id=NEW.issue AND b.state!='stopped'
       AND ((b.review_url IS NULL AND r.source IS NULL) OR (b.review_url IS NOT NULL AND b.id=f.binding));
 END;
+CREATE TRIGGER IF NOT EXISTS review_origin_confirmed AFTER UPDATE OF local_id ON issue_review_routes
+WHEN OLD.local_id IS NULL AND NEW.local_id IS NOT NULL BEGIN
+    INSERT INTO issue_group_dispatch SELECT issue,kind,source,origin,version FROM issue_review_deferred WHERE origin=NEW.source ORDER BY rowid;
+    DELETE FROM issue_review_deferred WHERE origin=NEW.source;
+END;
 DROP TRIGGER issue_group_public_message;
 CREATE TRIGGER issue_group_public_message AFTER INSERT ON issue_messages
 WHEN NEW.kind IN ('agent','user','relay') AND NOT EXISTS(SELECT 1 FROM issue_group_inbox WHERE local_id=NEW.id)
 BEGIN
-    INSERT OR IGNORE INTO issue_review_routes(source,local_id)
-    SELECT NEW.id,r.local_id FROM issue_review_routes r WHERE r.source=NEW.reply_to;
+    INSERT OR IGNORE INTO issue_review_routes(source,local_id,native_input)
+    SELECT NEW.id,r.local_id,r.native_input FROM issue_review_routes r WHERE r.source=coalesce(NEW.reply_to,NEW.forwarded_from);
     INSERT INTO issue_group_dispatch VALUES(NEW.issue_id,'message_post',NEW.id,NEW.id,NULL);
 END;
 DROP TRIGGER issue_group_report;
@@ -61,7 +88,7 @@ DROP TRIGGER issue_group_answer;
 CREATE TRIGGER issue_group_answer AFTER UPDATE OF answer_input_id ON attentions
 WHEN OLD.answer_input_id IS NULL AND NEW.answer_input_id IS NOT NULL AND NEW.question_seq IS NOT NULL BEGIN
     INSERT INTO issue_group_dispatch VALUES(NEW.issue_id,'attention_answer',NEW.id,NEW.id,NULL);
-    INSERT OR IGNORE INTO issue_review_routes SELECT NEW.answer_input_id,local_id FROM issue_review_routes WHERE source=NEW.id;
+    INSERT OR IGNORE INTO issue_review_routes SELECT NEW.answer_input_id,local_id,native_input FROM issue_review_routes WHERE source=NEW.id;
 END;
 DROP TRIGGER issue_group_artifact;
 CREATE TRIGGER issue_group_artifact AFTER UPDATE OF published ON artifacts

@@ -14,6 +14,8 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
         ),
         ("issue_group_bindings", "creation_key", "TEXT"),
         ("issue_group_outbox", "reply_id", "TEXT"),
+        ("issue_group_outbox", "reply_thread", "TEXT"),
+        ("issue_group_outbox", "retry_at", "INTEGER"),
         ("issue_group_inbox", "sender_kind", "TEXT"),
         ("issue_group_inbox", "root_id", "TEXT"),
     ] {
@@ -46,6 +48,51 @@ pub(super) fn status(db: &Connection, issue: &str) -> Result<Value> {
 }
 
 impl Store {
+    pub(crate) fn can_attempt_group_create(
+        &self,
+        key: &str,
+        owner: &str,
+        app: &str,
+    ) -> Result<bool> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("INSERT OR IGNORE INTO issue_group_creation_attempts(key,owner,app,started) VALUES(?,?,?,unixepoch())",[key,owner,app])?;
+        // The provider deduplicates for ten hours. Leave two minutes for identity verification, the
+        // bounded avatar upload and request before the provider receives it.
+        let safe = tx.query_row(
+            "SELECT owner IS ?2 AND app IS ?3 AND unixepoch()-started BETWEEN 0 AND 35879
+            FROM issue_group_creation_attempts WHERE key=?1",
+            [key, owner, app],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(safe)
+    }
+
+    pub(crate) fn due_review_originals(
+        &mut self,
+        binding: &super::Binding,
+        chat: &str,
+    ) -> Result<Vec<String>> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ids = {
+            let mut stmt=tx.prepare("SELECT n.provider_id FROM issue_review_native n
+                WHERE n.issue_id=? AND n.url=? AND n.chat=? AND n.retry_at<=unixepoch()
+                AND NOT EXISTS(SELECT 1 FROM issue_group_inbox f WHERE f.chat=n.chat AND f.provider_id=n.provider_id)
+                GROUP BY n.provider_id ORDER BY min(n.retry_at),n.provider_id LIMIT 32")?;
+            stmt.query_map(params![binding.issue, binding.review_url, chat], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for id in &ids {
+            tx.execute("UPDATE issue_review_native SET retry_at=unixepoch()+300 WHERE chat=? AND provider_id=?",[chat,id])?;
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
     pub(crate) fn invitation_pending(&self, chat: &str, app: &str) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM review_group_invitations WHERE chat_id=? AND app_id=?)",
@@ -169,8 +216,17 @@ pub(super) fn recipient(
             r.get::<_, String>(0)
         })?
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let native = db
+        .prepare_cached(
+            "SELECT DISTINCT b.id FROM issue_review_native n JOIN issue_group_bindings b
+        ON b.issue_id=n.issue_id AND b.review_url=n.url AND b.chat_id=n.chat
+        WHERE n.chat=? AND n.provider_id=? AND b.state!='stopped'",
+        )?
+        .query_map([chat, m.id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
     let mut candidates = bindings.into_iter().filter(|(b, _, _)| {
-        (parents.is_empty() || (parents.len() == 1 && parents.contains(&b.id)))
+        (native.is_empty() || native.contains(&b.id))
+            && (parents.is_empty() || (parents.len() == 1 && parents.contains(&b.id)))
             && (urls.is_empty()
                 || (urls.len() == 1 && b.review_url.as_ref().is_some_and(|url| urls.contains(url))))
             && (numbers.is_empty()
@@ -197,25 +253,23 @@ pub(crate) fn capture(
     review_only: bool,
 ) -> Result<()> {
     if let Some(reference) = explicit {
-        let found=db.execute("INSERT OR IGNORE INTO issue_review_routes(source,local_id)
-            SELECT ?1,r.local_id FROM issue_review_routes r LEFT JOIN issue_group_inbox f ON f.local_id=r.local_id
+        let found=db.execute("INSERT OR IGNORE INTO issue_review_routes(source,local_id,native_input)
+            SELECT ?1,CASE WHEN b.issue_id=?3 THEN r.local_id END,CASE WHEN b.issue_id IS NULL OR b.issue_id=?3 THEN r.native_input END FROM issue_review_routes r LEFT JOIN issue_group_inbox f ON f.local_id=r.local_id
             LEFT JOIN issue_group_bindings b ON b.id=f.binding
-            WHERE r.source=?2 AND (r.local_id IS NULL OR b.issue_id=?3)",params![source,reference,issue])?;
-        if found != 0 {
-            return Ok(());
-        }
-        if review_only {
+            WHERE r.source=?2",params![source,reference,issue])?;
+        if found == 0 && review_only {
             db.execute(
-                "INSERT OR IGNORE INTO issue_review_routes VALUES(?,NULL)",
+                "INSERT OR IGNORE INTO issue_review_routes(source) VALUES(?)",
                 [source],
             )?;
-            return Ok(());
         }
+        // A specific ordinary reply, report or Attention has its own destination.
+        return Ok(());
     }
     // Mixed threads or ordinary and review inputs have no implicit addressee.
-    db.execute("INSERT OR IGNORE INTO issue_review_routes(source,local_id)
+    db.execute("INSERT OR IGNORE INTO issue_review_routes(source,local_id,native_input)
         SELECT ?1,CASE WHEN count(*)=count(f.local_id) AND count(DISTINCT json_array(f.binding,coalesce(f.thread_id,f.provider_id)))=1
-            THEN min(f.local_id) END
+            THEN min(f.local_id) END,CASE WHEN count(r.native_input)=count(*) AND count(DISTINCT r.native_input)=1 THEN min(r.native_input) END
         FROM task_runs run JOIN json_each(run.observation,'$.input_ids') ids
         JOIN issue_inputs i ON i.id=ids.value AND i.run_id=run.id LEFT JOIN issue_review_routes r ON r.source=coalesce(i.payload->'message'->>'id',i.id)
         LEFT JOIN issue_group_inbox f ON f.local_id=r.local_id

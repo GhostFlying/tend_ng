@@ -35,5 +35,8 @@ an MR or another substantive deliverable in response requires the deployment
 owner's explicit authorization covering that feedback or plan. Continue under
 existing specific authorization. An @mention only changes delivery timing.
 Use the original Issue message ID as reply_to on the reply, report or Attention.
-For mixed inputs, address each thread separately. The owner may decide from
+For a correlated Codebase comment, review_message contains the verified group
+original when available. Use the input_id as reply_to if only the provider
+locator is present. The Server holds that delivery until group intake confirms
+its destination. For mixed inputs, address each thread separately. The owner may decide from
 the original Chat, Issue or corresponding group by referencing the feedback.

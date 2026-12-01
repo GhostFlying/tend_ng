@@ -211,9 +211,13 @@ pub fn register(
     parent: Option<&str>,
     request: &AttentionRequest,
 ) -> Result<()> {
+    // Destination is frozen independently before registration. Older parents
+    // expect the original Attention request shape in their durable input.
+    let mut request = request.clone();
+    request.reply_to = None;
     db.execute(
         "INSERT INTO attentions (id, issue_id, task_id, source_seq, request) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, issue, task, source, serde_json::to_string(request)?],
+        params![id, issue, task, source, serde_json::to_string(&request)?],
     )?;
     if let Some(parent) = parent {
         if let Some(target) = coordination::target_task(db, parent)? {

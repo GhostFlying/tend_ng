@@ -334,7 +334,10 @@ impl Store {
         tx.execute("INSERT INTO issue_group_inbox(chat,provider_id,binding,local_id,author_id,is_owner,parent_id,thread_id,sender_kind,root_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
             params![chat,m.id,binding.id,local,m.author_id,m.owner,m.parent,m.thread,m.sender_kind,m.root])?;
         if binding.review_url.is_some() {
-            tx.execute("INSERT INTO issue_review_routes VALUES(?1,?1)", [&local])?;
+            tx.execute(
+                "INSERT INTO issue_review_routes(source,local_id) VALUES(?1,?1)",
+                [&local],
+            )?;
         }
         let parent=tx.query_row("SELECT f.local_id FROM issue_group_inbox f JOIN issue_group_bindings b ON b.id=f.binding WHERE f.chat=?1 AND f.provider_id=?2 AND b.issue_id=?3
              UNION ALL SELECT o.source FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
@@ -359,15 +362,13 @@ impl Store {
         let answered =
             m.owner && apply_quoted_answer(&tx, &binding.issue, &local, m.text, quote.as_ref())?;
         let native = if let Some(mr) = &binding.review_url {
-            tx.query_row("SELECT s.input_id FROM codebase_comment_sightings s JOIN codebase_comment_facts c USING(url,comment_key)
-                WHERE s.issue_id=?1 AND s.url=?2 AND s.input_id IS NOT NULL AND c.fact->'feishu_source'->>'chat_id'=?3
-                AND c.fact->'feishu_source'->>'message_id'=?4", params![binding.issue,mr,chat,m.id], |r|r.get::<_,String>(0)).optional()?
+            tx.query_row("SELECT input_id FROM issue_review_native WHERE issue_id=?1 AND url=?2 AND chat=?3 AND provider_id=?4", params![binding.issue,mr,chat,m.id], |r|r.get::<_,String>(0)).optional()?
         } else {
             None
         };
         if let Some(input) = &native {
             tx.execute(
-                "INSERT OR IGNORE INTO issue_review_routes VALUES(?,?)",
+                "UPDATE issue_review_routes SET local_id=?2 WHERE native_input=?1 AND local_id IS NULL",
                 params![input, local],
             )?;
             if m.immediate
@@ -427,8 +428,12 @@ impl Store {
         let next = self
             .db
             .query_row(
-                "SELECT seq,send_key,kind,source,reply_id FROM issue_group_outbox
-            WHERE binding=? AND provider_id IS NULL AND skipped=0 ORDER BY seq LIMIT 1",
+                "SELECT seq,send_key,kind,source,reply_id FROM issue_group_outbox o
+            WHERE binding=? AND provider_id IS NULL AND skipped=0 AND (retry_at IS NULL OR retry_at<=unixepoch())
+            AND (reply_thread IS NULL OR NOT EXISTS(SELECT 1 FROM issue_group_outbox earlier
+                WHERE earlier.binding=o.binding AND earlier.reply_thread=o.reply_thread AND earlier.provider_id IS NULL
+                  AND earlier.skipped=0 AND earlier.seq<o.seq))
+            ORDER BY retry_at IS NOT NULL,seq LIMIT 1",
                 [&binding.id],
                 |r| {
                     Ok((
@@ -544,6 +549,10 @@ impl Store {
             key,
             body: OutgoingBody::Text(text),
         }))
+    }
+    pub fn retry_group_thread(&self, seq: i64) -> Result<()> {
+        self.db.execute("UPDATE issue_group_outbox SET retry_at=unixepoch()+10 WHERE seq=? AND provider_id IS NULL",[seq])?;
+        Ok(())
     }
     pub fn group_report(&self, source: &str) -> Result<(String, Vec<Artifact>)> {
         let summary = self.db.query_row(

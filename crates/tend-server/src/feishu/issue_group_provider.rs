@@ -433,6 +433,48 @@ impl Reader {
             }
             _ => anyhow::bail!("invalid Feishu group cursor"),
         };
+        Ok((self.decode_group_messages(chat, native, bot)?, next))
+    }
+
+    pub(super) fn review_originals(
+        &self,
+        chat: &str,
+        ids: &[String],
+        bot: &OnceCell<GroupBot>,
+    ) -> Result<Vec<GroupMessage>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.group_identity()?;
+        let requested = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let data = self
+            .access()
+            .mget(&requested)
+            .map_err(|_| anyhow!("native review original lookup failed"))?;
+        let rows = data["items"]
+            .as_array()
+            .context("missing native review originals")?;
+        // A deleted/unavailable ID can be omitted. Only accept the message
+        // whose provider identity and actual chat agree with the locator.
+        let verified = rows
+            .iter()
+            .filter(|r| {
+                r["chat_id"] == chat
+                    && r["message_id"]
+                        .as_str()
+                        .is_some_and(|id| requested.contains(&id))
+            })
+            .cloned()
+            .collect();
+        self.decode_group_messages(chat, verified, bot)
+    }
+
+    fn decode_group_messages(
+        &self,
+        chat: &str,
+        native: Vec<Value>,
+        bot: &OnceCell<GroupBot>,
+    ) -> Result<Vec<GroupMessage>> {
         let mut messages = Vec::new();
         for raw in native {
             ensure!(
@@ -453,7 +495,7 @@ impl Reader {
                 message.human && identity.is_some_and(|ids| ids.mentioned(&raw));
             messages.push(message);
         }
-        Ok((messages, next))
+        Ok(messages)
     }
 
     pub(super) fn group_send(

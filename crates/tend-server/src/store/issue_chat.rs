@@ -169,7 +169,7 @@ pub(super) fn project_owner_source(db: &Connection, input: &mut IssueInput) -> R
     project_message_source(db, message)
 }
 
-fn project_message_source(db: &Connection, message: &mut IssueMessage) -> Result<()> {
+pub(super) fn project_message_source(db: &Connection, message: &mut IssueMessage) -> Result<()> {
     if !matches!(
         message.kind,
         IssueMessageKind::User | IssueMessageKind::Relay

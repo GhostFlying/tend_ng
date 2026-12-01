@@ -446,6 +446,8 @@ pub enum IssueInputCause {
         error: Option<String>,
     },
     CodebaseReviewComment {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_message: Option<Box<IssueMessage>>,
         mode: crate::WatchMode,
         comment: crate::CodebaseReviewComment,
     },

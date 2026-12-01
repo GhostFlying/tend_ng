@@ -261,6 +261,16 @@ fn remember_for_issue(
         )?;
         if let Some(input) = &input {
             coordination::record_intake(db, input)?;
+            if let Some(origin) = &fact.feishu_source
+                && fact.repository.starts_with("lynx/")
+            {
+                db.execute("INSERT INTO issue_review_native(input_id,issue_id,url,chat,provider_id) VALUES(?,?,?,?,?)",
+                    params![input,issue,url,origin.chat_id,origin.message_id])?;
+                db.execute(
+                    "INSERT INTO issue_review_routes(source,native_input) VALUES(?1,?1)",
+                    [input],
+                )?;
+            }
         }
         inserted |= input.is_some();
     }
@@ -610,6 +620,7 @@ fn stage_inputs(
             child_issue_id: issue.to_owned(),
             child_task_id: task.to_owned(),
             cause: IssueInputCause::CodebaseReviewComment {
+                review_message: None,
                 mode: WatchMode::Required,
                 comment,
             },

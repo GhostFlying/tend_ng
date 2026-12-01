@@ -1026,7 +1026,81 @@ fn only_the_same_feishu_locator_on_the_same_native_mr_coalesces_in_either_order(
             fact("3", None)?,
         ],
     )?;
+    let native: String = store.db.query_row(
+        "SELECT input_id FROM issue_review_native WHERE provider_id='om_later'",
+        [],
+        |r| r.get(0),
+    )?;
+    review::capture(
+        &store.db,
+        "issue",
+        "late-output",
+        "run",
+        Some(&native),
+        true,
+    )?;
+    store.db.execute("INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES('late-output','issue','agent','A','native first reply')",[])?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_review_deferred WHERE source='late-output'"
+        )?,
+        1
+    );
+    assert_eq!(store.due_review_originals(&b, "oc_a")?, ["om_later"]);
+    let _other = review_binding(&mut store, "child", 18, "oc_a")?;
     store.ingest_group_message(&b, "oc_a", input("om_later", false, "same prose", None))?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_review_deferred WHERE source='late-output'"
+        )?,
+        0
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_group_outbox WHERE source='late-output' AND reply_id='om_later'"
+        )?,
+        1
+    );
+    coordination::flush_pending(&store.db, "task")?;
+    let deliveries = coordination::pending_inputs_at(
+        &store.db,
+        "runner",
+        Some("task"),
+        2,
+        false,
+        true,
+        i64::MAX,
+    )?;
+    let native_message = deliveries
+        .iter()
+        .find_map(|d| match &d.input.cause {
+            IssueInputCause::CodebaseReviewComment {
+                review_message: Some(m),
+                ..
+            } => Some(m),
+            _ => None,
+        })
+        .expect("verified native-first source accompanies the original input");
+    assert_eq!(
+        native_message
+            .feishu_review_source
+            .as_ref()
+            .unwrap()
+            .message_id,
+        "om_later"
+    );
+    assert_eq!(
+        native_message
+            .owner_source
+            .as_ref()
+            .unwrap()
+            .author_id
+            .as_deref(),
+        Some("ou_member")
+    );
     let routed = count(
         &store.db,
         "SELECT count(*) FROM issue_inputs WHERE payload->>'kind'='issue_message'",
@@ -1050,5 +1124,131 @@ fn only_the_same_feishu_locator_on_the_same_native_mr_coalesces_in_either_order(
         )?,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn review_forwarding_stays_in_tend_and_an_explicit_work_reply_keeps_its_destination() -> Result<()>
+{
+    let (mut store, work) = setup()?;
+    let review_room = review_binding(&mut store, "issue", 17, "oc_a")?;
+    store.change_group("child", "child-work", "bind", Some("oc_child"))?;
+    store.ingest_group_message(&review_room, "oc_a", input("om_a", false, "Feedback", None))?;
+    store.ingest_group_message(
+        &work,
+        "oc_test",
+        input("om_work", true, "Work request", None),
+    )?;
+    let local = |id: &str| -> Result<String> {
+        Ok(store.db.query_row(
+            "SELECT local_id FROM issue_group_inbox WHERE provider_id=?",
+            [id],
+            |r| r.get(0),
+        )?)
+    };
+    let original = local("om_a")?;
+    let ordinary = local("om_work")?;
+    store.db.execute("INSERT INTO task_runs(id,assignment_id,task_id,observation) VALUES('run','assign','task',?)",
+        [json!({"input_ids":[original]}).to_string()])?;
+    store.db.execute(
+        "UPDATE issue_inputs SET run_id='run' WHERE id=?",
+        [&original],
+    )?;
+    let op = serde_json::from_value(
+        json!({"operation_id":"forward","assignment_id":"assign","run_id":"run",
+        "action":{"kind":"forward_issue_message","child_issue_id":"child","message_id":original}}),
+    )?;
+    issue_chat::forward(&store.db, &op, "issue", "task", "child", &original)?;
+    review::capture(
+        &store.db,
+        "child",
+        "follow",
+        "child-run",
+        Some("forward"),
+        false,
+    )?;
+    store.db.execute("INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES('follow','child','agent','A','child response')",[])?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_group_outbox WHERE source IN ('forward','follow')"
+        )?,
+        0
+    );
+    review::capture(
+        &store.db,
+        "issue",
+        "work-answer",
+        "run",
+        Some(&ordinary),
+        false,
+    )?;
+    issue_chat::agent_message(
+        &store.db,
+        "work-answer",
+        "task",
+        "run",
+        "reply",
+        Some(&ordinary),
+    )?;
+    let destinations:Vec<String>=store.db.prepare("SELECT b.chat_id FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding WHERE o.source='work-answer'")?
+        .query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    assert_eq!(destinations, ["oc_test"]);
+    Ok(())
+}
+
+#[test]
+fn failed_review_thread_preserves_order_without_blocking_another_thread() -> Result<()> {
+    let (mut store, _) = setup()?;
+    let b = review_binding(&mut store, "issue", 17, "oc_a")?;
+    for (id, thread) in [("om_a", "omt_a"), ("om_a2", "omt_a"), ("om_b", "omt_b")] {
+        store.ingest_group_message(
+            &b,
+            "oc_a",
+            Incoming {
+                thread: Some(thread),
+                ..input(id, false, "message", None)
+            },
+        )?;
+        store.db.execute("INSERT INTO issue_messages(id,issue_id,kind,author,text,reply_to)
+            SELECT 'out-'||provider_id,'issue','agent','A','reply',local_id FROM issue_group_inbox WHERE provider_id=?",[id])?;
+    }
+    let first = store.group_outgoing(&b, "origin")?.unwrap();
+    assert_eq!(first.reply_id.as_deref(), Some("om_a"));
+    store.retry_group_thread(first.seq)?;
+    let second = store.group_outgoing(&b, "origin")?.unwrap();
+    assert_eq!(second.reply_id.as_deref(), Some("om_b"));
+    store.group_outcome(second.seq, Some("om_answer_b"))?;
+    assert!(store.group_outgoing(&b, "origin")?.is_none());
+    store.db.execute(
+        "UPDATE issue_group_outbox SET retry_at=0 WHERE seq=?",
+        [first.seq],
+    )?;
+    let retried = store.group_outgoing(&b, "origin")?.unwrap();
+    assert_eq!(retried.key, first.key);
+    store.group_outcome(first.seq, Some("om_answer_a"))?;
+    assert_eq!(
+        store
+            .group_outgoing(&b, "origin")?
+            .unwrap()
+            .reply_id
+            .as_deref(),
+        Some("om_a2")
+    );
+    Ok(())
+}
+
+#[test]
+fn unknown_group_creation_preserves_the_provider_identity_and_retry_horizon() -> Result<()> {
+    let (store, _) = setup()?;
+    assert!(store.can_attempt_group_create("key", "owner", "app")?);
+    assert!(!store.can_attempt_group_create("key", "other", "app")?);
+    assert!(!store.can_attempt_group_create("key", "owner", "other")?);
+    assert!(store.can_attempt_group_create("key", "owner", "app")?);
+    store.db.execute(
+        "UPDATE issue_group_creation_attempts SET started=unixepoch()-36000 WHERE key='key'",
+        [],
+    )?;
+    assert!(!store.can_attempt_group_create("key", "owner", "app")?);
     Ok(())
 }

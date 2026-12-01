@@ -667,13 +667,21 @@ pub fn apply(
             super::pull::bind(db, &source_issue, &pull, comment_baselines.get(&pull.url()))?;
         }
         WorkAction::PostIssueMessage { text, reply_to } => {
+            // A native-first comment can be referenced before Feishu has
+            // confirmed its local Issue message. Keep the delivery origin on
+            // the operation while the timeline waits for a real message ID.
+            let local_reply = if let Some(id) = reply_to {
+                db.query_row("SELECT local_id FROM issue_review_routes WHERE source=? AND source=native_input",[id],|r|r.get::<_,Option<String>>(0)).optional()?.unwrap_or_else(||Some(id.clone()))
+            } else {
+                None
+            };
             super::issue_chat::agent_message(
                 db,
                 &operation.operation_id,
                 &source_task,
                 &operation.run_id,
                 text,
-                reply_to.as_deref(),
+                local_reply.as_deref(),
             )?;
         }
     }
@@ -1335,6 +1343,13 @@ pub(super) fn pending_inputs_at(
                     IssueInputCause::AttentionAnswered { .. } => {
                         super::attention::project_owner_answer(db, &mut input)?
                     }
+                    IssueInputCause::CodebaseReviewComment { ref mut review_message,.. } => {
+                        if let Some(local)=db.query_row("SELECT local_id FROM issue_review_routes WHERE source=? AND local_id IS NOT NULL",[&input.input_id],|r|r.get::<_,String>(0)).optional()? {
+                            let mut message=super::issue_chat::message(db,&local)?;
+                            super::issue_chat::project_message_source(db,&mut message)?;
+                            *review_message=Some(Box::new(message));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1504,6 +1519,7 @@ mod tests {
             let payload = serde_json::to_string(&input(
                 &id,
                 IssueInputCause::CodebaseReviewComment {
+                    review_message: None,
                     mode: protocol::WatchMode::Required,
                     comment: comment.clone(),
                 },
