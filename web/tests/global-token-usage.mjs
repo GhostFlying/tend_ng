@@ -148,6 +148,7 @@ try {
     await tab("按 Issue").click();
     assert.equal(queries.length, reads, "tabs use one loaded root window");
     await title(root).waitFor();
+    assert.equal(await tree.locator(".ut-run-coverage").count(), 0);
     assert.equal(await tree.locator(":scope > li").count(), 1);
     const header = page.locator(".ut-detail-title > span");
     const initial = await header.innerText();
@@ -211,6 +212,26 @@ try {
     assert.match(queries.at(-1).before, /^v1\./);
     await branch.click();
     await title(missing).waitFor();
+    const issueLine = (number) =>
+      tree.locator(".ut-issue-line").filter({ has: title(number) });
+    await text("没有已开始的 Run", issueLine(empty)).waitFor();
+    await text(
+      "完全未观测 · 已观测 0 / 1 个已开始 Run",
+      issueLine(missing),
+    ).waitFor();
+    await text(
+      "部分覆盖 · 已观测 2 / 3 个已开始 Run",
+      issueLine(root),
+    ).waitFor();
+    await button("仅直属").click();
+    await text(
+      "已观测全部 Run · 已观测 1 / 1 个已开始 Run",
+      issueLine(root),
+    ).waitFor();
+    await text(
+      "完全未观测 · 已观测 0 / 1 个已开始 Run",
+      issueLine(missing),
+    ).waitFor();
     await title(metered).click();
     await page
       .getByRole("heading", { name: new RegExp(`^#${metered} `) })

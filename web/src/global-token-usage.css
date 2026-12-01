@@ -368,6 +368,12 @@
   text-decoration: none;
   overflow-wrap: anywhere;
 }
+.ut-run-coverage {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+}
 .ut-issue-cell a:hover,
 .ut-disclose:hover {
   text-decoration: underline;

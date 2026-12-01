@@ -365,6 +365,13 @@ function IssueRow({
                 {models ? "收起模型" : "模型"}
               </button>
             )}
+            {window.range === "all" && (
+              <small className="ut-run-coverage">
+                {coverageLabel(usage)}
+                {usage.started_runs > 0 &&
+                  ` · 已观测 ${format.format(usage.observed_runs)} / ${format.format(usage.started_runs)} 个已开始 Run`}
+              </small>
+            )}
           </div>
         </div>
         <b title={tokens(usage.total_tokens)}>
@@ -379,7 +386,6 @@ function IssueRow({
           <Models label={label} usage={usage} />
           <small className="ut-note">
             <RequestCount usage={usage} />
-            {window.range === "all" && ` · ${coverageLabel(usage)}`}
           </small>
         </div>
       )}
