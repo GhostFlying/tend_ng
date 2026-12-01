@@ -1,4 +1,5 @@
 use super::{Accepted, Store, board, proposals};
+use crate::main_channels::markdown::chunks;
 use crate::main_channels::{Incoming, IncomingKind, Outgoing, Part, operation_key};
 use anyhow::{Context, Result, ensure};
 use protocol::{ApproveProposal, Author, Message, SendMessage};
@@ -195,24 +196,6 @@ struct SavedPart {
     parent: Option<String>,
     silent: bool,
     version: Option<u32>,
-}
-
-fn chunks(text: &str) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    let mut units = 0;
-    for c in text.chars() {
-        if units + c.len_utf16() > 3500 {
-            chunks.push(std::mem::take(&mut current));
-            units = 0;
-        }
-        current.push(c);
-        units += c.len_utf16();
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    chunks
 }
 
 // Use the same public message and nested state as the Web main conversation.

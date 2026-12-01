@@ -2,6 +2,7 @@ use anyhow::Result;
 use std::path::PathBuf;
 
 mod feishu;
+pub(crate) mod markdown;
 mod telegram;
 
 #[derive(Debug)]

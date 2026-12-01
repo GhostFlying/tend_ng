@@ -56,7 +56,7 @@ class Channels:
         return next(iter(rows), None)
 
     def telegram_text(self, substring):
-        hits = [(msg, fields) for msg, fields in self.tg.sent if substring in fields.get("text", "")]
+        hits = [(msg, fields) for msg, fields in self.tg.sent if substring in (fields.get("text") or fields.get("rich_message", {}).get("markdown", ""))]
         assert len(hits) <= 1, hits
         return next(iter(hits), None)
 
@@ -164,6 +164,17 @@ def exercise(root, binary, tg):
             [upload] = [a for m in rows if m["author"] == "user" for a in m.get("artifacts", []) if a["name"] == name]
             assert upload["available"] and api(address, "/api/v1/artifacts/" + upload["id"]) == content
         eventually(lambda: sum(m["text"] == "Read the attached originals." for m in api(address, path)["messages"]) == 2)
+
+        # A Router report reaches both native rich formats, with its named links and code intact.
+        prompt = "Show the Markdown report."
+        markdown = json.loads((FIXTURES / "chat.json").read_text())[prompt]["answer"]
+        api(address, path, {"operation_id": "web-markdown", "text": prompt})
+        _, telegram_fields = eventually(lambda: bridge.telegram_text("example.org/issues/219"))
+        feishu = eventually(lambda: bridge.feishu_text("example.org/issues/219"))
+        assert telegram_fields["rich_message"]["markdown"] == markdown
+        assert feishu["msg_type"] == "post"
+        feishu_body = json.loads(feishu["body"]["content"])["zh_cn"]["content"]
+        assert feishu_body == [[{"tag": "md", "text": telegram_fields["rich_message"]["markdown"]}]]
 
 
 if __name__ == "__main__":

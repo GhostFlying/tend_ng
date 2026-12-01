@@ -66,6 +66,7 @@ if args[0] == "api":
         target = messages / path.rsplit("/", 1)[-1]
         previous = json.loads(target.read_text())
         assert previous["sender"]["sender_type"] == "app"
+        previous["msg_type"] = body["msg_type"]
         previous["body"] = {"content": body["content"]}
         updated = target.with_suffix(".writing")
         updated.write_text(json.dumps(previous))

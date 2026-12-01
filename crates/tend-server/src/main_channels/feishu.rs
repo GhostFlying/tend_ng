@@ -354,7 +354,9 @@ impl Provider for Feishu {
                 approval_version,
             } => {
                 ensure!(is_id(target, "om_"), "invalid mapped Feishu edit target");
-                let body = json!({"msg_type":"text","content":json!({"text":approval_text(text,*approval_version)}).to_string()});
+                let (ty, content) =
+                    super::markdown::feishu_body(&approval_text(text, *approval_version));
+                let body = json!({"msg_type":ty,"content":content.to_string()});
                 let output = self.run(
                     &[
                         provider_process::EDIT_ERROR_CODE,
@@ -388,10 +390,7 @@ impl Provider for Feishu {
             Part::Text {
                 text,
                 approval_version,
-            } => (
-                "text",
-                json!({"text":approval_text(text,*approval_version)}),
-            ),
+            } => super::markdown::feishu_body(&approval_text(text, *approval_version)),
             Part::File { name, path } => self.upload_file(name, path)?,
         };
         self.dispatch(out, ty, content)

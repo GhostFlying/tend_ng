@@ -222,8 +222,9 @@ def exercise(args, root):
         assert metadata["agent_id"] == "worker" and metadata["reason"] == sample.REASON
         tg_updated, tg_fields = eventually(lambda: channels.telegram_text(sample.REASON))
         fs_updated = eventually(lambda: channels.feishu_text(sample.REASON))
-        assert tg_updated["message_id"] == tg_question["message_id"] and sample.FIRST in tg_fields["text"]
-        assert fs_updated["message_id"] == fs_question["message_id"] and sample.FIRST in fs_updated["body"]["content"]
+        assert tg_updated["message_id"] == tg_question["message_id"] and sample.FIRST in tg_fields["rich_message"]["markdown"]
+        assert fs_updated["message_id"] == fs_question["message_id"] and fs_updated["msg_type"] == "post"
+        assert sample.FIRST in json.loads(fs_updated["body"]["content"])["zh_cn"]["content"][0][0]["text"]
         [history] = [row for row in timeline() if row.get("attention_withdrawal")]
         assert history["attention_withdrawal"] == metadata and history["reply_to"] == feedback
         assert history["text"] == sample.FIRST and history["run_id"] == one["run_id"]

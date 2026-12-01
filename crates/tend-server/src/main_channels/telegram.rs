@@ -160,6 +160,37 @@ impl Telegram {
         api_response(request, method, false)
     }
 
+    fn deliver_text(&self, mut args: Value, text: &str, editing: bool) -> Result<Value> {
+        let native = super::markdown::telegram_body(&mut args, text);
+        let method = if editing { "editMessageText" } else { native };
+        let send = |method: &str, body: &Value| {
+            api_response(
+                self.http.post(&self.endpoint(method)).send_json(body),
+                method,
+                !editing,
+            )
+        };
+        match send(method, &args) {
+            Err(e)
+                if native == "sendRichMessage"
+                    && e.downcast_ref::<ApiRejection>()
+                        .is_some_and(|r| r.code == 400 && r.formatting_rejected) =>
+            {
+                // Explicit content rejection guarantees the first attempt did not publish.
+                super::markdown::telegram_plain(&mut args, text);
+                send(
+                    if editing {
+                        "editMessageText"
+                    } else {
+                        "sendMessage"
+                    },
+                    &args,
+                )
+            }
+            result => result,
+        }
+    }
+
     fn is_owner(&self, actor: &Value, chat: &Value) -> bool {
         actor["id"].as_i64() == Some(self.config.user_id)
             && actor["is_bot"] == false
@@ -386,6 +417,7 @@ struct ApiRejection {
     code: i64,
     too_large: bool,
     unmodified: bool,
+    formatting_rejected: bool,
 }
 impl std::fmt::Display for ApiRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -428,6 +460,12 @@ fn api_response(
             code: json["error_code"]
                 .as_i64()
                 .unwrap_or(i64::from(http_status)),
+            formatting_rejected: json["description"].as_str().is_some_and(|s| {
+                let s = s.to_ascii_lowercase();
+                s.contains("can't parse")
+                    || s.contains("rich message")
+                    || s.contains("rich_message")
+            }),
             unmodified: json["description"]
                 .as_str()
                 .is_some_and(|s| s.contains("message is not modified")),
@@ -527,9 +565,8 @@ impl Provider for Telegram {
                 approval_version,
             } => {
                 let request = json!({"chat_id":self.config.chat_id,"message_id":target.parse::<i64>()?,
-                    "text":text,"link_preview_options":{"is_disabled":true},
                     "reply_markup":approval_keyboard(*approval_version)});
-                return match self.call("editMessageText", request) {
+                return match self.deliver_text(request, text, true) {
                     Ok(result)
                         if result["message_id"]
                             .as_i64()
@@ -559,18 +596,10 @@ impl Provider for Telegram {
                 text,
                 approval_version,
             } => {
-                args["text"] = json!(text);
-                args["link_preview_options"] = json!({"is_disabled":true});
                 if approval_version.is_some() {
                     args["reply_markup"] = approval_keyboard(*approval_version);
                 }
-                api_response(
-                    self.http
-                        .post(&self.endpoint("sendMessage"))
-                        .send_json(args),
-                    "sendMessage",
-                    true,
-                )?
+                self.deliver_text(args, text, false)?
             }
             Part::File { name, path } => {
                 let len = std::fs::metadata(path)?.len();

@@ -1,4 +1,5 @@
 {
+  "Show the Markdown report.": {"answer": "**#219 已合入 `origin/main`。** [Issue #219](https://example.org/issues/219)\n\n- *验证* ✅\n- `merge-verification.md`\n\n```rust\nassert!(a < b);\n```"},
   "请看看这份设计稿和验收说明。": {"answer": "收到设计稿和验收说明。"},
   "Hello, Tend.": {"answer": "Hello from the Router."},
   "Recover this reply.": {"answer": "This is the original reply.", "drop_start_response": true},
