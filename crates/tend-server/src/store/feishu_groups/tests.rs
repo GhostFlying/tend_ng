@@ -41,6 +41,7 @@ fn input<'a>(id: &'a str, owner: bool, text: &'a str, parent: Option<&'a str>) -
         human: true,
         immediate: false,
         time: 42,
+        created_ms: 42000,
         text,
         parent,
         thread: None,
@@ -1194,6 +1195,59 @@ fn late_review_identity_recovers_owner_confirmation_and_ambiguous_replies() -> R
         [original]
     );
     assert!(store.due_review_originals(&b, "oc_a")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn unresolved_thread_recovery_orders_multiple_pages_and_retries() -> Result<()> {
+    let (mut store, _) = setup()?;
+    let b = review_binding(&mut store, "issue", 17, "oc_a")?;
+    let _other = review_binding(&mut store, "child", 18, "oc_a")?;
+    let ids: Vec<String> = (0..33).map(|i| format!("om_{:02}", 33 - i)).collect();
+    let reply = |i: usize| Incoming {
+        created_ms: 42000 + i as i64 + 1,
+        immediate: i == 32,
+        ..input(&ids[i], false, "Thread reply", Some("om_root"))
+    };
+    for i in 0..ids.len() {
+        store.ingest_group_message(&b, "oc_a", reply(i))?;
+    }
+    store.ingest_group_message(&b, "oc_a", input("om_root", false, "!17", None))?;
+    assert_eq!(store.due_review_originals(&b, "oc_a")?, ids[..32]);
+    // The next live history scan observes the mention while the older page
+    // is still being retried. Its flush must wait for the ordinary messages.
+    store.ingest_group_message(&b, "oc_a", reply(32))?;
+    assert!(store.due_review_originals(&b, "oc_a")?.is_empty());
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
+        1
+    );
+    for i in 0..32 {
+        store.ingest_group_message(&b, "oc_a", reply(i))?;
+    }
+    assert_eq!(store.due_review_originals(&b, "oc_a")?, ids[32..]);
+    store.ingest_group_message(&b, "oc_a", reply(32))?;
+    let pending = coordination::pending_inputs_at(
+        &store.db,
+        "runner",
+        Some("task"),
+        2,
+        false,
+        true,
+        i64::MAX,
+    )?;
+    let actual: Vec<_> = pending
+        .iter()
+        .filter_map(|d| match &d.input.cause {
+            IssueInputCause::IssueMessage { message } => message
+                .feishu_review_source
+                .as_ref()
+                .map(|s| s.message_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(actual[0], "om_root");
+    assert_eq!(actual[1..], ids);
     Ok(())
 }
 

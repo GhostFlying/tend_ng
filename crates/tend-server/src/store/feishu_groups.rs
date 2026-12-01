@@ -174,6 +174,7 @@ pub(crate) struct Incoming<'a> {
     pub human: bool,
     pub immediate: bool,
     pub time: i64,
+    pub created_ms: i64,
     pub text: &'a str,
     pub parent: Option<&'a str>,
     pub thread: Option<&'a str>,
@@ -323,12 +324,30 @@ impl Store {
         if echo_or_seen {
             return Ok(());
         }
-        let Some(recipient) = review::recipient(&tx, chat, &m)? else {
-            if binding.review_url.is_some()
-                && (m.parent.is_some() || m.root.is_some() || m.thread.is_some())
-            {
-                tx.execute("INSERT OR IGNORE INTO issue_review_unresolved(chat,provider_id,parent_id,thread_id,root_id) VALUES(?,?,?,?,?)",
-                    params![chat,m.id,m.parent,m.thread,m.root])?;
+        let recipient = review::recipient(&tx, chat, &m)?;
+        let thread = m.thread.or(m.root).or(m.parent);
+        // Ordinary overlap scans and native lookups can race recovery of older
+        // replies. Only a thread with a known anchor can have routable predecessors.
+        let waiting = if binding.review_url.is_some() && recipient.is_some() && thread.is_some() {
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM issue_review_unresolved u WHERE u.chat=?1 AND u.holds_order AND
+                coalesce(u.thread_id,u.root_id,u.parent_id)=?2 AND (u.created_ms,u.provider_id)<(?3,?4)
+                AND u.provider_id!=?4 AND EXISTS(SELECT 1 FROM issue_group_inbox f WHERE f.chat=u.chat AND
+                (f.provider_id IN (u.parent_id,u.root_id) OR f.thread_id=u.thread_id)))",
+                params![chat,thread,m.created_ms,m.id], |r|r.get::<_,bool>(0))?
+        } else {
+            false
+        };
+        let Some(recipient) = recipient.filter(|_| !waiting) else {
+            if binding.review_url.is_some() && thread.is_some() {
+                tx.execute("INSERT OR IGNORE INTO issue_review_unresolved(chat,provider_id,parent_id,thread_id,root_id,created_ms) VALUES(?,?,?,?,?,?)",
+                    params![chat,m.id,m.parent,m.thread,m.root,m.created_ms])?;
+                if !waiting {
+                    // A known thread that still conflicts with explicit MR evidence
+                    // cannot authorize delivery and must not hold unrelated replies.
+                    tx.execute("UPDATE issue_review_unresolved SET holds_order=0 WHERE chat=?1 AND provider_id=?2 AND EXISTS (
+                        SELECT 1 FROM issue_group_inbox f WHERE f.chat=?1 AND (f.provider_id IN (?3,?4) OR f.thread_id=?5))",
+                        params![chat,m.id,m.parent,m.root,m.thread])?;
+                }
                 tx.commit()?;
             }
             return Ok(());

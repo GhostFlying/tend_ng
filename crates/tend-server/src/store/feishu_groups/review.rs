@@ -77,15 +77,19 @@ impl Store {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let ids = {
-            let mut stmt=tx.prepare("SELECT provider_id FROM (SELECT n.provider_id,n.retry_at FROM issue_review_native n
+            let mut stmt=tx.prepare("SELECT provider_id FROM (SELECT n.provider_id,coalesce(u.created_ms,0) AS created_ms FROM issue_review_native n LEFT JOIN issue_review_unresolved u ON u.chat=n.chat AND u.provider_id=n.provider_id
                 WHERE n.issue_id=? AND n.url=? AND n.chat=? AND n.retry_at<=unixepoch()
                 AND NOT EXISTS(SELECT 1 FROM issue_group_inbox f WHERE f.chat=n.chat AND f.provider_id=n.provider_id)
-                UNION ALL SELECT u.provider_id,u.retry_at FROM issue_review_unresolved u
-                WHERE u.chat=?3 AND u.retry_at<=unixepoch() AND EXISTS (
+                UNION ALL SELECT u.provider_id,u.created_ms FROM issue_review_unresolved u
+                WHERE u.chat=?3 AND u.retry_at<=unixepoch()
+                AND NOT EXISTS(SELECT 1 FROM issue_review_unresolved prior WHERE prior.chat=u.chat
+                    AND coalesce(prior.thread_id,prior.root_id,prior.parent_id)=coalesce(u.thread_id,u.root_id,u.parent_id)
+                    AND (prior.created_ms,prior.provider_id)<(u.created_ms,u.provider_id) AND prior.holds_order AND prior.retry_at>unixepoch())
+                AND EXISTS (
                     SELECT 1 FROM issue_group_inbox f JOIN issue_group_bindings b ON b.id=f.binding
                     WHERE f.chat=u.chat AND b.issue_id=?1 AND b.review_url=?2 AND
                         (f.provider_id IN (u.parent_id,u.root_id) OR f.thread_id=u.thread_id)))
-                GROUP BY provider_id ORDER BY min(retry_at),provider_id LIMIT 32")?;
+                GROUP BY provider_id ORDER BY min(created_ms),provider_id LIMIT 32")?;
             stmt.query_map(params![binding.issue, binding.review_url, chat], |r| {
                 r.get::<_, String>(0)
             })?
@@ -97,6 +101,16 @@ impl Store {
         }
         tx.commit()?;
         Ok(ids)
+    }
+
+    // A successful lookup can omit a deleted or inaccessible original. Keep its
+    // locator for later reconciliation without preventing delivery of live replies.
+    pub(crate) fn unavailable_review_original(&self, chat: &str, id: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE issue_review_unresolved SET holds_order=0 WHERE chat=? AND provider_id=?",
+            [chat, id],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn invitation_pending(&self, chat: &str, app: &str) -> Result<bool> {

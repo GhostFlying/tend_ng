@@ -415,7 +415,13 @@ fn sync_history(
         }
         if g.review_url.is_some() {
             let ids = store.due_review_originals(g, chat)?;
-            for original in reader.review_originals(chat, &ids, bot)? {
+            let originals = reader.review_originals(chat, &ids, bot)?;
+            for id in &ids {
+                if !originals.iter().any(|message| message.id == *id) && !window.contains_key(id) {
+                    store.unavailable_review_original(chat, id)?;
+                }
+            }
+            for original in originals {
                 if original.created_at >= g.since && original.created_at < until {
                     window.insert(original.id.clone(), original);
                 }
@@ -441,6 +447,7 @@ fn sync_history(
                     human: message.human,
                     immediate: message.human && (single_human || message.mentions_tend),
                     time: message.created_at,
+                    created_ms: message.created_ms,
                     text: &message.text,
                     parent: message.parent.as_deref(),
                     thread: message.thread.as_deref(),

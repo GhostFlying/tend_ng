@@ -21,8 +21,10 @@ CREATE INDEX IF NOT EXISTS issue_group_thread ON issue_group_inbox(chat,thread_i
 
 CREATE TABLE IF NOT EXISTS issue_review_unresolved (
     chat TEXT NOT NULL, provider_id TEXT NOT NULL, parent_id TEXT, thread_id TEXT, root_id TEXT,
-    retry_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat,provider_id)
+    created_ms INTEGER NOT NULL, holds_order INTEGER NOT NULL DEFAULT 1, retry_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat,provider_id)
 );
+
+CREATE INDEX IF NOT EXISTS unresolved_thread_order ON issue_review_unresolved(chat,coalesce(thread_id,root_id,parent_id),created_ms,provider_id);
 
 -- A NULL local_id records mixed origins. Such an output stays in Tend.
 CREATE TABLE IF NOT EXISTS issue_review_routes (
