@@ -177,19 +177,27 @@ pub fn apply(
     }
     if let WorkAction::Delegate {
         category: requested,
+        additional_work_reason,
         work,
         ..
     } = &operation.action
-        && (!owns_root
+    {
+        if !owns_root
             || !super::categories::read(db)?.iter().any(|entry| {
-                entry.id == *requested && entry.delegated && runner.supports_category(entry, false)
+                entry.id == *requested
+                    && entry.delegated
+                    && runner.supports_category(entry, false)
+                    && (additional_work_reason.is_none() || entry.role == AgentRole::Work)
             })
             || work
                 .agent
                 .as_ref()
-                .is_some_and(|agent| !agent.valid() || agent.runner_id.is_some()))
-    {
-        return Ok(false);
+                .is_some_and(|agent| !agent.valid() || agent.runner_id.is_some())
+            || (matches!(additional_work_reason, Some(reason) if
+                role != AgentRole::Work || !protocol::valid_additional_work_reason(reason)))
+        {
+            return Ok(false);
+        }
     }
 
     match &operation.action {
@@ -311,6 +319,7 @@ pub fn apply(
             category: requested,
             isolated_workspace,
             work,
+            ..
         } => {
             if !super::backlog::old_task(db, &source_task)? {
                 flush_pending(db, &source_task)?;

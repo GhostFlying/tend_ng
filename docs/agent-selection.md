@@ -97,3 +97,11 @@ Agents 页以主 Chat Router 首派顶层 Issue 和上级 Owner 新委派子 Iss
 Agents 页默认打开具名 Agent 目录。只有选中与 Agents、Categories 并列的「派发统计」时才读取统计。统计默认显示近 7 天，也可以切换到全部。命令行用 `tend agent implementation-usage --help` 查看同一 API 的汇总和下钻用法。
 
 Agents 页由 `GET /api/v1/agents` 同时读取目录和实际 Agent。筛选使用稳定类别 ID，并保留仍有登记 Agent 可以查看的停用或尚未纳入目录的类别。Categories 页显示目录的启停和派发范围，单凭 Runner 登记不能确认两者。旧响应缺少目录时仍可按该响应中的实际 Agent 类别筛选。
+
+### 决策输入和追加后重新委派
+
+主 Chat Router 首派的决策输入直接列出当前部署启用的顶层类别 ID 和用途。顶层 Issue Owner 的新委派决策输入只列启用的委派 Work 类别。独立审阅使用原审阅工具。目录说明不是具名候选或空闲承诺，具名配置、即时可用性及有疑问的匹配仍可查候选。部署可更换类别或说明。Router 按原输入、Runner Owner 按准备 Run 固定投影，重读不随热更新变化，下一轮新选择可见新目录。静态选档指令随版本上线只触发一次 Router thread 迁移，沿既有路径恢复持久 Chat 上下文。新 Task 的真实准入仍检查有效目录，已经受理的具名执行配置、原生 thread 与静态提示前缀不从目录投影重算。
+
+复用已有模式且位置、做法和验收均明确的小改动优先经济档。有可以具体验证的跨组件正确性难点时优先考虑适合的复杂档，并在派单说明难点。其余实施默认常规。没有目标使用比例。小追加沿原 Task 和 session 推进。只有新增工作有独立验收边界且当前档不合适时，才由顶层 Work Owner 决定是否创建新子委派，并在 `tend_delegate_work` 的 `additional_work_reason` 说明难点及验收。普通拆分不加标记，子 Work Agent 可向上级报告新难点。原 Task 不因追加自动换档、换 Agent 或另开会话。
+
+Agents 的「追加后重新委派」是独立的领取指标。Server 从原 Run、原已领取 Work assignment 和带追加理由的普通子派发确定来源，只在实际接手的原子 Task 获得 Work 领取时记一次。拒领、尚未领取、普通拆分、独立复审、重送和续 Run 不产生额外记录。历史无可信标记不补计。该指标不改变原 Router / Owner 首派统计。下钻使用领取时间和独立序列上界，可打开原 Issue 和接手 Issue。同档不算上调，经济、常规和复杂约定 ID 可比较，其他跨 ID 的档位顺序显示未知。CLI 使用 `tend agent implementation-usage --source additional` 查询明细。

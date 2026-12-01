@@ -248,7 +248,15 @@ def exercise(args, root):
             cli("issue", "answer", issue, attention, "Continue the original Owner.")
             resumed = read("owner-resumed")
             assert resumed["thread"] == owner["thread"] and resumed["turn"] != owner["turn"]
-            assert resumed["assignment"] == owner["assignment"] and resumed["launcher"] == owner["launcher"]
+            decision = "delegation_decision"
+            assert {key: value for key, value in resumed["assignment"].items() if key != decision} == {
+                key: value for key, value in owner["assignment"].items() if key != decision}
+            assert resumed["launcher"] == owner["launcher"]
+            before_choices = owner["assignment"][decision]["enabled_work_categories"]
+            after_choices = resumed["assignment"][decision]["enabled_work_categories"]
+            assert "early-work" in {choice["id"] for choice in before_choices}
+            assert {"early-work", "hot-work", "hot-review"}.isdisjoint(
+                choice["id"] for choice in after_choices)
             assert sql("server", "SELECT id FROM tasks WHERE issue_id=?", issue) == [(task,)]
             assert sql("server", "SELECT count(*) FROM issues WHERE title='must-not-create'") == [(0,)]
             assert sql("server", "SELECT count(*) FROM issues WHERE title='hot-child'") == [(1,)]

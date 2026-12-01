@@ -27,7 +27,7 @@ pub struct LocalRun {
 pub(super) fn create_tables(db: &Connection) -> Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
-        version <= 9,
+        version <= 10,
         "unsupported Runner database version {version}"
     );
     if version >= 1 {
@@ -54,6 +54,9 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
         }
         if version < 9 {
             migrate_native_handoff(db)?;
+        }
+        if version < 10 {
+            migrate_category_choices(db)?;
         }
         return Ok(());
     }
@@ -117,6 +120,18 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
     migrate_native_context(db)?;
     migrate_shared_reviews(db)?;
     migrate_native_handoff(db)?;
+    migrate_category_choices(db)?;
+    Ok(())
+}
+
+fn migrate_category_choices(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS run_category_choices (
+             run_id TEXT PRIMARY KEY REFERENCES local_runs(id) ON DELETE CASCADE,
+             choices TEXT NOT NULL
+         );
+         PRAGMA user_version = 10;",
+    )?;
     Ok(())
 }
 
@@ -313,6 +328,31 @@ impl Store {
         )?;
         tx.commit()?;
         self.load_run(&id).map(Some)
+    }
+
+    pub(crate) fn run_category_choices(&self, id: &str) -> Result<serde_json::Value> {
+        let choices: String = match self
+            .0
+            .query_row(
+                "SELECT choices FROM run_category_choices WHERE run_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+        {
+            Some(saved) => saved,
+            None => {
+                let choices = protocol::category_choices(&self.agent_categories()?, false);
+                self.0.query_row(
+                    "INSERT INTO run_category_choices VALUES (?1, ?2)
+                     ON CONFLICT(run_id) DO UPDATE SET choices = run_category_choices.choices
+                     RETURNING choices",
+                    params![id, choices.to_string()],
+                    |row| row.get(0),
+                )?
+            }
+        };
+        Ok(serde_json::from_str(&choices)?)
     }
 
     pub fn load_run(&self, id: &str) -> Result<LocalRun> {

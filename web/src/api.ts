@@ -985,14 +985,27 @@ export type ImplementationOverview = {
     enabled: boolean;
   })[];
   totals: ImplementationCounts;
+  additional_delegations?: { count: number; through: number };
+};
+type DispatchIssueLink = {
+  issue_id: string;
+  short_number: number;
+  title: string;
 };
 export type ImplementationIssues = {
   window: ImplementationWindow;
-  issues: {
-    issue_id: string;
-    short_number: number;
-    title: string;
-    dispatched_at: number;
+  issues: (DispatchIssueLink & { dispatched_at: number })[];
+  next_before: string | null;
+};
+export type AdditionalWorkIssues = {
+  window: ImplementationWindow;
+  delegations: {
+    original: DispatchIssueLink;
+    child: DispatchIssueLink;
+    previous_category: string;
+    new_category: string;
+    raised: boolean | null;
+    claimed_at: number;
   }[];
   next_before: string | null;
 };
@@ -1026,6 +1039,24 @@ export async function readImplementationIssues(
   return (
     await request(`${implementationUsagePath}?${query}`, { signal })
   ).json() as Promise<ImplementationIssues>;
+}
+
+export async function readAdditionalWorkIssues(
+  window: ImplementationWindow,
+  through: number,
+  before: string | undefined,
+  signal: AbortSignal,
+) {
+  const query = new URLSearchParams({
+    range: window.range,
+    as_of: String(window.as_of),
+    through: String(through),
+    source: "additional",
+  });
+  if (before) query.set("before", before);
+  return (
+    await request(`${implementationUsagePath}?${query}`, { signal })
+  ).json() as Promise<AdditionalWorkIssues>;
 }
 
 export async function uploadChatFile(

@@ -4,6 +4,9 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod additional;
+pub(super) use additional::{migrate_additional_work, record_additional_claim};
+
 // Only these two dispatch paths supply provenance. An Issue's inherited
 // source chat and its current Owner are not evidence of who dispatched it.
 pub(super) fn migrate(db: &Connection) -> Result<()> {
@@ -128,6 +131,7 @@ pub(crate) struct Overview {
     window: Window,
     tiers: Vec<Tier>,
     totals: Counts,
+    additional_delegations: additional::AdditionalDelegations,
 }
 
 #[derive(Serialize)]
@@ -247,6 +251,7 @@ impl Store {
             window,
             tiers,
             totals,
+            additional_delegations: self.additional_work_overview(range, as_of)?,
         })
     }
 

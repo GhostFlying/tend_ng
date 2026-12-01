@@ -255,6 +255,8 @@ pub struct RunnerSyncReply {
     pub applied_attention_withdrawals: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub issue_feishu_group: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub additional_work_delegation: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_reclaims: Vec<crate::WorkspaceReclaim>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -321,6 +323,8 @@ pub enum WorkAction {
         category: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         isolated_workspace: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        additional_work_reason: Option<String>,
         work: DispatchIssue,
     },
     RequestReview {

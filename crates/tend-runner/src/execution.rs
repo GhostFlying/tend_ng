@@ -438,6 +438,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         }
     };
     let branches = workspace::branches(run, &cwd);
+    let additional_work_delegation = store.server_feature("additional_work_delegation")?;
     let (instructions, tools) = tools::catalogue(
         &run.assignment,
         runtime.proposal_approval.load(Ordering::Relaxed),
@@ -445,6 +446,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         store.server_feature("issue_rename")?,
         store.server_feature("attention_withdrawal")?,
         store.server_feature("issue_feishu_group")?,
+        additional_work_delegation,
     );
     let native_context =
         native_context(runtime, run, agent, app_server, &cwd, instructions, &tools)?;
@@ -628,6 +630,21 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
                 .and_then(serde_json::Value::as_array_mut)
             {
                 *history = crate::store::bounded_background(history.drain(..).map(Ok))?;
+            }
+            if run.assignment.owns_root() {
+                let can_mark_additional = additional_work_delegation
+                    && run.assignment.role() == Some(protocol::AgentRole::Work);
+                input["delegation_decision"] = json!({
+                    "enabled_work_categories": store.run_category_choices(&run.id)?,
+                    "category_guidance": protocol::IMPLEMENTATION_CHOICE_GUIDANCE,
+                    "selection_scope": "Use these enabled delegated Work categories and their deployment descriptions when choosing new work. No directory lookup is needed just to discover an ID. Use candidate lookup for current availability or a named configuration. Independent review is a separate action.",
+                    "additional_work_guidance": "When scope grows, reassess the work yourself. Keep small additions toward the same outcome on this Task and native session. Delegate only genuinely new work with its own acceptance boundary when the current tier is unsuitable. Keep responsibility and the agreed endpoint on the original Task.",
+                    "recording": can_mark_additional.then_some("For that new implementation work only, pass additional_work_reason to tend_delegate_work with the concrete difficulty and independent acceptance boundary. Omit it for ordinary splitting, review, retries or continuation."),
+                });
+            } else {
+                input["additional_work_guidance"] = json!(
+                    "Keep small same-outcome additions on this Task and native session. If genuinely new work raises a concrete correctness difficulty that this tier cannot appropriately handle, report the difficulty and its separate acceptance boundary to the parent Owner using tend_post_issue_message. The parent decides whether to delegate it."
+                );
             }
         }
         // Native provenance authorizes execution, not a model-facing action.

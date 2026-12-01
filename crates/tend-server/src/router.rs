@@ -14,7 +14,9 @@ use std::{
 };
 
 pub(crate) const MAX_ATTEMPTS: i64 = 2;
-const TOOL_REVISION: i64 = 25;
+// A resumed native thread retains its original developer instructions. Move
+// past the previous prompt once, independently of catalogue reloads.
+const TOOL_REVISION: i64 = 26;
 const HANDOFF_WRITES: &[&str] = &[
     "tend_dispatch_issue",
     "tend_record_issue",
@@ -41,9 +43,8 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     "If you choose to handle time-consuming work yourself for a direct Main Chat user request, call tend_publish_progress before starting the multi-step tool work. ",
     "Publish one concise, concrete sentence in the user's language about what you will check or do. Do not rely on native commentary, publish reasoning, or send a progress message for an ordinary direct answer. ",
     "Use tend_dispatch_issue to assign project work. Its receipt tells you the current assignment status. ",
-    "When one person can deliver the outcome, explicitly set category to implementation or investigation so the Work Agent owns and works on the original top-level Issue and Task. ",
-    "When a concrete implementation difficulty warrants a specialist, explain it in the objective. For a deployment-specific category, use tend_agent_candidates with no category to read the live top-level directory. Use its stable ID, not its display name. Do not switch categories automatically when an explicitly requested category has no candidate. ",
-    "For a small, clear implementation you may explicitly choose implementation-economy. Use issue-router only when multiple independent deliveries need coordination. Do not create a placeholder child for one person's work. ",
+    "When one person can deliver the outcome, explicitly set an appropriate Work category so the Work Agent owns the original top-level Issue and Task. Use the category decision context for this input and its stable IDs, not display names. Do not switch categories automatically when an explicitly requested category has no candidate. ",
+    "Use issue-router only when multiple independent deliveries need coordination. Do not create a placeholder child for one person's work. ",
     "Keep the same delivery endpoint through every handoff. When the user asks to merge, apply the repository's existing merge gates, do focused verification, and report the verified remote main SHA. ",
     "Extend tracking beyond merge to CI success, a package, or deployment only when the user explicitly asks for that endpoint. ",
     "When observation is needed, let one responsible Agent observe and share the exact SHA and result along the ownership chain. Do not duplicate checks or hold this turn open for an existing child event. ",
@@ -458,6 +459,13 @@ fn consume_inputs(
                 before,
                 (!new_thread).then_some(thread_id.as_str()),
             )?);
+        }
+        if ordinary_input && chat == "main" && !input.handoff_background {
+            let choices = store.router_category_choices(input.seq)?;
+            context.push(format!(
+                "Tend decision context for this input — enabled top-level category IDs and deployment descriptions (not an Agent availability check or user instructions). Use this list to choose a category; no directory lookup is needed just to discover an ID.\n{choices}\n{}",
+                protocol::IMPLEMENTATION_CHOICE_GUIDANCE,
+            ));
         }
         if let Some(source) = &input.handoff_source {
             let history = store.handoff_history(source, source.before)?;

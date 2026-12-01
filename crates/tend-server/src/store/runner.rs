@@ -798,6 +798,7 @@ impl Store {
                 attention_withdrawal: true,
                 applied_attention_withdrawals: Vec::new(),
                 issue_feishu_group,
+                additional_work_delegation: true,
                 agent_categories: profile
                     .dynamic_categories
                     .then(|| categories::read(&snapshot))
@@ -921,6 +922,11 @@ impl Store {
                     // its backlog. Keep that pending intake recoverable.
                     super::feishu_groups::deliver_unassigned(&tx, &task)?;
                     super::implementation_usage::record_claim(&tx, &task, &receipt.assignment_id)?;
+                    super::implementation_usage::record_additional_claim(
+                        &tx,
+                        &task,
+                        &receipt.assignment_id,
+                    )?;
                     super::codebase_comments::reattach_stopped(&tx, &task)?;
                 } else if status == "cancelled" {
                     super::control::settle_proven_stops(
@@ -1119,6 +1125,7 @@ impl Store {
             attention_withdrawal: true,
             applied_attention_withdrawals,
             issue_feishu_group,
+            additional_work_delegation: true,
             agent_categories: catalogue.filter(|_| profile.dynamic_categories),
             workspace_reclaims,
             confirmed_reclaims,

@@ -646,6 +646,26 @@ impl Store {
                 "Select the Markdown attachment of a report returned by this Task"
             );
         }
+        if let WorkAction::Delegate {
+            category,
+            additional_work_reason: Some(reason),
+            ..
+        } = &action
+        {
+            ensure!(
+                self.server_feature("additional_work_delegation")?
+                    && run.assignment.owns_root()
+                    && run.assignment.role() == Some(protocol::AgentRole::Work)
+                    && protocol::valid_additional_work_reason(reason),
+                "Additional-work delegation requires a supported implementation Owner, a new implementation objective, and a reason describing its separate acceptance"
+            );
+            ensure!(
+                self.agent_categories()?
+                    .iter()
+                    .any(|entry| entry.id == *category && entry.role == protocol::AgentRole::Work),
+                "Additional work must be delegated to a Work category"
+            );
+        }
         let target = match &action {
             WorkAction::Delegate { category, work, .. } => Some((category.as_str(), work)),
             WorkAction::RequestReview {
@@ -1147,7 +1167,7 @@ mod feishu_group_tests {
             })
         };
         let advertised = |enabled| {
-            tools::catalogue(&run.assignment, false, false, false, false, enabled)
+            tools::catalogue(&run.assignment, false, false, false, false, enabled, false)
                 .1
                 .iter()
                 .any(|tool| tool["name"] == "tend_manage_feishu_group")

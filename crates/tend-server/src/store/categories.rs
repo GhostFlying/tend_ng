@@ -97,6 +97,30 @@ impl Store {
         read(&self.db)
     }
 
+    /// A replay of this input sees the same decision context. Admission still
+    /// checks the deployment's effective catalogue when it creates a Task.
+    pub fn router_category_choices(&self, seq: i64) -> Result<String> {
+        if let Some(choices) = self
+            .db
+            .query_row(
+                "SELECT choices FROM router_category_choices WHERE input_seq = ?1",
+                [seq],
+                |row| row.get(0),
+            )
+            .optional()?
+        {
+            return Ok(choices);
+        }
+        let choices = protocol::category_choices(&self.agent_categories()?, true).to_string();
+        Ok(self.db.query_row(
+            "INSERT INTO router_category_choices VALUES (?1, ?2)
+             ON CONFLICT(input_seq) DO UPDATE SET choices = router_category_choices.choices
+             RETURNING choices",
+            rusqlite::params![seq, choices],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn has_saved_category_snapshot(&self) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS (SELECT 1 FROM agent_category_snapshot)",

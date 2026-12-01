@@ -137,7 +137,8 @@ const ISSUE_BUSINESS_DELIVERY_SCHEMA: i64 = 76;
 const MAIN_CHAT_CHANNELS_SCHEMA: i64 = 77;
 const WORKSPACE_RETENTION_SCHEMA: i64 = 78;
 const MAIN_CHANNEL_UPDATES_SCHEMA: i64 = 79;
-pub(crate) const SCHEMA_VERSION: i64 = MAIN_CHANNEL_UPDATES_SCHEMA;
+const ADDITIONAL_WORK_DELEGATION_SCHEMA: i64 = 80;
+pub(crate) const SCHEMA_VERSION: i64 = ADDITIONAL_WORK_DELEGATION_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -507,6 +508,9 @@ impl Store {
         }
         if version < MAIN_CHANNEL_UPDATES_SCHEMA {
             tx.execute_batch(include_str!("store/main_channel_updates.sql"))?;
+        }
+        if version < ADDITIONAL_WORK_DELEGATION_SCHEMA {
+            implementation_usage::migrate_additional_work(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

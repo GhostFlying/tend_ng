@@ -182,6 +182,10 @@ impl Store {
                 ("issue_rename", reply.issue_rename),
                 ("attention_withdrawal", reply.attention_withdrawal),
                 ("issue_feishu_group", reply.issue_feishu_group),
+                (
+                    "additional_work_delegation",
+                    reply.additional_work_delegation,
+                ),
             ] {
                 if self.server_feature(name)? != advertised {
                     changed_features.push((name, advertised));

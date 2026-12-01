@@ -111,6 +111,30 @@ pub fn valid_category_id(id: &str) -> bool {
     crate::valid_id(id)
 }
 
+/// Only descriptions of selectable categories, not runner or Agent identities.
+pub fn category_choices(categories: &[AgentCategory], top_level: bool) -> serde_json::Value {
+    serde_json::Value::Array(
+        categories
+            .iter()
+            .filter(|entry| entry.dispatchable(top_level))
+            // Independent review has a separate Owner action and lifecycle.
+            .filter(|entry| top_level || entry.role == AgentRole::Work)
+            .map(|entry| {
+                serde_json::json!({
+                    "id": entry.id,
+                    "description": entry.description.split_whitespace().collect::<Vec<_>>().join(" "),
+                })
+            })
+            .collect(),
+    )
+}
+
+pub const IMPLEMENTATION_CHOICE_GUIDANCE: &str = "Choose by the actual work, not a target category mix. Prefer an economy category when an existing pattern can be reused and the location, approach and acceptance check are all clear. Prefer a suitable complex category only when you can state the concrete cross-component correctness difficulty (such as a cross-generation handoff, shared-resource deletion or out-of-order reconciliation). Otherwise default to regular implementation. Use the available category IDs and descriptions; explain the concrete difficulty in the objective when selecting a specialist.";
+
+pub fn valid_additional_work_reason(reason: &str) -> bool {
+    !reason.trim().is_empty() && reason.len() <= 2048
+}
+
 pub fn legacy_agent_role(id: &str) -> Option<AgentRole> {
     Some(match id {
         "issue-router" => AgentRole::Coordinator,

@@ -2,12 +2,15 @@ use anyhow::{Context, Result, ensure};
 use std::{env, io, time::Duration};
 
 const USAGE: &str = "Usage: tend agent implementation-usage [--range last_7_days|all]
-  [--source router|owner --category ID [--as-of UNIX_SECONDS --through SEQ [--before CURSOR]]]
+  [--source router|owner --category ID | --source additional]
+  [--as-of UNIX_SECONDS --through SEQ [--before CURSOR]]
 
 The default returns summary counts and shares per source for the last 7 days.
-Specify both source and category for a page of Issues. For a stable view, reuse
-window.range, window.as_of and window.through from the summary or first page, and pass
-next_before for each later page. Dispatch timestamps use Asia/Shanghai in Web.";
+Use source and category for first-dispatch Issues, or source additional for
+claimed additional-work delegations. Reuse window.range and window.as_of and
+the matching sequence bound (window.through or additional_delegations.through
+in the summary, or window.through in the detail). Pass next_before for each
+later page. Timestamps use Asia/Shanghai in Web.";
 
 pub fn run(args: &[String]) -> Result<()> {
     if args == ["--help"] {

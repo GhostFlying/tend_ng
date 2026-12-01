@@ -32,6 +32,7 @@ pub fn catalogue(
     issue_rename: bool,
     attention_withdrawal: bool,
     issue_feishu_group: bool,
+    additional_work_delegation: bool,
 ) -> (&'static str, Vec<Value>) {
     let role = assignment.role();
     let post = json!({
@@ -212,7 +213,7 @@ pub fn catalogue(
         }));
     }
     if assignment.owns_root() {
-        let delegate = json!({
+        let mut delegate = json!({
             "type": "function",
             "name": DELEGATE,
             "description": "Delegate a distinct work objective to a child Issue on this Runner. The durable acceptance can be completed while Tend Server is offline.",
@@ -232,6 +233,12 @@ pub fn catalogue(
                 "additionalProperties": false
             }
         });
+        if additional_work_delegation && role == Some(AgentRole::Work) {
+            delegate["inputSchema"]["properties"]["additional_work_reason"] = json!({
+                "type":"string",
+                "description":"Only for newly added implementation work the current tier cannot deliver appropriately. State the concrete new difficulty and independent acceptance boundary. Omit for ordinary splits, review, retry and continuation."
+            });
+        }
         let report = json!({
             "type": "function",
             "name": REPORT,
@@ -400,6 +407,7 @@ struct Delegation {
     title: String,
     objective: String,
     category: String,
+    additional_work_reason: Option<String>,
     agent_id: Option<String>,
     repo_ids: Option<Vec<String>>,
     #[serde(default)]
@@ -649,6 +657,7 @@ pub fn action(
                 task_id: protocol::new_id(),
                 category: args.category,
                 isolated_workspace: args.isolated_workspace,
+                additional_work_reason: args.additional_work_reason,
                 work: DispatchIssue {
                     title: args.title,
                     objective: args.objective,

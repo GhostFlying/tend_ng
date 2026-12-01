@@ -56,6 +56,54 @@
   line-height: 1.55;
 }
 
+.additional-summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 16px;
+  margin: 12px 0 6px;
+  padding: 8px 0;
+  border-block: 1px solid var(--border);
+}
+
+.additional-summary h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.additional-summary .implementation-note {
+  margin: 4px 0 0;
+}
+
+.additional-issue {
+  padding-block: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.additional-transition,
+.additional-transition b {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.additional-transition > span {
+  color: var(--resource-secondary);
+}
+
+.implementation-issues .additional-issue a {
+  grid-template-columns: 5.5em minmax(0, 1fr);
+  padding: 5px 0 0;
+  border: 0;
+}
+
+.additional-issue a span:first-child {
+  color: var(--implementation-link);
+}
+
 .implementation-table {
   width: 100%;
   border-collapse: collapse;

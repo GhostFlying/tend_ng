@@ -24,7 +24,10 @@ pub fn read(store: &Store, method: &Method, query: &str) -> Result<(u16, Value)>
                         _ => return Ok(invalid()),
                     };
             }
-            "source" if source.is_none() && matches!(value.as_ref(), "router" | "owner") => {
+            "source"
+                if source.is_none()
+                    && matches!(value.as_ref(), "router" | "owner" | "additional") =>
+            {
                 source = Some(value)
             }
             "category" if category.is_none() && protocol::valid_category_id(&value) => {
@@ -62,8 +65,22 @@ pub fn read(store: &Store, method: &Method, query: &str) -> Result<(u16, Value)>
         (None, None) if through.is_none() && before.is_none() => {
             serde_json::to_value(store.implementation_overview(range, as_of.unwrap_or(now))?)?
         }
+        (Some(source), None)
+            if source == "additional"
+                && through.is_some() == as_of.is_some()
+                && (before.is_none() || through.is_some()) =>
+        {
+            serde_json::to_value(store.additional_work_issues(
+                range,
+                as_of.unwrap_or(now),
+                through,
+                before,
+            )?)?
+        }
         (Some(source), Some(category))
-            if through.is_some() == as_of.is_some() && (before.is_none() || through.is_some()) =>
+            if source != "additional"
+                && through.is_some() == as_of.is_some()
+                && (before.is_none() || through.is_some()) =>
         {
             serde_json::to_value(store.implementation_issues(
                 range,

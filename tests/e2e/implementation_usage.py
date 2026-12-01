@@ -128,6 +128,8 @@ def exercise(server_bin, cli_bin, root, screenshots):
     now = int(datetime.now().timestamp())
     with sqlite3.connect(path) as db:
         db.executescript(
+            "DROP TABLE additional_work_claims;"
+            "DROP TABLE router_category_choices;"
             "DROP TABLE implementation_selections;"
             "DROP TABLE token_feishu_rejected_native_keys;"
             "DROP INDEX token_agent_attempts_turn;"
@@ -163,6 +165,7 @@ def exercise(server_bin, cli_bin, root, screenshots):
         get(status=400, as_of=now, source="router", category=REGULAR)
         overview = get(range="all", as_of=now)
         assert overview == cli("--range", "all", "--as-of", str(now))
+        assert overview["additional_delegations"] == {"count": 0, "through": 0}
         assert list(counts(overview)) == [REGULAR, ECONOMY, COMPLEX]
         assert counts(overview) == {REGULAR: (24, 45), ECONOMY: (1, 1), COMPLEX: (0, 0)}, overview
         assert [overview["tiers"][0][source]["share"] for source in ("router", "owner")] == [24 / 25, 45 / 46]
