@@ -138,7 +138,8 @@ const MAIN_CHAT_CHANNELS_SCHEMA: i64 = 77;
 const WORKSPACE_RETENTION_SCHEMA: i64 = 78;
 const MAIN_CHANNEL_UPDATES_SCHEMA: i64 = 79;
 const ADDITIONAL_WORK_DELEGATION_SCHEMA: i64 = 80;
-pub(crate) const SCHEMA_VERSION: i64 = ADDITIONAL_WORK_DELEGATION_SCHEMA;
+const TELEGRAM_ALBUM_SCHEMA: i64 = 81;
+pub(crate) const SCHEMA_VERSION: i64 = TELEGRAM_ALBUM_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -511,6 +512,9 @@ impl Store {
         }
         if version < ADDITIONAL_WORK_DELEGATION_SCHEMA {
             implementation_usage::migrate_additional_work(&tx)?;
+        }
+        if version < TELEGRAM_ALBUM_SCHEMA {
+            main_channels::migrate_albums(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 mod feishu;
 pub(crate) mod markdown;
 mod telegram;
+pub(crate) use telegram::{ALBUM_LIMIT, photo_compatible};
 
 #[derive(Debug)]
 pub(crate) struct IncomingFile {
@@ -54,9 +55,15 @@ pub(crate) enum Part {
         name: String,
         path: PathBuf,
     },
+    Album(Vec<Photo>),
 }
 
-// Each part retains a separate platform receipt. The store maps every part back to the message.
+pub(crate) struct Photo {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+// An album crosses the provider boundary once, with one receipt per staged original.
 pub(crate) struct Outgoing {
     pub key: String,
     pub reply_to: Option<String>,
@@ -68,7 +75,7 @@ pub(crate) trait Provider: Send {
     // Include bot identity + user/chat id, never the token.
     fn binding_id(&self) -> String;
     fn receive(&mut self, cursor: Option<&str>) -> Result<Vec<Incoming>>;
-    fn send(&mut self, out: &Outgoing) -> Result<String>;
+    fn send(&mut self, out: &Outgoing) -> Result<Vec<String>>;
     fn accepted(&mut self, _input: &Incoming, _feedback: &str) {}
     fn can_replay_send(&self) -> bool {
         true
@@ -104,6 +111,15 @@ impl std::fmt::Display for DeliveryUnsupported {
     }
 }
 impl std::error::Error for DeliveryUnsupported {}
+
+#[derive(Debug)]
+pub(crate) struct AlbumRejected;
+impl std::fmt::Display for AlbumRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Telegram explicitly rejected the photo album")
+    }
+}
+impl std::error::Error for AlbumRejected {}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,8 +249,17 @@ fn deliver(
             break;
         };
         match provider.send(&out) {
-            Ok(id) => store.finish_channel_part(seq, &id)?,
+            Ok(ids) => {
+                if !store.finish_channel_part(seq, &ids)? {
+                    store.fail_channel_part(seq, true)?;
+                    return Err(DeliveryUncertain.into());
+                }
+            }
             Err(error) => {
+                if error.is::<AlbumRejected>() {
+                    store.release_channel_album(seq)?;
+                    continue;
+                }
                 if let Some(problem) = error.downcast_ref::<DeliveryUnsupported>() {
                     store.fallback_channel_file(seq, origin, &problem.0)?;
                     continue;
@@ -268,4 +293,5 @@ fn deliver(
 pub(crate) enum ResolveDelivery {
     Retry,
     Received { provider_id: String },
+    ReceivedAlbum { provider_ids: Vec<String> },
 }

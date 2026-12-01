@@ -4,6 +4,7 @@ use codex_app::{ToolCall, ToolOutput};
 use protocol::{AgentRole, AttentionRequest, DispatchIssue, WorkAction};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const DELEGATE: &str = "tend_delegate_work";
@@ -722,8 +723,8 @@ pub fn action(
         REPORT if run.assignment.owns_root() => {
             let mut args: Report = serde_json::from_value(call.arguments.clone())?;
             ensure!(!args.summary.trim().is_empty(), "Summarize the result");
-            args.artifact_ids.sort();
-            args.artifact_ids.dedup();
+            let mut seen = HashSet::new();
+            args.artifact_ids.retain(|id| seen.insert(id.clone()));
             Ok(WorkAction::ReportIssue {
                 summary: args.summary,
                 artifact_ids: args.artifact_ids,

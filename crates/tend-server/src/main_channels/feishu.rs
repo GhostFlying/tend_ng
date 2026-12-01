@@ -345,7 +345,7 @@ impl Provider for Feishu {
             None => Ok(vec![checkpoint(now_ms.to_string())]),
         }
     }
-    fn send(&mut self, out: &Outgoing) -> Result<String> {
+    fn send(&mut self, out: &Outgoing) -> Result<Vec<String>> {
         self.verify()?;
         let (ty, content) = match &out.part {
             Part::Edit {
@@ -385,15 +385,17 @@ impl Provider for Feishu {
                             .is_none_or(|id| id == target),
                     "missing Feishu edit receipt"
                 );
-                return Ok(target.clone());
+                return Ok(vec![target.clone()]);
             }
             Part::Text {
                 text,
                 approval_version,
             } => super::markdown::feishu_body(&approval_text(text, *approval_version)),
             Part::File { name, path } => self.upload_file(name, path)?,
+            Part::Album(_) => anyhow::bail!("photo albums are only supported by Telegram"),
         };
         self.dispatch(out, ty, content)
+            .map(|id| vec![id])
             .map_err(|error| error.context(super::DeliveryUncertain))
     }
 }

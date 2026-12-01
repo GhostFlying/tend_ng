@@ -1,6 +1,6 @@
 use super::{
-    DeliveryUncertain, DeliveryUnsupported, Incoming, IncomingFile, IncomingKind, Outgoing, Part,
-    Provider,
+    AlbumRejected, DeliveryUncertain, DeliveryUnsupported, Incoming, IncomingFile, IncomingKind,
+    Outgoing, Part, Photo, Provider,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
@@ -16,6 +16,7 @@ use url::Url;
 const CLOUD_DOWNLOAD_LIMIT: u64 = 20 * 1024 * 1024;
 const CLOUD_UPLOAD_LIMIT: u64 = 50 * 1024 * 1024;
 const PHOTO_LIMIT: u64 = 10 * 1024 * 1024;
+pub(crate) const ALBUM_LIMIT: usize = 10;
 const APPROVAL_PREFIX: &str = "tend:approve:";
 
 #[derive(Clone, Deserialize)]
@@ -418,7 +419,43 @@ struct ApiRejection {
     too_large: bool,
     unmodified: bool,
     formatting_rejected: bool,
+    album: AlbumError,
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum AlbumError {
+    Unconfirmed,
+    MediaParse,
+    FloodControl,
+}
+
+fn album_error(status: u16, body: &Value) -> AlbumError {
+    let code = body["error_code"].as_i64();
+    let description = body["description"].as_str();
+    // The Bot API parses the media before starting any send. Do not extend
+    // this to errors about an individual photo, even when the code is 400.
+    if status == 400
+        && code == Some(400)
+        && description == Some("Bad Request: can't parse media JSON object")
+    {
+        return AlbumError::MediaParse;
+    }
+    // Telegram explicitly allows repeating a flood-control rejection.
+    if status == 429
+        && code == Some(429)
+        && let Some(seconds) = body["parameters"]["retry_after"]
+            .as_u64()
+            .filter(|n| *n > 0)
+        && description
+            .and_then(|message| message.strip_prefix("Too Many Requests: retry after "))
+            .and_then(|n| n.parse::<u64>().ok())
+            == Some(seconds)
+    {
+        return AlbumError::FloodControl;
+    }
+    AlbumError::Unconfirmed
+}
+
 impl std::fmt::Display for ApiRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Telegram API rejected request ({})", self.code)
@@ -472,6 +509,7 @@ fn api_response(
             too_large: json["description"]
                 .as_str()
                 .is_some_and(|s| s.contains("file is too big")),
+            album: album_error(http_status, &json),
         }
         .into());
     }
@@ -551,7 +589,7 @@ impl Provider for Telegram {
             .collect()
     }
 
-    fn send(&mut self, out: &Outgoing) -> Result<String> {
+    fn send(&mut self, out: &Outgoing) -> Result<Vec<String>> {
         self.verify()?;
         let mut args = json!({"chat_id":self.config.chat_id,"disable_notification":out.silent});
         if let Some(target) = &out.reply_to {
@@ -574,14 +612,14 @@ impl Provider for Telegram {
                             .as_ref()
                             == Some(target) =>
                     {
-                        Ok(target.clone())
+                        Ok(vec![target.clone()])
                     }
                     Ok(_) => bail!("wrong Telegram edit receipt"),
                     Err(e)
                         if e.downcast_ref::<ApiRejection>()
                             .is_some_and(|r| r.unmodified) =>
                     {
-                        Ok(target.clone())
+                        Ok(vec![target.clone()])
                     }
                     Err(e)
                         if e.downcast_ref::<ApiRejection>()
@@ -608,7 +646,7 @@ impl Provider for Telegram {
                         DeliveryUnsupported("文件为空或超过 Telegram 上传限制".into()).into(),
                     );
                 }
-                if len <= PHOTO_LIMIT && image_mime(name).is_some() {
+                if photo_compatible(name, len) {
                     match self.upload("sendPhoto", "photo", &args, name, path) {
                         Ok(result) => result,
                         Err(error)
@@ -626,14 +664,9 @@ impl Provider for Telegram {
                     self.upload("sendDocument", "document", &args, name, path)?
                 }
             }
+            Part::Album(photos) => return self.send_album(&mut args, photos),
         };
-        let receipt = result["message_id"]
-            .as_i64()
-            .filter(|id| *id > 0)
-            .ok_or_else(|| {
-                anyhow!(DeliveryUncertain).context("Telegram returned no usable message ID")
-            })?;
-        Ok(receipt.to_string())
+        Ok(vec![message_receipt(&result)?])
     }
 
     fn accepted(&mut self, input: &Incoming, feedback: &str) {
@@ -653,6 +686,18 @@ impl Provider for Telegram {
     }
 }
 
+fn message_receipt(result: &Value) -> Result<String> {
+    result["message_id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .map(|id| id.to_string())
+        .ok_or_else(|| anyhow!(DeliveryUncertain).context("Telegram returned no usable message ID"))
+}
+
+pub(crate) fn photo_compatible(name: &str, len: u64) -> bool {
+    (1..=PHOTO_LIMIT).contains(&len) && image_mime(name).is_some()
+}
+
 fn image_mime(name: &str) -> Option<&'static str> {
     let ext = Path::new(name).extension()?.to_str()?;
     match ext.to_ascii_lowercase().as_str() {
@@ -663,6 +708,57 @@ fn image_mime(name: &str) -> Option<&'static str> {
 }
 
 impl Telegram {
+    fn send_album(&self, args: &mut Value, photos: &[Photo]) -> Result<Vec<String>> {
+        ensure!(
+            (2..=ALBUM_LIMIT).contains(&photos.len()),
+            "invalid Telegram album size"
+        );
+        let fields: Vec<_> = (0..photos.len()).map(|i| format!("photo{i}")).collect();
+        args["media"] = json!(
+            fields
+                .iter()
+                .map(|field| json!({"type":"photo","media":format!("attach://{field}")}))
+                .collect::<Vec<_>>()
+        );
+        let result = match self.multipart(
+            "sendMediaGroup",
+            args,
+            fields
+                .iter()
+                .zip(photos)
+                .map(|(field, photo)| (field.as_str(), photo.name.as_str(), photo.path.as_path())),
+        ) {
+            Err(error) => match error.downcast_ref::<ApiRejection>().map(|r| &r.album) {
+                Some(AlbumError::MediaParse) => return Err(AlbumRejected.into()),
+                Some(AlbumError::Unconfirmed) => return Err(error.context(DeliveryUncertain)),
+                // A documented flood rejection, a local file failure or a
+                // pre-connection failure can use the existing retry path.
+                _ => return Err(error),
+            },
+            Ok(result) => result,
+        };
+        let messages = result
+            .as_array()
+            .filter(|items| items.len() == photos.len())
+            .ok_or_else(|| {
+                anyhow!(DeliveryUncertain).context("incomplete Telegram album receipt")
+            })?;
+        // Bot API returns the sent messages in media order. Do not sort IDs or
+        // guess positions from a short result.
+        let group = messages[0]["media_group_id"]
+            .as_str()
+            .filter(|id| !id.is_empty());
+        if group.is_none()
+            || messages.iter().any(|item| {
+                item["chat"]["id"].as_i64() != Some(self.config.chat_id)
+                    || item["media_group_id"].as_str() != group
+            })
+        {
+            return Err(anyhow!(DeliveryUncertain).context("inconsistent Telegram album receipt"));
+        }
+        messages.iter().map(message_receipt).collect()
+    }
+
     fn upload(
         &self,
         method: &str,
@@ -671,8 +767,15 @@ impl Telegram {
         name: &str,
         path: &Path,
     ) -> Result<Value> {
-        let file = File::open(path)?;
-        let file_len = file.metadata()?.len();
+        self.multipart(method, args, [(field, name, path)])
+    }
+
+    fn multipart<'a>(
+        &self,
+        method: &str,
+        args: &Value,
+        files: impl IntoIterator<Item = (&'a str, &'a str, &'a Path)>,
+    ) -> Result<Value> {
         let boundary = format!("tend-{}", protocol::new_id());
         let mut head = String::new();
         for (key, value) in args.as_object().context("invalid Telegram send form")? {
@@ -680,23 +783,34 @@ impl Telegram {
                 "--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n"
             ));
         }
-        let filename: String = name
-            .chars()
-            .map(|c| {
-                if c.is_control() || matches!(c, '"' | '\\' | '/') {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let mime = image_mime(name).unwrap_or("application/octet-stream");
-        head.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"));
-        let tail = format!("\r\n--{boundary}--\r\n");
-        let content_length = head.len() as u64 + file_len + tail.len() as u64;
-        let body = io::Cursor::new(head.into_bytes())
-            .chain(file)
-            .chain(io::Cursor::new(tail.into_bytes()));
+        let mut content_length = head.len() as u64;
+        let mut body: Box<dyn Read> = Box::new(io::Cursor::new(head.into_bytes()));
+        for (field, name, path) in files {
+            let file = File::open(path)?;
+            let filename: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_control() || matches!(c, '"' | '\\' | '/') {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let mime = image_mime(name).unwrap_or("application/octet-stream");
+            let header = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+            );
+            content_length += header.len() as u64 + file.metadata()?.len() + 2;
+            body = Box::new(
+                body.chain(io::Cursor::new(header.into_bytes()))
+                    .chain(file)
+                    .chain(&b"\r\n"[..]),
+            );
+        }
+        let tail = format!("--{boundary}--\r\n");
+        content_length += tail.len() as u64;
+        let body = body.chain(io::Cursor::new(tail.into_bytes()));
         let response = self
             .http
             .post(&self.endpoint(method))

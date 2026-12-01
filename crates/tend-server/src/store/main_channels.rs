@@ -1,11 +1,36 @@
 use super::{Accepted, Store, board, proposals};
 use crate::main_channels::markdown::chunks;
-use crate::main_channels::{Incoming, IncomingKind, Outgoing, Part, operation_key};
+use crate::main_channels::{
+    ALBUM_LIMIT, Incoming, IncomingKind, Outgoing, Part, Photo, operation_key, photo_compatible,
+};
 use anyhow::{Context, Result, ensure};
 use protocol::{ApproveProposal, Author, Message, SendMessage};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    path::Path,
+};
+
+pub(super) fn migrate_albums(db: &Connection) -> Result<()> {
+    // Some migration fixtures reset user_version on an already current DB.
+    for (table, column, ty) in [
+        ("main_channel_parts", "album", "INTEGER"),
+        ("main_channel_map", "artifact_id", "TEXT"),
+    ] {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            params![table, column],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty};"))?;
+        }
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS main_channel_album_parts ON main_channel_parts(album) WHERE album IS NOT NULL;")?;
+    Ok(())
+}
 
 pub(super) fn origins_on_page(
     db: &Connection,
@@ -321,6 +346,37 @@ fn render_channel_message(message: &Message, origin: Option<&str>) -> Vec<SavedP
     parts
 }
 
+fn telegram_albums(parts: &[SavedPart], message: &Message) -> Vec<Range<usize>> {
+    let photos: HashSet<_> = message
+        .artifacts
+        .iter()
+        .filter(|f| f.available && photo_compatible(&f.name, f.bytes))
+        .map(|f| f.id.as_str())
+        .collect();
+    let mut albums = Vec::new();
+    let mut start = 0;
+    for end in 0..=parts.len() {
+        if matches!(parts.get(end).map(|p| &p.content), Some(Content::File { id, .. })
+            if photos.contains(id.as_str()))
+        {
+            continue;
+        }
+        while end - start >= 2 {
+            let remaining = end - start;
+            // Avoid stranding one photo at the tail of a multi-photo run.
+            let size = if remaining == ALBUM_LIMIT + 1 {
+                ALBUM_LIMIT - 1
+            } else {
+                remaining.min(ALBUM_LIMIT)
+            };
+            albums.push(start..start + size);
+            start += size;
+        }
+        start = end + 1;
+    }
+    albums
+}
+
 impl Store {
     fn channel_message(&self, id: &str) -> Result<Option<Message>> {
         let seq: Option<i64> = self
@@ -340,19 +396,21 @@ impl Store {
     }
 
     fn prepare_channel_event(&mut self, binding: &str, origin: Option<&str>) -> Result<bool> {
-        let event: Option<(i64, String, Option<String>, Option<String>)> = self
+        let event: Option<(i64, String, Option<String>, Option<String>, String)> = self
             .db
             .query_row(
-                "SELECT seq,kind,detail,message FROM main_channel_events
-             WHERE binding=?1 AND prepared=0 ORDER BY seq LIMIT 1",
+                "SELECT e.seq,e.kind,e.detail,e.message,b.platform FROM main_channel_events e
+             JOIN main_channel_bindings b ON b.id=e.binding
+             WHERE e.binding=?1 AND e.prepared=0 ORDER BY e.seq LIMIT 1",
                 [binding],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((event, kind, detail, id)) = event else {
+        let Some((event, kind, detail, id, platform)) = event else {
             return Ok(false);
         };
         let mut parts = Vec::new();
+        let mut albums = Vec::new();
         if kind == "notice" {
             parts.push(SavedPart {
                 content: Content::Text(detail.context("missing channel notice")?),
@@ -365,11 +423,16 @@ impl Store {
         {
             if kind == "message" {
                 parts = render_channel_message(&m, origin);
+                if platform == "telegram" {
+                    albums = telegram_albums(&parts, &m);
+                }
             } else {
                 // Only the sent bot-owned copy of the public row is editable.
                 let target:Option<String>=self.db.query_row(
                     "SELECT p.remote FROM main_channel_events e JOIN main_channel_parts p ON p.event=e.seq
                      WHERE e.binding=?1 AND e.message=?2 AND e.kind='message' AND p.state='sent'
+                       AND NOT EXISTS (SELECT 1 FROM main_channel_map x
+                           WHERE x.binding=p.binding AND x.provider_id=p.remote AND x.artifact_id IS NOT NULL)
                        AND p.seq=(SELECT min(first.seq) FROM main_channel_parts first WHERE first.event=e.seq)
                      LIMIT 1",params![binding,id],|r|r.get(0)).optional()?;
                 if let Some(target) = target
@@ -386,16 +449,33 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for part in parts {
+        let mut albums = albums.into_iter().peekable();
+        let mut anchor = None;
+        for (index, part) in parts.into_iter().enumerate() {
             tx.execute(
-                "INSERT INTO main_channel_parts (event,binding,send_key,body) VALUES(?1,?2,?3,?4)",
+                "INSERT INTO main_channel_parts (event,binding,send_key,body,album) VALUES(?1,?2,?3,?4,?5)",
                 params![
                     event,
                     binding,
                     protocol::new_id(),
-                    serde_json::to_string(&part)?
+                    serde_json::to_string(&part)?,
+                    anchor,
                 ],
             )?;
+            if let Some(album) = albums.peek() {
+                if index == album.start {
+                    let seq = tx.last_insert_rowid();
+                    tx.execute(
+                        "UPDATE main_channel_parts SET album=seq WHERE seq=?1",
+                        [seq],
+                    )?;
+                    anchor = Some(seq);
+                }
+                if index + 1 == album.end {
+                    albums.next();
+                    anchor = None;
+                }
+            }
         }
         tx.execute(
             "UPDATE main_channel_events SET prepared=1 WHERE seq=?1",
@@ -414,10 +494,11 @@ impl Store {
         replay_window: Option<i64>,
     ) -> Result<Option<(i64, Outgoing)>> {
         loop {
-            let pending:Option<(i64,String,String,String,i64)>=self.db.query_row(
-                "SELECT seq,send_key,body,state,unixepoch()-coalesce(started,unixepoch()) FROM main_channel_parts WHERE binding=?1 AND state IN ('ready','sending')
-                 ORDER BY seq LIMIT 1",[binding],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
-            let Some((seq, key, encoded, state, age)) = pending else {
+            let pending:Option<(i64,String,String,String,i64,Option<i64>)>=self.db.query_row(
+                "SELECT seq,send_key,body,state,unixepoch()-coalesce(started,unixepoch()),album FROM main_channel_parts
+                 WHERE binding=?1 AND state IN ('ready','sending') AND (album IS NULL OR album=seq)
+                 ORDER BY seq LIMIT 1",[binding],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
+            let Some((seq, key, encoded, state, age, album)) = pending else {
                 if self.prepare_channel_event(binding, origin)? {
                     continue;
                 }
@@ -466,12 +547,15 @@ impl Store {
                     text,
                     approval_version: saved.version,
                 },
+                Content::File { .. } if album.is_some() => {
+                    Part::Album(self.channel_album(seq, db)?)
+                }
                 Content::File { id, name } => Part::File {
                     path: db.with_extension("artifacts").join(id),
                     name,
                 },
             };
-            self.db.execute("UPDATE main_channel_parts SET state='sending',started=coalesce(started,unixepoch()) WHERE seq=?1",[seq])?;
+            self.db.execute("UPDATE main_channel_parts SET state='sending',started=coalesce(started,unixepoch()) WHERE seq=?1 OR album=?1",[seq])?;
             return Ok(Some((
                 seq,
                 Outgoing {
@@ -484,19 +568,109 @@ impl Store {
         }
     }
 
-    pub fn finish_channel_part(&mut self, seq: i64, remote: &str) -> Result<()> {
+    fn channel_album(&self, seq: i64, db: &Path) -> Result<Vec<Photo>> {
+        let mut rows = self
+            .db
+            .prepare_cached("SELECT body FROM main_channel_parts WHERE album=?1 ORDER BY seq")?;
+        let originals = db.with_extension("artifacts");
+        rows.query_map([seq], |row| row.get::<_, String>(0))?
+            .map(|row| -> Result<Photo> {
+                let saved: SavedPart = serde_json::from_str(&row?)?;
+                let Content::File { id, name } = saved.content else {
+                    anyhow::bail!("non-photo channel album member");
+                };
+                Ok(Photo {
+                    name,
+                    path: originals.join(id),
+                })
+            })
+            .collect()
+    }
+
+    pub fn finish_channel_part(&mut self, seq: i64, receipts: &[String]) -> Result<bool> {
+        self.complete_channel_delivery(seq, receipts, false)
+    }
+
+    fn complete_channel_delivery(
+        &mut self,
+        seq: i64,
+        receipts: &[String],
+        reconcile: bool,
+    ) -> Result<bool> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let members = {
+            let mut query = tx.prepare_cached(
+                "SELECT seq,state,remote FROM main_channel_parts
+                 WHERE (seq=?1 AND album IS NULL) OR album=?1 ORDER BY seq",
+            )?;
+            query
+                .query_map([seq], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if members.is_empty()
+            || members.len() != receipts.len()
+            || receipts
+                .iter()
+                .any(|id| id.trim().is_empty() || id.len() > 256)
+            || (members.len() > 1
+                && (receipts.iter().collect::<HashSet<_>>().len() != members.len()
+                    || receipts.iter().any(|id| {
+                        !id.parse::<i64>()
+                            .is_ok_and(|n| n > 0 && n.to_string() == *id)
+                    })))
+        {
+            return Ok(false);
+        }
+        if reconcile && members.iter().all(|(_, state, _)| state == "sent") {
+            return Ok(members
+                .iter()
+                .zip(receipts)
+                .all(|((_, _, previous), receipt)| previous.as_deref() == Some(receipt.as_str())));
+        }
+        let expected = if reconcile { "unknown" } else { "sending" };
+        if members.iter().any(|(_, state, _)| state != expected) {
+            return Ok(false);
+        }
+        for ((member, _, _), remote) in members.iter().zip(receipts) {
+            if !Self::record_channel_receipt(&tx, *member, remote)? {
+                return Ok(false);
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn record_channel_receipt(tx: &Connection, seq: i64, remote: &str) -> Result<bool> {
+        // Reconciliation must not claim a message ID already mapped to a
+        // different delivery. A conflict rolls back the entire album.
+        let conflict: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main_channel_parts p JOIN main_channel_map x
+             ON x.binding=p.binding AND x.provider_id=?2 WHERE p.seq=?1
+             AND json_type(p.body,'$.content.Edit') IS NULL)",
+            params![seq, remote],
+            |r| r.get(0),
+        )?;
+        if conflict {
+            return Ok(false);
+        }
         // A delayed operator receipt can make the original editable after a
         // state change already skipped this destination. Re-read that row.
         tx.execute("INSERT INTO main_channel_events(binding,message,kind)
             SELECT e.binding,e.message,'refresh' FROM main_channel_parts p JOIN main_channel_events e ON e.seq=p.event
-            WHERE p.seq=?1 AND p.state='unknown' AND e.kind='message' AND EXISTS
+            WHERE p.seq=?1 AND p.state='unknown' AND e.kind='message' AND json_type(p.body,'$.content.Text') IS NOT NULL
+              AND p.seq=(SELECT min(seq) FROM main_channel_parts WHERE event=e.seq) AND EXISTS
               (SELECT 1 FROM main_channel_events updates WHERE updates.binding=e.binding AND updates.message=e.message
                   AND updates.seq>e.seq AND updates.prepared AND updates.kind!='message')",[seq])?;
-        tx.execute("INSERT INTO main_channel_map(binding,provider_id,message,incoming,version)
-            SELECT p.binding,?2,e.message,0,json_extract(p.body,'$.version') FROM main_channel_parts p
+        tx.execute("INSERT INTO main_channel_map(binding,provider_id,message,incoming,version,artifact_id)
+            SELECT p.binding,?2,e.message,0,json_extract(p.body,'$.version'),json_extract(p.body,'$.content.File.id') FROM main_channel_parts p
             JOIN main_channel_events e ON e.seq=p.event WHERE p.seq=?1 AND e.message IS NOT NULL AND json_type(p.body,'$.content.Edit') IS NULL",
             params![seq,remote])?;
         tx.execute(
@@ -509,8 +683,7 @@ impl Store {
             "UPDATE main_channel_parts SET state='sent',remote=?2,error=NULL,body='{}' WHERE seq=?1",
             params![seq, remote],
         )?;
-        tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn skip_channel_edit(&mut self, seq: i64) -> Result<()> {
@@ -525,8 +698,19 @@ impl Store {
             ("ready", "provider send failed")
         };
         self.db.execute(
-            "UPDATE main_channel_parts SET state=?2,error=?3,started=NULL WHERE seq=?1",
+            "UPDATE main_channel_parts SET state=?2,error=?3,started=NULL WHERE seq=?1 OR album=?1",
             params![seq, state, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn release_channel_album(&mut self, seq: i64) -> Result<()> {
+        // Only a pre-send rejection can release these ordered originals
+        // to the existing one-file path. Never use this for unknown sends.
+        self.db.execute(
+            "UPDATE main_channel_parts SET album=NULL,state='ready',started=NULL,error=NULL
+             WHERE album=?1 AND state='sending'",
+            [seq],
         )?;
         Ok(())
     }
@@ -576,15 +760,19 @@ impl Store {
                 )
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut statement=self.db.prepare("SELECT p.seq,b.platform,e.message,p.error FROM main_channel_parts p
+        let mut statement=self.db.prepare("SELECT p.seq,b.platform,e.message,p.error,
+           CASE WHEN p.album IS NOT NULL THEN (SELECT count(*) FROM main_channel_parts WHERE album=p.seq) END
+           FROM main_channel_parts p
            JOIN main_channel_bindings b ON b.id=p.binding JOIN main_channel_events e ON e.seq=p.event
-           WHERE p.state='unknown' ORDER BY p.seq")?;
+           WHERE p.state='unknown' AND (p.album IS NULL OR p.album=p.seq) ORDER BY p.seq")?;
         let unknown = statement
             .query_map([], |r| {
-                Ok(
-                    json!({"delivery_id":r.get::<_,i64>(0)?,"platform":r.get::<_,String>(1)?,
-            "message_id":r.get::<_,Option<String>>(2)?,"error":r.get::<_,Option<String>>(3)?}),
-                )
+                let mut delivery = json!({"delivery_id":r.get::<_,i64>(0)?,"platform":r.get::<_,String>(1)?,
+                    "message_id":r.get::<_,Option<String>>(2)?,"error":r.get::<_,Option<String>>(3)?});
+                if let Some(count) = r.get::<_, Option<i64>>(4)? {
+                    delivery["album_size"] = json!(count);
+                }
+                Ok(delivery)
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!({"channels":bindings,"unconfirmed":unknown}))
@@ -595,32 +783,20 @@ impl Store {
         seq: i64,
         action: crate::main_channels::ResolveDelivery,
     ) -> Result<bool> {
-        let state: Option<(String, Option<String>)> = self
-            .db
-            .query_row(
-                "SELECT state,remote FROM main_channel_parts WHERE seq=?1",
-                [seq],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((state, remote)) = state else {
-            return Ok(false);
-        };
         match action {
             crate::main_channels::ResolveDelivery::Retry => Ok(self.db.execute(
                 "UPDATE main_channel_parts SET state='ready',started=NULL,error=NULL
-               WHERE seq=?1 AND state='unknown'",
+                 WHERE state='unknown' AND ((seq=?1 AND album IS NULL) OR album=?1)",
                 [seq],
-            )? == 1),
+            )? > 0),
             crate::main_channels::ResolveDelivery::Received { provider_id } => {
-                if state == "sent" {
-                    return Ok(remote.as_deref() == Some(provider_id.as_str()));
-                }
-                if state != "unknown" || provider_id.trim().is_empty() || provider_id.len() > 256 {
+                self.complete_channel_delivery(seq, &[provider_id], true)
+            }
+            crate::main_channels::ResolveDelivery::ReceivedAlbum { provider_ids } => {
+                if !(2..=ALBUM_LIMIT).contains(&provider_ids.len()) {
                     return Ok(false);
                 }
-                self.finish_channel_part(seq, &provider_id)?;
-                Ok(true)
+                self.complete_channel_delivery(seq, &provider_ids, true)
             }
         }
     }
@@ -630,6 +806,81 @@ impl Store {
 mod tests {
     use super::*;
     use crate::main_channels::ResolveDelivery;
+
+    #[test]
+    fn claimed_album_restarts_as_one_unconfirmed_delivery() -> Result<()> {
+        let root = super::super::feishu_usage::tests::TempDir::new()?;
+        let path = root.0.join("channels.sqlite");
+        let mut store = Store::initialize(&path)?;
+        let binding = "telegram:fixture";
+        store.configure_main_channels(&[("telegram", binding.into())])?;
+        let ids = (0..11)
+            .map(|i| {
+                crate::chat_uploads::stage(
+                    &path,
+                    &format!("album-photo-{i}"),
+                    &format!("{i}.png"),
+                    &[1],
+                )
+                .map(|a| a.id)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        store.accept_from_client(
+            "main",
+            &SendMessage {
+                operation_id: "album".into(),
+                text: "album".into(),
+                reply_to: None,
+                attachment_ids: ids,
+            },
+            Some("web"),
+        )?;
+        let (text, _) = store
+            .next_channel_part(binding, &path, None, false, None)?
+            .unwrap();
+        assert!(store.finish_channel_part(text, &["100".into()])?);
+        let (first, out) = store
+            .next_channel_part(binding, &path, None, false, None)?
+            .unwrap();
+        assert!(matches!(out.part, Part::Album(photos) if photos.len() == 9));
+        // The first request was started, but no complete receipt made it to disk.
+        drop(store);
+        let mut store = Store::open(&path)?;
+        let (tail, out) = store
+            .next_channel_part(binding, &path, None, false, None)?
+            .unwrap();
+        assert_ne!(first, tail);
+        assert!(matches!(out.part, Part::Album(photos) if photos.len() == 2));
+        assert!(store.finish_channel_part(tail, &["301".into(), "302".into()])?);
+        let status = store.main_channel_status()?;
+        let unconfirmed = status["unconfirmed"].as_array().unwrap();
+        assert_eq!(unconfirmed.len(), 1);
+        assert_eq!(unconfirmed[0]["delivery_id"], first);
+        assert_eq!(unconfirmed[0]["album_size"], 9);
+        assert!(!store.resolve_channel_delivery(first + 1, ResolveDelivery::Retry)?);
+        assert!(
+            store
+                .next_channel_part(binding, &path, None, false, None)?
+                .is_none()
+        );
+        let receipts = (201..210).map(|id| id.to_string()).collect();
+        assert!(store.resolve_channel_delivery(
+            first,
+            ResolveDelivery::ReceivedAlbum {
+                provider_ids: receipts,
+            }
+        )?);
+        assert!(
+            store
+                .next_channel_part(binding, &path, None, false, None)?
+                .is_none()
+        );
+        assert_eq!(
+            store.main_channel_status()?["unconfirmed"],
+            serde_json::json!([])
+        );
+        Ok(())
+    }
 
     #[test]
     fn missing_external_receipt_does_not_duplicate_or_hold_later_messages() -> Result<()> {
@@ -660,7 +911,7 @@ mod tests {
             .unwrap();
         assert_ne!(first, second);
         assert!(matches!(out.part,Part::Text{text,..} if text=="你 · 来自 Web\nsecond"));
-        store.finish_channel_part(second, "remote-second")?;
+        assert!(store.finish_channel_part(second, &["remote-second".into()])?);
         assert!(
             store
                 .next_channel_part(binding, &path, None, false, None)?

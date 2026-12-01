@@ -14,9 +14,15 @@ DESIGN = "chat 里的 png 不能只提供下载，至少需要缩略图预览吧
 NATIVE_DESIGN = "请用原生生图做一张设计稿给我评审，先不要实施。"
 NATIVE_PENDING = "已受理。当前没有同时满足调查类别和原生生图要求的 Agent，设计稿尚未交付。"
 FILE = "请发我一份能下载的 checklist.txt，交付后结案。"
+ALBUM = "Deliver the fixture album and its report."
 DISCUSSION = "只在聊天里说说 PNG 缩略图有哪些取舍，不用出稿。"
 DESIGN_TITLE = "交付 PNG 缩略图概念稿供评审"
 FILE_TITLE = "交付 checklist.txt 原件"
+ALBUM_TITLE = "Deliver a Telegram album fixture"
+ALBUM_REPORT = "\n\n".join(
+    f"**Album report section {i}.** " + "Evidence stays with the original. " * 98
+    for i in range(3)
+)
 DESIGN_GOAL = DESIGN + "只交付 PNG 原稿，发布阶段报告后在原 Issue 等待用户评审，不实施预览。"
 STAGE_REPORT = "PNG 概念稿已提交，请查看附件原稿。未实施预览。"
 FILE_REPORT = "清单原件已提交。"
@@ -26,12 +32,22 @@ DIRECT_ANSWER = "缩略图能减少下载次数，但还要处理加载失败和
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGMwSDlxqUIZAAnEAspgzJTkAAAAAElFTkSuQmCC"
 
 
+def tagged_png(comment):
+    png = base64.b64decode(PNG)
+    chunk = b"tEXtComment\0" + comment
+    return png[:-12] + struct.pack(">I", len(chunk) - 4) + chunk + struct.pack(">I", zlib.crc32(chunk)) + png[-12:]
+
+
 def fixture_png():
     # Keep the file larger than the HTTP parser's small-body buffer so the
     # proxy can pause the incoming stream after the Server opens its partial.
-    png = base64.b64decode(PNG)
-    chunk = b"tEXtComment\0" + b"Tend file fixture. " * 512
-    return png[:-12] + struct.pack(">I", len(chunk) - 4) + chunk + struct.pack(">I", zlib.crc32(chunk)) + png[-12:]
+    return tagged_png(b"Tend file fixture. " * 512)
+
+
+def album_originals():
+    return [(f"report-{i}.png", tagged_png(f"report-{i}".encode())) for i in range(3)] + [
+        ("report.txt", b"Original report notes.\n"),
+    ]
 
 
 def serve():
@@ -91,20 +107,31 @@ def serve():
                     assignment = work_assignment(params["input"])
                     assert "parent_issue_id" not in assignment, assignment
                     stage = assignment["work"]["title"] == DESIGN_TITLE
-                    assert assignment["work"]["objective"] == (DESIGN_GOAL if stage else FILE)
+                    album = assignment["work"]["title"] == ALBUM_TITLE
+                    assert assignment["work"]["objective"] == (DESIGN_GOAL if stage else ALBUM if album else FILE)
                     owner = assignment["placement"]["agent"]
                     assert owner["id"] == ("investigator" if stage else "writer"), owner
-                    path = Path("concept.png" if stage else "checklist.txt")
-                    path.write_bytes(fixture_png() if stage else b"one\ntwo\n")
-                    file_id = tool("tend_submit_artifact", path=path.name)["operation_id"]
-                    path.write_bytes(b"edited after immutable submission")
-                    summary = STAGE_REPORT if stage else FILE_REPORT
-                    report = tool("tend_report_result", summary=summary, artifact_ids=[file_id])
+                    if stage:
+                        summary, originals = STAGE_REPORT, [("concept.png", fixture_png())]
+                    elif album:
+                        summary, originals = ALBUM_REPORT, album_originals()
+                    else:
+                        summary, originals = FILE_REPORT, [("checklist.txt", b"one\ntwo\n")]
+                    file_ids = []
+                    for name, content in originals:
+                        path = Path(name)
+                        path.write_bytes(content)
+                        file_ids.append(tool("tend_submit_artifact", path=name)["operation_id"])
+                        path.write_bytes(b"edited after immutable submission")
+                    if album:
+                        file_ids.insert(2, file_ids[0])  # Preserve first occurrence rather than sorting.
+                    report = tool("tend_report_result", summary=summary, artifact_ids=file_ids)
                     if stage:
                         tool("tend_request_attention", question=QUESTION, after_report_id=report["operation_id"],
                              options=["确认这版", "需要修改"])
                     else:
-                        tool("tend_report_result", summary=REPEAT_REPORT, artifact_ids=[file_id])
+                        if not album:
+                            tool("tend_report_result", summary=REPEAT_REPORT, artifact_ids=file_ids)
                         tool("tend_close_issue", summary=summary)
                     answer = summary
                 elif text == DESIGN:
@@ -121,6 +148,8 @@ def serve():
                     answer = NATIVE_PENDING
                 elif text == FILE:
                     tool("tend_dispatch_issue", title=FILE_TITLE, objective=FILE, category="implementation-economy")
+                elif text == ALBUM:
+                    tool("tend_dispatch_issue", title=ALBUM_TITLE, objective=ALBUM, category="implementation-economy")
                 elif text == DISCUSSION:
                     answer = DIRECT_ANSWER
                 elif text.startswith("Tend Issue report for the user's original topic.\n"):
@@ -129,6 +158,12 @@ def serve():
                         assert report["summary"] == STAGE_REPORT
                         assert [f["name"] for f in report["artifacts"]] == ["concept.png"]
                         answer = STAGE_REPORT
+                    elif report["original_request"] == ALBUM:
+                        assert report["summary"] == ALBUM_REPORT
+                        assert [f["name"] for f in report["artifacts"]] == [
+                            name for name, _ in album_originals()
+                        ], report["artifacts"]
+                        answer = ALBUM_REPORT
                     else:
                         # A suppressed answer must not swallow a new original.
                         assert report["original_request"] == FILE

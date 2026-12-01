@@ -93,6 +93,8 @@ Server 前沿之后如果存在本地已送入但来源仍未核实的旧转达�
 
 ## 普通报告版本关系
 
+`tend_report_result` 的 `artifact_ids` 顺序用于同批交付，重复 ID 保留第一次出现的位置。Router 发布正文时沿用该顺序挂接新原件，已投递到原话题的同一原件不再作为新附件发送。
+
 现有 `tend_report_result` 的操作 ID 是普通报告身份。操作者可以用 Server API 或 CLI 补录两个已发布报告之间的版本关系。未来如扩展 `tend_report_result` 允许显式传入前版 ID，应复用 Server 的同 Issue、普通报告、原 Chat 与发布身份、单前驱/后继、无环及原操作幂等规则。只能在两份报告及其精确发布身份均可校验后提交关系，不凭文本、时间或附件猜配，不把版本关系另行投递为消息或等待。本次不新增 Agent 工具参数、不改变 Runner 协议或 Agent 路由。 [普通报告补录](plans/report-version-backfill.md#implemented-contract)
 
 ## 独立讨论工具

@@ -193,7 +193,7 @@ pub fn attach(db: &Connection, message: &str, input: i64) -> Result<()> {
          AND NOT EXISTS (
              SELECT 1 FROM chat_artifacts c JOIN chat_messages m ON m.id = c.message_id
              WHERE c.artifact_id = r.artifact_id AND m.reply_to = source.id
-         )",
+         ) ORDER BY r.rowid",
         params![message, input],
     )?;
     Ok(())

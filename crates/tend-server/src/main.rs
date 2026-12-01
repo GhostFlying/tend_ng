@@ -592,7 +592,7 @@ fn handle(
         let Ok(action) = serde_json::from_slice::<main_channels::ResolveDelivery>(&bytes) else {
             return Ok(api_error(
                 400,
-                "expected retry or received with provider_id",
+                "expected retry, received with provider_id, or received_album with ordered provider_ids",
             ));
         };
         return Ok(if store.resolve_channel_delivery(seq, action)? {
