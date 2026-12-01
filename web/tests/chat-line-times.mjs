@@ -12,6 +12,14 @@ const dist = join(here, "..", "dist");
 const screenshots = process.env.TEND_SCREENSHOTS;
 const fixedNow = Date.parse("2026-11-30T04:00:00Z");
 const at = (value) => Math.floor(Date.parse(value) / 1000);
+const baseIssueTitle = "核对长消息时间和投递收件证据及";
+let currentIssueTitle = baseIssueTitle;
+let awaitingStart = false;
+const longText = Array.from(
+  { length: 60 },
+  (_, index) =>
+    `第 ${index + 1} 段长消息正文，用于验证滚动到中段后时间仍在当前可见范围内。`,
+).join("\n\n");
 
 const mainMessages = [
   {
@@ -45,7 +53,7 @@ const mainMessages = [
   },
   {
     id: "main-old",
-    text: "更早的交付。",
+    text: `更早的交付。\n\n${longText}`,
     author: "router",
     created_at: at("2026-11-20T00:00:00Z"),
     reply_to: "main-today",
@@ -171,6 +179,19 @@ const issueMessages = [
     native_reply: { primary: "native", user_message_ids: [] },
   },
   {
+    id: "issue-long",
+    issue_id: "issue-217",
+    short_number: 217,
+    issue_title: "示例 Issue",
+    kind: "agent",
+    author: "Birch",
+    text: `长消息中段。\n\n${longText}`,
+    reply_to: null,
+    run_id: "run-1",
+    source_message_id: null,
+    created_at: at("2026-11-23T01:30:00Z"),
+  },
+  {
     id: "issue-child",
     issue_id: "child-187",
     short_number: 187,
@@ -217,7 +238,7 @@ const issueMessages = [
 const issueOverview = {
   id: "issue-217",
   short_number: 217,
-  title: "示例 Issue",
+  title: baseIssueTitle,
   stage: "in_progress",
   owner_agent_id: "Birch",
   objective: "验证主 Chat 与 Issue 对话的按行时间。",
@@ -230,7 +251,7 @@ const issueOverview = {
   reports: [
     {
       report_id: "report-1",
-      message_id: "issue-report",
+      message_id: "report-message",
       created_at: at("2026-11-30T02:00:00Z"),
       text: "交付报告正文。",
       artifacts: [],
@@ -239,7 +260,7 @@ const issueOverview = {
           report_id: "report-0",
           message_id: "issue-report-old",
           created_at: at("2026-11-19T02:00:00Z"),
-          text: "旧版交付报告。",
+          text: `旧版交付报告。\n\n${longText}`,
           artifacts: [],
         },
         {
@@ -326,6 +347,30 @@ const pageFixture = {
   messages: issueMessages,
   delivery_entries: deliveryEntries,
 };
+const unstartedFixture = {
+  title: "Tend",
+  issue_id: "issue-217",
+  short_number: 217,
+  chat_id: "main",
+  awaiting_start: true,
+  next_before: null,
+  messages: [
+    {
+      id: "unstarted-dispatch",
+      issue_id: "issue-217",
+      short_number: 217,
+      issue_title: baseIssueTitle,
+      kind: "dispatch",
+      author: "router",
+      text: `整理示例仓库的长说明。\n\n${longText}`,
+      reply_to: null,
+      run_id: null,
+      source_message_id: "main-today",
+      created_at: at("2026-11-23T01:30:00Z"),
+      dispatch_provenance: { origin: "main_chat", agent_name: "Tend" },
+    },
+  ],
+};
 
 const mime = {
   ".css": "text/css; charset=utf-8",
@@ -377,12 +422,12 @@ async function waitForOpacity(locator, expected) {
 }
 
 const OWN_TIME_SELECTOR =
-  ":scope > .message-heading > .chat-line-time, " +
-  ":scope > .child-agent-reply > .child-agent-heading > .chat-line-time, " +
-  ":scope > .run-heading > .chat-line-time, " +
-  ":scope > .delivery-report-heading > .chat-line-time, " +
-  ":scope > .attention-recorded > .chat-line-time, " +
-  ":scope > .chat-line-time";
+  ":scope > .message-heading > .chat-time-slot > .chat-line-time, " +
+  ":scope > .child-agent-reply > .child-agent-heading > .chat-time-slot > .chat-line-time, " +
+  ":scope > .run-heading > .chat-time-slot > .chat-line-time, " +
+  ":scope > .delivery-report-heading > .chat-time-slot > .chat-line-time, " +
+  ":scope > .attention-recorded > .chat-time-slot > .chat-line-time, " +
+  ":scope > .chat-time-slot > .chat-line-time";
 
 async function ownTimeCount(locator) {
   return locator.evaluate(
@@ -403,10 +448,26 @@ async function assertNoOverlap(time, label) {
   );
 }
 
+function overlaps(a, b) {
+  return !(
+    a.x + a.width <= b.x ||
+    b.x + b.width <= a.x ||
+    a.y + a.height <= b.y ||
+    b.y + b.height <= a.y
+  );
+}
+
 async function assertTrackClear(row) {
   const time = row.locator(OWN_TIME_SELECTOR).first();
   if ((await time.count()) === 0) return;
   if (!(await time.isVisible())) return;
+  const slot = row.locator(".chat-time-slot").first();
+  if (await slot.isVisible()) {
+    const slotBox = await slot.boundingBox();
+    assert(slotBox);
+    assert(slotBox.height >= 17 && slotBox.height <= 19);
+    assert(slotBox.width >= 120 && slotBox.width <= 150);
+  }
   const timeBox = await time.boundingBox();
   const rowBox = await row.boundingBox();
   assert(timeBox && rowBox);
@@ -426,12 +487,93 @@ async function assertTrackClear(row) {
   }
   const candidates = row.locator(
     "a, button, summary, .author, .run-author, .message-state, " +
-      ".child-agent-preview, .delivery-report-heading > span, " +
-      ".attention-recorded > span, p, .issue-review-receipts, .issue-delivery-body",
+      ".child-agent-preview, .delivery-report-heading > span:not(.chat-time-slot), " +
+      ".attention-recorded > span:not(.chat-time-slot), p, .issue-review-receipts, .issue-delivery-body",
   );
   for (const candidate of await candidates.all()) {
     if (!(await candidate.isVisible())) continue;
     await assertNoOverlap(time, candidate);
+  }
+}
+
+async function scrollRowMiddle(page, messageId) {
+  await page.locator("main.timeline").evaluate((timeline, id) => {
+    const row = document.getElementById(`message-${id}`);
+    const rowBox = row.getBoundingClientRect();
+    const timelineBox = timeline.getBoundingClientRect();
+    timeline.scrollTop +=
+      rowBox.top -
+      timelineBox.top +
+      rowBox.height / 2 -
+      timeline.clientHeight / 2;
+  }, messageId);
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 50)));
+}
+
+async function assertLiftedTimeVisible(page, row) {
+  const timeBox = await row.locator(".chat-line-time").boundingBox();
+  const size = page.viewportSize();
+  assert(timeBox && size);
+  assert(timeBox.y >= 0);
+  assert(timeBox.y + timeBox.height <= size.height);
+  const timelineBox = await page.locator("main.timeline").boundingBox();
+  assert(timelineBox);
+  if (overlaps(timeBox, timelineBox)) {
+    for (const paragraph of await row.locator(".markdown p").all()) {
+      if (!(await paragraph.isVisible())) continue;
+      const paragraphBox = await paragraph.boundingBox();
+      if (!paragraphBox) continue;
+      const left = Math.max(paragraphBox.x, timelineBox.x);
+      const top = Math.max(paragraphBox.y, timelineBox.y);
+      const right = Math.min(
+        paragraphBox.x + paragraphBox.width,
+        timelineBox.x + timelineBox.width,
+      );
+      const bottom = Math.min(
+        paragraphBox.y + paragraphBox.height,
+        timelineBox.y + timelineBox.height,
+      );
+      if (left < right && top < bottom) {
+        assert(
+          !overlaps(timeBox, {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+          }),
+        );
+      }
+    }
+  }
+  const headerItems = page.locator(
+    ".content > .header h1, .content > .header .issue-crumb, .content > .header .header-actions",
+  );
+  for (const item of await headerItems.all()) {
+    if (!(await item.isVisible())) continue;
+    const box = await item.evaluate((element) => {
+      const rect = element.matches(".issue-crumb, h1")
+        ? (() => {
+            const range = document.createRange();
+            range.selectNodeContents(element);
+            return range.getBoundingClientRect();
+          })()
+        : element.getBoundingClientRect();
+      return {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+      };
+    });
+    assert(!overlaps(timeBox, box));
+  }
+  const composerItems = page.locator(
+    ".dock .compose-actions > span, .dock .compose-actions button, .dock textarea, .phone-nav",
+  );
+  for (const item of await composerItems.all()) {
+    if (!(await item.isVisible())) continue;
+    const box = await item.boundingBox();
+    if (box) assert(!overlaps(timeBox, box));
   }
 }
 
@@ -467,15 +609,33 @@ async function verifyMain(page, size) {
 
   const row = page.locator("#message-main-today");
   const body = row.locator("p");
+  await page.locator("main.timeline").evaluate((timeline) => {
+    timeline.scrollTop = 0;
+  });
+  await page.waitForTimeout(100);
   const before = await body.boundingBox();
+  const author = row.locator(".author");
+  const authorBefore = await author.boundingBox();
   if (size === "desktop") {
     await row.hover();
     await waitForOpacity(row.locator(".chat-line-time"), 1);
     assert.deepEqual(await body.boundingBox(), before);
+    assert.deepEqual(await author.boundingBox(), authorBefore);
     await page.mouse.move(2, 2);
     await waitForOpacity(row.locator(".chat-line-time"), 0);
     await row.locator(".chat-line-time").focus();
     await waitForOpacity(row.locator(".chat-line-time"), 1);
+    await page.locator("#message-main-yesterday").hover();
+    await waitForOpacity(
+      page.locator("#message-main-yesterday .chat-line-time"),
+      1,
+    );
+    await waitForOpacity(row.locator(".chat-line-time"), 1);
+    await page.mouse.move(2, 2);
+    await waitForOpacity(
+      page.locator("#message-main-yesterday .chat-line-time"),
+      0,
+    );
     await page.evaluate(() => document.activeElement?.blur());
     await waitForOpacity(row.locator(".chat-line-time"), 0);
     const weekTime = page.locator("#message-main-week .chat-line-time");
@@ -488,6 +648,7 @@ async function verifyMain(page, size) {
     await body.tap();
     await waitForOpacity(row.locator(".chat-line-time"), 1);
     assert.deepEqual(await body.boundingBox(), before);
+    assert.deepEqual(await author.boundingBox(), authorBefore);
     await body.tap();
     await waitForOpacity(row.locator(".chat-line-time"), 0);
     await page.locator("#message-main-yesterday p").tap();
@@ -574,6 +735,69 @@ async function verifyMain(page, size) {
     await page.locator("#message-main-week").waitFor();
   }
 
+  const longRow = page.locator("#message-main-old");
+  if (size === "desktop") {
+    await page.keyboard.press("Tab");
+    await row
+      .locator(".chat-line-time")
+      .evaluate((element) => element.focus({ preventScroll: true }));
+  }
+  await scrollRowMiddle(page, "main-old");
+  const headingBox = await longRow.locator(".message-heading").boundingBox();
+  const timelineBox = await page.locator("main.timeline").boundingBox();
+  assert(headingBox && timelineBox);
+  assert(headingBox.y < timelineBox.y);
+  const longBody = longRow.locator(".markdown p").nth(30);
+  const longBodyBox = await longBody.boundingBox();
+  const longSlotBox = await longRow.locator(".chat-time-slot").boundingBox();
+  if (size === "desktop") await longBody.hover();
+  else await longBody.tap();
+  await waitForOpacity(longRow.locator(".chat-line-time"), 1);
+  await assertLiftedTimeVisible(page, longRow);
+  assert.deepEqual(await longBody.boundingBox(), longBodyBox);
+  assert.deepEqual(
+    await longRow.locator(".chat-time-slot").boundingBox(),
+    longSlotBox,
+  );
+  await page.evaluate(() => {
+    const heading = document.querySelector(".content > .header h1");
+    if (heading) {
+      heading.dataset.originalText = heading.textContent ?? "";
+      heading.textContent = "核对长消息时间和投递收件证据及".repeat(2);
+    }
+  });
+  await page.waitForTimeout(100);
+  await assertLiftedTimeVisible(page, longRow);
+  await page.evaluate(() => {
+    const heading = document.querySelector(".content > .header h1");
+    if (heading?.dataset.originalText !== undefined) {
+      heading.textContent = heading.dataset.originalText;
+      delete heading.dataset.originalText;
+    }
+  });
+  await page.waitForTimeout(50);
+  if (size === "mobile") {
+    await page.locator("main.timeline").evaluate((timeline) => {
+      timeline.scrollTop += 160;
+    });
+    await page.waitForTimeout(50);
+    await assertLiftedTimeVisible(page, longRow);
+  }
+  if (screenshots) {
+    await page.screenshot({
+      path: join(screenshots, `main-chat-times-long-${size}.png`),
+    });
+  }
+  if (size === "desktop") await page.mouse.move(2, 2);
+  else await page.locator(".header h1").tap();
+  await waitForOpacity(longRow.locator(".chat-line-time"), 0);
+  if (size === "desktop") {
+    await page.evaluate(() => document.activeElement?.blur());
+  }
+  await page.locator("main.timeline").evaluate((timeline) => {
+    timeline.scrollTop = 0;
+  });
+
   if (screenshots) {
     if (size === "desktop") await row.hover();
     else await page.locator("#message-main-today p").tap();
@@ -592,9 +816,9 @@ async function verifyIssue(page, size) {
     ".issue-discussion .chat-line-time, .delivery-report .chat-line-time, .issue-decisions .chat-line-time",
   );
   await discussionTimes.first().waitFor();
-  assert.equal(await discussionTimes.count(), 11);
+  assert.equal(await discussionTimes.count(), 12);
   for (const time of await discussionTimes.all()) await waitForOpacity(time, 0);
-  assert.equal(await page.locator("[data-time-row]").count(), 14);
+  assert.equal(await page.locator("[data-time-row]").count(), 15);
   for (const row of await page.locator("[data-time-row]").all()) {
     assert((await ownTimeCount(row)) <= 1);
     await assertTrackClear(row);
@@ -621,7 +845,9 @@ async function verifyIssue(page, size) {
   );
   assert.equal(
     await page
-      .locator(".delivery-report > .delivery-report-heading > .chat-line-time")
+      .locator(
+        ".delivery-report > .delivery-report-heading > .chat-time-slot > .chat-line-time",
+      )
       .first()
       .textContent(),
     "10:00:00",
@@ -659,6 +885,54 @@ async function verifyIssue(page, size) {
   );
   assert.equal(await page.locator(".approval-event time").count(), 1);
 
+  const longIssue = page.locator("#message-issue-long");
+  await scrollRowMiddle(page, "issue-long");
+  const longHeading = await longIssue.locator(".message-heading").boundingBox();
+  const longTimeline = await page.locator("main.timeline").boundingBox();
+  assert(longHeading && longTimeline);
+  assert(longHeading.y < longTimeline.y);
+  const longIssueBody = longIssue.locator(".markdown p").nth(30);
+  const longIssueBodyBox = await longIssueBody.boundingBox();
+  const longIssueSlotBox = await longIssue
+    .locator(".chat-time-slot")
+    .boundingBox();
+  if (size === "desktop") await longIssueBody.hover();
+  else await longIssueBody.tap();
+  await waitForOpacity(longIssue.locator(".chat-line-time"), 1);
+  await assertLiftedTimeVisible(page, longIssue);
+  assert.deepEqual(await longIssueBody.boundingBox(), longIssueBodyBox);
+  assert.deepEqual(
+    await longIssue.locator(".chat-time-slot").boundingBox(),
+    longIssueSlotBox,
+  );
+  if (size === "mobile") {
+    await page.locator("main.timeline").evaluate((timeline) => {
+      timeline.scrollTop += 160;
+    });
+    await page.waitForTimeout(50);
+    await assertLiftedTimeVisible(page, longIssue);
+  }
+  if (screenshots) {
+    await page.screenshot({
+      path: join(screenshots, `issue-chat-times-long-${size}.png`),
+    });
+  }
+  currentIssueTitle = `${baseIssueTitle}A`;
+  await page.waitForFunction(
+    (text) =>
+      document.querySelector(".issue-crumb")?.textContent?.includes(text),
+    "证据及A",
+    { timeout: 10_000 },
+  );
+  await page.waitForTimeout(100);
+  await assertLiftedTimeVisible(page, longIssue);
+  if (size === "desktop") await page.mouse.move(2, 2);
+  else await page.locator(".detail-heading h1").tap();
+  await waitForOpacity(longIssue.locator(".chat-line-time"), 0);
+  await page.locator("main.timeline").evaluate((timeline) => {
+    timeline.scrollTop = 0;
+  });
+
   const currentReport = page.locator(".delivery-report").first();
   const reportLink = currentReport.locator(
     ":scope > .delivery-report-heading > a",
@@ -678,7 +952,7 @@ async function verifyIssue(page, size) {
   else await currentReport.locator(":scope > .markdown p").first().tap();
   await waitForOpacity(
     currentReport.locator(
-      ":scope > .delivery-report-heading > .chat-line-time",
+      ":scope > .delivery-report-heading > .chat-time-slot > .chat-line-time",
     ),
     1,
   );
@@ -688,17 +962,150 @@ async function verifyIssue(page, size) {
   else await oldReport.locator("p").first().tap();
   await waitForOpacity(
     currentReport.locator(
-      ":scope > .delivery-report-heading > .chat-line-time",
+      ":scope > .delivery-report-heading > .chat-time-slot > .chat-line-time",
     ),
     0,
   );
   await waitForOpacity(oldTime, 1);
+  const currentTime = currentReport.locator(
+    ":scope > .delivery-report-heading > .chat-time-slot > .chat-line-time",
+  );
+  if (size === "desktop") {
+    await oldReport.locator(".markdown p").nth(30).scrollIntoViewIfNeeded();
+    await page.keyboard.press("Tab");
+    await currentTime.evaluate((element) =>
+      element.focus({ preventScroll: true }),
+    );
+    await oldReport.locator(".markdown p").nth(30).hover();
+    await waitForOpacity(currentTime, 1);
+    await waitForOpacity(oldTime, 0);
+    assert.equal(
+      await page
+        .locator(".chat-line-time")
+        .evaluateAll(
+          (elements) =>
+            elements.filter(
+              (element) =>
+                element.ownerDocument.defaultView?.getComputedStyle(element)
+                  .position === "fixed",
+            ).length,
+        ),
+      1,
+    );
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.mouse.move(2, 2);
+
+    await currentReport
+      .locator(":scope > .markdown p")
+      .first()
+      .evaluate((element) => {
+        const Pointer = element.ownerDocument.defaultView?.PointerEvent;
+        if (!Pointer) return;
+        for (const type of ["pointerdown", "pointerup"]) {
+          element.dispatchEvent(
+            new Pointer(type, {
+              bubbles: true,
+              pointerType: "touch",
+              pointerId: 501,
+              clientX: 20,
+              clientY: 20,
+            }),
+          );
+        }
+      });
+    await oldReport.locator(".markdown p").nth(30).hover();
+    await waitForOpacity(currentTime, 1);
+    await waitForOpacity(oldTime, 0);
+    assert.equal(
+      await page
+        .locator(".chat-line-time")
+        .evaluateAll(
+          (elements) =>
+            elements.filter(
+              (element) =>
+                element.ownerDocument.defaultView?.getComputedStyle(element)
+                  .position === "fixed",
+            ).length,
+        ),
+      1,
+    );
+    await page.evaluate(() => {
+      const Pointer = document.defaultView?.PointerEvent;
+      if (!Pointer) return;
+      for (const type of ["pointerdown", "pointerup"]) {
+        document.body.dispatchEvent(
+          new Pointer(type, {
+            bubbles: true,
+            pointerType: "touch",
+            pointerId: 502,
+            clientX: 2,
+            clientY: 2,
+          }),
+        );
+      }
+    });
+    await page.mouse.move(2, 2);
+
+    await currentReport
+      .locator(":scope > .markdown p")
+      .first()
+      .evaluate((element) => {
+        const Pointer = element.ownerDocument.defaultView?.PointerEvent;
+        if (!Pointer) return;
+        for (const type of ["pointerdown", "pointerup"]) {
+          element.dispatchEvent(
+            new Pointer(type, {
+              bubbles: true,
+              pointerType: "touch",
+              pointerId: 503,
+              clientX: 20,
+              clientY: 20,
+            }),
+          );
+        }
+      });
+    await page.keyboard.press("Tab");
+    await oldTime.evaluate((element) => element.focus({ preventScroll: true }));
+    await oldReport.locator(".markdown p").nth(30).scrollIntoViewIfNeeded();
+    await waitForOpacity(oldTime, 1);
+    await waitForOpacity(currentTime, 0);
+    assert.equal(
+      await page
+        .locator(".chat-line-time")
+        .evaluateAll(
+          (elements) =>
+            elements.filter(
+              (element) =>
+                element.ownerDocument.defaultView?.getComputedStyle(element)
+                  .position === "fixed",
+            ).length,
+        ),
+      1,
+    );
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.evaluate(() => {
+      const Pointer = document.defaultView?.PointerEvent;
+      if (!Pointer) return;
+      for (const type of ["pointerdown", "pointerup"]) {
+        document.body.dispatchEvent(
+          new Pointer(type, {
+            bubbles: true,
+            pointerType: "touch",
+            pointerId: 504,
+            clientX: 2,
+            clientY: 2,
+          }),
+        );
+      }
+    });
+    await page.mouse.move(2, 2);
+  }
   assert.equal(await missingReport.locator(".chat-line-time").count(), 0);
   if (size === "desktop") await missingReport.hover();
   else await missingReport.locator("p").first().tap();
   await waitForOpacity(
     currentReport.locator(
-      ":scope > .delivery-report-heading > .chat-line-time",
+      ":scope > .delivery-report-heading > .chat-time-slot > .chat-line-time",
     ),
     0,
   );
@@ -756,7 +1163,7 @@ async function verifyIssue(page, size) {
     await waitForOpacity(
       page
         .locator(
-          ".delivery-report > .delivery-report-heading > .chat-line-time",
+          ".delivery-report > .delivery-report-heading > .chat-time-slot > .chat-line-time",
         )
         .first(),
       1,
@@ -795,7 +1202,9 @@ async function verifyIssue(page, size) {
     if (size === "desktop") await report.hover();
     else await report.locator("p").first().tap();
     await waitForOpacity(
-      report.locator(":scope > .delivery-report-heading > .chat-line-time"),
+      report.locator(
+        ":scope > .delivery-report-heading > .chat-time-slot > .chat-line-time",
+      ),
       1,
     );
     await page.screenshot({
@@ -858,7 +1267,7 @@ async function verifyIssue(page, size) {
     ":scope > .delivery-report-heading > a",
   );
   const midnightTime = midnightReport.locator(
-    ":scope > .delivery-report-heading > .chat-line-time",
+    ":scope > .delivery-report-heading > .chat-time-slot > .chat-line-time",
   );
   const linkBefore = await midnightLink.boundingBox();
   const bodyBefore = await midnightBody.boundingBox();
@@ -870,7 +1279,7 @@ async function verifyIssue(page, size) {
   await page.waitForFunction(
     () =>
       document.querySelector(
-        ".delivery-report > .delivery-report-heading > .chat-line-time",
+        ".delivery-report > .delivery-report-heading > .chat-time-slot > .chat-line-time",
       )?.textContent === "昨天 10:00:00",
   );
   assert.deepEqual(await midnightLink.boundingBox(), linkBefore);
@@ -882,6 +1291,40 @@ async function verifyIssue(page, size) {
   assert.deepEqual(await midnightLink.boundingBox(), linkBefore);
   assert.deepEqual(await midnightBody.boundingBox(), bodyBefore);
   assert.equal((await midnightTime.boundingBox())?.width, widthBefore);
+
+  await page.evaluate((now) => globalThis.__setTendNow(now), fixedNow);
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#message-issue-long .chat-line-time")
+        ?.textContent === "周一 09:30:00",
+  );
+  await scrollRowMiddle(page, "issue-long");
+  const midnightLongBody = page
+    .locator("#message-issue-long .markdown p")
+    .nth(30);
+  const midnightLongBox = await midnightLongBody.boundingBox();
+  const midnightLongSlot = await page
+    .locator("#message-issue-long .chat-time-slot")
+    .boundingBox();
+  if (size === "desktop") await midnightLongBody.hover();
+  else await midnightLongBody.tap();
+  await waitForOpacity(page.locator("#message-issue-long .chat-line-time"), 1);
+  await assertLiftedTimeVisible(page, page.locator("#message-issue-long"));
+  await page.evaluate(() =>
+    globalThis.__setTendNow(Date.parse("2026-12-01T00:00:01+08:00")),
+  );
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#message-issue-long .chat-line-time")
+        ?.textContent === "2026-11-23 09:30:00",
+  );
+  await page.waitForTimeout(100);
+  await assertLiftedTimeVisible(page, page.locator("#message-issue-long"));
+  assert.deepEqual(await midnightLongBody.boundingBox(), midnightLongBox);
+  assert.deepEqual(
+    await page.locator("#message-issue-long .chat-time-slot").boundingBox(),
+    midnightLongSlot,
+  );
 }
 
 async function verifyDiscussion(page) {
@@ -896,6 +1339,25 @@ async function verifyDiscussion(page) {
   assert(author.x > bubble.x + bubble.width / 2);
 }
 
+async function verifyUnstartedIssue(page, size) {
+  awaitingStart = true;
+  await page.goto(`${url}/issues/217`);
+  const row = page.locator("#message-unstarted-dispatch");
+  await row.waitFor();
+  assert.equal(await page.locator(".composer").count(), 0);
+  await scrollRowMiddle(page, "unstarted-dispatch");
+  const body = row.locator(".markdown p").nth(30);
+  if (size === "desktop") await body.hover();
+  else await body.tap();
+  await waitForOpacity(row.locator(".chat-line-time"), 1);
+  await assertLiftedTimeVisible(page, row);
+  if (screenshots) {
+    await page.screenshot({
+      path: join(screenshots, `issue-chat-times-unstarted-${size}.png`),
+    });
+  }
+}
+
 const server = await serve(0);
 const port = server.address().port;
 const url = `http://127.0.0.1:${port}`;
@@ -908,6 +1370,8 @@ try {
     ["desktop", 1440, 1000, false],
     ["mobile", 390, 844, true],
   ]) {
+    currentIssueTitle = baseIssueTitle;
+    awaitingStart = false;
     const context = await browser.newContext({
       viewport: { width, height },
       locale: "zh-CN",
@@ -959,14 +1423,17 @@ try {
         return route.fulfill({
           status: 200,
           contentType: "application/json",
-          body: JSON.stringify(issueOverview),
+          body: JSON.stringify({
+            ...issueOverview,
+            title: currentIssueTitle,
+          }),
         });
       }
       if (path === "/api/v1/issues/217/messages") {
         return route.fulfill({
           status: 200,
           contentType: "application/json",
-          body: JSON.stringify(pageFixture),
+          body: JSON.stringify(awaitingStart ? unstartedFixture : pageFixture),
         });
       }
       if (path === "/api/v1/runs/run-1/rollout") {
@@ -1075,6 +1542,7 @@ try {
     await verifyMain(page, size);
     await page.goto(`${url}/issues/217`);
     await verifyIssue(page, size);
+    await verifyUnstartedIssue(page, size);
     await verifyDiscussion(page);
     await context.close();
   }

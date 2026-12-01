@@ -1203,11 +1203,23 @@ a {
   position: relative;
 }
 
-.chat-line-time {
-  position: static;
-  z-index: 2;
-  flex: 0 0 19ch;
+.chat-time-slot {
+  display: flex;
+  flex: 0 0 127px;
+  inline-size: 127px;
+  align-self: center;
+  align-items: center;
+  justify-content: flex-end;
+  height: 18px;
+  font-size: 12px;
+  line-height: 18px;
   margin-inline-start: auto;
+}
+
+.chat-line-time {
+  display: block;
+  flex: 1 1 auto;
+  width: 100%;
   padding: 0 4px;
   border-radius: 4px;
   background: var(--bg);
@@ -1221,25 +1233,6 @@ a {
   pointer-events: none;
   user-select: none;
   transition: opacity 100ms ease;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .message[data-time-row]:hover > .message-heading > .chat-line-time,
-  .message[data-time-row]:hover
-    > .child-agent-reply
-    > .child-agent-heading
-    > .chat-line-time,
-  .run-row[data-time-row]:hover > .run-heading > .chat-line-time,
-  .takeover-row[data-time-row]:hover > .chat-line-time,
-  .delivery-report[data-time-row]:hover:not(:has([data-time-row]:hover))
-    > .delivery-report-heading
-    > .chat-line-time,
-  .issue-decisions
-    > li[data-time-row]:hover
-    > .attention-recorded
-    > .chat-line-time {
-    opacity: 1;
-  }
 }
 
 .chat-line-time:focus,
