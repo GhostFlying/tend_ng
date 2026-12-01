@@ -376,6 +376,7 @@ pub fn issue_pulls_path(issue: &str) -> String {
 
 pub const ISSUE_BOARD_PATH: &str = "/api/v1/issues";
 pub const TOP_LEVEL_BOARD_PATH: &str = "/api/v1/issue-board";
+pub const ISSUE_BOARD_VIEW_PATH: &str = "/api/v1/issue-board/view";
 
 pub fn issue_board_path(chat: &str) -> String {
     format!("/api/v1/chats/{chat}/issues")

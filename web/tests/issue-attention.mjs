@@ -345,7 +345,7 @@ async function directFlow() {
   await screenshot(narrow, "issue-attention-mobile-record.png");
   await narrow.getByRole("link", { name: "看板", exact: true }).click();
   await narrow.locator(".board-card-title").waitFor();
-  assert.equal(await narrow.locator(".board-attention").count(), 0);
+  await narrow.locator(".board-attention").waitFor({ state: "hidden" });
   assert.deepEqual(desktop.errors, []);
   assert.deepEqual(mobile.errors, []);
   console.log(

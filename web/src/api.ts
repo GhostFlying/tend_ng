@@ -143,7 +143,19 @@ export type BoardIssue = {
   waiting_ci_urls?: string[];
 };
 
-export type BoardPage = { issues: BoardIssue[]; next_before: string | null };
+export type BoardPage<T> = { issues: T[]; next_before: string | null };
+export type BoardPageSize = "50" | "100" | "200" | "all";
+export type BoardFilters = {
+  repo: string;
+  stage: BoardStage | "";
+  decision: boolean;
+};
+export type BoardCounts = Record<BoardStage, number>;
+export type BoardSearchIssue = IssueReference & {
+  stage: BoardStage;
+  repo_ids: string[];
+  parent: IssueReference | null;
+};
 
 export type IssueReference = {
   id: string;
@@ -727,16 +739,59 @@ export async function readMessages(
   };
 }
 
-export async function readIssueBoard(
-  before: string | undefined,
+async function readBoardView<T>(
+  view: string,
+  signal: AbortSignal,
+  filters?: BoardFilters,
+  parameters?: Record<string, string>,
+): Promise<T> {
+  const query = new URLSearchParams({ view, ...parameters });
+  if (filters?.repo) query.set("repo", filters.repo);
+  if (filters?.stage) query.set("stage", filters.stage);
+  if (filters?.decision) query.set("decision", "1");
+  return (
+    await request(`/api/v1/issue-board/view?${query}`, { signal })
+  ).json() as Promise<T>;
+}
+
+export function readBoardRepositories(signal: AbortSignal) {
+  return readBoardView<{ repositories: string[] }>("repositories", signal);
+}
+
+export function readBoardCounts(filters: BoardFilters, signal: AbortSignal) {
+  return readBoardView<{ counts: BoardCounts }>("counts", signal, filters);
+}
+
+export function readBoardColumn(
+  filters: BoardFilters,
+  stage: BoardStage,
+  limit: BoardPageSize,
+  before: string | null,
   signal: AbortSignal,
 ) {
-  const path = "/api/v1/issue-board";
-  const url =
-    before === undefined
-      ? path
-      : `${path}?before=${encodeURIComponent(before)}`;
-  return (await request(url, { signal })).json() as Promise<BoardPage>;
+  return readBoardView<BoardPage<BoardIssue>>(
+    "column",
+    signal,
+    { ...filters, stage },
+    {
+      limit,
+      ...(before ? { before } : {}),
+    },
+  );
+}
+
+export function searchBoardIssues(
+  filters: BoardFilters,
+  q: string,
+  limit: BoardPageSize,
+  before: string | null,
+  signal: AbortSignal,
+) {
+  return readBoardView<BoardPage<BoardSearchIssue>>("search", signal, filters, {
+    q,
+    limit,
+    ...(before ? { before } : {}),
+  });
 }
 
 export async function readIssueTitleHistory(

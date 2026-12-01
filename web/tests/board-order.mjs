@@ -61,31 +61,31 @@ try {
       }
     }
 
-    const recent = ["离开后重新进入", "最近取消"];
-    const older = ["历史卡片 Z（入列时间未知）", "历史卡片 A（入列时间未知）"];
-    await assertPage(recent, "newer");
-    const response = page.waitForResponse((candidate) => {
-      const target = new URL(candidate.url());
-      return (
-        target.pathname === "/api/v1/issue-board" &&
-        target.searchParams.get("before") === "v1.0.z-fixture-01"
-      );
-    });
-    await page.getByRole("button", { name: "较早", exact: true }).click();
-    assert.equal((await response).status(), 200);
-    await assertPage(older, "older");
+    await assertPage(
+      [
+        "离开后重新进入",
+        "最近取消",
+        "历史卡片 Z（入列时间未知）",
+        "历史卡片 A（入列时间未知）",
+      ],
+      "cancelled",
+    );
     const backlog = page.locator('section[aria-labelledby="board-backlog"]');
     if (width === 390) {
       await page.getByRole("button", { name: /^待安排/ }).click();
     }
     const idle = backlog.getByRole("link", { name: /开放但没有后续工作/ });
     await idle.waitFor();
-    assert.equal(await backlog.locator(".board-card-title").count(), 1);
+    assert.equal(await backlog.locator(".board-card-title").count(), 49);
     assert.equal(
       await page
         .locator('section[aria-labelledby="board-todo"]')
         .getByText("开放但没有后续工作")
         .count(),
+      0,
+    );
+    assert.equal(
+      await backlog.getByRole("button", { name: "加载更早" }).count(),
       0,
     );
     if (screenshots) {
@@ -95,17 +95,6 @@ try {
         path: join(screenshots, `board-order-${width}-idle.png`),
       });
     }
-    if (width === 390) {
-      await page.getByRole("button", { name: /^已取消/ }).click();
-    }
-    assert.equal(
-      await page
-        .getByRole("button", { name: "较早", exact: true })
-        .isDisabled(),
-      true,
-    );
-    await page.getByRole("button", { name: "较新", exact: true }).click();
-    await assertPage(recent);
     assert.deepEqual(errors, []);
     await page.close();
   }
@@ -113,5 +102,5 @@ try {
   await browser.close();
 }
 console.log(
-  "PASS desktop and mobile board ordering, migrated idle backlog, and real HTTP cursor paging",
+  "PASS desktop and mobile board ordering, migrated idle backlog, and independent column contents",
 );

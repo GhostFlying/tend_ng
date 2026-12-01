@@ -13,6 +13,7 @@ use protocol::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::HashMap;
 
+mod browse;
 mod order;
 #[cfg(test)]
 pub(super) use order::remove_projection_schema;

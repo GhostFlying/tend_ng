@@ -918,6 +918,15 @@ fn handle(
             store::control::ResultState::Missing => store::control::ResultState::Missing,
         });
     }
+    if path == protocol::ISSUE_BOARD_VIEW_PATH {
+        if request.method() != &Method::Get {
+            return Ok(api_error(405, "method not allowed"));
+        }
+        return Ok(match store.issue_board_view(query)? {
+            Some(view) => (200, view),
+            None => api_error(400, "invalid Issue board view parameters"),
+        });
+    }
     let issue_chat = path
         .strip_prefix("/api/v1/chats/")
         .and_then(|path| path.strip_suffix("/issues"))

@@ -117,6 +117,7 @@ jobs:
       - name: Check Issue backlog, stop evidence and ordered input
         run: |
           python3 -B tests/e2e/board_order.py target/release/tend-server target/release/tend
+          python3 -B tests/e2e/board_browse.py target/release/tend-server
           python3 -B tests/e2e/issue_input_order.py target/release/tend-server
           python3 -B tests/e2e/issue_input_receipts.py target/release/tend-server
           python3 -B tests/e2e/issue_business_deliveries.py target/release/tend-server

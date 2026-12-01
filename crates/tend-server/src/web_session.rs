@@ -301,6 +301,7 @@ fn web_route(method: &Method, url: &str) -> bool {
             path,
             protocol::ISSUE_BOARD_PATH
                 | protocol::TOP_LEVEL_BOARD_PATH
+                | protocol::ISSUE_BOARD_VIEW_PATH
                 | protocol::EXECUTION_HOSTS_PATH
                 | protocol::TOKEN_OVERVIEW_PATH
                 | protocol::IMPLEMENTATION_USAGE_PATH

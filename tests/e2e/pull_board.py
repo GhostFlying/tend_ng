@@ -130,6 +130,11 @@ def main():
                 if args.web:
                     # Put both anchors on page three, with another page of Issue history behind it.
                     with sqlite3.connect(root / "server.sqlite") as database:
+                        # These inserts bypass the Server connection. Install the
+                        # same temporary intake used for the delivery timeline.
+                        timeline = TESTS.parent / "crates/tend-server/src/store/issue_deliveries"
+                        for script in ("keys.sql", "track.sql"):
+                            database.executescript((timeline / script).read_text())
                         database.executemany(
                             "INSERT INTO chat_messages (id, chat_id, text) VALUES (?, 'main', ?)",
                             ((f"board-chat-history-{i}", f"Main Chat history {i}") for i in range(105)),

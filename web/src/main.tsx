@@ -1,11 +1,11 @@
-import { lazy, Suspense, useCallback, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import type { FormEvent, MouseEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { issueLink } from "./api";
 import type { IssueOverviewData } from "./api";
 import { allowsWebLogin } from "./webSession";
 import { useWebSession } from "./useWebSession";
-import { IssueBoard } from "./IssueBoard";
+import { createBoardMemory } from "./boardBrowse";
 import { Chat } from "./Chat";
 import { DiscussionStart } from "./DiscussionStart";
 import { Notifications } from "./Notifications";
@@ -19,6 +19,10 @@ import {
 } from "./ResourceNavigation";
 import "./style.css";
 import "./issue-detail.css";
+
+const IssueBoard = lazy(() =>
+  import("./IssueBoard").then(({ IssueBoard }) => ({ default: IssueBoard })),
+);
 
 const IssueDetail = lazy(() =>
   import("./IssueDetail").then(({ IssueDetail }) => ({ default: IssueDetail })),
@@ -160,6 +164,10 @@ function App() {
   const [issueNavigation, setIssueNavigation] =
     useState<IssueNavigation | null>(null);
   const connected = state === "connected";
+  const [boardMemory] = useState(createBoardMemory);
+  useEffect(() => {
+    if (!connected) boardMemory.reset();
+  }, [boardMemory, connected]);
   const { pathname: path, search, searchParams: query } = usePageURL();
   const page = path === "/agents" ? path : path + search;
   const board = path === "/issues";
@@ -397,7 +405,15 @@ function App() {
         )}
         {connected ? (
           board ? (
-            <IssueBoard onReachable={setReachable} />
+            <Suspense
+              fallback={
+                <main className="board" role="status">
+                  正在读取看板…
+                </main>
+              }
+            >
+              <IssueBoard memory={boardMemory} onReachable={setReachable} />
+            </Suspense>
           ) : issue ? (
             <Suspense
               fallback={

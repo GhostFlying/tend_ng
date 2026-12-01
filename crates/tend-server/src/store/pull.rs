@@ -279,14 +279,15 @@ pub(super) fn pulls(db: &Connection, issues: &[&str]) -> Result<Vec<(String, Pul
     if issues.is_empty() {
         return Ok(Vec::new());
     }
-    let slots = vec!["?"; issues.len()].join(",");
-    let mut query = db.prepare(&format!(
+    // An explicit "all" board read may include more issues than SQLite's
+    // host parameter limit. Bind a single set without changing link order.
+    let mut query = db.prepare_cached(
         "SELECT link.issue_id, p.url, p.number, p.facts, p.observed_at, p.observation_error, p.repository, p.provider = 'codebase'
          FROM issue_pulls link JOIN pulls p ON p.url = link.url
-         WHERE link.issue_id IN ({slots}) ORDER BY link.issue_id, link.rowid",
-    ))?;
+         WHERE link.issue_id IN (SELECT value FROM json_each(?1)) ORDER BY link.issue_id, link.rowid",
+    )?;
     query
-        .query_map(rusqlite::params_from_iter(issues), |row| {
+        .query_map([serde_json::to_string(issues)?], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get(1)?,

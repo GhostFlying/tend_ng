@@ -110,10 +110,9 @@ try {
       .getByRole("complementary", { name: "工作属性" })
       .getByText("example", { exact: true })
       .waitFor();
-    const child = overview.getByRole("link", {
-      name: `#${childNumber} 核对安装步骤`,
-      exact: true,
-    });
+    const child = overview
+      .getByRole("complementary", { name: "工作属性" })
+      .getByRole("link", { name: `#${childNumber} 核对安装步骤`, exact: true });
     await child.waitFor();
     assert.equal(await child.getAttribute("href"), `/issues/${childNumber}`);
     assert.equal(await page.title(), "Tend");
@@ -176,7 +175,7 @@ try {
     assert.equal(olderReads(ownerApi).length, 2);
     await page.waitForResponse((response) => {
       const target = new URL(response.url());
-      return target.pathname === ownerApi && !target.search;
+      return target.pathname === ownerApi && !target.searchParams.has("before");
     });
     await waitForVisibleMessage(page, issueMessage);
     assert.equal(olderReads(ownerApi).length, 2);
@@ -265,9 +264,26 @@ try {
       .getByText("没有可追溯到原报告消息的交付。", { exact: false })
       .waitFor();
     await page.getByText("暂无 Issue Owner。", { exact: false }).waitFor();
-    await page.route("**/api/v1/issue-board", (route) =>
-      route.fulfill({ json: { issues: [], next_before: null } }),
-    );
+    await page.route("**/api/v1/issue-board/view?*", (route) => {
+      const view = new URL(route.request().url()).searchParams.get("view");
+      return route.fulfill({
+        json:
+          view === "counts"
+            ? {
+                counts: {
+                  backlog: 0,
+                  todo: 0,
+                  in_progress: 0,
+                  waiting: 0,
+                  done: 0,
+                  cancelled: 0,
+                },
+              }
+            : view === "repositories"
+              ? { repositories: [] }
+              : { issues: [], next_before: null },
+      });
+    });
     await page.goto(`${url}/issues`);
     await page.locator(".board-column:visible .board-empty").first().waitFor();
     assert.deepEqual(
