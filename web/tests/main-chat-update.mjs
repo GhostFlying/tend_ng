@@ -278,7 +278,7 @@ async function updateAware(current) {
   );
 }
 
-async function pendingAcrossNavigation(current) {
+async function pendingAcrossNavigation(current, editReplacement) {
   const putStarted = Promise.withResolvers();
   const releasePut = Promise.withResolvers();
   const postCommitted = Promise.withResolvers();
@@ -318,7 +318,7 @@ async function pendingAcrossNavigation(current) {
     // Leave room for the handoff pointer but not the pending-message JSON.
     sessionStorage.setItem("fixture-fill", "x".repeat(low - 110));
   });
-  await stage();
+  const quoted = await stage();
   await send.click();
   await putStarted.promise;
   await publish();
@@ -333,6 +333,18 @@ async function pendingAcrossNavigation(current) {
   releasePut.resolve();
   await postCommitted.promise;
   assert.equal(await update.isDisabled(), true, "receipt still outstanding");
+  assert.equal(await editor.inputValue(), "");
+  const newText = "另起一份尚未发送的草稿。";
+  const newFile = { ...textFile, name: "新草稿附件.txt" };
+  if (editReplacement) {
+    await editor.fill(newText);
+    const [picker] = await Promise.all([
+      page.waitForEvent("filechooser"),
+      attach.click(),
+    ]);
+    await picker.setFiles(newFile);
+    await files.getByText(newFile.name, { exact: true }).waitFor();
+  }
   assert.equal(
     await page.evaluate(() =>
       sessionStorage.getItem("tend.pending-message.v1"),
@@ -345,18 +357,34 @@ async function pendingAcrossNavigation(current) {
       (button) => button.textContent === "保留草稿并刷新" && !button.disabled,
     ),
   );
-  await nav("/issues");
-  await nav("/");
-  await offer.waitFor();
-  await files.getByText(image.name, { exact: true }).waitFor();
-  assert.equal(await editor.inputValue(), prompt);
-
+  // Do not remount again before refreshing. The replacement Composer had no
+  // pending send at mount, so only the original upload knows about the failure.
+  assert.equal(await editor.inputValue(), editReplacement ? newText : "");
   const navigate = page.waitForNavigation({ waitUntil: "domcontentloaded" });
   await update.click();
   await navigate;
-  await files.getByText(image.name, { exact: true }).waitFor();
+  if (editReplacement) {
+    await files.getByText(newFile.name, { exact: true }).waitFor();
+    assert.equal(await files.getByRole("listitem").count(), 1);
+    assert.equal(
+      await reply.count(),
+      0,
+      "do not attach the old reply to a new draft",
+    );
+  } else {
+    await files.getByText(image.name, { exact: true }).waitFor();
+    await files.getByText(textFile.name, { exact: true }).waitFor();
+    await page.waitForFunction(
+      (expected) =>
+        document.querySelector(".composer-reply")?.innerText === expected,
+      quoted,
+    );
+    assert.equal(await send.isEnabled(), true);
+  }
   assert.notEqual(await revision(), current);
-  assert.equal(await editor.inputValue(), prompt);
+  assert.equal(await editor.inputValue(), editReplacement ? newText : prompt);
+  assert.equal(posts.length, 1);
+  assert.equal(uploads, 2);
   assert.equal(await checkDraftPointer(), null);
   assert.equal(
     await page.evaluate(() =>
@@ -385,7 +413,7 @@ async function pendingAcrossNavigation(current) {
   const { messages } = await history.json();
   assert.equal(messages.filter((item) => item.text === prompt).length, 1);
   console.log(
-    "PASS main send remains locked across SPA upload/receipt; quota fallback preserves exact retry across refresh and SPA",
+    `PASS direct refresh after a late receipt: ${editReplacement ? "independent new draft retained" : "untouched composer restores pending text, reply and files"}; same operation on subsequent retry`,
   );
 }
 
@@ -400,7 +428,8 @@ try {
     await legacy();
   } else {
     assert(current);
-    if (scenario === "retry") await pendingAcrossNavigation(current);
+    if (scenario === "retry" || scenario === "edited-retry")
+      await pendingAcrossNavigation(current, scenario === "edited-retry");
     else await updateAware(current);
   }
   assert.deepEqual(errors, []);

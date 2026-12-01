@@ -18,7 +18,7 @@ def main():
     parser.add_argument("--screenshots", type=lambda value: Path(value).resolve())
     args = parser.parse_args()
     cases = [(1440, WEB / "dist", "update"), (390, WEB / "dist", "update"),
-             (1440, WEB / "dist", "retry")]
+             (1440, WEB / "dist", "retry"), (1440, WEB / "dist", "edited-retry")]
     if args.legacy_dist:
         cases.append((390, args.legacy_dist, "legacy"))
     for width, source, case in cases:

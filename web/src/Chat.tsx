@@ -209,6 +209,14 @@ function persistPending(key: string, message: PendingMessage) {
   }
 }
 
+function pendingFiles(message: PendingMessage | null): MainChatFile[] {
+  return (message?.attachment_ids ?? []).map((id, i) => ({
+    key: id,
+    id,
+    name: message?.attachment_names?.[i] ?? id,
+  }));
+}
+
 function startMessageSend(
   key: string,
   message: PendingMessage,
@@ -709,6 +717,7 @@ function Composer({
   dock,
   onExpand,
   editingLocked,
+  draftEdited,
   initialRefreshDraft,
   onRestoreReply,
 }: {
@@ -723,6 +732,7 @@ function Composer({
   dock?: RefObject<HTMLElement | null>;
   onExpand?: () => void;
   editingLocked?: RefObject<boolean>;
+  draftEdited?: RefObject<boolean>;
   initialRefreshDraft?: string | null;
   onRestoreReply?: (reply: string | null) => void;
 }) {
@@ -741,13 +751,7 @@ function Composer({
   const filePicker = useRef<HTMLInputElement>(null);
   const uploadingNow = useRef(false);
   const [uploading, setUploading] = useState(false);
-  const [files, setFiles] = useState<MainChatFile[]>(() =>
-    (pending?.attachment_ids ?? []).map((id, i) => ({
-      key: id,
-      id,
-      name: pending?.attachment_names?.[i] ?? id,
-    })),
-  );
+  const [files, setFiles] = useState(() => pendingFiles(pending));
   const sending = delivery !== undefined || uploading;
   const preparing = useRef<AbortController | null>(null);
   const composing = useRef(false);
@@ -758,8 +762,13 @@ function Composer({
   const [restored, setRestored] = useState<string>();
   const draftBusy = refreshing || recovering !== null;
 
+  function markEdited() {
+    if (draftEdited) draftEdited.current = true;
+  }
+
   function selectFiles(selected: File[]) {
     if (!selected.length || sending || editingLocked?.current) return;
+    markEdited();
     setFiles((old) => [
       ...old,
       ...selected.map((file) => ({
@@ -850,15 +859,30 @@ function Composer({
     const saveFailed = "没有刷新。暂时无法保存草稿，请稍后重试。";
     let failure = saveFailed;
     try {
-      const pendingAttempt =
-        unconfirmedSends.get(key)?.message ?? attempt.current;
-      if (text || replyId || files.length || pendingAttempt)
-        id = await saveRefreshDraft({
-          text,
-          replyId,
-          files,
-          attempt: pendingAttempt,
-        });
+      const record = unconfirmedSends.get(key);
+      // A send started before a route change can fail after this Composer
+      // mounted. Hand off its full draft only if the replacement editor is
+      // still untouched. A different local draft takes precedence.
+      const lateFailure =
+        !draftEdited?.current &&
+        !text &&
+        !replyId &&
+        !files.length &&
+        !attempt.current &&
+        record &&
+        "failure" in record
+          ? record.message
+          : undefined;
+      const draft = lateFailure
+        ? {
+            text: lateFailure.text,
+            replyId: lateFailure.reply_to ?? null,
+            files: pendingFiles(lateFailure),
+            attempt: lateFailure,
+          }
+        : { text, replyId, files, attempt: record?.message ?? attempt.current };
+      if (draft.text || draft.replyId || draft.files.length || draft.attempt)
+        id = await saveRefreshDraft(draft);
       controller.signal.throwIfAborted();
       failure = "没有刷新。当前无法确认新版能恢复草稿，请稍后再试。";
       if (!(await update.confirm(controller.signal)))
@@ -992,7 +1016,10 @@ function Composer({
       value={text}
       rows={2}
       readOnly={sending || draftBusy}
-      onChange={(event) => setText(event.target.value)}
+      onChange={(event) => {
+        markEdited();
+        setText(event.target.value);
+      }}
       onCompositionStart={() => {
         composing.current = true;
       }}
@@ -1110,11 +1137,12 @@ function Composer({
                     type="button"
                     aria-label={`移除 ${item.name}`}
                     disabled={sending || draftBusy}
-                    onClick={() =>
+                    onClick={() => {
+                      markEdited();
                       setFiles((items) =>
                         items.filter((file) => file.key !== item.key),
-                      )
-                    }
+                      );
+                    }}
                   >
                     ×
                   </button>
@@ -1267,6 +1295,7 @@ export function Chat({
     mainChat ? refreshDraftId() : null,
   );
   const editingLocked = useRef(!!initialRefreshDraft);
+  const draftEdited = useRef(false);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const ownTimeline = useRef<HTMLElement>(null);
   const timeline = standalone?.timeline ?? ownTimeline;
@@ -1293,10 +1322,11 @@ export function Chat({
   const replyToMessage = useCallback(
     (question: Message) => {
       if (editingLocked.current) return;
+      if (mainChat) draftEdited.current = true;
       setReplyId(question.id);
       focusEditor();
     },
-    [focusEditor],
+    [focusEditor, mainChat],
   );
   const follow = useRef(!detail);
   const [anchor, setAnchor] = useState(messageAnchor);
@@ -1868,9 +1898,13 @@ export function Chat({
           dock={mainChat ? dock : undefined}
           onExpand={mainChat ? focusEditor : undefined}
           editingLocked={mainChat ? editingLocked : undefined}
+          draftEdited={mainChat ? draftEdited : undefined}
           initialRefreshDraft={initialRefreshDraft}
           onRestoreReply={setReplyId}
-          onCancelReply={() => setReplyId(null)}
+          onCancelReply={() => {
+            if (mainChat) draftEdited.current = true;
+            setReplyId(null);
+          }}
           onSent={(sentReply) => {
             standalone?.onPromptAccepted?.();
             follow.current = true;
