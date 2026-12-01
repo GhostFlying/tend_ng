@@ -108,17 +108,16 @@ elif method == "POST" and path.endswith("/messages"):
     content = json.loads(body["content"])
     if body["msg_type"] == "post":
         post = content["zh_cn"]
-        assert post["title"].startswith("交付报告")
+        assert isinstance(post["title"], str)
         rendered = [post["title"]]
         for [node] in post["content"]:
-            # Structured post fields are not parsed as text-message markup.
-            # A raw text message or a Markdown/@ node is not a literal report.
-            assert node["tag"] in {"text", "a", "code_block"}
+            assert node["tag"] in {"text", "a", "md", "code_block"}
             if node["tag"] == "text":
                 assert node == {"tag": "text", "text": node["text"], "un_escape": False}
             elif node["tag"] == "a":
                 assert node["href"] == node["text"]
             rendered.append(node["text"])
+        assert len(args[args.index("--data") + 1].encode("utf-8")) < 30_000
         text = "\n".join(rendered)
     else:
         assert body["msg_type"] == "text"

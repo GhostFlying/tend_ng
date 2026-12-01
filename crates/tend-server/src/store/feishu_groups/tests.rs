@@ -45,12 +45,49 @@ fn input<'a>(id: &'a str, owner: bool, text: &'a str, parent: Option<&'a str>) -
 }
 fn text(out: &Outgoing) -> &str {
     match &out.body {
-        OutgoingBody::Text(Some(text)) => text,
+        OutgoingBody::Text(Some(text)) | OutgoingBody::Message { text, .. } => text,
         _ => panic!("expected ordinary group text"),
     }
 }
 fn count(db: &Connection, sql: &str) -> Result<i64> {
     Ok(db.query_row(sql, [], |r| r.get(0))?)
+}
+
+#[test]
+fn markdown_migration_keeps_queued_message_identity_and_payload() -> Result<()> {
+    let (store, binding) = setup()?;
+    store
+        .db
+        .execute_batch("DROP TRIGGER issue_group_public_message")?;
+    migrate(&store.db)?;
+    let origin = "https://tend.example";
+    let insert = |id: &str| {
+        store.db.execute(
+        "INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES (?,'issue','agent','Pine','**done**')",
+        [id],
+    )
+    };
+    insert("delivered")?;
+    let delivered = store.group_outgoing(&binding, origin)?.unwrap();
+    store.group_outcome(delivered.seq, Some("om_delivered"))?;
+    insert("pending")?;
+    let pending = store.group_outgoing(&binding, origin)?.unwrap();
+
+    store.db.execute_batch(include_str!("message_post.sql"))?;
+    insert("new")?;
+    let retry = store.group_outgoing(&binding, origin)?.unwrap();
+    assert_eq!((retry.seq, retry.key), (pending.seq, pending.key));
+    assert!(
+        matches!(retry.body, OutgoingBody::Text(Some(s)) if s == "Pine\n**done**\nhttps://tend.example/issues/1#message-pending")
+    );
+    store.group_outcome(retry.seq, Some("om_pending"))?;
+    let new = store.group_outgoing(&binding, origin)?.unwrap();
+    assert!(
+        matches!(new.body, OutgoingBody::Message {author, text, link} if author == "Pine" && text == "**done**" && link.ends_with("#message-new"))
+    );
+    store.group_outcome(new.seq, Some("om_new"))?;
+    assert!(store.group_outgoing(&binding, origin)?.is_none());
+    Ok(())
 }
 
 #[test]

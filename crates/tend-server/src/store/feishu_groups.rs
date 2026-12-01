@@ -165,6 +165,11 @@ pub(crate) struct Outgoing {
 
 pub(crate) enum OutgoingBody {
     Text(Option<String>),
+    Message {
+        author: String,
+        text: String,
+        link: String,
+    },
     Report(String),
 }
 
@@ -296,7 +301,7 @@ impl Store {
             params![chat,m.id,binding.id,local,m.author_id,m.owner,m.parent,m.thread])?;
         let parent=tx.query_row("SELECT local_id FROM issue_group_inbox WHERE chat=?1 AND provider_id=?2
              UNION ALL SELECT o.source FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
-                WHERE b.chat_id=?1 AND o.provider_id=?2 AND o.kind='message' LIMIT 1",params![chat,m.parent],|r|r.get::<_,String>(0)).optional()?;
+                WHERE b.chat_id=?1 AND o.provider_id=?2 AND o.kind IN ('message','message_post') LIMIT 1",params![chat,m.parent],|r|r.get::<_,String>(0)).optional()?;
         let author = if m.owner {
             "飞书 · 你".into()
         } else {
@@ -387,20 +392,50 @@ impl Store {
             }));
         }
         let link = format!("{origin}/issues/{}", binding.number);
-        let text=match kind.as_str(){
-            "message"=>self.db.query_row("SELECT author,CASE WHEN EXISTS(
+        if matches!(kind.as_str(), "message" | "message_post") {
+            let message = self.db.query_row("SELECT author,CASE WHEN EXISTS(
                 SELECT 1 FROM attentions a WHERE a.withdrawal_operation_id=issue_messages.id)
                 THEN '已撤回待决定问题：' || text ELSE text END FROM issue_messages WHERE id=? AND NOT EXISTS(
                 SELECT 1 FROM issue_native_replies f WHERE f.message_id=issue_messages.id AND (f.explicit_message_id IS NOT NULL OR f.result_id IS NOT NULL))",
-                [&source],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?
-                .map(|(author,text)|format!("{}\n{text}\n{link}#message-{source}",if author=="user" {"Issue 留言".to_owned()}else{author})),
+                [&source],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+            let body = match message {
+                Some((author, text)) => {
+                    let author = if author == "user" {
+                        "Issue 留言".to_owned()
+                    } else {
+                        author
+                    };
+                    let link = format!("{link}#message-{source}");
+                    if kind == "message_post" {
+                        OutgoingBody::Message { author, text, link }
+                    } else {
+                        OutgoingBody::Text(Some(format!("{author}\n{text}\n{link}")))
+                    }
+                }
+                None => OutgoingBody::Text(None),
+            };
+            return Ok(Some(Outgoing { seq, key, body }));
+        }
+        let text = match kind.as_str() {
             "pull_link" => Some(format!("已关联 PR / MR\n{source}")),
-            "artifact"=>Some(self.db.query_row("SELECT name FROM artifacts WHERE id=?",[&source],|r|r.get::<_,String>(0))?)
-                .map(|name|format!("交付 · {name}\n{origin}{}",protocol::artifact_path(&source))),
+            "artifact" => Some(self.db.query_row(
+                "SELECT name FROM artifacts WHERE id=?",
+                [&source],
+                |r| r.get::<_, String>(0),
+            )?)
+            .map(|name| {
+                format!(
+                    "交付 · {name}\n{origin}{}",
+                    protocol::artifact_path(&source)
+                )
+            }),
             "attention_answer" => Some(self.db.query_row(
-                "SELECT answer FROM attentions WHERE id=?",[&source],|r|r.get::<_,String>(0))?)
-                .map(|text|format!("已答复待决定问题\n{text}\n{link}")),
-            "attention"|"proposal_revision"=>{
+                "SELECT answer FROM attentions WHERE id=?",
+                [&source],
+                |r| r.get::<_, String>(0),
+            )?)
+            .map(|text| format!("已答复待决定问题\n{text}\n{link}")),
+            "attention" | "proposal_revision" => {
                 let (question,version): (String,Option<u32>)=self.db.query_row(
                    "SELECT coalesce(v.question,question.text),o.proposal_version FROM issue_group_outbox o
                     JOIN attentions a ON a.id=CASE WHEN o.kind='attention' THEN o.source ELSE
@@ -408,21 +443,34 @@ impl Store {
                     JOIN chat_messages question ON question.seq=a.question_seq
                     LEFT JOIN proposal_versions v ON v.attention_id=a.id AND v.version=o.proposal_version WHERE o.seq=?",
                     [seq],|r|Ok((r.get(0)?,r.get(1)?)))?;
-                Some(if let Some(version)=version {
-                    format!("待你决定 · 方案 v{version}\n{question}\n同意此版本请引用本消息回复「同意」。\n{link}")
-                }else{format!("待你决定\n{question}\n请引用本消息作答。\n{link}")})
+                Some(if let Some(version) = version {
+                    format!(
+                        "待你决定 · 方案 v{version}\n{question}\n同意此版本请引用本消息回复「同意」。\n{link}"
+                    )
+                } else {
+                    format!("待你决定\n{question}\n请引用本消息作答。\n{link}")
+                })
             }
-            "report"=>{
-                let summary:String=self.db.query_row("SELECT summary FROM issue_reports WHERE id=?",[&source],|r|r.get(0))?;
-                let mut text=format!("交付报告\n{summary}\n{link}");
+            "report" => {
+                let summary: String = self.db.query_row(
+                    "SELECT summary FROM issue_reports WHERE id=?",
+                    [&source],
+                    |r| r.get(0),
+                )?;
+                let mut text = format!("交付报告\n{summary}\n{link}");
                 let mut stmt=self.db.prepare_cached("SELECT a.id,a.name FROM report_artifacts f JOIN artifacts a ON a.id=f.artifact_id WHERE f.report_id=? ORDER BY f.rowid")?;
-                for file in stmt.query_map([&source],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
-                    let (id,name)=file?;
-                    text.push_str(&format!("\n{name} · {origin}{}",protocol::artifact_path(&id)));
+                for file in stmt.query_map([&source], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })? {
+                    let (id, name) = file?;
+                    text.push_str(&format!(
+                        "\n{name} · {origin}{}",
+                        protocol::artifact_path(&id)
+                    ));
                 }
                 Some(text)
             }
-            _=>anyhow::bail!("unknown issue group delivery kind"),
+            _ => anyhow::bail!("unknown issue group delivery kind"),
         };
         Ok(Some(Outgoing {
             seq,
@@ -556,7 +604,7 @@ fn quoted_delivery(
     parent: Option<&str>,
 ) -> Result<Option<QuotedDelivery>> {
     db.query_row(
-            "SELECT CASE o.kind WHEN 'report_parts' THEN 'report' ELSE o.kind END,
+            "SELECT CASE o.kind WHEN 'report_parts' THEN 'report' WHEN 'message_post' THEN 'message' ELSE o.kind END,
                     o.source, o.proposal_version, a.id, origin.chat_id
              FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
              LEFT JOIN attentions a ON a.id=CASE WHEN o.kind='attention' THEN o.source

@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+mod post;
 mod report;
 
 #[derive(serde::Deserialize)]
@@ -260,12 +261,15 @@ fn sync_outbox(
                 if !store.group_live(&g.id)? {
                     break;
                 }
-                let receipt = reader.group_send_report(
-                    chat,
-                    &format!("{}-part-{part}", out.key),
-                    &content,
-                )?;
+                let receipt =
+                    reader.group_send_post(chat, &format!("{}-part-{part}", out.key), &content)?;
                 store.group_report_receipt(out.seq, part, &receipt)?;
+                continue;
+            }
+            OutgoingBody::Message { author, text, link } => {
+                let content = post::message(&author, &text, &link);
+                let receipt = reader.group_send_post(chat, &out.key, &content)?;
+                store.group_outcome(out.seq, Some(&receipt))?;
                 continue;
             }
             OutgoingBody::Text(text) => text,

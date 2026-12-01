@@ -79,9 +79,9 @@ fn text_body(text: &str) -> Value {
     json!({"msg_type":"text", "content":json!({"text":text}).to_string()})
 }
 
-pub(super) const REPORT_REQUEST_LIMIT: usize = 30_000;
+pub(super) const POST_REQUEST_LIMIT: usize = 30_000;
 
-pub(super) fn report_body(chat: &str, uuid: &str, content: &str) -> Value {
+pub(super) fn post_body(chat: &str, uuid: &str, content: &str) -> Value {
     json!({"msg_type":"post", "content":content, "uuid":uuid, "receive_id":chat})
 }
 
@@ -380,11 +380,11 @@ impl Reader {
         self.send_group_body(chat, body)
     }
 
-    pub(super) fn group_send_report(&self, chat: &str, key: &str, content: &str) -> Result<String> {
-        let body = report_body(chat, &request_key(key)?, content);
+    pub(super) fn group_send_post(&self, chat: &str, key: &str, content: &str) -> Result<String> {
+        let body = post_body(chat, &request_key(key)?, content);
         ensure!(
-            body.to_string().len() < REPORT_REQUEST_LIMIT,
-            "Feishu report part exceeds request budget"
+            body.to_string().len() < POST_REQUEST_LIMIT,
+            "Feishu group post exceeds request budget"
         );
         self.send_group_body(chat, body)
     }

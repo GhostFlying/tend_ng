@@ -114,12 +114,19 @@ pub(super) fn telegram_body(args: &mut Value, text: &str) -> &'static str {
     }
 }
 
+pub(crate) fn feishu_markdown(source: &str) -> Option<String> {
+    has_formatting(source)
+        .then(|| channel_source(source))
+        .filter(|text| !text.trim().is_empty())
+}
+
+pub(crate) fn feishu_md_row(text: &str) -> Value {
+    json!([{"tag":"md", "text":text}])
+}
+
 pub(super) fn feishu_body(text: &str) -> (&'static str, Value) {
     if has_formatting(text) {
-        (
-            "post",
-            json!({"zh_cn":{"content":[[{"tag":"md","text":text}]]}}),
-        )
+        ("post", json!({"zh_cn":{"content":[feishu_md_row(text)]}}))
     } else {
         ("text", json!({"text":plain(text,true)}))
     }
@@ -237,18 +244,21 @@ fn split_block(block: &str, parts: &mut Vec<String>) {
 }
 
 pub(crate) fn chunks(source: &str) -> Vec<String> {
-    let text = channel_source(source);
+    split_normalized(&channel_source(source))
+}
+
+pub(crate) fn split_normalized(text: &str) -> Vec<String> {
     if text.trim().is_empty() {
         return vec![];
     }
-    if fit(&text, LIMIT) == text.len() {
-        return vec![text];
+    if fit(text, LIMIT) == text.len() {
+        return vec![text.to_owned()];
     }
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut pending = String::new();
     let mut previous_end = 0;
-    for (event, range) in parse(&text).into_offset_iter() {
+    for (event, range) in parse(text).into_offset_iter() {
         match event {
             Event::Start(_) => {
                 depth += 1;

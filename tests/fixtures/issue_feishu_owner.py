@@ -57,6 +57,7 @@ def native_reply(question):
     complete(progress)
     group_question = question == "OWNER-ANSWER group question"
     if group_question:
+        answer["text"] = (root / "group-answer.md").read_text()
         call("tend_close_issue", {"summary": "Fixture Issue closed."})
     complete(answer)
     items = [progress, answer]
@@ -89,7 +90,7 @@ def report_fixture(case):
     report("before")
     wait_file("report-bound")
     report("short")
-    report("short_literal")
+    report("short_rich")
     available = file("available", case["original"])
     wait_file("report-has-original")
     missing = file("missing", "This upload is held by the fixture proxy.")

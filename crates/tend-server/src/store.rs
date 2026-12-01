@@ -139,7 +139,8 @@ const WORKSPACE_RETENTION_SCHEMA: i64 = 78;
 const MAIN_CHANNEL_UPDATES_SCHEMA: i64 = 79;
 const ADDITIONAL_WORK_DELEGATION_SCHEMA: i64 = 80;
 const TELEGRAM_ALBUM_SCHEMA: i64 = 81;
-pub(crate) const SCHEMA_VERSION: i64 = TELEGRAM_ALBUM_SCHEMA;
+const ISSUE_GROUP_MARKDOWN_SCHEMA: i64 = 82;
+pub(crate) const SCHEMA_VERSION: i64 = ISSUE_GROUP_MARKDOWN_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -515,6 +516,9 @@ impl Store {
         }
         if version < TELEGRAM_ALBUM_SCHEMA {
             main_channels::migrate_albums(&tx)?;
+        }
+        if version < ISSUE_GROUP_MARKDOWN_SCHEMA {
+            tx.execute_batch(include_str!("store/feishu_groups/message_post.sql"))?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

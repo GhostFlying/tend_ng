@@ -17,12 +17,12 @@ from issue_feishu_groups import runner_command, running_runner, setup_provider
 
 ORIGIN = "https://tend.example"
 PROMPT = "Deliver the formal report fixture to the bound Feishu group."
-LITERAL_MARKUP = '<b>字面</b> [标题](https://example.invalid) <at user_id="all">全部</at> &lt;'
+MARKDOWN = "**已核对** `fixture/main` [命名链接](https://example.invalid/result)\n\n> 引用上一条记录。"
 CASE = {
     "before": "The baseline report preceded binding.",
     "short": "  A short report.\n第二行 ✅\n",
-    "short_literal": f"  A short literal report.\n第二行 ✅ {LITERAL_MARKUP}\n",
-    "long": f"开头🧪\r\n{LITERAL_MARKUP}\n" + "".join(f"{i:04} 逐字核对🙂 \"\\\n" for i in range(2600)) + f"{LITERAL_MARKUP}\n末尾\n ",
+    "short_rich": MARKDOWN + '\n\n保留文字 <at user_id="all">全部</at>',
+    "long": "".join(f"{i:04} **核对** `版本` [详情](https://example.invalid/report) 🧪\n" for i in range(660)),
     "original": "Immutable original, with a non-ASCII line.\n交付验收\n",
     "interrupted": "Will stop this report before the second part.\n" + "跨多段🚦\n" * 5000,
     "after": "This report was accepted after Stop.",
@@ -100,7 +100,7 @@ def exercise(args, root):
                 first = group("bind", "oc_group", "formal-report-bind")["binding_id"]
                 (root / "report-bound").touch()
                 short = wait_report("short")
-                short_literal = wait_report("short_literal")
+                short_rich = wait_report("short_rich")
                 good = wait_id("available")
                 wait_for(lambda: sql(db, "SELECT available FROM artifacts WHERE id=?", good),
                          lambda rows: rows == [(1,)])
@@ -120,11 +120,18 @@ def exercise(args, root):
                 initial = group_reports()
                 assert len(initial) == 4, initial
                 assert initial[0] == ("oc_group", f"交付报告\n{CASE['short']}\n{ORIGIN}/issues/1")
-                assert initial[1] == ("oc_group", f"交付报告\n{CASE['short_literal']}\n{ORIGIN}/issues/1")
+                assert initial[1] == ("oc_group", f"交付报告\n{MARKDOWN}\n\n保留文字 全部\n{ORIGIN}/issues/1")
                 assert all(chat == "oc_group" for chat, _ in initial)
                 assert initial[-1][1].startswith(f"交付报告 · {long} · 正文 2/")
-                short_receipts = receipts(short) + receipts(short_literal)
+                short_receipts = receipts(short) + receipts(short_rich)
                 assert [part for part, _ in short_receipts] == [1, 1] and all(pid for _, pid in short_receipts)
+                for (_, receipt), node in zip(short_receipts, (
+                        {"tag": "text", "text": CASE["short"], "un_escape": False},
+                        {"tag": "md", "text": MARKDOWN + "\n\n保留文字 全部"}), strict=True):
+                    [(content,)] = sql(provider, "SELECT content FROM posts WHERE id=?", receipt)
+                    link = ORIGIN + "/issues/1"
+                    assert json.loads(content)["zh_cn"] == {
+                        "title": "交付报告", "content": [[node], [{"tag": "a", "text": link, "href": link}]]}
                 pending = receipts(long)
                 assert len(pending) > 2 and pending[0][1] and all(pid is None for _, pid in pending[1:])
                 before_quotes = wait_for(quotes, lambda rows: len(rows) == 2)
@@ -139,9 +146,10 @@ def exercise(args, root):
 
             with start():
                 wait_for(lambda: receipts(long), lambda rows: rows and all(pid for _, pid in rows), timeout=45)
+                confirmed = receipts(long)
                 deliveries = group_reports()
                 assert deliveries[:len(initial)] == initial and all(chat == "oc_group" for chat, _ in deliveries)
-                for (_, receipt), delivery in zip(short_receipts + receipts(long), deliveries, strict=True):
+                for (_, receipt), delivery in zip(short_receipts + confirmed, deliveries, strict=True):
                     assert sql(provider, "SELECT chat,text FROM messages WHERE id=?", receipt) == [delivery]
                 assert sql(provider, "SELECT count(*) FROM posts") == [(len(deliveries),)]
                 after_quotes = quotes()
@@ -161,9 +169,13 @@ def exercise(args, root):
                 for i, entry in enumerate(summary, start=1):
                     heading, chunk = entry.split("\n", 1)
                     assert heading == f"交付报告 · {long} · 正文 {i}/{len(summary)}"
+                    [(content,)] = sql(provider, "SELECT content FROM posts WHERE id=?", confirmed[i - 1][1])
+                    assert json.loads(content)["zh_cn"]["content"] == [[{"tag": "md", "text": chunk}]]
                     chunks.append(chunk)
                 original = "".join(chunks).encode("utf-8")
                 assert original == CASE["long"].encode("utf-8") and len(original) > 15_000
+                for token in ("**核对**", "`版本`", "[详情](https://example.invalid/report)"):
+                    assert sum(chunk.count(token) for chunk in chunks) == CASE["long"].count(token)
                 assert ORIGIN + f"/api/v1/artifacts/{good}" in manifest
                 assert '"available.txt" · 原件可用，仅限已有 Tend 下载权限' in manifest
                 assert '"missing.txt" · 原件当前不可用' in manifest and missing not in manifest
@@ -216,11 +228,11 @@ def exercise(args, root):
             assert group_reports() == stopped_messages
             assert sql(provider, "SELECT key FROM attempts WHERE text LIKE '交付报告%' ORDER BY rowid") == stopped_attempts
             assert sql(db, "SELECT source FROM issue_group_outbox WHERE kind='report_parts' ORDER BY seq") == [
-                (short,), (short_literal,), (long,), (interrupted,)]
+                (short,), (short_rich,), (long,), (interrupted,)]
             assert sql(db, "SELECT count(*) FROM issue_reports") == [(6,)]
             assert sql(db, "SELECT provider_id FROM issue_group_inbox ORDER BY provider_id") == [
                 ("om_quote_part_1",), ("om_quote_part_2",)]
-    print(f"PASS formal Feishu reports: one message per short report, literal markup, {len(summary)} full UTF-8 segments"
+    print(f"PASS formal Feishu reports: one message per short report, native Markdown and plain text, {len(summary)} full UTF-8 segments"
           f" ({len(original)} bytes, SHA-256 {hashlib.sha256(original).hexdigest()}),"
           " authenticated original and pending attachment, one retry of part 2 after Server restart,"
           " late quote projection without another wake, local tool replay, Runner full reconcile,"

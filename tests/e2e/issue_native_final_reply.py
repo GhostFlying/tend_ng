@@ -21,6 +21,9 @@ def run(args, root):
     env, provider, config = setup_provider(root, address)
     ledger = root / "server.sqlite"
     (root / "native-reply-mode").touch()
+    group_body = ("**检查完成**，分支为 `fixture/main`。\n\n"
+                  "> 引用先前的核对结果。\n\n[查看记录](https://example.invalid/check)\nOWNER-ANSWER")
+    (root / "group-answer.md").write_text(group_body)
 
     def start():
         return server(args.server, root, env, listen=address, web_origin="https://tend.example",
@@ -37,8 +40,8 @@ def run(args, root):
     def native_answers():
         return [m for m in timeline() if m.get("native_reply")]
 
-    def check_answer(answer, question_id, question):
-        assert answer["text"] == f"Final for {question}\n\nThe complete fixture answer.", answer
+    def check_answer(answer, question_id, expected):
+        assert answer["text"] == expected, answer
         assert answer["native_reply"]["primary"] == "native", answer
         assert answer["native_reply"]["user_message_ids"] == [question_id], answer
         assert answer["reply_to"] == question_id, answer
@@ -57,7 +60,7 @@ def run(args, root):
             web = "ordinary Issue Chat question"
             question = cli("issue", "message", "#1", web, "fixture-web-question")["message_id"]
             [web_answer] = wait_for(native_answers, bool)
-            check_answer(web_answer, question, web)
+            check_answer(web_answer, question, f"Final for {web}\n\nThe complete fixture answer.")
 
             group = "OWNER-ANSWER group question"
             with sqlite3.connect(provider) as db:
@@ -71,7 +74,7 @@ def run(args, root):
             expire_child_window(root, "issue_message")
             answers = wait_for(native_answers, lambda rows: len(rows) >= 2)
             group_answer = next(m for m in answers if m["id"] != web_answer["id"])
-            check_answer(group_answer, group_message["id"], group)
+            check_answer(group_answer, group_message["id"], group_body)
 
         # The provider accepts the group answer but loses its first send receipt.
         with start():
@@ -86,9 +89,15 @@ def run(args, root):
             for answer, retries in ((web_answer, 1), (group_answer, 2)):
                 [(kind, key, provider_id, skipped)] = wait_for(
                     lambda: outgoing(answer), lambda rows: any(r[2] for r in rows), timeout=45)
-                assert (kind, skipped) == ("message", 0)
+                assert (kind, skipped) == ("message_post", 0)
                 [(text,)] = sql(provider, "SELECT text FROM messages WHERE id=? AND chat='oc_group'", provider_id)
                 assert text == f"{answer['author']}\n{answer['text']}\nhttps://tend.example/issues/1#message-{answer['id']}"
+                [(content,)] = sql(provider, "SELECT content FROM posts WHERE id=?", provider_id)
+                anchor = f"https://tend.example/issues/1#message-{answer['id']}"
+                node = ({"tag": "md", "text": group_body} if answer == group_answer else
+                        {"tag": "text", "text": answer["text"], "un_escape": False})
+                assert json.loads(content)["zh_cn"] == {
+                    "title": answer["author"], "content": [[node], [{"tag": "a", "text": anchor, "href": anchor}]]}
                 provider_key = sha256(key.encode()).hexdigest()[:48]
                 assert sql(provider, "SELECT key FROM attempts WHERE text=?", text) == [(provider_key,)] * retries
                 assert sql(provider, "SELECT count(*) FROM messages WHERE text=?", text) == [(1,)]

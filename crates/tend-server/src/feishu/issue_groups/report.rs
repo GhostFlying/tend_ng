@@ -1,6 +1,6 @@
-use super::super::issue_group_provider::{REPORT_REQUEST_LIMIT, report_body};
+use super::post::{fits, link, literal, post};
+use crate::main_channels::markdown;
 use protocol::Artifact;
-use serde_json::{Value, json};
 use std::{fs::File, path::Path};
 
 // Leave room for a worst-case second round of JSON escaping and send metadata.
@@ -32,27 +32,6 @@ fn split_summary(summary: &str) -> Vec<&str> {
     chunks
 }
 
-fn post(title: &str, rows: &[Value]) -> String {
-    json!({"zh_cn": {"title":title, "content":rows}}).to_string()
-}
-
-fn literal(text: &str) -> Value {
-    // This is a structured post node, not a text-message markup string.
-    json!([{"tag":"text", "text":text, "un_escape":false}])
-}
-
-fn link(url: &str) -> Value {
-    json!([{"tag":"a", "text":url, "href":url}])
-}
-
-fn fits(content: &str) -> bool {
-    // Match the send guard even with the longest valid group ID.
-    report_body(&"x".repeat(128), &"f".repeat(48), content)
-        .to_string()
-        .len()
-        < REPORT_REQUEST_LIMIT
-}
-
 pub(super) fn render(
     id: &str,
     summary: &str,
@@ -61,21 +40,31 @@ pub(super) fn render(
     artifacts: &Path,
     files: &[Artifact],
 ) -> Vec<String> {
+    let formatted = markdown::feishu_markdown(summary);
     if files.is_empty() && summary.len() <= INNER_BUDGET {
-        let short = post("交付报告", &[literal(summary), link(issue_link)]);
+        let body = formatted
+            .as_deref()
+            .map_or_else(|| literal(summary), markdown::feishu_md_row);
+        let short = post("交付报告", &[body, link(issue_link)]);
         if fits(&short) {
             return vec![short];
         }
     }
     let heading = format!("交付报告 · {id}");
-    let chunks = split_summary(summary);
-    let mut parts: Vec<_> = chunks
+    let rows: Vec<_> = match formatted {
+        Some(text) => markdown::split_normalized(&text)
+            .iter()
+            .map(|chunk| markdown::feishu_md_row(chunk))
+            .collect(),
+        None => split_summary(summary).into_iter().map(literal).collect(),
+    };
+    let mut parts: Vec<_> = rows
         .iter()
         .enumerate()
-        .map(|(i, chunk)| {
+        .map(|(i, row)| {
             post(
-                &format!("{heading} · 正文 {}/{}", i + 1, chunks.len()),
-                &[json!([{"tag":"code_block", "text":chunk}])],
+                &format!("{heading} · 正文 {}/{}", i + 1, rows.len()),
+                std::slice::from_ref(row),
             )
         })
         .collect();
@@ -126,16 +115,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reports_preserve_literal_syntax_and_fit_the_serialized_request_budget() {
-        let link = "https://tend.example/issues/123";
-        let literal =
-            " <b>字面</b> [标题](https://example.invalid) <at user_id=\"all\">全部</at> &lt; \n";
-        let summary = format!("含有标点 \"\\ 及 emoji 🧪\u{1b}\r\n{literal}").repeat(1600);
+    fn long_plain_reports_preserve_bytes_and_fit_the_wire_budget() {
+        let summary = "标点 \"\\ 及 emoji 🧪\u{1b}\r\n".repeat(3200);
         let id = "a".repeat(128);
         let parts = render(
             &id,
             &summary,
-            link,
+            "https://tend.example/issues/1",
             "https://tend.example",
             Path::new(""),
             &[],
@@ -144,33 +130,16 @@ mod tests {
         let mut recovered = String::new();
         for (i, content) in parts.iter().enumerate() {
             assert!(fits(content));
-            let payload: Value = serde_json::from_str(content).unwrap();
+            let payload: serde_json::Value = serde_json::from_str(content).unwrap();
             let post = &payload["zh_cn"];
             assert_eq!(
                 post["title"],
                 format!("交付报告 · {id} · 正文 {}/{}", i + 1, parts.len())
             );
-            let cell = &post["content"][0][0];
-            assert_eq!(cell["tag"], "code_block");
-            recovered.push_str(cell["text"].as_str().unwrap());
+            let node = &post["content"][0][0];
+            assert_eq!(node["tag"], "text");
+            recovered.push_str(node["text"].as_str().unwrap());
         }
-        assert_eq!(recovered.as_bytes(), summary.as_bytes());
-        let short = render(
-            &id,
-            literal,
-            link,
-            "https://tend.example",
-            Path::new(""),
-            &[],
-        );
-        assert_eq!(short.len(), 1);
-        let short: Value = serde_json::from_str(&short[0]).unwrap();
-        assert_eq!(
-            short["zh_cn"]["content"],
-            json!([
-                [{"tag":"text", "text":literal, "un_escape":false}],
-                [{"tag":"a", "href":link, "text":link}]
-            ])
-        );
+        assert_eq!(recovered, summary);
     }
 }
