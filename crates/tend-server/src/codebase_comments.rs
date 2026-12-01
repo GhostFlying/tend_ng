@@ -269,7 +269,22 @@ fn evidence(
         Value::String(text) => text.clone(),
         _ => return Err(INCOMPLETE),
     };
+    // Only an explicit locator on the native object can correlate providers.
+    // A pasted comment URL, an author name, or identical prose cannot.
+    let feishu_source = row["FeishuChatId"]
+        .as_str()
+        .filter(|s| protocol::valid_feishu_chat_id(s))
+        .zip(
+            row["FeishuMessageId"]
+                .as_str()
+                .filter(|s| s.starts_with("om_") && s.len() > 3 && protocol::valid_id(s)),
+        )
+        .map(|(chat, message)| protocol::FeishuMessageRef {
+            chat_id: chat.into(),
+            message_id: message.into(),
+        });
     Ok(CodebaseReviewComment {
+        feishu_source,
         id,
         source,
         repository: pull.repository.clone(),

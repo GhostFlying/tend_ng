@@ -38,7 +38,15 @@ pub enum CodebaseCommentSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeishuMessageRef {
+    pub chat_id: String,
+    pub message_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodebaseReviewComment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_source: Option<FeishuMessageRef>,
     pub id: String,
     pub source: CodebaseCommentSource,
     pub repository: String,

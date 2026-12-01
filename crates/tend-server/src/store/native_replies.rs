@@ -91,6 +91,7 @@ pub(super) fn record(db: &Connection, run: &RunObservation) -> Result<()> {
     if !completed(run) {
         return Ok(());
     }
+    super::feishu_groups::review::capture(db, "", &run.event_id, &run.run_id, None, false)?;
     // Use the exact consumed inputs; several questions may be batched in a turn.
     let user_messages: String = db.query_row(
         "SELECT json_group_array(m.id ORDER BY ids.key) FROM json_each(?1) ids
@@ -530,6 +531,7 @@ mod tests {
             author: "Laurel".into(),
             owner_source: None,
             feishu_report_quote: None,
+            feishu_review_source: None,
             agent_link: None,
             agent_preview: None,
             artifacts: Vec::new(),

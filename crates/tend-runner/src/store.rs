@@ -182,6 +182,7 @@ impl Store {
                 ("issue_rename", reply.issue_rename),
                 ("attention_withdrawal", reply.attention_withdrawal),
                 ("issue_feishu_group", reply.issue_feishu_group),
+                ("review_group_replies", reply.review_group_replies),
                 (
                     "additional_work_delegation",
                     reply.additional_work_delegation,

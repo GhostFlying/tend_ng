@@ -447,6 +447,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         store.server_feature("attention_withdrawal")?,
         store.server_feature("issue_feishu_group")?,
         additional_work_delegation,
+        store.server_feature("review_group_replies")?,
     );
     let native_context =
         native_context(runtime, run, agent, app_server, &cwd, instructions, &tools)?;

@@ -752,6 +752,7 @@ mod tests {
             1,
             None,
             &AttentionRequest {
+                reply_to: None,
                 question: "Continue?".into(),
                 context: String::new(),
                 options: vec![],

@@ -247,8 +247,8 @@ def run(args, root, pass_fds):
             assert group("create", "create-with-default")["state"] == "pending"
         with start(groups):
             fallback = wait_for(group, lambda g: g["state"] == "active" and g["navigation_pinned"], timeout=45)
-            assert fallback["chat_id"] == "oc_group3"
-            assert sql(provider, "SELECT avatar FROM creations ORDER BY rowid") == [("img_avatar_1",), (None,)]
+            assert fallback["chat_id"] == "oc_group2"
+            assert sql(provider, "SELECT avatar FROM creations ORDER BY rowid") == [("img_avatar_1",)]
 
 
 if __name__ == "__main__":
@@ -258,4 +258,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="tend-issue-group-") as directory:
         with fixture_process_lifetime() as pass_fds:
             run(parser.parse_args(), Path(directory), pass_fds)
-    print("PASS Issue Feishu group: private bot-created group with avatar, lost creation receipt and default avatar fallback, bound CLI, user history and thread replies, batched Owner turn, initial PR navigation, one new MR notice and updated pin after lost send receipt, bot reply, restart replay and stop")
+    print("PASS Issue Feishu group: private bot-created group with avatar, lost creation receipt and reuse after stop, bound CLI, user history and thread replies, batched Owner turn, initial PR navigation, one new MR notice and updated pin after lost send receipt, bot reply, restart replay and stop")

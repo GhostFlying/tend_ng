@@ -247,7 +247,14 @@ fn remember_for_issue(
     let mut inserted = false;
     for (raw, key, eligible) in missing {
         let fact: protocol::CodebaseReviewComment = serde_json::from_str(&raw)?;
-        let input = (eligible && !fact.body.trim().is_empty()).then(protocol::new_id);
+        let received = if let Some(origin) = &fact.feishu_source {
+            db.query_row("SELECT EXISTS(SELECT 1 FROM issue_group_inbox f JOIN issue_group_bindings b ON b.id=f.binding
+                WHERE f.chat=?1 AND f.provider_id=?2 AND b.issue_id=?3 AND b.review_url=?4)",
+                params![origin.chat_id,origin.message_id,issue,url],|r|r.get::<_,bool>(0))?
+        } else {
+            false
+        };
+        let input = (eligible && !received && !fact.body.trim().is_empty()).then(protocol::new_id);
         db.execute(
             "INSERT INTO codebase_comment_sightings(issue_id, url, comment_key, input_id) VALUES (?1,?2,?3,?4)",
             params![issue, url, key, input],
@@ -796,6 +803,7 @@ mod tests {
     fn comment(id: &str, created_at: &str) -> CodebaseReviewComment {
         let pull = pull();
         CodebaseReviewComment {
+            feishu_source: None,
             id: id.to_owned(),
             source: CodebaseCommentSource::ThreadComment,
             repository: pull.repository.clone(),

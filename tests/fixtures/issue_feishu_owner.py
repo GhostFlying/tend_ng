@@ -150,6 +150,17 @@ elif (root / "queue-mode").exists():
             wait_file("queue-finish-first")
         else:
             wait_file("queue-finish-blocker")
+elif messages and (root / "review-members.json").exists():
+    with (root / "review-inputs.jsonl").open("a") as output:
+        output.write(json.dumps(inputs) + "\n")
+    for item in messages:
+        message = item["message"]
+        origin = {"reply_to": message["id"]}
+        if message["text"] == "review A":
+            call("tend_report_result", {"summary": "review report A", **origin})
+        if message["text"] == "review B":
+            call("tend_post_issue_message", {"text": "review reply B", **origin})
+            call("tend_request_attention", {"question": "review decision B?", **origin})
 elif messages:
     with (root / "owner-inputs.jsonl").open("a") as output:
         output.write(json.dumps({"issue": assignment["issue_id"], "inputs": messages}) + "\n")

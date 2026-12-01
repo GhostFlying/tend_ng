@@ -105,13 +105,13 @@ pub fn serve(
 ) -> Result<SyncSender<Request>> {
     spawn_retention(db)?;
     let gate = RuleGate::default();
-    let (group_reader, group_app) = if let Some(path) = groups_config {
-        let (reader, app) = issue_groups::load(path)?;
-        (Some(reader), Some(app))
+    let (group_reader, group_app, cq_cli) = if let Some(path) = groups_config {
+        let (reader, app, cli) = issue_groups::load(path)?;
+        (Some(reader), Some(app), Some(cli))
     } else {
-        (config.as_ref().map(|c| c.reader(&gate)), None)
+        (config.as_ref().map(|c| c.reader(&gate)), None, None)
     };
-    issue_groups::spawn(db, group_reader, group_app, web_origin)?;
+    issue_groups::spawn(db, group_reader, group_app, cq_cli, web_origin)?;
     let (owner, assessor) = if let Some(config) = &mut config {
         if let Some(assessment) = config.agent.take() {
             let name = assessment.id.clone();

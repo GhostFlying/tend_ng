@@ -256,6 +256,8 @@ pub struct RunnerSyncReply {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub issue_feishu_group: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_group_replies: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub additional_work_delegation: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_reclaims: Vec<crate::WorkspaceReclaim>,
@@ -364,6 +366,8 @@ pub enum WorkAction {
         bytes: u64,
     },
     ReportIssue {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
         summary: String,
         artifact_ids: Vec<String>,
     },

@@ -94,11 +94,17 @@ pub(super) fn bind(
         // Existing links reach a new group in its initial navigation message.
         db.execute(
             "INSERT INTO issue_group_outbox(binding,kind,source)
-             SELECT id,'pull_link',?2 FROM issue_group_bindings WHERE issue_id=?1 AND state='active'",
+             SELECT id,'pull_link',?2 FROM issue_group_bindings WHERE issue_id=?1 AND state='active' AND review_url IS NULL",
             params![issue, url],
         )?;
     }
     if pull.provider == PullProvider::Codebase {
+        if pull.repository.starts_with("lynx/") {
+            db.execute(
+                "INSERT OR IGNORE INTO review_group_watches(issue_id,url) VALUES(?,?)",
+                params![issue, url],
+            )?;
+        }
         if inserted != 0 {
             super::codebase_comments::bind(db, issue, &url, prelink)?;
         } else if let Some(prelink) = prelink {

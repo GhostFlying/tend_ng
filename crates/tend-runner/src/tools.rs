@@ -34,6 +34,7 @@ pub fn catalogue(
     attention_withdrawal: bool,
     issue_feishu_group: bool,
     additional_work_delegation: bool,
+    review_group_replies: bool,
 ) -> (&'static str, Vec<Value>) {
     let role = assignment.role();
     let post = json!({
@@ -325,6 +326,13 @@ pub fn catalogue(
         ),
         _ => include_str!("../../../docs/roles/work-agent.md"),
     };
+    if review_group_replies {
+        for tool in &mut catalogue {
+            if matches!(tool["name"].as_str(), Some(REPORT | ASK)) {
+                tool["inputSchema"]["properties"]["reply_to"] = json!({"type":"string","description":"Original review Issue message ID. Return this result to that Feishu thread."});
+            }
+        }
+    }
     (instructions, catalogue)
 }
 
@@ -430,6 +438,7 @@ struct Submission {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Report {
+    reply_to: Option<String>,
     summary: String,
     #[serde(default)]
     artifact_ids: Vec<String>,
@@ -726,6 +735,7 @@ pub fn action(
             let mut seen = HashSet::new();
             args.artifact_ids.retain(|id| seen.insert(id.clone()));
             Ok(WorkAction::ReportIssue {
+                reply_to: args.reply_to,
                 summary: args.summary,
                 artifact_ids: args.artifact_ids,
             })
@@ -751,6 +761,7 @@ pub fn action(
             );
             Ok(WorkAction::AskAttention {
                 request: AttentionRequest {
+                    reply_to: None,
                     question,
                     context: String::new(),
                     options: Vec::new(),

@@ -7,6 +7,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{cell::OnceCell, collections::HashSet};
 
+pub(super) enum ReviewMembership {
+    PendingApproval,
+    Joined(Option<u64>),
+}
+
 pub(super) struct GroupMessage {
     pub(super) id: String,
     pub(super) author_id: String,
@@ -16,6 +21,8 @@ pub(super) struct GroupMessage {
     pub(super) text: String,
     pub(super) parent: Option<String>,
     pub(super) thread: Option<String>,
+    pub(super) sender_kind: String,
+    pub(super) root: Option<String>,
     pub(super) human: bool,
     pub(super) mentions_tend: bool,
 }
@@ -220,6 +227,82 @@ impl Reader {
         Ok(user_count(&data))
     }
 
+    pub(super) fn review_group_check(
+        &self,
+        chat: &str,
+        app: &str,
+        pending: bool,
+    ) -> Result<ReviewMembership> {
+        self.group_identity()?;
+        let details = self.group_details(chat)?;
+        ensure!(
+            matches!(details["chat_mode"].as_str(), Some("group" | "topic")),
+            "not a group chat"
+        );
+        let members = format!("/open-apis/im/v1/chats/{chat}/members");
+        let check = format!("{members}/is_in_chat");
+        let access = self.access();
+        let user = access
+            .message_api(&check, json!({}))
+            .map_err(|_| anyhow!("owner membership unavailable"))?;
+        ensure!(
+            user["is_in_chat"] == true,
+            "deployment owner outside review group"
+        );
+        let joined = || -> Result<bool> {
+            self.group_bot_api("GET", &check, None, None, false)?["is_in_chat"]
+                .as_bool()
+                .context("missing bot membership status")
+        };
+        if !joined()? {
+            if pending {
+                return Ok(ReviewMembership::PendingApproval);
+            }
+            let body = json!({"id_list":[app]}).to_string();
+            let result = access
+                .read(&[
+                    provider_process::MEMBERSHIP_ERROR_CODE,
+                    "api",
+                    "POST",
+                    &members,
+                    "--as",
+                    "user",
+                    "--params",
+                    r#"{"member_id_type":"app_id","succeed_type":0}"#,
+                    "--data",
+                    &body,
+                ])
+                .map_err(|_| anyhow!("review group bot invitation failed"))?;
+            ensure!(result["identity"] == "user", "invitation identity mismatch");
+            ensure!(
+                result["ok"] == true,
+                "review group invitation declined (provider code {})",
+                result["error"]["code"].as_i64().unwrap_or_default()
+            );
+            let includes = |key: &str| {
+                result["data"][key]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == app))
+            };
+            ensure!(
+                !includes("invalid_id_list"),
+                "dedicated application unavailable to this group"
+            );
+            ensure!(
+                !includes("not_existed_id_list"),
+                "dedicated application not found"
+            );
+            if includes("pending_approval_id_list") {
+                return Ok(ReviewMembership::PendingApproval);
+            }
+            ensure!(
+                joined()?,
+                "invitation submitted; bot membership not yet confirmed"
+            );
+        }
+        Ok(ReviewMembership::Joined(user_count(&details)))
+    }
+
     pub(super) fn group_bot(&self) -> GroupBot {
         let Ok(identity) = self.access().read(&["whoami", "--as", "bot"]) else {
             return GroupBot::default();
@@ -373,31 +456,58 @@ impl Reader {
         Ok((messages, next))
     }
 
-    pub(super) fn group_send(&self, chat: &str, key: &str, text: &str) -> Result<String> {
+    pub(super) fn group_send(
+        &self,
+        chat: &str,
+        reply: Option<&str>,
+        key: &str,
+        text: &str,
+    ) -> Result<String> {
         let mut body = text_body(text);
         body["uuid"] = json!(request_key(key)?);
         body["receive_id"] = json!(chat);
-        self.send_group_body(chat, body)
+        self.send_group_body(chat, reply, body)
     }
 
-    pub(super) fn group_send_post(&self, chat: &str, key: &str, content: &str) -> Result<String> {
+    pub(super) fn group_send_post(
+        &self,
+        chat: &str,
+        reply: Option<&str>,
+        key: &str,
+        content: &str,
+    ) -> Result<String> {
         let body = post_body(chat, &request_key(key)?, content);
         ensure!(
             body.to_string().len() < POST_REQUEST_LIMIT,
             "Feishu group post exceeds request budget"
         );
-        self.send_group_body(chat, body)
+        self.send_group_body(chat, reply, body)
     }
 
-    fn send_group_body(&self, chat: &str, body: Value) -> Result<String> {
+    fn send_group_body(&self, chat: &str, reply: Option<&str>, mut body: Value) -> Result<String> {
         ensure!(provider_id(chat, "oc_"), "invalid Feishu group ID");
-        let data = self.group_bot_api(
-            "POST",
-            "/open-apis/im/v1/messages",
-            Some(json!({"receive_id_type":"chat_id"})),
-            Some(body),
-            false,
-        )?;
+        let data = if let Some(parent) = reply {
+            ensure!(provider_id(parent, "om_"), "invalid review reply target");
+            body.as_object_mut()
+                .expect("message body")
+                .remove("receive_id");
+            body["reply_in_thread"] = json!(true);
+            self.group_bot_api(
+                "POST",
+                &format!("/open-apis/im/v1/messages/{parent}/reply"),
+                None,
+                Some(body),
+                false,
+            )?
+        } else {
+            self.group_bot_api(
+                "POST",
+                "/open-apis/im/v1/messages",
+                Some(json!({"receive_id_type":"chat_id"})),
+                Some(body),
+                false,
+            )?
+        };
         Ok(id_field(&data, "message_id", "om_")
             .context("missing delivered Feishu message ID")?
             .into())
@@ -550,6 +660,11 @@ fn parse_group_message(chat: &str, raw: &Value) -> Result<GroupMessage> {
         text,
         parent: parent.filter(|p| *p != id).map(str::to_owned),
         thread: thread.map(str::to_owned),
+        sender_kind: raw["sender"]["sender_type"]
+            .as_str()
+            .unwrap_or("unknown")
+            .into(),
+        root: id_field(raw, "root_id", "om_").map(str::to_owned),
         human: human && raw["deleted"] != true,
         mentions_tend: false,
     })

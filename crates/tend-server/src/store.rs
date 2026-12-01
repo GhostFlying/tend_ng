@@ -140,7 +140,8 @@ const MAIN_CHANNEL_UPDATES_SCHEMA: i64 = 79;
 const ADDITIONAL_WORK_DELEGATION_SCHEMA: i64 = 80;
 const TELEGRAM_ALBUM_SCHEMA: i64 = 81;
 const ISSUE_GROUP_MARKDOWN_SCHEMA: i64 = 82;
-pub(crate) const SCHEMA_VERSION: i64 = ISSUE_GROUP_MARKDOWN_SCHEMA;
+const REVIEW_GROUP_SCHEMA: i64 = 83;
+pub(crate) const SCHEMA_VERSION: i64 = REVIEW_GROUP_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -519,6 +520,9 @@ impl Store {
         }
         if version < ISSUE_GROUP_MARKDOWN_SCHEMA {
             tx.execute_batch(include_str!("store/feishu_groups/message_post.sql"))?;
+        }
+        if version < REVIEW_GROUP_SCHEMA {
+            feishu_groups::review::migrate(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

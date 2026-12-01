@@ -42,6 +42,10 @@ db.row_factory = sqlite3.Row
 with db:
     db.execute("INSERT INTO calls(method,path,identity) VALUES(?,?,?)", (method, path, identity))
 
+review = root / "review-members.json"
+if review.exists():
+    members = json.loads(review.read_text())
+    chats.update(members)
 if path == "/open-apis/im/v1/images":
     assert identity == "bot" and body == {"image_type": "avatar"}
     assert flags[flags.index("--file") + 1] == "image=-"
@@ -75,7 +79,20 @@ elif path == "/open-apis/bot/v3/info":
     data = {"open_id": "ou_tend"}  # lark-cli unwraps the native bot object.
 elif path.endswith("/members/is_in_chat"):
     assert any(path.startswith(f"/open-apis/im/v1/chats/{chat}/") for chat in chats) and method == "GET"
-    data = {"is_in_chat": True}
+    chat = path.split("/")[-3]
+    data = {"is_in_chat": identity == "user" or not review.exists() or members.get(chat, "joined") == "joined"}
+elif path.endswith("/members") and method == "POST":
+    chat = path.split("/")[-2]
+    assert identity == "user" and body == {"id_list": [app]} and params["member_id_type"] == "app_id"
+    if members[chat] == "denied":
+        print(json.dumps({"identity": "user", "ok": False, "error": {"code": 232006}}), file=sys.stderr)
+        sys.exit(1)
+    if members[chat] == "approval":
+        data = {"pending_approval_id_list": [app]}
+    else:
+        members[chat] = "joined"
+        review.write_text(json.dumps(members))
+        data = {}
 elif path.endswith("/put_top_notice"):
     assert any(path.startswith(f"/open-apis/im/v1/chats/{chat}/") for chat in chats) and identity == "bot" and method == "POST"
     data = {}
@@ -102,8 +119,13 @@ elif method == "PUT" and path.startswith("/open-apis/im/v1/messages/om_"):
                              (json.loads(body["content"])["text"], mid)).rowcount
     assert changed == 1
     data = {"message_id": mid}
-elif method == "POST" and path.endswith("/messages"):
-    chat = body["receive_id"]
+elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")):
+    parent = path.split("/")[-2] if path.endswith("/reply") else None
+    if parent:
+        assert body["reply_in_thread"] and "receive_id" not in body and params == {}
+        [chat] = db.execute("SELECT chat FROM messages WHERE id=?", (parent,)).fetchone()
+    else:
+        chat = body["receive_id"]
     assert identity == "bot" and chat in chats
     content = json.loads(body["content"])
     if body["msg_type"] == "post":
@@ -130,7 +152,7 @@ elif method == "POST" and path.endswith("/messages"):
     with db:
         db.execute("INSERT INTO attempts VALUES(?,?)", (key, text))
         db.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?,?,?,?,?,?)",
-                   (mid, int(time.time() * 1000), "app", app, "Tend", text, None, chat))
+                   (mid, int(time.time() * 1000), "app", app, "Tend", text, parent, chat))
         assert tuple(db.execute("SELECT text,chat FROM messages WHERE id=?", (mid,)).fetchone()) == (text, chat)
         if body["msg_type"] == "post":
             db.execute("INSERT OR IGNORE INTO posts VALUES(?,?)", (mid, body["content"]))
@@ -138,7 +160,7 @@ elif method == "POST" and path.endswith("/messages"):
         first = db.execute("SELECT count(*) FROM attempts WHERE key=?", (key,)).fetchone()[0] == 1
     lose_report = root / "lose-report-receipt"
     lost_report = lose_report.exists() and text.startswith(lose_report.read_text())
-    if first and ("OWNER-ANSWER" in text or text.startswith("已关联 PR / MR\n")
+    if first and ("review report A" in text or "OWNER-ANSWER" in text or text.startswith("已关联 PR / MR\n")
                   or lost_report):
         # Feishu accepted the message before the CLI lost its reply.
         quote = root / "quote-lost-report"

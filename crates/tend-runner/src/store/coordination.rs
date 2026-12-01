@@ -585,6 +585,25 @@ impl Store {
             )?;
             ensure!(known, "Reply to a message received or posted by this Issue");
         }
+        let review_reply = match &action {
+            WorkAction::ReportIssue { reply_to, .. } => reply_to.as_ref(),
+            WorkAction::AskAttention { request, .. }
+            | WorkAction::AskStageAttention { request, .. } => request.reply_to.as_ref(),
+            _ => None,
+        };
+        if let Some(id) = review_reply {
+            ensure!(
+                self.server_feature("review_group_replies")?,
+                "Server has not advertised review group replies"
+            );
+            let known=self.0.query_row("SELECT EXISTS(SELECT 1 FROM local_issue_inputs i JOIN received_assignments a ON a.id=i.assignment_id
+                WHERE i.payload->'message'->>'id'=?1 AND i.payload->'message'->>'issue_id'=?2 AND a.contract->>'issue_id'=?2
+                AND i.payload->'message'->'feishu_review_source' IS NOT NULL)",params![id,run.assignment.issue_id],|r|r.get::<_,bool>(0))?;
+            ensure!(
+                known,
+                "Use the original review message received by this Issue"
+            );
+        }
         if let WorkAction::EscalateAttention { attention_id }
         | WorkAction::AnswerChildAttention { attention_id, .. } = &action
         {
@@ -827,7 +846,14 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
                     &mut saved.feishu_report_quote,
                     &supplied.feishu_report_quote,
                 );
-                (source.0 || quote.0, source.1 || quote.1)
+                let review = compare_projection(
+                    &mut saved.feishu_review_source,
+                    &supplied.feishu_review_source,
+                );
+                (
+                    source.0 || quote.0 || review.0,
+                    source.1 || quote.1 || review.1,
+                )
             }
             (
                 IssueInputCause::AttentionAnswered {
@@ -1167,10 +1193,19 @@ mod feishu_group_tests {
             })
         };
         let advertised = |enabled| {
-            tools::catalogue(&run.assignment, false, false, false, false, enabled, false)
-                .1
-                .iter()
-                .any(|tool| tool["name"] == "tend_manage_feishu_group")
+            tools::catalogue(
+                &run.assignment,
+                false,
+                false,
+                false,
+                false,
+                enabled,
+                false,
+                false,
+            )
+            .1
+            .iter()
+            .any(|tool| tool["name"] == "tend_manage_feishu_group")
         };
         assert!(!advertised(false));
         assert!(accept(&mut store, &call).is_err());

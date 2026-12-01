@@ -131,6 +131,8 @@ pub struct IssueMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feishu_report_quote: Option<FeishuReportQuote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_review_source: Option<FeishuReviewSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_link: Option<AgentDefinitionLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_preview: Option<Box<AgentNamePreview>>,
@@ -151,6 +153,19 @@ pub struct IssueMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_comment_receipts: Vec<IssueReviewCommentReceipt>,
     pub created_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct FeishuReviewSource {
+    pub mr_url: String,
+    pub chat_id: String,
+    pub message_id: String,
+    pub author_id: String,
+    pub sender_kind: String,
+    pub root_id: Option<String>,
+    pub is_owner: bool,
+    pub parent_id: Option<String>,
+    pub thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

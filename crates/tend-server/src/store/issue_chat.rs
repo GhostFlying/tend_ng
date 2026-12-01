@@ -121,6 +121,7 @@ fn read_message(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Issu
         author: row.get(offset + 4)?,
         owner_source: None,
         feishu_report_quote: None,
+        feishu_review_source: None,
         agent_link: None,
         agent_preview: None,
         artifacts: Vec::new(),

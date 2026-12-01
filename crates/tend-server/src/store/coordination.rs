@@ -312,6 +312,37 @@ pub fn apply(
         "INSERT INTO runner_operations (id, runner_id, operation) VALUES (?1, ?2, ?3)",
         params![operation.operation_id, runner_id, serialized],
     )?;
+    use super::feishu_groups::review;
+    let route = match &operation.action {
+        WorkAction::ReportIssue { reply_to, .. } => Some((reply_to.as_deref(), reply_to.is_some())),
+        WorkAction::AskStageAttention { request, report_id } => Some((
+            request.reply_to.as_deref().or(Some(report_id)),
+            request.reply_to.is_some(),
+        )),
+        WorkAction::AskAttention { request, proposal } => Some((
+            request
+                .reply_to
+                .as_deref()
+                .or_else(|| proposal.as_ref().map(|p| p.report_id.as_str())),
+            request.reply_to.is_some(),
+        )),
+        WorkAction::PostIssueMessage { reply_to, .. } => Some((reply_to.as_deref(), false)),
+        WorkAction::WithdrawAttention { request } => {
+            Some((Some(request.attention_id.as_str()), false))
+        }
+        WorkAction::SubmitArtifact { .. } => Some((None, false)),
+        _ => None,
+    };
+    if let Some((origin, explicit_review)) = route {
+        review::capture(
+            db,
+            &source_issue,
+            &operation.operation_id,
+            &operation.run_id,
+            origin,
+            explicit_review,
+        )?;
+    }
     match &operation.action {
         WorkAction::Delegate {
             issue_id,
@@ -483,6 +514,7 @@ pub fn apply(
         WorkAction::ReportIssue {
             summary,
             artifact_ids,
+            ..
         } => {
             super::reports::enqueue(
                 db,
@@ -1341,6 +1373,7 @@ mod tests {
                 author: "sender".into(),
                 owner_source: None,
                 feishu_report_quote: None,
+                feishu_review_source: None,
                 agent_link: None,
                 agent_preview: None,
                 artifacts: Vec::new(),
@@ -1444,6 +1477,7 @@ mod tests {
              UPDATE tasks SET current_assignment = 'assignment' WHERE id = 'owner';",
         )?;
         let comment = protocol::CodebaseReviewComment {
+            feishu_source: None,
             id: "id".into(),
             source: protocol::CodebaseCommentSource::ThreadComment,
             repository: "example/guide".into(),
@@ -1531,6 +1565,7 @@ mod tests {
                 IssueInputCause::AttentionRequested {
                     attention_id: "question".into(),
                     request: AttentionRequest {
+                        reply_to: None,
                         question: "Blocked on a decision".into(),
                         context: String::new(),
                         options: vec![],

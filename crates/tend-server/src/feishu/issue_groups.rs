@@ -1,4 +1,4 @@
-use super::issue_group_provider::GroupBot;
+use super::issue_group_provider::{GroupBot, ReviewMembership};
 use super::{Reader, now};
 use crate::store::{
     Store,
@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+mod discovery;
 mod post;
 mod report;
 
@@ -24,9 +25,10 @@ struct Config {
     #[serde(default = "super::default_cli")]
     cli: std::path::PathBuf,
     profile: Option<String>,
+    cq_cli: Option<std::path::PathBuf>,
 }
 
-pub(super) fn load(path: &Path) -> Result<(Reader, String)> {
+pub(super) fn load(path: &Path) -> Result<(Reader, String, std::path::PathBuf)> {
     let path = path
         .canonicalize()
         .context("resolve Feishu Issue group config")?;
@@ -52,13 +54,18 @@ pub(super) fn load(path: &Path) -> Result<(Reader, String)> {
         profile: config.profile,
         gate: Default::default(),
     };
-    Ok((reader, config.app_id))
+    Ok((
+        reader,
+        config.app_id,
+        config.cq_cli.unwrap_or_else(|| "dev-lynx".into()),
+    ))
 }
 
 pub(super) fn spawn(
     db: &Path,
     reader: Option<Reader>,
     app: Option<String>,
+    cq_cli: Option<std::path::PathBuf>,
     origin: Option<&str>,
 ) -> Result<()> {
     let mut store = Store::open(db)?;
@@ -66,6 +73,9 @@ pub(super) fn spawn(
     let (Some(reader), Some(origin)) = (reader, origin) else {
         return Ok(());
     };
+    if let Some(cli) = cq_cli {
+        discovery::spawn(db, cli)?;
+    }
     let origin = origin.trim_end_matches('/').to_owned();
     let artifacts = db.with_extension("artifacts");
     thread::Builder::new()
@@ -119,7 +129,36 @@ fn cycle(
         return Ok(());
     }
     for mut g in groups {
-        let user_count = if g.active {
+        let user_count = if g.review_url.is_some() {
+            let (Some(app), Some(chat)) = (app, g.chat.as_deref()) else {
+                store.group_error(&g.id, Some("dedicated_bot_profile_required"))?;
+                continue;
+            };
+            let pending = store.invitation_pending(chat, app)?;
+            match reader.review_group_check(chat, app, pending) {
+                Ok(ReviewMembership::PendingApproval) => {
+                    store.review_invitation(chat, app, true)?;
+                    store.group_error(
+                        &g.id,
+                        Some("awaiting group owner or administrator approval"),
+                    )?;
+                    continue;
+                }
+                Ok(ReviewMembership::Joined(count)) => {
+                    if pending {
+                        store.review_invitation(chat, app, false)?;
+                    }
+                    if !g.active && !store.activate_group(&g.id, chat)? {
+                        continue;
+                    }
+                    count
+                }
+                Err(err) => {
+                    store.group_error(&g.id, Some(&err.to_string()))?;
+                    continue;
+                }
+            }
+        } else if g.active {
             g.chat
                 .as_deref()
                 .and_then(|chat| reader.group_user_count(chat))
@@ -128,7 +167,10 @@ fn cycle(
                 reader.group_check(chat).map(|count| (chat.clone(), count))
             } else {
                 reader
-                    .group_create(&g.id, &format!("Tend #{} · {}", g.number, g.title))
+                    .group_create(
+                        g.creation_key.as_deref().unwrap_or(&g.id),
+                        &format!("Tend #{} · {}", g.number, g.title),
+                    )
                     .map(|chat| {
                         let count = reader.group_user_count(&chat);
                         (chat, count)
@@ -152,7 +194,11 @@ fn cycle(
             .as_deref()
             .context("active Feishu group missing chat ID")?;
         // Failures in a send or pin do not disable inbound discussions.
-        let nav = sync_navigation(store, reader, origin, &g, chat, app, navigation);
+        let nav = if g.review_url.is_none() {
+            sync_navigation(store, reader, origin, &g, chat, app, navigation)
+        } else {
+            Ok(())
+        };
         let send = sync_outbox(store, reader, origin, &g, chat, artifacts);
         let receive = sync_history(store, reader, &g, chat, user_count == Some(1), &bot);
         let error = if receive.is_err() {
@@ -206,7 +252,7 @@ fn sync_navigation(
         }
         prior => {
             let key = prior.map_or_else(|| g.id.clone(), |id| format!("{}-{id}", g.id));
-            let id = reader.group_send(chat, &key, &text)?;
+            let id = reader.group_send(chat, None, &key, &text)?;
             store.group_nav_sent(&g.id, &id, &text)?;
             pinned = false;
             id
@@ -261,14 +307,19 @@ fn sync_outbox(
                 if !store.group_live(&g.id)? {
                     break;
                 }
-                let receipt =
-                    reader.group_send_post(chat, &format!("{}-part-{part}", out.key), &content)?;
+                let receipt = reader.group_send_post(
+                    chat,
+                    out.reply_id.as_deref(),
+                    &format!("{}-part-{part}", out.key),
+                    &content,
+                )?;
                 store.group_report_receipt(out.seq, part, &receipt)?;
                 continue;
             }
             OutgoingBody::Message { author, text, link } => {
                 let content = post::message(&author, &text, &link);
-                let receipt = reader.group_send_post(chat, &out.key, &content)?;
+                let receipt =
+                    reader.group_send_post(chat, out.reply_id.as_deref(), &out.key, &content)?;
                 store.group_outcome(out.seq, Some(&receipt))?;
                 continue;
             }
@@ -287,7 +338,7 @@ fn sync_outbox(
                 } else {
                     text
                 };
-                reader.group_send(chat, &out.key, &text)
+                reader.group_send(chat, out.reply_id.as_deref(), &out.key, &text)
             })
             .transpose()?;
         store.group_outcome(out.seq, receipt.as_deref())?;
@@ -350,6 +401,9 @@ fn sync_history(
                     author_id: &message.author_id,
                     author_name: &message.author_name,
                     owner: message.human && message.author_id == reader.owner_open_id,
+                    sender_kind: &message.sender_kind,
+                    root: message.root.as_deref(),
+                    human: message.human,
                     immediate: message.human && (single_human || message.mentions_tend),
                     time: message.created_at,
                     text: &message.text,

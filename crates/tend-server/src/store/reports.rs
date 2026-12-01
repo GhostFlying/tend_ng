@@ -462,6 +462,7 @@ mod tests {
                 run_id: "run".into(),
                 admission: None,
                 action: protocol::WorkAction::ReportIssue {
+                    reply_to: None,
                     summary: "Done".into(),
                     artifact_ids: vec!["file".into()],
                 },

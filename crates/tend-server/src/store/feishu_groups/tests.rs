@@ -36,6 +36,9 @@ fn input<'a>(id: &'a str, owner: bool, text: &'a str, parent: Option<&'a str>) -
         author_id: if owner { "ou_owner" } else { "ou_member" },
         author_name: "Member",
         owner,
+        sender_kind: "user",
+        root: None,
+        human: true,
         immediate: false,
         time: 42,
         text,
@@ -184,10 +187,10 @@ fn formal_report_parts_migrate_forward_and_keep_the_original_binding_and_quote()
     assert!(store.group_outgoing(&binding, origin)?.is_none());
     for receipt in ["om_first", "om_second"] {
         let (kind, source, version, attention, _) =
-            quoted_delivery(&store.db, "oc_test", Some(receipt))?.unwrap();
+            quoted_delivery(&store.db, "issue", "oc_test", Some(receipt))?.unwrap();
         assert_eq!((kind.as_str(), source.as_str()), ("report", "new-report"));
         assert!(version.is_none() && attention.is_none());
-        assert!(quoted_delivery(&store.db, "oc_other", Some(receipt))?.is_none());
+        assert!(quoted_delivery(&store.db, "issue", "oc_other", Some(receipt))?.is_none());
     }
     store.change_group("issue", "stop", "stop", None)?;
     add_report(&store, "after-stop", "issue")?;
@@ -354,6 +357,7 @@ fn group_discussion_batches_then_exact_owner_answer_flushes_the_prefix() -> Resu
         1,
         None,
         &protocol::AttentionRequest {
+            reply_to: None,
             question: "Proceed?".into(),
             context: String::new(),
             options: vec![],
@@ -648,6 +652,7 @@ fn quoted_approval_cannot_change_version_or_speak_for_the_owner() -> Result<()> 
         1,
         None,
         &protocol::AttentionRequest {
+            reply_to: None,
             question: "Approve?".into(),
             context: String::new(),
             options: vec![],
@@ -789,6 +794,7 @@ fn recover_an_answer_received_before_the_question_send_receipt() -> Result<()> {
         1,
         None,
         &protocol::AttentionRequest {
+            reply_to: None,
             question: "Proceed?".into(),
             context: String::new(),
             options: vec![],
@@ -830,6 +836,7 @@ fn withdrawing_a_published_question_is_visible_and_late_feishu_reply_stays_feedb
         1,
         None,
         &protocol::AttentionRequest {
+            reply_to: None,
             question: "Approve deployment?".into(),
             context: String::new(),
             options: vec![],
@@ -881,6 +888,165 @@ fn withdrawing_a_published_question_is_visible_and_late_feishu_reply_stays_feedb
         count(
             &store.db,
             "SELECT count(*) FROM issue_inputs WHERE wake_at IS NOT NULL"
+        )?,
+        1
+    );
+    Ok(())
+}
+
+fn review_binding(store: &mut Store, issue: &str, number: i64, chat: &str) -> Result<Binding> {
+    let url = format!("https://code.byted.org/lynx/template-assembler/merge_requests/{number}");
+    let mr = protocol::PullRef::parse(&url).unwrap();
+    crate::store::pull::bind(&store.db, issue, &mr, None)?;
+    store.observe_review_groups(&url, Ok(&[chat.to_owned()].into()))?;
+    let binding = store
+        .active_groups()?
+        .into_iter()
+        .find(|g| {
+            g.issue == issue
+                && g.review_url.as_deref() == Some(&url)
+                && g.chat.as_deref() == Some(chat)
+        })
+        .unwrap();
+    store.db.execute(
+        "UPDATE issue_group_bindings SET since_time=0 WHERE id=?",
+        [&binding.id],
+    )?;
+    store.activate_group(&binding.id, chat)?;
+    Ok(binding)
+}
+
+#[test]
+fn shared_review_room_requires_consistent_mr_and_thread_and_retries_keep_one_recipient()
+-> Result<()> {
+    let (mut store, _) = setup()?;
+    let chat = "oc_shared";
+    let a = review_binding(&mut store, "issue", 17, chat)?;
+    let b = review_binding(&mut store, "child", 18, chat)?;
+    let ambiguous = input("om_mixed", false, "review this", None);
+    for binding in [&a, &b] {
+        store.ingest_group_message(binding, chat, Incoming { ..ambiguous })?;
+    }
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
+        0
+    );
+    let root = input("om_root", false, b.review_url.as_deref().unwrap(), None);
+    for binding in [&a, &b, &a, &b] {
+        store.ingest_group_message(
+            binding,
+            chat,
+            Incoming {
+                thread: Some("omt_b"),
+                ..root
+            },
+        )?;
+    }
+    for binding in [&a, &b] {
+        store.ingest_group_message(
+            binding,
+            chat,
+            Incoming {
+                thread: Some("omt_b"),
+                ..input("om_thread", true, "Specific decision", None)
+            },
+        )?;
+        store.ingest_group_message(
+            binding,
+            chat,
+            input(
+                "om_conflict",
+                false,
+                a.review_url.as_deref().unwrap(),
+                Some("om_root"),
+            ),
+        )?;
+    }
+    let rows=store.db.prepare("SELECT m.issue_id,f.provider_id,f.is_owner FROM issue_group_inbox f JOIN issue_messages m ON m.id=f.local_id ORDER BY m.seq")?
+        .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        rows,
+        [
+            ("child".into(), "om_root".into(), false),
+            ("child".into(), "om_thread".into(), true)
+        ]
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_group_outbox WHERE kind='message_post'"
+        )?,
+        0
+    );
+    // Even an exact MR URL is insufficient if two Issues own that MR in this room.
+    let c = review_binding(&mut store, "issue", 18, chat)?;
+    for binding in [&a, &b, &c] {
+        store.ingest_group_message(
+            binding,
+            chat,
+            input(
+                "om_two_issues",
+                false,
+                b.review_url.as_deref().unwrap(),
+                None,
+            ),
+        )?;
+    }
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn only_the_same_feishu_locator_on_the_same_native_mr_coalesces_in_either_order() -> Result<()> {
+    let (mut store, _) = setup()?;
+    let b = review_binding(&mut store, "issue", 17, "oc_a")?;
+    let url = b.review_url.as_deref().unwrap();
+    let mr = protocol::PullRef::parse(url).unwrap();
+    let observe = |store: &mut Store, facts: Vec<protocol::CodebaseReviewComment>| -> Result<()> {
+        let snapshot = store.codebase_poll_started(&mr)?;
+        store.observe_codebase_comments(&mr, &Ok(facts), snapshot)
+    };
+    let fact = |id: &str, source: Option<&str>| -> Result<protocol::CodebaseReviewComment> {
+        Ok(serde_json::from_value(
+            json!({"id":id,"source":"thread_comment","repository":mr.repository,
+            "number":mr.number,"url":url,"body":"same prose","created_at":"2026-11-30T08:00:00Z",
+            "feishu_source":source.map(|id|json!({"chat_id":"oc_a","message_id":id}))}),
+        )?)
+    };
+    observe(&mut store, vec![])?;
+    store.ingest_group_message(&b, "oc_a", input("om_first", false, "same prose", None))?;
+    observe(
+        &mut store,
+        vec![
+            fact("1", Some("om_first"))?,
+            fact("2", Some("om_later"))?,
+            fact("3", None)?,
+        ],
+    )?;
+    store.ingest_group_message(&b, "oc_a", input("om_later", false, "same prose", None))?;
+    let routed = count(
+        &store.db,
+        "SELECT count(*) FROM issue_inputs WHERE payload->>'kind'='issue_message'",
+    )?;
+    assert_eq!(routed, 1);
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM codebase_comment_sightings WHERE input_id IS NOT NULL"
+        )?,
+        2
+    );
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
+        2
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM codebase_comment_sightings s JOIN issue_review_routes r ON s.input_id=r.source JOIN issue_group_inbox f ON r.local_id=f.local_id WHERE f.provider_id='om_later'"
         )?,
         1
     );

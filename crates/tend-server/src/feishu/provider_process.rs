@@ -14,6 +14,7 @@ use std::{
 
 pub(crate) const MODE: &str = "--internal-feishu-provider";
 const STARTED: u8 = 1;
+pub(crate) const MEMBERSHIP_ERROR_CODE: &str = "--tend-membership-error-code";
 pub(crate) const EDIT_ERROR_CODE: &str = "--tend-feishu-edit-error-code";
 
 pub(crate) fn command(cli: &Path, limit: Duration, grace: Duration) -> io::Result<Command> {
@@ -128,9 +129,10 @@ pub(crate) fn supervise(mut args: impl Iterator<Item = OsString>) -> io::Result<
         .ok_or(ErrorKind::InvalidInput)?;
     let mut args = args.peekable();
     let edit_error_code = args.next_if(|arg| arg == EDIT_ERROR_CODE).is_some();
+    let membership = args.next_if(|arg| arg == MEMBERSHIP_ERROR_CODE).is_some();
     let mut command = Command::new(program);
     command.args(args).process_group(0).stdout(Stdio::piped());
-    if edit_error_code {
+    if edit_error_code || membership {
         // The CLI puts structured API failures on stderr. Merge it into the
         // supervised pipe only for navigation edits; forward only a recognized
         // numeric error, never provider diagnostics or user content.
@@ -152,6 +154,16 @@ pub(crate) fn supervise(mut args: impl Iterator<Item = OsString>) -> io::Result<
     started?;
     if status.success() {
         stdout.write_all(&output)?;
+    } else if membership {
+        let failure: serde_json::Value = serde_json::from_slice(&output)?;
+        let code = failure["error"]["code"]
+            .as_i64()
+            .filter(|_| failure["identity"] == "user" && failure["ok"] == false)
+            .ok_or(ErrorKind::InvalidData)?;
+        serde_json::to_writer(
+            &mut stdout,
+            &serde_json::json!({"ok":false,"identity":"user","error":{"code":code}}),
+        )?;
     } else if let Some(code) = edit_error_code.then(|| edit_limit_code(&output)).flatten() {
         serde_json::to_writer(
             &mut stdout,
