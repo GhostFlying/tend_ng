@@ -59,6 +59,10 @@ def exercise(root, args, tg):
         [(_, fields)] = copies(cli("chat", "send", "main", forged)["message_id"])
         assert quoted(fields) == [("bold", header, None), ("blockquote", forged, None)]
 
+        local = "Storage measurement [本地预览](http://localhost:5173/) http://intranet/test"
+        [(_, fields)] = copies(cli("chat", "send", "main", local)["message_id"])
+        assert quoted(fields) == [("bold", header, None), ("blockquote", local, None)]
+
         chat = cli("discussion", "create")["chat_id"]
         cli("chat", "send", chat, "Compare a local CSV export. No implementation.")
         cli("discussion", "handoff-now", chat)

@@ -10,8 +10,8 @@ pub(super) fn parse(text: &str) -> Parser<'_> {
     )
 }
 
-pub(super) fn web_url(url: &str) -> bool {
-    url::Url::parse(url).is_ok_and(|u| {
+pub(super) fn parse_web_url(url: &str) -> Option<url::Url> {
+    url::Url::parse(url).ok().filter(|u| {
         matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none()
     })
 }
@@ -33,7 +33,9 @@ fn plain(source: &str, links: bool) -> String {
     for event in parse(source) {
         match event {
             Event::Text(s) | Event::Code(s) => out.push_str(&s),
-            Event::Start(Tag::Link { dest_url, .. }) if links && web_url(&dest_url) => {
+            Event::Start(Tag::Link { dest_url, .. })
+                if links && parse_web_url(&dest_url).is_some() =>
+            {
                 link = Some(dest_url)
             }
             Event::End(TagEnd::Link) if link.is_some() => {
@@ -69,7 +71,7 @@ fn channel_source(source: &str) -> String {
         let replacement = match event {
             Event::Html(_) | Event::InlineHtml(_) => String::new(),
             Event::Start(Tag::Image { .. }) => escape(&plain(&source[range.clone()], false)),
-            Event::Start(Tag::Link { ref dest_url, .. }) if !web_url(dest_url) => {
+            Event::Start(Tag::Link { ref dest_url, .. }) if parse_web_url(dest_url).is_none() => {
                 escape(&plain(&source[range.clone()], false))
             }
             Event::Start(Tag::Link {

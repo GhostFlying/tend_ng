@@ -5,7 +5,7 @@ use pulldown_cmark::{Event, Tag, TagEnd};
 use serde_json::{Value, json};
 use std::ops::Range;
 
-use super::markdown::{parse, web_url};
+use super::markdown::{parse, parse_web_url};
 
 const TEXT_LIMIT: usize = 4096;
 // Telegram keeps at most 100 user-defined entities. Two belong to the
@@ -17,6 +17,18 @@ struct Link {
     url: String,
 }
 
+// TDLib rejects text_link for single-label hosts and port zero. Leave
+// unsupported addresses in the quoted source rather than rejecting the bubble.
+fn telegram_url(source: &str) -> Option<url::Url> {
+    parse_web_url(source).filter(|url| {
+        url.port() != Some(0)
+            && url.host().is_some_and(|host| match host {
+                url::Host::Domain(domain) => domain.contains('.'),
+                _ => true,
+            })
+    })
+}
+
 fn linked_body(source: &str) -> (String, Vec<Link>) {
     let mut body = String::new();
     let mut links = Vec::new();
@@ -24,10 +36,13 @@ fn linked_body(source: &str) -> (String, Vec<Link>) {
     finder.kinds(&[LinkKind::Url]);
     let literal = |body: &mut String, links: &mut Vec<Link>, text: &str| {
         let start = body.len();
-        for link in finder.links(text).filter(|link| web_url(link.as_str())) {
+        for link in finder.links(text) {
+            let Some(url) = telegram_url(link.as_str()) else {
+                continue;
+            };
             links.push(Link {
                 bytes: start + link.start()..start + link.end(),
-                url: link.as_str().to_owned(),
+                url: url.into(),
             });
         }
         body.push_str(text);
@@ -38,9 +53,9 @@ fn linked_body(source: &str) -> (String, Vec<Link>) {
         let Event::Start(Tag::Link { dest_url, .. }) = event else {
             continue;
         };
-        if !web_url(&dest_url) {
+        let Some(url) = telegram_url(&dest_url) else {
             continue;
-        }
+        };
         let mut label = String::new();
         for (event, _) in parser.by_ref() {
             match event {
@@ -55,7 +70,7 @@ fn linked_body(source: &str) -> (String, Vec<Link>) {
         body.push_str(if label.is_empty() { &dest_url } else { &label });
         links.push(Link {
             bytes: start..body.len(),
-            url: dest_url.into_string(),
+            url: url.into(),
         });
         copied = range.end;
     }
