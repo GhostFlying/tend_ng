@@ -10,7 +10,7 @@ const names = (await readdir(assets))
   .filter((name) => /^.+-[\w-]{8}\.(js|css)$/.test(name))
   .sort();
 const html = (await readFile(entry, "utf8")).replace(
-  /^ {4}<meta name="tend-web-build" content="[a-f0-9]{64}">\n/m,
+  /^ {4}<meta name="tend-web-build" content="[a-f0-9]{64}"(?: data-main-chat-draft="1")?>\n/m,
   "",
 );
 // Names from Vite cover entry, lazy chunks and CSS. Include the unmarked
@@ -22,7 +22,7 @@ await writeFile(
   entry,
   html.replace(
     "</head>",
-    `  <meta name="tend-web-build" content="${revision}">\n  </head>`,
+    `  <meta name="tend-web-build" content="${revision}" data-main-chat-draft="1">\n  </head>`,
   ),
 );
 for (const name of names) {

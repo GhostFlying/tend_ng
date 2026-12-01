@@ -10,10 +10,12 @@ const {
   TEND_TOKEN: token,
   TEND_LIVE_DIST: live,
   TEND_NEXT_DIST: next,
+  TEND_LEGACY_DIST: beforeUpdateSupport,
   TEND_SCREENSHOTS: screenshots,
 } = process.env;
 assert(url && token && live && next);
 const width = Number(process.argv[2]);
+const scenario = process.argv[3];
 const mobile = width === 390;
 const browser = await chromium.launch({ args: ["--no-proxy-server"] });
 const context = await browser.newContext({
@@ -39,6 +41,7 @@ const revision = () =>
     .locator('meta[name="tend-web-build"]')
     .getAttribute("content", { timeout: 500 });
 const offer = page.getByText("发现 Web 新版本", { exact: true });
+const send = page.getByRole("button", { name: "发送", exact: true });
 const prompt = "请看看这份设计稿和验收说明。";
 const textFile = {
   name: "刷新后保留的说明.txt",
@@ -64,9 +67,9 @@ async function login() {
   await page.getByRole("button", { name: "连接", exact: true }).click();
   await page.locator("#message-fixture-60").waitFor();
 }
-async function publish() {
-  await cp(join(next, "assets"), join(live, "assets"), { recursive: true });
-  await copyFile(join(next, "index.html"), join(live, "index.next"));
+async function publish(dist = next) {
+  await cp(join(dist, "assets"), join(live, "assets"), { recursive: true });
+  await copyFile(join(dist, "index.html"), join(live, "index.next"));
   await rename(join(live, "index.next"), join(live, "index.html"));
 }
 async function nav(href) {
@@ -116,6 +119,34 @@ async function stage() {
   return reply.innerText();
 }
 
+function checkDraftPointer() {
+  return page.evaluate(() =>
+    sessionStorage.getItem("tend.main-chat-refresh.v1"),
+  );
+}
+
+async function detectNow() {
+  await visibility(true);
+  await Promise.all([page.waitForResponse(rootCheck), visibility(false)]);
+}
+
+async function rollbackWhileOffered(current, quoted) {
+  if (!beforeUpdateSupport) return;
+  await publish(beforeUpdateSupport);
+  await update.click();
+  await page
+    .getByText("没有刷新。当前无法确认新版能恢复草稿，请稍后再试。")
+    .waitFor();
+  assert.equal(await revision(), current);
+  assert.equal(await editor.inputValue(), prompt);
+  assert.equal(await reply.innerText(), quoted);
+  await files.getByText(image.name, { exact: true }).waitFor();
+  assert.equal(await checkDraftPointer(), null);
+  await publish();
+  await detectNow();
+  await offer.waitFor();
+}
+
 async function updateAware(current) {
   const mutations = [];
   page.on("request", (request) => {
@@ -129,8 +160,7 @@ async function updateAware(current) {
   });
   const quoted = await stage();
   // Establish a full read of the initial revision before switching the Server.
-  await visibility(true);
-  await Promise.all([page.waitForResponse(rootCheck), visibility(false)]);
+  await detectNow();
   assert.equal(await offer.count(), 0);
   await publish();
   if (mobile) {
@@ -161,6 +191,7 @@ async function updateAware(current) {
   }
 
   if (!mobile) {
+    await rollbackWhileOffered(current, quoted);
     const original = await page.evaluateHandle(() =>
       Object.getOwnPropertyDescriptor(globalThis, "indexedDB"),
     );
@@ -205,25 +236,25 @@ async function updateAware(current) {
   await editor.waitFor();
   await files.getByText(image.name, { exact: true }).waitFor();
   await files.getByText(textFile.name, { exact: true }).waitFor();
-  await reply.waitFor();
+  await page.locator("#message-fixture-60").waitFor();
+  await page.waitForFunction(
+    (expected) =>
+      document.querySelector(".composer-reply")?.innerText === expected,
+    quoted,
+  );
   assert.equal(await reply.innerText(), quoted);
   assert.equal(await editor.inputValue(), prompt);
   assert.notEqual(await revision(), current);
   assert.equal(await update.count(), 0);
   assert.equal(mutations.length, 0);
-  assert.equal(
-    await page.evaluate(() =>
-      sessionStorage.getItem("tend.main-chat-refresh.v1"),
-    ),
-    null,
-  );
+  assert.equal(await checkDraftPointer(), null);
 
   const sent = page.waitForResponse(
     (response) =>
       response.url() === `${url}/api/v1/chats/main/messages` &&
       response.request().method() === "POST",
   );
-  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await send.click();
   const response = await sent;
   assert(response.ok());
   assert.equal(response.request().postDataJSON().reply_to, "fixture-60");
@@ -247,14 +278,131 @@ async function updateAware(current) {
   );
 }
 
+async function pendingAcrossNavigation(current) {
+  const putStarted = Promise.withResolvers();
+  const releasePut = Promise.withResolvers();
+  const postCommitted = Promise.withResolvers();
+  const releasePost = Promise.withResolvers();
+  const posts = [];
+  let uploads = 0;
+  await page.route("**/api/v1/chats/main/uploads/**", async (route) => {
+    if (++uploads === 1) {
+      putStarted.resolve();
+      await releasePut.promise;
+    }
+    await route.continue();
+  });
+  await page.route(`${url}/api/v1/chats/main/messages`, async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    posts.push(route.request().postDataJSON());
+    if (posts.length !== 1) return route.continue();
+    const response = await route.fetch();
+    assert(response.ok());
+    postCommitted.resolve();
+    await releasePost.promise;
+    // The Server accepted the send, but the original UI cannot read its receipt.
+    await route.fulfill({ response, body: "{} invalid receipt" });
+  });
+  await page.evaluate(() => {
+    let low = 0;
+    let high = 10_500_000;
+    while (high - low > 1) {
+      const mid = Math.floor((high + low) / 2);
+      try {
+        sessionStorage.setItem("fixture-fill", "x".repeat(mid));
+        low = mid;
+      } catch {
+        high = mid;
+      }
+    }
+    // Leave room for the handoff pointer but not the pending-message JSON.
+    sessionStorage.setItem("fixture-fill", "x".repeat(low - 110));
+  });
+  await stage();
+  await send.click();
+  await putStarted.promise;
+  await publish();
+  await nav("/issues");
+  await nav("/");
+  await offer.waitFor();
+  assert.equal(
+    await update.isDisabled(),
+    true,
+    "upload outlives its old Composer",
+  );
+  releasePut.resolve();
+  await postCommitted.promise;
+  assert.equal(await update.isDisabled(), true, "receipt still outstanding");
+  assert.equal(
+    await page.evaluate(() =>
+      sessionStorage.getItem("tend.pending-message.v1"),
+    ),
+    null,
+  );
+  releasePost.resolve();
+  await page.waitForFunction(() =>
+    [...document.querySelectorAll("button")].some(
+      (button) => button.textContent === "保留草稿并刷新" && !button.disabled,
+    ),
+  );
+  await nav("/issues");
+  await nav("/");
+  await offer.waitFor();
+  await files.getByText(image.name, { exact: true }).waitFor();
+  assert.equal(await editor.inputValue(), prompt);
+
+  const navigate = page.waitForNavigation({ waitUntil: "domcontentloaded" });
+  await update.click();
+  await navigate;
+  await files.getByText(image.name, { exact: true }).waitFor();
+  assert.notEqual(await revision(), current);
+  assert.equal(await editor.inputValue(), prompt);
+  assert.equal(await checkDraftPointer(), null);
+  assert.equal(
+    await page.evaluate(() =>
+      sessionStorage.getItem("tend.pending-message.v1"),
+    ),
+    null,
+  );
+  await nav("/issues");
+  await nav("/");
+  await files.getByText(image.name, { exact: true }).waitFor();
+  assert.equal(await editor.inputValue(), prompt);
+  assert.equal(posts.length, 1);
+  assert.equal(uploads, 2);
+  const retry = page.waitForResponse(
+    (response) =>
+      response.url() === `${url}/api/v1/chats/main/messages` &&
+      response.request().method() === "POST",
+  );
+  await send.click();
+  assert((await retry).ok());
+  await files.waitFor({ state: "hidden" });
+  assert.deepEqual(posts, [posts[0], posts[0]]);
+  assert.equal(uploads, 2);
+  const history = await page.request.get(`${url}/api/v1/chats/main/messages`);
+  assert(history.ok());
+  const { messages } = await history.json();
+  assert.equal(messages.filter((item) => item.text === prompt).length, 1);
+  console.log(
+    "PASS main send remains locked across SPA upload/receipt; quota fallback preserves exact retry across refresh and SPA",
+  );
+}
+
 try {
-  if (!mobile) await page.clock.install();
+  if (!mobile && scenario === "update") await page.clock.install();
   await login();
   const current = (await page.locator('meta[name="tend-web-build"]').count())
     ? await revision()
     : null;
-  if (current) await updateAware(current);
-  else await legacy();
+  if (scenario === "legacy") {
+    assert.equal(current, null);
+    await legacy();
+  } else {
+    assert(current);
+    if (scenario === "retry") await pendingAcrossNavigation(current);
+    else await updateAware(current);
+  }
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();

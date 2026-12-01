@@ -6,6 +6,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import type { FormEvent, ReactNode, RefObject } from "react";
 import {
@@ -52,6 +53,7 @@ import { IssueReviewReceipts } from "./IssueReviewReceipts";
 import { pollChat } from "./chatPolling";
 import { useMainChatComposer } from "./mainChatComposer";
 import {
+  armRefreshDraft,
   discardRefreshDraft,
   loadRefreshDraft,
   refreshDraftId,
@@ -166,6 +168,20 @@ type FailedSend = {
 // browser storage is unavailable. A new explicit send replaces this record.
 const unconfirmedSends = new Map<string, ActiveSend | FailedSend>();
 
+// Upload begins before startMessageSend and can outlive its Composer during
+// SPA navigation. Hold the same document-wide slot through receipt settlement.
+let mainSendBusy = false;
+const mainSendListeners = new Set<() => void>();
+const isMainSendBusy = () => mainSendBusy;
+function subscribeMainSend(listener: () => void) {
+  mainSendListeners.add(listener);
+  return () => mainSendListeners.delete(listener);
+}
+function setMainSendBusy(busy: boolean) {
+  mainSendBusy = busy;
+  for (const listener of mainSendListeners) listener();
+}
+
 function retryMessage(outcome: FailedSend["failure"]) {
   return outcome === "retry"
     ? "暂时无法确认收件，再次发送会沿原消息重试。"
@@ -184,18 +200,22 @@ function savedMessage(chat: string, issue?: string): PendingMessage | null {
   }
 }
 
+function persistPending(key: string, message: PendingMessage) {
+  try {
+    sessionStorage.setItem(key, JSON.stringify(message));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function startMessageSend(
   key: string,
   message: PendingMessage,
   issue: string | undefined,
   chat: string,
 ): ActiveSend {
-  let saved = true;
-  try {
-    sessionStorage.setItem(key, JSON.stringify(message));
-  } catch {
-    saved = false;
-  }
+  const saved = persistPending(key, message);
   const receipt = sendMessage(message, issue, chat).then<
     SendOutcome,
     SendOutcome
@@ -715,6 +735,8 @@ function Composer({
     return record && "receipt" in record ? record : undefined;
   });
   const acceptsFiles = !issue && !standalone && chatId === "main";
+  const mainBusy =
+    useSyncExternalStore(subscribeMainSend, isMainSendBusy) && acceptsFiles;
   const update = useWebUpdate(acceptsFiles);
   const filePicker = useRef<HTMLInputElement>(null);
   const uploadingNow = useRef(false);
@@ -758,6 +780,15 @@ function Composer({
 
   const applyDraft = useEffectEvent((draft: RefreshDraft, id: string) => {
     attempt.current = draft.attempt;
+    if (draft.attempt) {
+      const failure = persistPending(key, draft.attempt)
+        ? "retry"
+        : "retry-unsaved";
+      // Keep the original operation alive on a SPA remount even if there was
+      // only enough session storage for the short refresh handoff pointer.
+      unconfirmedSends.set(key, { message: draft.attempt, failure });
+      setError(retryMessage(failure));
+    }
     setText(draft.text);
     setFiles(draft.files);
     onRestoreReply?.(draft.replyId);
@@ -803,12 +834,7 @@ function Composer({
   }
 
   async function refreshWeb() {
-    if (
-      !editingLocked ||
-      editingLocked.current ||
-      sending ||
-      uploadingNow.current
-    )
+    if (!editingLocked || editingLocked.current || sending || isMainSendBusy())
       return;
     if (composing.current) {
       setError("请先完成当前文字输入，再刷新。");
@@ -821,21 +847,36 @@ function Composer({
     setError("");
     const href = window.location.href;
     let id: string | undefined;
+    const saveFailed = "没有刷新。暂时无法保存草稿，请稍后重试。";
+    let failure = saveFailed;
     try {
-      if (text || replyId || files.length || attempt.current)
-        id = await saveRefreshDraft(
-          { text, replyId, files, attempt: attempt.current },
-          controller.signal,
-        );
+      const pendingAttempt =
+        unconfirmedSends.get(key)?.message ?? attempt.current;
+      if (text || replyId || files.length || pendingAttempt)
+        id = await saveRefreshDraft({
+          text,
+          replyId,
+          files,
+          attempt: pendingAttempt,
+        });
       controller.signal.throwIfAborted();
+      failure = "没有刷新。当前无法确认新版能恢复草稿，请稍后再试。";
+      if (!(await update.confirm(controller.signal)))
+        throw new Error("Incompatible Web version");
+      if (isMainSendBusy()) {
+        failure = "没有刷新。请等当前消息发送完成，再刷新。";
+        throw new Error("Send in progress");
+      }
       if (window.location.href !== href) throw new Error("Page changed");
+      failure = saveFailed;
+      if (id) armRefreshDraft(id);
       window.location.reload();
     } catch {
       if (id) void discardRefreshDraft(id).catch(() => {});
       if (!controller.signal.aborted) {
         editingLocked.current = false;
         setRefreshing(false);
-        setError("没有刷新。暂时无法保存草稿，请稍后重试。");
+        setError(failure);
       }
     } finally {
       if (preparing.current === controller) preparing.current = null;
@@ -876,12 +917,15 @@ function Composer({
       uploadingNow.current ||
       sending ||
       editingLocked?.current ||
+      (acceptsFiles && isMainSendBusy()) ||
       (record && "receipt" in record)
     )
       return;
     uploadingNow.current = true;
+    if (acceptsFiles) setMainSendBusy(true);
     setUploading(true);
     setError("");
+    let active: ActiveSend | undefined;
     try {
       const attachmentIds: string[] = [];
       for (const item of files) {
@@ -895,7 +939,7 @@ function Composer({
           );
       }
       const quote = replyId ?? undefined;
-      const previous = attempt.current;
+      const previous = record?.message ?? attempt.current;
       const message: PendingMessage =
         previous?.text === value &&
         previous.reply_to === quote &&
@@ -914,10 +958,15 @@ function Composer({
                 : {}),
             };
       attempt.current = message;
-      setDelivery(startMessageSend(key, message, issue, chatId));
+      active = startMessageSend(key, message, issue, chatId);
+      setDelivery(active);
     } catch (reason) {
       setError(`附件尚未发送：${errorText(reason)}`);
     } finally {
+      if (acceptsFiles) {
+        if (active) void active.receipt.then(() => setMainSendBusy(false));
+        else setMainSendBusy(false);
+      }
       uploadingNow.current = false;
       setUploading(false);
     }
@@ -985,7 +1034,7 @@ function Composer({
             <button
               type="button"
               className="text-button"
-              disabled={sending || refreshing}
+              disabled={sending || mainBusy || refreshing}
               onClick={() => void refreshWeb()}
             >
               保留草稿并刷新
@@ -1143,7 +1192,12 @@ function Composer({
               type="submit"
               className="send"
               aria-label="发送"
-              disabled={sending || draftBusy || (!text.trim() && !files.length)}
+              disabled={
+                sending ||
+                mainBusy ||
+                draftBusy ||
+                (!text.trim() && !files.length)
+              }
             >
               <svg
                 aria-hidden="true"

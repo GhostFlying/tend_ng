@@ -65,10 +65,7 @@ async function transaction<T>(
   }
 }
 
-export async function saveRefreshDraft(
-  draft: RefreshDraft,
-  signal: AbortSignal,
-) {
+export async function saveRefreshDraft(draft: RefreshDraft) {
   const id = crypto.randomUUID();
   const now = Date.now();
   const files = draft.files.map((file) =>
@@ -83,14 +80,11 @@ export async function saveRefreshDraft(
     };
     return store.put(record);
   });
-  try {
-    signal.throwIfAborted();
-    sessionStorage.setItem(handoff, id);
-  } catch (error) {
-    await discardRefreshDraft(id).catch(() => {});
-    throw error;
-  }
   return id;
+}
+
+export function armRefreshDraft(id: string) {
+  sessionStorage.setItem(handoff, id);
 }
 
 export async function loadRefreshDraft(id: string): Promise<RefreshDraft> {
