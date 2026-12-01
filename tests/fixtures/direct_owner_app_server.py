@@ -176,6 +176,70 @@ elif title == "review":
         [result] = [item for item in inputs if item["kind"] == "review_finished"]
         assert result["result"]["conclusion"] == "Fixture candidate is correct."
         publish(f"Independent review returned to {task}.")
+elif title == "dry-run":
+    assert direct
+    assert "If the user names a stage as the delivery endpoint" in instructions
+    assert "A stage named as the delivery endpoint is not a stage delivery." in instructions
+    assert "withdraw any ordinary Attention that the clarification has made obsolete" in instructions
+    assert "release approval is required later" in assignment["work"]["objective"]
+    assert "original dispatch required user review" in assignment["work"]["objective"]
+    state_file = root / "dry-run-question.json"
+    if not inputs:
+        attention = tool("tend_request_attention",
+                         question="Submit the platform change now?",
+                         context="The ordinary submission is waiting for a decision.",
+                         options=["Submit the platform change.", "Stop before submission."])
+        state_file.write_text(json.dumps({"attention": attention["operation_id"],
+                                          "task": task}))
+    else:
+        original = json.loads(state_file.read_text())
+        assert assignment["task_id"] == original["task"]
+        assert not any(item["kind"] == "attention_answered" for item in inputs), inputs
+        facts = [item for item in inputs if item["kind"] == "external_fact"]
+        if facts:
+            [fact] = facts
+            assert fact["fact"]["head_sha"] == "d" * 40
+            assert fact["fact"]["check"] == "dry-run"
+            assert fact["fact"]["state"] == "success"
+            assert (Path.cwd() / "dry-run-submitted.txt").is_file()
+            publish("Dry-run pass reached after the authorized ordinary submission; "
+                    "no release decision requested.")
+        else:
+            [message] = [item for item in inputs if item["kind"] == "issue_message"]
+            assert message["message"]["author"] == "user"
+            assert message["message"]["text"] == "Advance automatically except for review and sizecheck."
+            assert "tend_withdraw_attention" in tools
+            tool("tend_withdraw_attention", attention_id=original["attention"],
+                 reason="The latest verified user clarification makes this question obsolete.",
+                 feedback_message_id=message["message"]["id"])
+            (Path.cwd() / "dry-run-submitted.txt").write_text("ordinary submit complete\n")
+            tool("tend_waitfor", event="ci", state="success", head_sha="d" * 40,
+                 check="dry-run", url="https://github.com/example/guide/pull/83")
+elif title == "approval":
+    assert direct
+    assert "If the user names a stage as the delivery endpoint" in instructions
+    if not inputs:
+        tool("tend_waitfor", event="ci", state="success", head_sha="e" * 40,
+             check="release-gate", url="https://github.com/example/guide/pull/84")
+    else:
+        facts = [item for item in inputs if item["kind"] == "external_fact"]
+        decisions = [item for item in inputs if item["kind"] == "attention_answered"]
+        if facts:
+            [fact] = facts
+            assert fact["fact"]["head_sha"] == "e" * 40
+            assert fact["fact"]["check"] == "release-gate"
+            assert fact["fact"]["state"] == "success"
+            tool("tend_request_attention",
+                 question="Approve the release after the dry-run pass? Action: approve the release. "
+                          "Handler: the user. Evidence: dry-run pass reached for the example change.",
+                 context="Action: approve the release. Handler: the user. "
+                         "Evidence: dry-run pass reached for the example change.",
+                 options=["Approve the release.", "Stop after the dry-run pass."])
+        else:
+            [decision] = decisions
+            assert decision["user_message_id"], decision
+            assert decision["answer"] == "Approve the release.", decision
+            publish("Release approval received after the dry-run pass.")
 elif owner["category"] == "review":
     assert assignment["review"]["author_workspace"] == f"workspaces/{assignment['parent_issue_id']}"
     assert "tend_report_result" not in tools and "tend_delegate_work" not in tools

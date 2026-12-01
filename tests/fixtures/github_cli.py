@@ -53,6 +53,27 @@ number = int(args["number"])
 with (root / "github-reads").open("a") as log:
     log.write(f"{number}\n")
 
+if number in {83, 84}:
+    kind, sha, check = (("dry-run", "d" * 40, "dry-run") if number == 83
+                        else ("approval", "e" * 40, "release-gate"))
+    status = (root / f"{kind}-status").read_text().strip() \
+        if (root / f"{kind}-status").is_file() else "pending"
+    state = "SUCCESS" if status == "success" else "PENDING"
+    print(json.dumps({"data": {"repository": {"pullRequest": {
+        "title": f"{kind} fixture", "state": "OPEN", "isDraft": False,
+        "headRefOid": sha, "headRefName": f"{kind}-branch",
+        "headRepository": {"nameWithOwner": "Example/Guide"},
+        "commits": {"nodes": [{"commit": {"oid": sha, "statusCheckRollup": {
+            "state": state,
+            "contexts": {"nodes": [{
+                "name": check, "databaseId": number,
+                "status": "COMPLETED" if state == "SUCCESS" else "IN_PROGRESS",
+                "conclusion": "SUCCESS" if state == "SUCCESS" else None,
+            }]},
+        }}}]},
+    }}}}))
+    sys.exit(0)
+
 if number == 99:
     deadline = time.monotonic() + 7
     while not (root / "release-denied-pr").exists():

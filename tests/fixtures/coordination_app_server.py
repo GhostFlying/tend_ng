@@ -177,12 +177,31 @@ if "tend_delegate_work" in tools:
     assert "Leave the original question unanswered" in instructions
     assert "Do not answer for the user or replace the child question with a new one." in instructions
     assert "Use tend_request_attention only for a new question of your own." in instructions
+    assert "Before opening a human Attention" in instructions
+    assert "only a future-stage condition" in instructions
+    assert "does not itself justify a question now" in instructions
+    assert "supported GitHub PR/CI conditions" in instructions
+    assert "keep an unsupported external state pending" in instructions
+    assert "Open tend_request_attention only when the current step genuinely needs the user" in instructions
+    assert "withdraw any ordinary Attention that the clarification has made obsolete" in instructions
+    assert "do not treat an ordinary Attention as a structured proposal" in instructions
 elif worker:
     assert "Deliver investigations directly by default." in instructions
     assert "only if the user explicitly asks for it or new evidence could change a key conclusion" in instructions
     assert "Attribute a decision to the user only when the input directly shows that the user answered" in instructions
     assert "user_message_id or user_text on an attention_answered input" in instructions
     assert "report the decision itself without saying the user decided or requested it" in instructions
+    assert "If the user names a stage as the delivery endpoint" in instructions
+    assert "carry the work to that stage within the existing authorization" in instructions
+    assert "verify the actual gate for the current step" in instructions
+    assert "only a future-stage condition" in instructions
+    assert "does not itself justify a question now" in instructions
+    assert "Open tend_request_attention only when the current step genuinely needs the user" in instructions
+    assert "the exact action, the responsible person, and the evidence" in instructions
+    assert "supported GitHub PR/CI conditions" in instructions
+    assert "keep an unsupported external state pending" in instructions
+    assert "withdraw any ordinary Attention that the clarification has made obsolete" in instructions
+    assert "do not treat an ordinary Attention as a structured proposal" in instructions
 respond(start, {"thread": {"id": thread_id}})
 turn = request("turn/start")
 items = turn["params"]["input"]

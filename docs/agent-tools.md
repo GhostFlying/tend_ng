@@ -11,6 +11,7 @@
 - **PR 关联。** Agent 可以登记本次工作的 GitHub PR 或 Codebase MR URL，也可以引用已有 Task 或 worktree 发起分支补查。两种操作都沿目标 Issue 保存关联，并沿原操作 ID 查询结果。 [PR 与 Issue 关联](design.md#pr-与-issue-关联)
 - **信息来源。** Router 在 Server 本地查询 Issue 及其持久关联记录。Runner 上的 Agent 断线时可读随输入带来的工作快照和本地回执。若需要最新的 Server 事实，查询可以异步提交，并按原请求读取结果。工具结果标明事实的来源和待同步状态。
 - **逐级上报。** Agent 可以沿 Issue 的委派关系上报具体问题，附原 Issue、已有证据和影响。Issue Agent 用 `tend_answer_child_attention` 回答权限内的子问题。确需用户决定时，用 `tend_escalate_attention` 传原 `attention_id`，原问题保持未答，Router 沿原 ID 发布。只有 Issue Agent 自己的新问题才用 `tend_request_attention`。顶层交付仍由 Router 在原 Chat 回报。 [逐级上报与用户决策](chat-routing.md#逐级上报与用户决策)
+- **人工 Attention 的门槛。** `tend_request_attention` 只用于当前步骤确实需要用户本人决定、执行或扩大授权的事项。平台或工具返回 approval 等字样时，先核实当前步骤实际生效的门槛、责任方和是否可等待；后续阶段审批、含糊提示及已被最新用户原话更新的旧要求不单独构成提问理由。GitHub PR/CI 条件可用 `tend_waitfor` 或 `tend_subscribe`；其他平台使用其已授权等待或只读观察，无法等待时保持真实未决状态。问题中写明具体动作、处理人和证据。最新用户原话已在当前 Issue 范围内授权普通提交时，直接推进并用 `tend_withdraw_attention` 收掉已过时的普通 Attention，不等待重复命令，也不把它当成结构化提案。 [当前步骤审批门槛](plans/owner-approval-gate-guidance.md)
 - **取消转达。** Agent 依据原取消范围向自己委派的子项传达取消，使用工具向明确的 Task 提交停止控制，并按原操作查询受理、送达及实际停妥证据。 [取消与逐级停止](task-lifecycle.md#取消与逐级停止)
 - **审阅记录。** Work Agent 在当前工作子 Issue 登记原生 subagent 审阅的候选、范围和结论，并关联 Runner 观察到的子 thread 和结果。Runner 依据 App Server 的原生终态或历史确认执行状态。 [独立审阅](task-lifecycle.md#独立审阅)
 

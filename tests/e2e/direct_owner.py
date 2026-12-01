@@ -20,6 +20,12 @@ CI = "Merge the example change and wait for green CI on remote main."
 MULTI = "Coordinate two independent deliverables in example."
 REVIEW = "Investigate example and get an independent review if necessary."
 STAGE = "Deliver an example plan, then wait for my decision."
+DRY_RUN = ("Advance the example change to the dry-run pass endpoint. "
+           "The platform says release approval is required later; do not merge.")
+DRY_RUN_AUTH = "Advance automatically except for review and sizecheck."
+APPROVAL = ("Advance the example change to the dry-run pass endpoint, "
+            "then ask me to approve the release.")
+APPROVAL_REPLY = "Approve the release."
 LEGACY = "Dispatch legacy example work."
 PULL = "https://github.com/example/guide/pull/82"
 
@@ -200,6 +206,109 @@ def exercise(server_bin, cli_bin, runner_bin, root, legacy_bin):
             assert reopened["task_id"] != merged_task and reopened["placement"]["runner_id"] == "next-runner"
             assert reopened["placement"]["agent"]["id"] == "worker"
 
+            dry_run_message, dry_run = send(DRY_RUN)
+            dry_run_waiting_attention = state(dry_run, "waiting")
+            assert dry_run_waiting_attention["run"]["phase"].get("waiting_for_attention")
+            [(stale_id,)] = sql("server", "SELECT id FROM attentions WHERE issue_id = ?", dry_run)
+            wait_for(lambda: cli("attention", "read", "main", stale_id)["state"],
+                     lambda state: state == "awaiting_user")
+            assert sql("server", "SELECT json_extract(request, '$.proposal') FROM attentions "
+                                 "WHERE id = ?", stale_id) == [(None,)]
+            (root / "dry-run-status").unlink(missing_ok=True)
+            clarification = cli("issue", "message", dry_run, DRY_RUN_AUTH)["message_id"]
+            dry_run_waiting = wait_for(
+                lambda: cli("issue", "read", dry_run),
+                lambda view: view["status"] == "waiting"
+                and view["task_id"] == dry_run_waiting_attention["task_id"]
+                and view["run"]["phase"].get("waiting_for_external"))
+            dry_run_url = "https://github.com/example/guide/pull/83"
+            wait_for(lambda: sql("server", "SELECT json_extract(fact, '$.state') FROM external_facts "
+                                          "WHERE url = ? AND json_extract(fact, '$.event') = 'ci' "
+                                          "AND json_extract(fact, '$.check') = 'dry-run'", dry_run_url),
+                     lambda rows: "pending" in {row[0] for row in rows})
+            assert sql("server", "SELECT count(*) FROM external_deliveries d "
+                                 "JOIN external_watches w ON w.id = d.watch_id WHERE w.task_id = ?",
+                       dry_run_waiting["task_id"]) == [(0,)]
+            assert sql("server", "SELECT count(*) FROM external_batches WHERE task_id = ?",
+                       dry_run_waiting["task_id"]) == [(0,)]
+            withdrawn = cli("attention", "read", "main", stale_id)
+            assert withdrawn["state"] == "withdrawn"
+            assert withdrawn["withdrawal"]["feedback_message_id"] == clarification
+            assert sql("server", "SELECT answer_input_id FROM attentions WHERE id = ?",
+                       stale_id) == [(None,)]
+            assert sql("server", "SELECT count(*) FROM attentions WHERE issue_id = ?",
+                       dry_run) == [(1,)]
+            (root / "dry-run-status").write_text("success\n")
+            sql("server", "UPDATE pulls SET due_at = 0 WHERE url = ?", dry_run_url)
+            wait_for(lambda: sql("server", "SELECT json_extract(fact, '$.state') FROM external_facts "
+                                          "WHERE url = ? AND json_extract(fact, '$.event') = 'ci' "
+                                          "AND json_extract(fact, '$.check') = 'dry-run'", dry_run_url),
+                     lambda rows: "success" in {row[0] for row in rows})
+            wait_for(lambda: sql("server", "SELECT due_at FROM external_batches WHERE task_id = ?",
+                                 dry_run_waiting["task_id"]), bool)
+            sql("server", "UPDATE external_batches SET due_at = 0 WHERE task_id = ?",
+                dry_run_waiting["task_id"])
+            dry_run_done = state(dry_run, "completed")
+            assert dry_run_done["task_id"] == dry_run_waiting_attention["task_id"]
+            assert dry_run_done["issue_state"] == "closed"
+            assert sql("server", "SELECT count(*) FROM attentions WHERE issue_id = ?",
+                       dry_run) == [(1,)]
+            report(dry_run_message, "Dry-run pass reached after the authorized ordinary submission; "
+                                    "no release decision requested.")
+
+            (root / "approval-status").unlink(missing_ok=True)
+            approval_message, approval = send(APPROVAL)
+            approval_gate = state(approval, "waiting")
+            assert approval_gate["run"]["phase"].get("waiting_for_external")
+            assert sql("server", "SELECT count(*) FROM attentions WHERE issue_id = ?",
+                       approval) == [(0,)]
+            approval_url = "https://github.com/example/guide/pull/84"
+            wait_for(lambda: sql("server", "SELECT json_extract(fact, '$.state') FROM external_facts "
+                                          "WHERE url = ? AND json_extract(fact, '$.event') = 'ci' "
+                                          "AND json_extract(fact, '$.check') = 'release-gate'", approval_url),
+                     lambda rows: "pending" in {row[0] for row in rows})
+            assert sql("server", "SELECT count(*) FROM external_deliveries d "
+                                 "JOIN external_watches w ON w.id = d.watch_id WHERE w.task_id = ?",
+                       approval_gate["task_id"]) == [(0,)]
+            assert sql("server", "SELECT count(*) FROM external_batches WHERE task_id = ?",
+                       approval_gate["task_id"]) == [(0,)]
+            (root / "approval-status").write_text("success\n")
+            sql("server", "UPDATE pulls SET due_at = 0 WHERE url = ?", approval_url)
+            wait_for(lambda: sql("server", "SELECT json_extract(fact, '$.state') FROM external_facts "
+                                          "WHERE url = ? AND json_extract(fact, '$.event') = 'ci' "
+                                          "AND json_extract(fact, '$.check') = 'release-gate'", approval_url),
+                     lambda rows: "success" in {row[0] for row in rows})
+            wait_for(lambda: sql("server", "SELECT due_at FROM external_batches WHERE task_id = ?",
+                                 approval_gate["task_id"]), bool)
+            sql("server", "UPDATE external_batches SET due_at = 0 WHERE task_id = ?",
+                approval_gate["task_id"])
+            approval_wait = wait_for(lambda: cli("issue", "read", approval),
+                                     lambda view: view["status"] == "waiting"
+                                     and view["task_id"] == approval_gate["task_id"]
+                                     and view["run"]["phase"].get("waiting_for_attention"))
+            assert sql("server", "SELECT count(*) FROM attentions WHERE issue_id = ?",
+                       approval) == [(1,)]
+            question = report(approval_message, "Action: approve the release.")
+            assert "Approve the release after the dry-run pass?" in question["text"]
+            assert "Action: approve the release." in question["text"]
+            assert "Handler: the user." in question["text"]
+            assert "Evidence: dry-run pass reached for the example change." in question["text"]
+            [(request, context)] = sql(
+                "server", "SELECT json_extract(request, '$.question'), json_extract(request, '$.context') "
+                          "FROM attentions WHERE issue_id = ?", approval)
+            assert "Approve the release after the dry-run pass?" in request
+            assert "Action: approve the release." in request
+            assert "Handler: the user." in request
+            assert "Evidence: dry-run pass reached for the example change." in request
+            assert "Action: approve the release." in context
+            assert "Handler: the user." in context
+            assert "Evidence: dry-run pass reached for the example change." in context
+            cli("chat", "send", "main", APPROVAL_REPLY, "--reply-to", question["id"])
+            approved = state(approval, "completed")
+            assert approved["task_id"] == approval_wait["task_id"]
+            assert approved["issue_state"] == "closed"
+            report(approval_message, "Release approval received after the dry-run pass.")
+
             start("other", {**config, "runner_id": "other-runner", "host_id": "other-host",
                             "workspace_root": str(root / "other.runs"),
                             "agents": [config["agents"][1]]})
@@ -262,13 +371,13 @@ def exercise(server_bin, cli_bin, runner_bin, root, legacy_bin):
             report(stage_message, "The delivered plan was confirmed.")
             usage = cli("agent", "implementation-usage", "--range", "all")
             tiers = {row["category"]: row for row in usage["tiers"]}
-            assert usage["totals"] == {"router": {"count": 2, "share": 1.0},
+            assert usage["totals"] == {"router": {"count": 4, "share": 1.0},
                                        "owner": {"count": 2, "share": 1.0}}, usage
-            assert tiers["implementation"]["router"] == {"count": 1, "share": 0.5}
-            assert tiers["implementation-economy"]["router"] == {"count": 1, "share": 0.5}
+            assert tiers["implementation"]["router"] == {"count": 3, "share": 0.75}
+            assert tiers["implementation-economy"]["router"] == {"count": 1, "share": 0.25}
             assert tiers["implementation"]["owner"] == {"count": 2, "share": 1.0}
             for source, tier, expected in (
-                ("router", "implementation", {merge}),
+                ("router", "implementation", {merge, dry_run, approval}),
                 ("router", "implementation-economy", {ci}),
                 ("owner", "implementation", {row[0] for row in sql(
                     "server", "SELECT id FROM issues WHERE parent_issue_id=?", multi)}),
@@ -279,6 +388,7 @@ def exercise(server_bin, cli_bin, runner_bin, root, legacy_bin):
                             "--through", str(usage["window"]["through"]))
                 assert drill["window"] == usage["window"]
                 assert {row["issue_id"] for row in drill["issues"]} == expected, drill
+
         except BaseException:
             for name, _ in processes:
                 print((root / f"{name}.log").read_text(), file=sys.stderr, end="")
@@ -300,6 +410,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="tend-direct-owner-") as directory:
         exercise(args.server, args.cli, args.runner, Path(directory), args.legacy_runner)
     print("PASS root ownership, merge-only delivery, exact-SHA CI, reopen after handoff, "
-          "coordination, original-author review, gated stage Attention, and first implementation selections")
+          "coordination, original-author review, gated stage Attention, first implementation selections, "
+          "stale ordinary Attention withdrawal with a dry-run wait, and a genuine release-approval Attention")
     if args.legacy_runner:
         print("PASS real mixed protocol-2 Runners, legacy dispatch, and incompatible successor refusal")

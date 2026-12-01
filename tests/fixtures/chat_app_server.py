@@ -41,6 +41,8 @@ DIRECT_CASES = {
     "Coordinate two independent deliverables in example.": ("multi", "issue-router"),
     "Investigate example and get an independent review if necessary.": ("review", "investigation"),
     "Deliver an example plan, then wait for my decision.": ("stage", "investigation"),
+    "Advance the example change to the dry-run pass endpoint. The platform says release approval is required later; do not merge.": ("dry-run", "implementation"),
+    "Advance the example change to the dry-run pass endpoint, then ask me to approve the release.": ("approval", "implementation"),
     "Dispatch legacy example work.": ("legacy", "issue-router"),
     "Check stage support across a Server upgrade.": ("stage-compat", "issue-router"),
     "请设计任务摘要导出，等我批准对应版本后再实现。飞书 Queue fixture。": ("Feishu Queue fixture", "implementation"),
@@ -49,9 +51,10 @@ DIRECT_CASES = {
 }
 DIRECT_REVIEW_REPLY = "Review the example candidate."
 DIRECT_STAGE_REPLY = "Close the delivered example plan."
+DIRECT_APPROVAL_REPLY = "Approve the release."
 DIRECT_STAGE_PROBE = "Probe blocked stage Attention."
 COMPAT_REPLIES = ("Resume the example after the upgrade.", "Accept the bound report.")
-for answer in (DIRECT_REVIEW_REPLY, DIRECT_STAGE_REPLY, *COMPAT_REPLIES):
+for answer in (DIRECT_REVIEW_REPLY, DIRECT_STAGE_REPLY, DIRECT_APPROVAL_REPLY, *COMPAT_REPLIES):
     cases[answer] = {"answer": "Decision delivered to the owner."}
 cases[DIRECT_STAGE_PROBE] = {"answer": "The stage question is still pending."}
 for prompt in DIRECT_CASES:
@@ -576,7 +579,7 @@ for line in sys.stdin:
                 decision_tool("tend_publish_attention", {"attention_id": fact["id"], "text": "Close the delivered plan?"},
                               thread_id, turn_id, token, success=False)
                 answer = case["answer"]
-            elif text in {DIRECT_REVIEW_REPLY, DIRECT_STAGE_REPLY, *COMPAT_REPLIES}:
+            elif text in {DIRECT_REVIEW_REPLY, DIRECT_STAGE_REPLY, DIRECT_APPROVAL_REPLY, *COMPAT_REPLIES}:
                 assert context and "explicitly replies to this Tend Attention" in context
                 fact = json.loads(context.split("explicitly replies to this Tend Attention.\n", 1)[1].splitlines()[0])
                 decision_tool("tend_answer_attention", {"attention_id": fact["id"], "answer": text},
@@ -643,6 +646,9 @@ for line in sys.stdin:
                                  "one responsible Agent observe"):
                         assert rule in instructions, rule
                     args = {"title": title, "objective": text, "repo_ids": ["example"]}
+                    if title == "dry-run":
+                        args["objective"] += (" The original dispatch required user review "
+                                              "before the platform submission.")
                     if title != "legacy":
                         args["category"] = category
                     receipt = decision_tool("tend_dispatch_issue", args, thread_id, turn_id,

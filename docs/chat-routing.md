@@ -160,7 +160,7 @@ Router 按交付约定和当前对话分别转述各 Issue 的结果，也可以
 
 Router 不在 Server 本机制作交付文件。普通主 Chat 复用 routing-only 的原生生图禁用项，其他普通工具和 Work Agent 的生图能力不变。派发、工作摘要、本机路径和同步中的文件都不代表原件已交付。如果 Router 回合终结时仍未发表含新原件的报告，Server 在原 Chat 回交 Owner 的原报告和附件，保留实际 Router 结算。 [实施及验收计划](plans/main-chat-file-delivery.md)
 
-用户明确要求当前 Issue 交付计划、报告或附件后原地等待确认或审阅时，Router 在派发的持续目标中注明这是阶段交付，等待用户决定是目标的一部分。要求先给用户看设计稿不授权实施稿件提出的变更。Router 先在原 Chat 回报实际结果和附件，再发布通过 `after_report_id` 与报告关联的普通 Attention。无关 Chat 和独立 Attention 不受该依赖阻塞。 若 Router 回合终结仍未发表该阶段报告，即使报告不含新原件，Server 也在原 Chat 回交 Owner 的原报告，并保留 Router 的实际结算。报告真实发布后，关联问题才可继续。交付回执不是整个 Issue 的完成条件，顶层 Issue 保持开放直到用户作答后由 Owner 决定下一步。 [工作委派与 Issue 结案](task-lifecycle.md#工作委派与-issue-结案)
+用户明确要求当前 Issue 交付计划、报告或附件后原地等待确认或审阅时，Router 在派发的持续目标中注明这是阶段交付，等待用户决定是目标的一部分。要求先给用户看设计稿不授权实施稿件提出的变更。Router 先在原 Chat 回报实际结果和附件，再发布通过 `after_report_id` 与报告关联的普通 Attention。无关 Chat 和独立 Attention 不受该依赖阻塞。 若 Router 回合终结仍未发表该阶段报告，即使报告不含新原件，Server 也在原 Chat 回交 Owner 的原报告，并保留 Router 的实际结算。报告真实发布后，关联问题才可继续。交付回执不是整个 Issue 的完成条件，顶层 Issue 保持开放直到用户作答后由 Owner 决定下一步。用户只指定阶段终点、未要求原地等待时，不按阶段交付提问；到达终点后再按实际门槛处理。 [工作委派与 Issue 结案](task-lifecycle.md#工作委派与-issue-结案) · [当前步骤审批门槛](plans/owner-approval-gate-guidance.md)
 
 ### 普通报告的版本历史
 
@@ -183,6 +183,10 @@ Agent 可以用 `tend_post_issue_message` 在当前回合中途留言、主动�
 ## 逐级上报与用户决策
 
 各级 Agent 在自己的责任范围内处理能决定的事项。需要上级判断时，沿委派关系向直接上级上报原问题、已知事实和受影响的工作，保留原 Issue 与证据引用。Issue Agent 在权限内可用 `tend_answer_child_attention` 回答原子 Attention。确需用户决定时，用 `tend_escalate_attention` 传原 `attention_id`，保持原问题未答，不代答也不创建替代问题。只有 Issue Agent 自己的新问题才用 `tend_request_attention`。
+
+用户最新原话和明确交付终点定义当前授权与停点。用户把某阶段指定为交付终点时，Owner 在现有授权内推进到该阶段，不因平台含糊的 approval 字样、后续阶段审批或已被最新原话更新的旧派单评审要求重复提问。遇到审批或类似提示，先核实当前步骤实际生效的门槛、责任方和是否可等待；GitHub PR/CI 条件用已支持的 Tend wait，其他平台使用其已授权等待或只读观察，无法等待时保持真实未决状态。只有当前步骤确需用户本人决定、执行或扩大授权时才开人工 Attention，并写明具体动作、处理人和证据。核实门槛不以先尝试危险或越权操作为前提。
+
+最新用户原话已在当前 Issue 范围内授权普通提交时，Owner 直接完成该提交并用 `tend_withdraw_attention` 收掉已过时的普通 Attention；不等待重复的具体命令，也不把普通 Attention 当成必须按结构化方式批准的提案。被排除的环节及另有证据表明必须由本人执行或批准的门槛继续保留。
 
 顶层 Issue Agent 将需要用户决定的事项提交给 Router，Server 持久记录原话题、责任 Agent、问题、已有证据以及已知的选项和影响。Router 用原 Attention ID 在原 Chat 提问，结合任务优先级、时限和延迟答复的影响安排提醒。用户答复由 Router 沿原决策项送回责任 Agent。Work Agent 只有在输入直接证明用户亲答时才归因给用户，否则只陈述决定。依赖答案的动作等待，其余可做的工作照常推进。
 
