@@ -19,7 +19,7 @@ from issue_chat import WEB
 
 def old_wire(value):
     if isinstance(value, dict):
-        return {key: old_wire(item) for key, item in value.items() if key != "unpriced_requests"}
+        return {key: old_wire(item) for key, item in value.items() if key not in ("unpriced_requests", "cache_hit_sample")}
     if isinstance(value, list):
         return [old_wire(item) for item in value]
     return value
@@ -81,7 +81,7 @@ def run(args, root):
             subprocess.run(["node", WEB / "tests/request-pricing-coverage.mjs", str(number)],
                            env={**local, "TEND_SCREENSHOTS": str(args.evidence)}, check=True, timeout=120)
     assert ledger() == original
-    print("PASS #147 v52 → candidate v54: all previous fields and both raw ledgers unchanged; 52 priced, 4 Feishu unpriced")
+    print("PASS pricing upgrade: all previous fields and both raw ledgers unchanged; 52 priced, 4 Feishu unpriced")
 
 
 if __name__ == "__main__":

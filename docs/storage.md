@@ -1,5 +1,7 @@
 # 数据库存储与访问边界
 
+Server schema 84 从 SQLite 的无冲突请求重建已有模型投影，保留账本与去重归属。模型另存可信正输入与缓存读取同时适用的分子、分母及请求数；全量、时间片、来源和 Issue 使用同一签名增减算法。GET 不触发迁移或读取原件。见[用量三视图](plans/token-usage-tabs.md)。
+
 **已确认。** Server 数据库直接保存 Chat 与 Issue 讨论的完整消息，包括 Agent 留言，以及 Issue 当前状态。交付文件的完整原件同步到 Server 的文件存储。Codex rollout 等原生执行原件留在各自配置的独立 Codex home。Router、讨论、转交和飞书研判原件留在 Server 本机对应 home，工作 Run 原件由实际执行的 Runner 或同 Host 已接替的后继从原 Codex home 读取。Issue 及其关联记录是工作事实来源。一次业务变化与可查的原操作结果和必需待投递记录在所属实例的同一短事务提交。
 
 数据归属遵循任务、工作区和回执契约。具体表结构随各模块实现确定。

@@ -1,5 +1,5 @@
-//! Schemas 52 and 54 replace only the derived model cache (provider semantics,
-//! then exact request coverage). Keep the raw ledgers and ownership untouched.
+//! Replace only the derived model cache (pricing, coverage and paired cache
+//! samples). Keep the raw ledgers and ownership untouched.
 use super::{model_with_agent, models::ModelProjection, system};
 use anyhow::Result;
 use protocol::RequestMeter;

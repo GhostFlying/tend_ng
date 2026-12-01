@@ -65,14 +65,18 @@ try {
     await page.getByRole("button", { name: "连接", exact: true }).click();
     await page.getByRole("heading", { level: 1, name: "Token 用量" }).waitFor();
     assert.equal(page.url(), `${url}/token-usage`);
-    const bySource = page.locator(".usage-source-list");
-    await bySource.locator("summary").first().click();
-    const summary = bySource.locator(".model-usage");
-    const all = await expand(summary, "deepseek-v4.1-flash", "$4.5");
+    await page.getByRole("combobox", { name: "时间范围" }).selectOption("all");
+    await page.getByRole("tab", { name: "按来源" }).click();
+    const summary = page.getByRole("region", { name: "该来源的模型明细" });
+    const all = summary
+      .locator(".ut-model")
+      .filter({ hasText: "deepseek-v4.1-flash" });
+    await all.getByText("$4.5", { exact: true }).waitFor();
+    await all.locator("summary").click();
     await all.getByText("已计 420 / 420 条", { exact: true }).first().waitFor();
     assert.equal(
       queries.length,
-      1,
+      2,
       "expanding a source or model must not refetch",
     );
     await fit(page, width);

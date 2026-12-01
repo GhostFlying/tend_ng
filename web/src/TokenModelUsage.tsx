@@ -16,7 +16,7 @@ const feeComponents = [
   [2, "缓存写入"],
   [3, "输出"],
 ] as const;
-function ModelDetails({ row }: { row: TokenModelRow }) {
+export function ModelDetails({ row }: { row: TokenModelRow }) {
   const price = row.price;
   const explicit = row.request_level_selected_model_requests ?? 0;
   const turn = (row.selected_model_requests ?? 0) - explicit;

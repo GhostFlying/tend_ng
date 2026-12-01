@@ -169,6 +169,13 @@ fn date_range_reports_request_totals_sources_prices_tree_and_legacy_gaps() -> Re
     assert_eq!(tokens(&source("runner")), "36");
     assert_eq!(tokens(&root_row["direct"]), "20");
     assert_eq!(tokens(&root_row["subtree"]), "36");
+    let sample =
+        |usage: &Value| row(usage, "models", "model", "gpt-6.2-sol")["cache_hit_sample"].clone();
+    let paired = serde_json::json!({"requests":2,"input_tokens":"21","cached_input_tokens":"6"});
+    assert_eq!(sample(&current["total"]), paired);
+    assert_eq!(sample(&source("runner")), paired);
+    assert_eq!(sample(&root_row["subtree"]), paired);
+    assert_eq!(sample(&root_row["direct"])["input_tokens"], "16");
     let detail = page(&store, Some("root"), today)?;
     assert!(detail.get("total").is_none());
     assert_eq!(tokens(&detail["issues"][0]["direct"]), "7");
@@ -178,6 +185,10 @@ fn date_range_reports_request_totals_sources_prices_tree_and_legacy_gaps() -> Re
     assert_eq!(tokens(&page(&store, None, rolling)?["total"]), "648");
     let all = Window::new(TokenRange::All, zone, end).unwrap();
     assert_eq!(tokens(&page(&store, None, all)?["total"]), "1648");
+    assert_eq!(
+        sample(&page(&store, None, all)?["total"]),
+        serde_json::json!({"requests":3,"input_tokens":"117","cached_input_tokens":"9"})
+    );
     assert_eq!(
         tokens(&page(&store, Some("root"), all)?["issues"][0]["subtree"]),
         "16"

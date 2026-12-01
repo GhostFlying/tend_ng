@@ -61,18 +61,17 @@ try {
     await page.goto(`${url}/token-usage`);
     await page.getByLabel("访问令牌").fill(token);
     await page.getByRole("button", { name: "连接", exact: true }).click();
+    await page.getByRole("combobox", { name: "时间范围" }).selectOption("all");
     const total = page.getByRole("region", { name: "全系统 Agent 用量" });
     const count = "4 条请求未计价";
     await total
-      .locator(".usage-headline")
+      .locator(".ut-stats")
       .getByText("$1.1", { exact: true })
       .waitFor();
-    const requestCounts = total.locator(":scope > .usage-request-counts");
-    await requestCounts.getByText("58 条已识别请求", { exact: true }).waitFor();
-    await requestCounts.getByText(count, { exact: true }).waitFor();
+    await total.getByText(count, { exact: true }).waitFor();
     const method = total.locator(".usage-method");
     assert.equal(await method.getAttribute("open"), null);
-    const aligned = await total.locator(".usage-headline").evaluate((grid) => {
+    const aligned = await total.locator(".ut-stats").evaluate((grid) => {
       const [a, b] = [...grid.children].map((item) =>
         item.getBoundingClientRect(),
       );
@@ -87,38 +86,40 @@ try {
     await capture("pricing-method", method, "center");
     await method.locator("summary").click();
 
-    const feishu = page
-      .locator(".usage-source")
-      .filter({ hasText: "飞书研判" });
-    const line = feishu.locator(":scope > summary");
-    await line.getByText(count, { exact: true }).waitFor();
+    await page.getByRole("tab", { name: "按来源" }).click();
+    const feishu = page.locator(".ut-source").filter({ hasText: "飞书研判" });
+    const line = feishu.locator(".ut-source-line");
     assert.equal(await line.locator(".model-cost").count(), 0);
-    await line.getByText("无可计金额", { exact: true }).waitFor();
+    await line.getByTitle("无可计金额").waitFor();
     assert.equal(await line.getByText(/请求用量未知/).count(), 0);
     await line.click();
-    const unknown = feishu.locator(".model-row > summary");
-    await unknown.getByText(count, { exact: true }).waitFor();
+    const unknown = feishu.locator(".ut-model > summary");
     await unknown.click();
+    await feishu
+      .locator(".ut-model-audit")
+      .getByText(count, { exact: true })
+      .waitFor();
     await feishu
       .getByText("请求缺少可归属的原生模型证据，或模型证据不一致。")
       .waitFor();
     await capture("pricing-feishu-detail", feishu, "center");
     assert.equal(
       usageReads.length,
-      1,
+      2,
       "source/model expansion does not read again",
     );
 
-    const empty = page.locator(".usage-tree-row").filter({ hasText: "无请求" });
+    await page.getByRole("tab", { name: "按 Issue" }).click();
+    const empty = page.locator(".ut-issue-line").filter({ hasText: "无请求" });
     await empty.waitFor();
     assert.equal(
       await empty.locator(".model-cost, .usage-missing-amount").count(),
       0,
     );
-    await empty.getByText("0 条请求", { exact: true }).first().waitFor();
+    await empty.getByTitle("无可计金额").waitFor();
     await page.getByRole("button", { name: `展开 #${issue} 的子级` }).click();
     await page
-      .locator(".usage-tree-row")
+      .locator(".ut-issue-line")
       .filter({ hasText: "子级 · 费率档未知" })
       .getByText("$0.0", { exact: true })
       .first()
@@ -183,7 +184,7 @@ try {
     assert.equal(await pane.locator(".model-unpriced-count").count(), 0);
     assert.equal(
       usageReads.length,
-      3,
+      4,
       "the tree expands once and scope switch reuses the Issue response",
     );
     assert.deepEqual(errors, []);

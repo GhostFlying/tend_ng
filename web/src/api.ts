@@ -827,6 +827,11 @@ export type TokenPriceComponent = TokenField & {
 
 export type TokenModelRow = {
   model: string | null;
+  cache_hit_sample?: {
+    requests: number;
+    input_tokens: string;
+    cached_input_tokens: string;
+  } | null;
   response_model_requests: number;
   selected_model_requests?: number;
   request_level_selected_model_requests?: number;

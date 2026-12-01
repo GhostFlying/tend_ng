@@ -17,11 +17,41 @@ pub(super) struct ModelProjection {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     selected: BTreeMap<String, ModelTally>,
     fresh: Quantity,
+    #[serde(default)]
+    unknown_cache: CacheSample,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+struct CacheSample {
+    requests: i64,
+    input: i128,
+    read: i128,
+}
+
+impl CacheSample {
+    fn from_counts(counts: TokenCounts) -> Self {
+        match (counts.input_tokens, counts.cached_input_tokens) {
+            (Some(input), Some(read)) if input > 0 && read <= input => Self {
+                requests: 1,
+                input: input.into(),
+                read: read.into(),
+            },
+            _ => Self::default(),
+        }
+    }
+
+    fn merge(&mut self, other: Self, sign: i64) {
+        self.requests += sign * other.requests;
+        self.input += i128::from(sign) * other.input;
+        self.read += i128::from(sign) * other.read;
+    }
 }
 
 #[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 struct ModelTally {
     tokens: Totals,
+    #[serde(default)]
+    cache: CacheSample,
     #[serde(default, skip_serializing_if = "is_zero")]
     request_level_selections: i64,
     // Union across billable components within each original request, not a
@@ -206,6 +236,7 @@ impl ModelTally {
 
     fn merge(&mut self, other: &Self, sign: i64) {
         self.tokens.merge(other.tokens, sign);
+        self.cache.merge(other.cache, sign);
         self.request_level_selections += sign * other.request_level_selections;
         self.priced_requests += sign * other.priced_requests;
         for (tier, other) in self.tiers.iter_mut().zip(&other.tiers) {
@@ -224,9 +255,16 @@ impl ModelTally {
 
 impl ModelProjection {
     pub(super) fn count(&mut self, meter: &RequestMeter, sign: i64) {
+        let billable = if meter.provider_counts {
+            meter.counts
+        } else {
+            meter.counts.without_unproven_optional_zeros()
+        };
+        let sample = CacheSample::from_counts(billable);
         let Some(model) = &meter.model else {
             // Legacy rows were never in the input split projection. A
             // subtraction during enrichment must not remove their raw split.
+            self.unknown_cache.merge(sample, sign);
             return;
         };
         let resolved = match model.basis() {
@@ -235,22 +273,16 @@ impl ModelProjection {
             TokenModel::RequestSelection(id) => Some((id, &mut self.selected, true)),
             _ => None,
         };
-        // Older writers could persist runtime-default optional zeros.
-        // Normalize only the quantities used for estimation. The observed
-        // ledger and raw usage summaries must retain their original counts.
-        let billable = if meter.provider_counts {
-            meter.counts
-        } else {
-            meter.counts.without_unproven_optional_zeros()
-        };
         let catalog = resolved.as_ref().and_then(|(id, _, _)| price(id));
         let split = partition(billable, catalog.map(|p| p.input_billing));
         let priced = catalog.is_some_and(|p| has_quote(p, split));
         self.fresh.count(split.quantities[0], sign);
         let Some((id, entries, request_level)) = resolved else {
+            self.unknown_cache.merge(sample, sign);
             return;
         };
         let entry = entries.entry(id.clone()).or_default();
+        entry.cache.merge(sample, sign);
         entry.count(meter.counts, split, sign, priced);
         if request_level {
             entry.request_level_selections += sign;
@@ -262,6 +294,7 @@ impl ModelProjection {
 
     pub(super) fn merge(&mut self, other: &Self, sign: i64) {
         self.fresh.merge(other.fresh, sign);
+        self.unknown_cache.merge(other.unknown_cache, sign);
         for (entries, other) in [
             (&mut self.confirmed, &other.confirmed),
             (&mut self.selected, &other.selected),
@@ -347,12 +380,20 @@ pub(super) struct ModelRow {
     input_tokens: Field,
     uncached_input_tokens: Field,
     cached_input_tokens: Field,
+    cache_hit_sample: Option<CacheHitSample>,
     cache_write_input_tokens: Field,
     output_tokens: Field,
     reasoning_output_tokens: Field,
     estimate: RequestEstimate,
     price: Option<ModelPrice>,
     estimate_gap: Option<&'static str>,
+}
+
+#[derive(Clone, Serialize)]
+struct CacheHitSample {
+    requests: i64,
+    input_tokens: String,
+    cached_input_tokens: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -513,8 +554,8 @@ impl ModelRow {
         model: Option<String>,
         tokens: Totals,
         fresh: Quantity,
-        response_model_requests: i64,
-        request_level_selected_model_requests: i64,
+        attribution: (i64, i64),
+        cache: CacheSample,
         quote: Option<ModelPrice>,
         estimate: RequestEstimate,
     ) -> Self {
@@ -526,6 +567,7 @@ impl ModelRow {
             output_tokens,
             reasoning_output_tokens,
         ] = tokens.fields();
+        let (response_model_requests, request_level_selected_model_requests) = attribution;
         Self {
             response_model_requests,
             request_level_selected_model_requests,
@@ -550,6 +592,11 @@ impl ModelRow {
             total_tokens,
             input_tokens,
             cached_input_tokens,
+            cache_hit_sample: (cache.requests > 0).then(|| CacheHitSample {
+                requests: cache.requests,
+                input_tokens: cache.input.to_string(),
+                cached_input_tokens: cache.read.to_string(),
+            }),
             cache_write_input_tokens,
             output_tokens,
             reasoning_output_tokens,
@@ -605,8 +652,8 @@ pub(super) fn rows(models: ModelProjection, totals: Totals) -> (Vec<ModelRow>, R
             Some(id),
             tally.tokens,
             tally.fresh(),
-            responses,
-            tally.request_level_selections,
+            (responses, tally.request_level_selections),
+            tally.cache,
             price,
             cost.request_estimate(tally.tokens.valid_records, tally.priced_requests),
         ));
@@ -622,8 +669,8 @@ pub(super) fn rows(models: ModelProjection, totals: Totals) -> (Vec<ModelRow>, R
             None,
             unknown,
             unknown_fresh,
-            0,
-            0,
+            (0, 0),
+            models.unknown_cache,
             None,
             cost.request_estimate(unknown.valid_records, 0),
         ));
@@ -653,6 +700,49 @@ mod tests {
         };
         totals.count(meter.counts, 1);
         models.count(&meter, 1);
+    }
+
+    #[test]
+    fn cache_hit_sample_pairs_fields_before_any_model_or_request_rollup() {
+        for model in [
+            None,
+            Some(TokenModel::Unresolved),
+            Some(TokenModel::Response("sample".into())),
+        ] {
+            let mut totals = Totals::default();
+            let mut models = ModelProjection::default();
+            for (input, read, observed) in [
+                (Some(10), Some(10), true),
+                (Some(90), Some(0), true),
+                (Some(400), None, true),
+                (None, Some(80), true),
+                (Some(500), Some(0), false),
+                (Some(0), Some(0), true),
+                (Some(3), Some(4), true),
+            ] {
+                let counts = TokenCounts {
+                    input_tokens: input,
+                    cached_input_tokens: read,
+                    ..Default::default()
+                };
+                let meter = RequestMeter {
+                    counts,
+                    model: model.clone(),
+                    provider_counts: observed,
+                    occurrence: None,
+                };
+                totals.count(counts, 1);
+                models.count(&meter, 1);
+            }
+            let (rows, _) = rows(models, totals);
+            let row = serde_json::to_value(&rows[0]).unwrap();
+            assert_eq!(
+                row["cache_hit_sample"],
+                json!({"requests":2,"input_tokens":"100","cached_input_tokens":"10"})
+            );
+            assert_eq!(row["cached_input_tokens"]["tokens"], "94");
+            assert_eq!(row["input_tokens"]["tokens"], "1003");
+        }
     }
 
     #[test]

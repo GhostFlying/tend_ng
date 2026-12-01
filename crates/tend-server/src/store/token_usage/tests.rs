@@ -206,6 +206,10 @@ fn upgrades_existing_selected_models_and_merges_exact_catalog_aliases() -> Resul
     assert_eq!(expected["models"][0]["selected_model_requests"], 1);
     assert_eq!(expected["models"][0]["response_model_requests"], 1);
     assert_eq!(expected["models"][0]["estimate"]["usd"], "1.08813");
+    assert_eq!(
+        expected["models"][0]["cache_hit_sample"],
+        json!({"requests":2,"input_tokens":"272101","cached_input_tokens":"40"})
+    );
     assert_eq!(expected["models"][1]["estimate_gap"], "no_exact_price");
     assert!(expected["models"][1]["estimate"]["usd"].is_null());
     assert_eq!(
@@ -231,6 +235,12 @@ fn upgrades_existing_selected_models_and_merges_exact_catalog_aliases() -> Resul
     );
     upgraded.rebuild_token_usage(&protocol::TokenUsageScope::All)?;
     assert_eq!(view(&upgraded, "root")?["subtree"], expected);
+    upgraded.db.execute_batch(
+        "UPDATE token_run_tallies SET tally=json_remove(tally,'$.model_usage');
+         UPDATE token_issue_rollups SET summary=json_remove(summary,'$.tally.model_usage');
+         UPDATE token_global_rollup SET summary=json_remove(summary,'$.tally.model_usage');
+         PRAGMA user_version=83;",
+    )?;
     drop(upgraded);
     assert_eq!(
         view(&Store::initialize(&path)?, "root")?["subtree"],

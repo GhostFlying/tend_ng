@@ -1,5 +1,6 @@
-import { useEffect, useId, useState } from "react";
-import { issueLink, issueTitle, readTokenOverview } from "./api";
+import { useEffect, useState } from "react";
+import type { KeyboardEvent } from "react";
+import { issueLink, readTokenOverview } from "./api";
 import type {
   TokenBreakdown,
   TokenOverviewIssue,
@@ -9,156 +10,33 @@ import type {
   TokenWindow,
 } from "./api";
 import {
-  coverageLabel,
   RawTokenFields,
   RequestCount,
-  UsageHeadline,
-  UsageMethod,
-  UsageMetrics,
+  coverageLabel,
 } from "./TokenUsageSummary";
-import { format, tokens } from "./tokenDisplay";
-import { TokenModelUsage } from "./TokenModelUsage";
+import { Cost, Models, Overview, Share } from "./TokenUsageModels";
+import {
+  compareTokens,
+  format,
+  percent,
+  shortTokens,
+  tokens,
+} from "./tokenDisplay";
 import "./global-token-usage.css";
 
-function IssueValue({
-  label,
-  usage,
-  filtered,
-}: {
-  label: string;
-  usage: TokenBreakdown;
-  filtered: boolean;
-}) {
-  return (
-    <div className="usage-tree-value">
-      <dt>
-        <strong>{label}</strong>
-        <span>
-          <bdi className="usage-tree-tokens">{tokens(usage.total_tokens)}</bdi>{" "}
-          Token
-        </span>
-      </dt>
-      <dd>
-        <RequestCount usage={usage} />
-      </dd>
-      {usage.reported_requests > 0 && (
-        <dd>
-          <UsageMetrics usage={usage} />
-        </dd>
-      )}
-      {!filtered && (
-        <dd className="detail-muted usage-tree-coverage">
-          {coverageLabel(usage)}
-          {usage.started_runs > 0 &&
-            ` · ${format.format(usage.observed_runs)} / ${format.format(usage.started_runs)}`}
-        </dd>
-      )}
-    </div>
-  );
-}
-
-function IssueRow({
-  issue,
-  depth,
-  window,
-}: {
-  issue: TokenOverviewIssue;
-  depth: number;
-  window: TokenWindow;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const [modelsOpen, setModelsOpen] = useState(false);
-  const childrenId = useId();
-  const title = issueTitle(issue.title, issue.number);
-  return (
-    <li>
-      <div className="usage-tree-row">
-        <div className="usage-tree-issue">
-          {issue.has_children ? (
-            <button
-              className="usage-tree-toggle"
-              type="button"
-              aria-label={`${expanded ? "收起" : "展开"} #${issue.number} 的子级`}
-              aria-expanded={expanded}
-              aria-controls={expanded ? childrenId : undefined}
-              onClick={() => setExpanded((value) => !value)}
-            >
-              <svg
-                width="16"
-                height="16"
-                viewBox="0 0 16 16"
-                fill="none"
-                aria-hidden="true"
-              >
-                <path
-                  d="m6 4 4 4-4 4"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            </button>
-          ) : (
-            <span className="usage-tree-toggle-space" aria-hidden="true" />
-          )}
-          <a href={issueLink(issue.issue_id, issue.number)}>{title}</a>
-        </div>
-        <dl className="usage-tree-values">
-          <IssueValue
-            label="直属"
-            usage={issue.direct}
-            filtered={window.range !== "all"}
-          />
-          <IssueValue
-            label="含后代"
-            usage={issue.subtree}
-            filtered={window.range !== "all"}
-          />
-        </dl>
-      </div>
-      {((issue.direct.models?.length ?? 0) > 0 ||
-        (issue.subtree.models?.length ?? 0) > 0) && (
-        <details
-          className="usage-tree-models"
-          onToggle={(event) => setModelsOpen(event.currentTarget.open)}
-        >
-          <summary>#{issue.number} 模型明细</summary>
-          {modelsOpen && (
-            <>
-              <TokenModelUsage
-                usage={issue.direct}
-                label="直属模型明细"
-                compact
-              />
-              <TokenModelUsage
-                usage={issue.subtree}
-                label="含后代模型明细"
-                compact
-              />
-            </>
-          )}
-        </details>
-      )}
-      {expanded && (
-        <div
-          id={childrenId}
-          className="usage-tree-children"
-          data-indent={depth < 2}
-        >
-          <UsageLevel
-            parent={issue.issue_id}
-            label={`#${issue.number} 的直接子级`}
-            depth={depth + 1}
-            window={window}
-          />
-        </div>
-      )}
-    </li>
-  );
-}
-
-const sourceNames: Record<string, string> = {
+const tabs = ["总览", "按来源", "按 Issue"] as const;
+type Tab = (typeof tabs)[number];
+type Scope = "subtree" | "direct";
+const ranges: [TokenRange, string][] = [
+  ["24h", "最近 24 小时"],
+  ["today", "今天"],
+  ["7d", "最近 7 天"],
+  ["this_week", "本周"],
+  ["30d", "最近 30 天"],
+  ["this_month", "本月"],
+  ["all", "全部"],
+];
+const sources: Record<string, string> = {
   runner: "Issue Agent",
   router: "主 Chat Router",
   discussion: "讨论回复",
@@ -167,135 +45,26 @@ const sourceNames: Record<string, string> = {
   feishu: "飞书研判",
 };
 
-function SourceRow({
-  row,
-  filtered,
-}: {
-  row: TokenUsageSource;
-  filtered: boolean;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const usage = row.usage;
-  const name = sourceNames[row.source] ?? row.source;
-  const unit = row.source === "runner" ? "Run" : "回合";
-  const hasRequests = usage.reported_requests > 0;
-  const notes = [
-    row.source === "runner" && "含该 Run 的原生子 Agent",
-    usage.unobserved_before_collection > 0 &&
-      `采集启用前 ${format.format(usage.unobserved_before_collection)} 个`,
-    row.responses_without_usage !== null &&
-      row.responses_without_usage > 0 &&
-      `${format.format(row.responses_without_usage)} 条请求用量未知`,
-    row.attempts_without_turn > 0 &&
-      `${format.format(row.attempts_without_turn)} 次尝试未核实回合`,
-    row.shared_turn_attempts > 0 &&
-      `${format.format(row.shared_turn_attempts)} 次共享回合已合并`,
-    row.shared_issue_responses > 0 &&
-      `${format.format(row.shared_issue_responses)} 条重叠请求归 Issue`,
-    row.conflicts > 0 && `${format.format(row.conflicts)} 条请求用量冲突`,
-  ].filter(Boolean);
-  return (
-    <li>
-      <details
-        className="usage-source"
-        onToggle={(event) => setExpanded(event.currentTarget.open)}
-      >
-        <summary>
-          <span className="usage-source-name">
-            <strong>{name}</strong>
-            <RequestCount usage={usage} />
-          </span>
-          {hasRequests && <UsageMetrics usage={usage} compact />}
-        </summary>
-        {expanded && (
-          <div className="usage-source-detail">
-            {(!filtered || notes.length > 0) && (
-              <p className="detail-muted">
-                {!filtered && (
-                  <>
-                    已观测 {format.format(usage.observed_runs)} /{" "}
-                    {format.format(usage.started_runs)} 个{unit}
-                    {notes.length > 0 && " · "}
-                  </>
-                )}
-                {notes.join(" · ")}
-              </p>
-            )}
-            {hasRequests ? (
-              <>
-                <RawTokenFields usage={usage} />
-                <TokenModelUsage
-                  usage={usage}
-                  label={`${name} · 模型明细`}
-                  compact
-                />
-              </>
-            ) : (
-              <p className="detail-muted">该来源暂无已记录请求。</p>
-            )}
-          </div>
-        )}
-      </details>
-    </li>
-  );
-}
-
-function SourceRows({
-  rows,
-  filtered,
-}: {
-  rows: TokenUsageSource[];
-  filtered: boolean;
-}) {
-  return (
-    <section className="usage-sources" aria-labelledby="usage-sources-heading">
-      <h2 id="usage-sources-heading">按调用来源</h2>
-      <ul className="usage-source-list">
-        {rows.map((row) => (
-          <SourceRow key={row.source} row={row} filtered={filtered} />
-        ))}
-      </ul>
-    </section>
-  );
-}
-
-function UsageLevel({
-  parent,
-  label,
-  depth,
-  onReachable,
-  window,
-}: {
-  parent?: string;
-  label: string;
-  depth: number;
-  window: TokenWindow;
-  onReachable?: (reachable: boolean) => void;
-}) {
+function useUsagePage(
+  window: TokenWindow,
+  parent?: string,
+  onReachable?: (value: boolean) => void,
+) {
   const { range, time_zone, as_of } = window;
-  const filtered = range !== "all";
   const [attempt, setAttempt] = useState<{
     before: string | null;
     cutoff?: number;
-  }>({
-    before: null,
-    cutoff: as_of,
-  });
+  }>({ before: null, cutoff: as_of });
   const [state, setState] = useState<{
     status: "loading" | "ready" | "error";
     page: TokenOverviewPage | null;
   }>({ status: "loading", page: null });
-
   useEffect(() => {
     const controller = new AbortController();
     void readTokenOverview(
       parent,
       attempt.before,
-      {
-        range,
-        time_zone,
-        as_of: attempt.cutoff,
-      },
+      { range, time_zone, as_of: attempt.cutoff },
       controller.signal,
     ).then(
       (page) => {
@@ -303,11 +72,11 @@ function UsageLevel({
         setState((previous) => ({
           status: "ready",
           page:
-            attempt.before !== null && previous.page
+            attempt.before && previous.page
               ? {
                   ...previous.page,
-                  next_before: page.next_before,
                   issues: [...previous.page.issues, ...page.issues],
+                  next_before: page.next_before,
                 }
               : page,
         }));
@@ -321,102 +90,49 @@ function UsageLevel({
     );
     return () => controller.abort();
   }, [parent, attempt, range, time_zone, onReachable]);
-
-  function load(before: string | null) {
+  function load() {
+    const before =
+      state.status === "error"
+        ? attempt.before
+        : (state.page?.next_before ?? null);
+    setAttempt({ before, cutoff: state.page?.window?.as_of ?? as_of });
     setState((previous) => ({ ...previous, status: "loading" }));
-    setAttempt({ before, cutoff: page?.window?.as_of ?? as_of });
   }
+  return { ...state, load, paging: attempt.before !== null };
+}
+type PageRead = ReturnType<typeof useUsagePage>;
 
-  const { status, page } = state;
-  if (!parent && filtered && page?.total?.reported_requests === 0) {
-    return (
-      <p className="detail-muted usage-window-note" role="status">
-        所选时段内没有已记录请求。
-      </p>
-    );
-  }
+function LoadState({
+  read,
+  child = false,
+  more = false,
+}: {
+  read: PageRead;
+  child?: boolean;
+  more?: boolean;
+}) {
+  const { status, page, load, paging } = read;
+  if (paging && !more) return null;
   return (
     <>
-      {!parent && filtered && (
-        <p className="detail-muted usage-window-note">
-          {page?.window && (
-            <>
-              <WindowDates window={page.window} /> ·{" "}
-            </>
-          )}
-          只统计有请求时刻的记录
-        </p>
-      )}
-      {page?.total && (
-        <section
-          className="token-pane usage-overview"
-          aria-labelledby="usage-total-heading"
-        >
-          <h2 id="usage-total-heading" className="token-state-heading">
-            全系统 Agent 用量
-          </h2>
-          <UsageHeadline usage={page.total} />
-          <UsageMethod usage={page.total} global filtered={filtered} />
-          <TokenModelUsage usage={page.total} label="模型明细" />
-        </section>
-      )}
-      {page?.sources && page.sources.length > 0 && (
-        <SourceRows rows={page.sources} filtered={filtered} />
-      )}
-      {page && !parent && (!filtered || page.issues.length > 0) && (
-        <div className="usage-tree-heading">
-          <h2>Issue 树</h2>
-          <p className="detail-muted">
-            直属只包含该 Issue，含后代包括该 Issue 本身和全部后代。
-          </p>
-        </div>
-      )}
-      {page &&
-        (!filtered || parent || page.issues.length > 0) &&
-        (page.issues.length ? (
-          <ul className="usage-tree-list" aria-label={label}>
-            {page.issues.map((issue) => (
-              <IssueRow
-                key={issue.issue_id}
-                issue={issue}
-                depth={depth}
-                window={page.window ?? window}
-              />
-            ))}
-          </ul>
-        ) : (
-          <p className="detail-muted">
-            {filtered
-              ? "所选时段内没有子级请求。"
-              : parent
-                ? "没有直接子级。"
-                : "还没有顶层 Issue。"}
-          </p>
-        ))}
       {status === "loading" && !page && (
-        <p className="detail-muted" role="status">
-          {parent ? "正在读取直接子级…" : "正在读取用量…"}
-        </p>
+        <p role="status">{child ? "正在读取直接子级…" : "正在读取用量…"}</p>
       )}
       {status === "error" && (
-        <p className="usage-tree-status" role="alert">
-          {attempt.before
+        <p role="alert">
+          {paging
             ? "暂时无法读取下一页。"
-            : parent
+            : child
               ? "暂时无法读取直接子级。"
               : "暂时无法读取用量。"}
         </p>
       )}
-      {status === "error" || page?.next_before ? (
+      {(status === "error" || (more && page?.next_before)) && (
         <button
-          className="token-action usage-tree-more"
+          className="token-action"
           type="button"
           disabled={status === "loading"}
-          onClick={() =>
-            load(
-              status === "error" ? attempt.before : (page?.next_before ?? null),
-            )
-          }
+          onClick={load}
         >
           {status === "error"
             ? "重试"
@@ -424,41 +140,420 @@ function UsageLevel({
               ? "正在加载…"
               : "加载更多"}
         </button>
-      ) : null}
+      )}
     </>
   );
 }
 
-const ranges = [
-  ["24h", "最近 24h"],
-  ["today", "今天"],
-  ["7d", "最近 7d"],
-  ["this_week", "本周"],
-  ["30d", "最近 30d"],
-  ["this_month", "本月"],
-  ["all", "全部"],
-] as const satisfies readonly (readonly [TokenRange, string])[];
+function DetailTitle({
+  title,
+  usage,
+}: {
+  title: string;
+  usage?: TokenBreakdown;
+}) {
+  return (
+    <header className="ut-detail-title">
+      <h2>{title}</h2>
+      <span>
+        <small>合计</small> {usage ? shortTokens(usage.total_tokens) : "—"}{" "}
+        Token · <Cost estimate={usage?.estimate} />
+      </span>
+    </header>
+  );
+}
+
+function SourceAudit({
+  row,
+  filtered,
+}: {
+  row: TokenUsageSource;
+  filtered: boolean;
+}) {
+  const { usage } = row;
+  const notes = [
+    row.source === "runner" && "含该 Run 的原生子 Agent",
+    !filtered &&
+      `已观测 ${format.format(usage.observed_runs)} / ${format.format(usage.started_runs)} 个${row.source === "runner" ? "Run" : "回合"}`,
+    usage.unobserved_before_collection > 0 &&
+      `采集启用前 ${usage.unobserved_before_collection} 个`,
+    !!row.responses_without_usage &&
+      `${row.responses_without_usage} 条请求用量未知`,
+    row.attempts_without_turn > 0 &&
+      `${row.attempts_without_turn} 次尝试未核实回合`,
+    row.shared_turn_attempts > 0 &&
+      `${row.shared_turn_attempts} 次共享回合已合并`,
+    row.shared_issue_responses > 0 &&
+      `${row.shared_issue_responses} 条重叠请求归 Issue`,
+    row.conflicts > 0 && `${row.conflicts} 条请求用量冲突`,
+  ].filter(Boolean);
+  return (
+    <details className="ut-source-audit">
+      <summary>来源对账</summary>
+      <RequestCount usage={usage} />
+      <p>{notes.join(" · ")}</p>
+      <RawTokenFields usage={usage} />
+    </details>
+  );
+}
+
+function Source({
+  row,
+  total,
+  filtered,
+  initial,
+}: {
+  row: TokenUsageSource;
+  total: TokenBreakdown;
+  filtered: boolean;
+  initial: boolean;
+}) {
+  const [open, setOpen] = useState(initial);
+  return (
+    <div className="ut-source">
+      <button
+        type="button"
+        className="ut-source-line ut-source-grid"
+        onClick={() => setOpen(!open)}
+        aria-expanded={open}
+      >
+        <strong>
+          <i className="ut-caret" aria-hidden="true" />
+          {sources[row.source] ?? row.source}
+        </strong>
+        <b title={tokens(row.usage.total_tokens)}>
+          {shortTokens(row.usage.total_tokens)}
+        </b>
+        <Share part={row.usage.total_tokens} whole={total.total_tokens} />
+        <b>
+          <Cost estimate={row.usage.estimate} />
+        </b>
+      </button>
+      {open && (
+        <div className="ut-indent">
+          {row.usage.reported_requests > 0 ? (
+            <Models label="该来源的模型明细" usage={row.usage} />
+          ) : (
+            <p className="ut-note">该来源暂无已记录请求。</p>
+          )}
+          <SourceAudit row={row} filtered={filtered} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Sources({
+  rows,
+  total,
+  filtered,
+}: {
+  rows: TokenUsageSource[];
+  total: TokenBreakdown;
+  filtered: boolean;
+}) {
+  const [zeros, setZeros] = useState(false);
+  const ranked = [...rows].sort((left, right) =>
+    compareTokens(left.usage.total_tokens, right.usage.total_tokens),
+  );
+  const zeroUsage = ({ usage }: TokenUsageSource) =>
+    usage.reported_requests === 0 ||
+    (usage.total_tokens.tokens === "0" &&
+      usage.total_tokens.reported_requests === usage.reported_requests);
+  const active = ranked.filter((row) => !zeroUsage(row));
+  const empty = ranked.filter(zeroUsage);
+  const absent = filtered
+    ? Object.keys(sources).filter(
+        (key) => !rows.some((row) => row.source === key),
+      )
+    : [];
+  const count = empty.length + absent.length;
+  return (
+    <section aria-label="按调用来源">
+      <DetailTitle title="调用来源" usage={total} />
+      <p className="ut-note">按来源用量排序</p>
+      <div className="ut-group-head ut-source-grid">
+        <span>来源</span>
+        <span>Token</span>
+        <span>占总用量</span>
+        <span>预估费用</span>
+      </div>
+      {active.map((row, index) => (
+        <Source
+          key={row.source}
+          row={row}
+          total={total}
+          filtered={filtered}
+          initial={index === 0}
+        />
+      ))}
+      {count > 0 && (
+        <button
+          className="ut-disclose"
+          aria-expanded={zeros}
+          onClick={() => setZeros(!zeros)}
+        >
+          {zeros ? "收起" : "显示"}零用量来源（{count}）
+        </button>
+      )}
+      {zeros && (
+        <>
+          {empty.map((row) => (
+            <Source
+              key={row.source}
+              row={row}
+              total={total}
+              filtered={filtered}
+              initial={false}
+            />
+          ))}
+          {absent.length > 0 && (
+            <p className="ut-note">
+              时段内无已记录请求：{absent.map((key) => sources[key]).join("、")}
+            </p>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function IssueRow({
+  issue,
+  scope,
+  window,
+  depth,
+}: {
+  issue: TokenOverviewIssue;
+  scope: Scope;
+  window: TokenWindow;
+  depth: number;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [models, setModels] = useState(false);
+  const usage = issue[scope];
+  const label = `#${issue.number} 模型明细 · ${scope === "subtree" && issue.has_children ? "含后代" : "直属"}`;
+  return (
+    <li>
+      <div className="ut-issue-grid ut-issue-line">
+        <div className="ut-issue-cell">
+          {issue.has_children ? (
+            <button
+              className="ut-branch"
+              aria-expanded={expanded}
+              aria-label={`${expanded ? "收起" : "展开"} #${issue.number} 的子级`}
+              onClick={() => setExpanded(!expanded)}
+            >
+              <i className="ut-caret" />
+            </button>
+          ) : (
+            <span aria-hidden="true" className="ut-leaf">
+              ·
+            </span>
+          )}
+          <div>
+            <a href={issueLink(issue.issue_id, issue.number)}>
+              <span>#{issue.number}</span> {issue.title}
+            </a>{" "}
+            {usage.reported_requests > 0 && (
+              <button
+                className="ut-model-toggle"
+                aria-label={`${models ? "收起" : "展开"} #${issue.number} 模型明细`}
+                aria-expanded={models}
+                onClick={() => setModels(!models)}
+              >
+                {models ? "收起模型" : "模型"}
+              </button>
+            )}
+          </div>
+        </div>
+        <b title={tokens(usage.total_tokens)}>
+          {shortTokens(usage.total_tokens)}
+        </b>
+        <b>
+          <Cost estimate={usage.estimate} />
+        </b>
+      </div>
+      {models && usage.reported_requests > 0 && (
+        <div className="ut-indent">
+          <Models label={label} usage={usage} />
+          <small className="ut-note">
+            <RequestCount usage={usage} />
+            {window.range === "all" && ` · ${coverageLabel(usage)}`}
+          </small>
+        </div>
+      )}
+      {expanded && (
+        <div className={depth < 2 ? "ut-children" : ""}>
+          <Children
+            issue={issue}
+            scope={scope}
+            window={window}
+            depth={depth + 1}
+          />
+        </div>
+      )}
+    </li>
+  );
+}
+
+function IssueList({
+  rows,
+  label,
+  scope,
+  window,
+  depth,
+}: {
+  rows: TokenOverviewIssue[];
+  label: string;
+  scope: Scope;
+  window: TokenWindow;
+  depth: number;
+}) {
+  return (
+    <ul className="ut-issue-list" aria-label={label}>
+      {rows.map((issue) => (
+        <IssueRow
+          key={issue.issue_id}
+          issue={issue}
+          scope={scope}
+          window={window}
+          depth={depth}
+        />
+      ))}
+    </ul>
+  );
+}
+function Children({
+  issue,
+  scope,
+  window,
+  depth,
+}: {
+  issue: TokenOverviewIssue;
+  scope: Scope;
+  window: TokenWindow;
+  depth: number;
+}) {
+  const read = useUsagePage(window, issue.issue_id);
+  return (
+    <>
+      {read.page &&
+        (read.page.issues.length ? (
+          <IssueList
+            rows={read.page.issues}
+            label={`#${issue.number} 的直接子级`}
+            scope={scope}
+            window={window}
+            depth={depth}
+          />
+        ) : (
+          <p className="ut-note">没有匹配的直接子级。</p>
+        ))}
+      <LoadState read={read} child more />
+    </>
+  );
+}
 
 function WindowDates({
   window,
 }: {
   window: NonNullable<TokenOverviewPage["window"]>;
 }) {
-  const view = new Intl.DateTimeFormat("zh-CN", {
+  const display = new Intl.DateTimeFormat("zh-CN", {
     timeZone: window.time_zone,
     year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
+    month: "long",
+    day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23",
   });
   return (
-    <>
+    <p
+      className="ut-window"
+      title={`${window.time_zone} · ${window.starts_at === null ? "含无时刻历史" : "只统计有请求时刻的记录"}`}
+    >
       {window.starts_at === null
-        ? view.format(window.as_of)
-        : view.formatRange(window.starts_at, window.as_of)}
-      （{window.time_zone}）
+        ? `截至 ${display.format(window.as_of)}`
+        : display.formatRange(window.starts_at, window.as_of)}
+    </p>
+  );
+}
+
+function WindowView({
+  tab,
+  window,
+  onReachable,
+}: {
+  tab: Tab;
+  window: TokenWindow;
+  onReachable: (value: boolean) => void;
+}) {
+  const read = useUsagePage(window, undefined, onReachable);
+  const { page } = read;
+  const [scope, setScope] = useState<Scope>("subtree");
+  const filtered = window.range !== "all";
+  const runner = page?.sources?.find((row) => row.source === "runner")?.usage;
+  return (
+    <>
+      {page?.window && <WindowDates window={page.window} />}
+      {filtered && page?.total?.reported_requests === 0 ? (
+        <p role="status">所选时段内没有已记录请求。</p>
+      ) : (
+        page?.total &&
+        (tab === "总览" ? (
+          <Overview usage={page.total} filtered={filtered} />
+        ) : tab === "按来源" ? (
+          <Sources
+            rows={page.sources ?? []}
+            total={page.total}
+            filtered={filtered}
+          />
+        ) : (
+          <section aria-label="按 Issue">
+            <DetailTitle title="Issue 用量" usage={runner} />
+            <div className="ut-scope-bar">
+              <small>
+                仅统计 Issue Agent · 占全系统{" "}
+                {percent(
+                  runner?.total_tokens.tokens ?? (runner ? null : "0"),
+                  page.total.total_tokens.tokens,
+                )}
+              </small>
+              <div className="ut-scope">
+                {(["subtree", "direct"] as const).map((key) => (
+                  <button
+                    key={key}
+                    aria-pressed={scope === key}
+                    onClick={() => setScope(key)}
+                  >
+                    {key === "subtree" ? "含后代" : "仅直属"}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="ut-group-head ut-issue-grid">
+              <span>Issue</span>
+              <span>Token</span>
+              <span>预估费用</span>
+            </div>
+            {page.issues.length ? (
+              <IssueList
+                rows={page.issues}
+                label="顶层 Issue"
+                scope={scope}
+                window={page.window ?? window}
+                depth={0}
+              />
+            ) : (
+              <p className="ut-note">没有匹配的 Issue。</p>
+            )}
+            <p className="ut-note">合计按各 Issue 直属用量汇总一次。</p>
+          </section>
+        ))
+      )}
+      <LoadState read={read} more={tab === "按 Issue"} />
     </>
   );
 }
@@ -466,49 +561,82 @@ function WindowDates({
 export function GlobalTokenUsage({
   onReachable,
 }: {
-  onReachable: (reachable: boolean) => void;
+  onReachable: (value: boolean) => void;
 }) {
   const [revision, setRevision] = useState(0);
-  const [range, setRange] = useState<TokenRange>("all");
-  const [timeZone] = useState(
+  const [range, setRange] = useState<TokenRange>("7d");
+  const [tab, setTab] = useState<Tab>("总览");
+  const [zone] = useState(
     () => Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai",
   );
+  function navigate(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    const target = {
+      ArrowLeft: (index + 2) % 3,
+      ArrowRight: (index + 1) % 3,
+      Home: 0,
+      End: 2,
+    }[event.key];
+    if (target === undefined) return;
+    event.preventDefault();
+    setTab(tabs[target]);
+    document.getElementById(`usage-tab-${target}`)?.focus();
+  }
   return (
     <main className="resource-page">
       <div className="usage-page-inner">
-        <div className="usage-page-toolbar">
-          <fieldset className="usage-range">
-            <legend className="usage-range-title">时间范围</legend>
-            <div className="usage-range-options">
+        <div className="ut-toolbar">
+          <div className="ut-tabs" role="tablist" aria-label="用量视图">
+            {tabs.map((name, index) => (
+              <button
+                key={name}
+                id={`usage-tab-${index}`}
+                role="tab"
+                aria-controls="usage-panel"
+                aria-selected={tab === name}
+                tabIndex={tab === name ? 0 : -1}
+                onKeyDown={(event) => navigate(event, index)}
+                onClick={() => setTab(name)}
+              >
+                {name}
+              </button>
+            ))}
+          </div>
+          <label className="ut-range">
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <rect x="3" y="4" width="14" height="13" rx="2" />
+              <path d="M6 2v5m8-5v5M3 9h14" />
+            </svg>
+            <select
+              aria-label="时间范围"
+              value={range}
+              onChange={(event) => setRange(event.target.value as TokenRange)}
+            >
               {ranges.map(([value, label]) => (
-                <label className="usage-range-option" key={value}>
-                  <input
-                    type="radio"
-                    name="token-usage-range"
-                    value={value}
-                    checked={range === value}
-                    onChange={() => setRange(value)}
-                  />
-                  <span>{label}</span>
-                </label>
+                <option key={value} value={value}>
+                  {label}
+                </option>
               ))}
-            </div>
-          </fieldset>
-          <button
-            className="token-action"
-            type="button"
-            onClick={() => setRevision((value) => value + 1)}
-          >
-            刷新用量
-          </button>
+            </select>
+          </label>
         </div>
-        <UsageLevel
-          key={`${range}-${revision}`}
-          window={{ range, time_zone: timeZone }}
-          label="顶层 Issue"
-          depth={0}
-          onReachable={onReachable}
-        />
+        <div
+          id="usage-panel"
+          role="tabpanel"
+          aria-labelledby={`usage-tab-${tabs.indexOf(tab)}`}
+        >
+          <WindowView
+            key={`${range}-${revision}`}
+            tab={tab}
+            window={{ range, time_zone: zone }}
+            onReachable={onReachable}
+          />
+        </div>
+        <button
+          className="ut-disclose"
+          onClick={() => setRevision((value) => value + 1)}
+        >
+          刷新用量
+        </button>
       </div>
     </main>
   );

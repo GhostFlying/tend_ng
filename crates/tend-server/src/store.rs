@@ -112,7 +112,6 @@ use serde_json::json;
 use std::{collections::HashMap, path::Path, time::Duration};
 
 const PAGE_SIZE: usize = 50;
-const REQUEST_PRICING_COVERAGE_SCHEMA: i64 = 54;
 const ARCHIVED_CHATS_SCHEMA: i64 = 56;
 const FEISHU_SOURCE_EXPIRY_SCHEMA: i64 = 57;
 const AGENT_CATEGORIES_SCHEMA: i64 = 58;
@@ -141,7 +140,8 @@ const ADDITIONAL_WORK_DELEGATION_SCHEMA: i64 = 80;
 const TELEGRAM_ALBUM_SCHEMA: i64 = 81;
 const ISSUE_GROUP_MARKDOWN_SCHEMA: i64 = 82;
 const REVIEW_GROUP_SCHEMA: i64 = 83;
-pub(crate) const SCHEMA_VERSION: i64 = REVIEW_GROUP_SCHEMA;
+const TOKEN_MODEL_SAMPLE_SCHEMA: i64 = 84;
+pub(crate) const SCHEMA_VERSION: i64 = TOKEN_MODEL_SAMPLE_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -201,7 +201,7 @@ impl Store {
         );
         // Pin the old ledger before taking the write lock if the request,
         // source and Feishu launch-model tables already exist.
-        let pricing = if (51..REQUEST_PRICING_COVERAGE_SCHEMA).contains(&version) {
+        let pricing = if (51..TOKEN_MODEL_SAMPLE_SCHEMA).contains(&version) {
             Some(token_usage::pricing_migration::capture(&tx)?)
         } else {
             None
@@ -423,8 +423,7 @@ impl Store {
         if version < 53 {
             maintenance::migrate(&tx)?;
         }
-        if version < REQUEST_PRICING_COVERAGE_SCHEMA {
-            // The new projection includes the provider pricing from schema 52.
+        if version < TOKEN_MODEL_SAMPLE_SCHEMA {
             pricing
                 .map_or_else(|| token_usage::pricing_migration::capture(&tx), Ok)?
                 .publish(&tx)?;
