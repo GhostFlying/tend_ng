@@ -26,6 +26,7 @@ pub(super) struct Config {
     chat_id: i64,
     #[serde(default = "default_base")]
     api_base: String,
+    proxy_url: Option<String>,
 }
 
 fn default_base() -> String {
@@ -76,12 +77,7 @@ pub(super) fn connect(config: Config) -> Result<Box<dyn Provider>> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
         "invalid Telegram bot token"
     );
-    let http = ureq::AgentBuilder::new()
-        .try_proxy_from_env(!local)
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .build();
+    let http = telegram_http(local, config.proxy_url.as_deref())?;
     Ok(Box::new(Telegram {
         config,
         token: token.trim().to_owned(),
@@ -89,6 +85,33 @@ pub(super) fn connect(config: Config) -> Result<Box<dyn Provider>> {
         bot_id,
         ready: false,
     }))
+}
+
+fn telegram_http(local: bool, proxy_url: Option<&str>) -> Result<ureq::Agent> {
+    let mut builder = ureq::AgentBuilder::new()
+        .try_proxy_from_env(!local)
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60));
+    if let Some(raw) = proxy_url {
+        let proxy = Url::parse(raw).context("invalid Telegram proxy URL")?;
+        ensure!(
+            proxy.scheme() == "http"
+                && matches!(
+                    proxy.host(),
+                    Some(url::Host::Domain(_) | url::Host::Ipv4(_))
+                )
+                && proxy.path() == "/"
+                && proxy.query().is_none()
+                && proxy.fragment().is_none(),
+            "Telegram proxy requires an HTTP CONNECT origin with a hostname or IPv4 address",
+        );
+        builder = builder.proxy(
+            ureq::Proxy::new(proxy.as_str())
+                .map_err(|_| anyhow!("invalid Telegram HTTP CONNECT proxy"))?,
+        );
+    }
+    Ok(builder.build())
 }
 
 impl Telegram {
@@ -174,6 +197,22 @@ impl Telegram {
         Ok(event)
     }
 
+    fn download(&self, path: &str) -> Result<ureq::Response> {
+        let url = format!(
+            "{}/file/bot{}/{}",
+            self.config.api_base.trim_end_matches('/'),
+            self.token,
+            path
+        );
+        let response = self
+            .http
+            .get(&url)
+            .call()
+            .map_err(|_| anyhow!("could not download Telegram attachment"))?;
+        ensure!(response.status() == 200, "Telegram attachment unavailable");
+        Ok(response)
+    }
+
     fn read_message(&self, message: &Value) -> Result<IncomingKind> {
         let text = message
             .get("text")
@@ -233,18 +272,7 @@ impl Telegram {
                 valid && !path.contains(['?', '#', '\\']),
                 "invalid Telegram file path"
             );
-            let url = format!(
-                "{}/file/bot{}/{}",
-                self.config.api_base.trim_end_matches('/'),
-                self.token,
-                path
-            );
-            let response = self
-                .http
-                .get(&url)
-                .call()
-                .map_err(|_| anyhow!("could not download Telegram attachment"))?;
-            ensure!(response.status() == 200, "Telegram attachment unavailable");
+            let response = self.download(path)?;
             let mut bytes = Vec::new();
             response
                 .into_reader()
@@ -589,12 +617,42 @@ mod tests {
                 user_id: 7,
                 chat_id: 7,
                 api_base: "http://127.0.0.1".into(),
+                proxy_url: None,
             },
             token: "12:fixture".into(),
             http: ureq::AgentBuilder::new().build(),
             bot_id: 12,
             ready: true,
         }
+    }
+
+    #[test]
+    fn api_and_file_download_use_the_scoped_connect_tunnel() {
+        let proxy = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", proxy.server_addr());
+        let requests = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let request = proxy
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .expect("proxied request");
+                assert_eq!(request.method(), &tiny_http::Method::Connect);
+                assert_eq!(request.url(), "telegram.invalid:443");
+                assert!(
+                    request
+                        .headers()
+                        .iter()
+                        .all(|h| !h.value.as_str().contains("12:fixture"))
+                );
+                request.respond(tiny_http::Response::empty(502)).unwrap();
+            }
+        });
+        let mut client = client();
+        client.config.api_base = "https://telegram.invalid".into();
+        client.http = telegram_http(false, Some(&address)).unwrap();
+        assert!(client.call("getUpdates", json!({})).is_err());
+        assert!(client.download("photos/file.jpg").is_err());
+        requests.join().unwrap();
     }
 
     #[test]
