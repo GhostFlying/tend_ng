@@ -66,9 +66,9 @@ def run(args, root):
     prepare(root, free_port())
     env, provider, config = setup_provider(root, address)
 
-    def start():
+    def start(groups=None):
         return server(args.server, root, env, listen=address, web_origin="https://tend.example",
-                      feishu_config=config, github_cli="/bin/false", codebase_cli="/bin/false")
+                      feishu_config=config, feishu_groups_config=groups, github_cli="/bin/false", codebase_cli="/bin/false")
 
     def cli(*words):
         raw = subprocess.run([args.cli, *words], capture_output=True, text=True, env=env, timeout=10)
@@ -166,35 +166,62 @@ def run(args, root):
             assert not any(path == "/open-apis/im/v1/images" or
                            (path == "/open-apis/im/v1/chats/oc_group" and method != "GET")
                            for method, path, _ in calls)
+        groups = root / "groups.json"
+        settings = {"owner_open_id": "ou_newowner", "cli": "./fixture-lark", "profile": "fixture-groups"}
+        groups.write_text(json.dumps({**settings, "app_id": "cli_mismatch"}))
+        with start(groups):
+            wait_for(group, lambda g: g["last_error"] == "bot_identity_unavailable")
+        # A new app takes over the same binding and pin without replaying the
+        # public messages, even when the navigation text itself is unchanged.
+        groups.write_text(json.dumps({**settings, "app_id": "cli_newgroup"}))
+        with sqlite3.connect(provider) as db:
+            db.execute("INSERT INTO messages VALUES('om_newowner',?,'user','ou_newowner','Owner','New profile reply','om_owner','oc_group')",
+                       (int(time.time()*1000)-2000,))
+        with start(groups):
+            wait_for(group, lambda g: g["last_error"] is None and g["navigation_pinned"])
+            rows = wait_for(timeline, lambda r: any(m["text"] == "New profile reply" for m in r))
+            reply = next(m for m in rows if m["text"] == "New profile reply")
+            assert reply["author"] == "飞书 · 你" and reply["reply_to"] == owner["id"]
+            assert group()["binding_id"] == receipt["binding_id"]
+            assert sql(provider, "SELECT count(*) FROM messages WHERE author='cli_newgroup' AND text LIKE '%/issues/1%'") == [(1,)]
+            assert sql(provider, "SELECT count(*) FROM messages WHERE text=?", notice) == [(1,)]
+        with sqlite3.connect(provider) as db:
+            db.execute("INSERT INTO messages VALUES('om_after_restart',?,'user','ou_colleague','Ada','After restart',NULL,'oc_group')",
+                       (int(time.time()*1000)-2000,))
+        with start(groups):
+            rows = wait_for(timeline, lambda r: any(m["text"] == "After restart" for m in r))
+            wait_for(group, lambda g: g["navigation_pinned"] and g["last_error"] is None)
+            assert sql(provider, "SELECT count(*) FROM messages WHERE author='cli_newgroup' AND text LIKE '%/issues/1%'") == [(1,)]
+            assert not any(m["author"].startswith("飞书") and "/issues/1" in m["text"] for m in rows)
             assert group("stop", "stop-once")["state"] == "stopped"
         with sqlite3.connect(provider) as db:
             db.execute("INSERT INTO messages VALUES('om_after',?,'user','ou_colleague','Ada','After stop',NULL,'oc_group')",
                        (int(time.time() * 1000),))
         reads = sql(provider, "SELECT count(*) FROM calls WHERE path='/open-apis/im/v1/messages'")
-        with start():
+        with start(groups):
             assert group()["state"] == "stopped"
             assert sql(provider, "SELECT count(*) FROM calls WHERE path='/open-apis/im/v1/messages'") == reads
             assert not any(m["text"] == "After stop" for m in timeline())
             (root / "lose-create-receipt").touch()
             created = group("create", "create-once")
             assert created["state"] == "pending" and created["chat_id"] is None
-        with start():
+        with start(groups):
             wait_for(group, lambda g: g["last_error"] == "group_setup_failed", timeout=45)
-            assert sql(provider, "SELECT owner,type,avatar FROM creations") == [("ou_owner", "private", "img_avatar_1")]
-        with start():
+            assert sql(provider, "SELECT owner,type,avatar FROM creations") == [("ou_newowner", "private", "img_avatar_1")]
+        with start(groups):
             created = wait_for(group, lambda g: g["state"] == "active" and g["navigation_pinned"], timeout=45)
             assert created["chat_id"] == "oc_group2"
             [(new_nav,)] = sql(provider, "SELECT text FROM messages WHERE chat='oc_group2'")
             assert new_nav.splitlines()[-2:] == [first_pull, pull]
             for operation in ("create-once", "confirm-existing"):
                 assert group("create", operation)["binding_id"] == created["binding_id"]
-            assert sql(provider, "SELECT owner,type FROM creations") == [("ou_owner", "private")]
+            assert sql(provider, "SELECT owner,type FROM creations") == [("ou_newowner", "private")]
             assert sql(provider, "SELECT path,count(*) FROM calls WHERE path IN ('/open-apis/im/v1/chats','/open-apis/im/v1/images') GROUP BY path ORDER BY path") == [
                 ("/open-apis/im/v1/chats", 2), ("/open-apis/im/v1/images", 2)]
             assert group("stop", "stop-created")["state"] == "stopped"
             (root / "upload-unavailable").touch()
             assert group("create", "create-with-default")["state"] == "pending"
-        with start():
+        with start(groups):
             fallback = wait_for(group, lambda g: g["state"] == "active" and g["navigation_pinned"], timeout=45)
             assert fallback["chat_id"] == "oc_group3"
             assert sql(provider, "SELECT avatar FROM creations ORDER BY rowid") == [("img_avatar_1",), (None,)]

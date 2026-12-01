@@ -99,12 +99,19 @@ impl Config {
 
 pub fn serve(
     mut config: Option<Config>,
+    groups_config: Option<&Path>,
     db: &Path,
     web_origin: Option<&str>,
 ) -> Result<SyncSender<Request>> {
     spawn_retention(db)?;
     let gate = RuleGate::default();
-    issue_groups::spawn(db, config.as_ref().map(|c| c.reader(&gate)), web_origin)?;
+    let (group_reader, group_app) = if let Some(path) = groups_config {
+        let (reader, app) = issue_groups::load(path)?;
+        (Some(reader), Some(app))
+    } else {
+        (config.as_ref().map(|c| c.reader(&gate)), None)
+    };
+    issue_groups::spawn(db, group_reader, group_app, web_origin)?;
     let (owner, assessor) = if let Some(config) = &mut config {
         if let Some(assessment) = config.agent.take() {
             let name = assessment.id.clone();

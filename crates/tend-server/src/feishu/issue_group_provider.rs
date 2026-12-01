@@ -26,7 +26,7 @@ fn id_field<'a>(raw: &'a Value, field: &str, prefix: &str) -> Option<&'a str> {
 
 #[derive(Default)]
 pub(super) struct GroupBot {
-    app_id: Option<String>,
+    pub(super) app_id: Option<String>,
     open_id: Option<String>,
 }
 
@@ -220,7 +220,7 @@ impl Reader {
         Ok(user_count(&data))
     }
 
-    fn group_bot(&self) -> GroupBot {
+    pub(super) fn group_bot(&self) -> GroupBot {
         let Ok(identity) = self.access().read(&["whoami", "--as", "bot"]) else {
             return GroupBot::default();
         };
@@ -401,6 +401,29 @@ impl Reader {
         Ok(id_field(&data, "message_id", "om_")
             .context("missing delivered Feishu message ID")?
             .into())
+    }
+
+    pub(super) fn owns_group_navigation(&self, chat: &str, id: &str, app: &str) -> Result<bool> {
+        let data = self
+            .access()
+            .mget(&[id])
+            .map_err(|_| anyhow!("Feishu navigation sender unavailable"))?;
+        let rows = data["items"]
+            .as_array()
+            .context("missing Feishu navigation lookup result")?;
+        let Some(message) = rows.first() else {
+            return Ok(false);
+        };
+        ensure!(
+            rows.len() == 1 && message["message_id"] == id && message["chat_id"] == chat,
+            "Feishu returned a different navigation message"
+        );
+        if message["deleted"] == true {
+            return Ok(false);
+        }
+        Ok(id_field(&message["sender"], "id", "cli_")
+            .context("Feishu navigation app unavailable")?
+            == app)
     }
 
     pub(super) fn group_edit(&self, id: &str, text: &str) -> Result<bool> {

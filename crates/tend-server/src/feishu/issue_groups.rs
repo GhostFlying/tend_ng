@@ -15,7 +15,51 @@ use std::{
 
 mod report;
 
-pub(super) fn spawn(db: &Path, reader: Option<Reader>, origin: Option<&str>) -> Result<()> {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    app_id: String,
+    owner_open_id: String,
+    #[serde(default = "super::default_cli")]
+    cli: std::path::PathBuf,
+    profile: Option<String>,
+}
+
+pub(super) fn load(path: &Path) -> Result<(Reader, String)> {
+    let path = path
+        .canonicalize()
+        .context("resolve Feishu Issue group config")?;
+    let config: Config = serde_json::from_reader(std::fs::File::open(&path)?)
+        .context("parse Feishu Issue group config")?;
+    ensure!(
+        super::provider_id(&config.app_id, "cli_")
+            && super::provider_id(&config.owner_open_id, "ou_"),
+        "Feishu Issue group config requires the app and owner open IDs"
+    );
+    let cli = if config.cli.components().count() > 1 {
+        path.parent()
+            .context("invalid Feishu config path")?
+            .join(config.cli)
+            .canonicalize()?
+    } else {
+        config.cli
+    };
+    let reader = Reader {
+        deadline: None,
+        owner_open_id: config.owner_open_id,
+        cli,
+        profile: config.profile,
+        gate: Default::default(),
+    };
+    Ok((reader, config.app_id))
+}
+
+pub(super) fn spawn(
+    db: &Path,
+    reader: Option<Reader>,
+    app: Option<String>,
+    origin: Option<&str>,
+) -> Result<()> {
     let mut store = Store::open(db)?;
     store.configure_issue_groups(reader.is_some() && origin.is_some())?;
     let (Some(reader), Some(origin)) = (reader, origin) else {
@@ -26,8 +70,18 @@ pub(super) fn spawn(db: &Path, reader: Option<Reader>, origin: Option<&str>) -> 
     thread::Builder::new()
         .name("feishu-issue-groups".into())
         .spawn(move || {
+            let mut navigation = HashMap::new();
             loop {
-                if cycle(&mut store, &reader, &origin, &artifacts).is_err() {
+                if cycle(
+                    &mut store,
+                    &reader,
+                    app.as_deref(),
+                    &mut navigation,
+                    &origin,
+                    &artifacts,
+                )
+                .is_err()
+                {
                     eprintln!("Feishu Issue group worker could not complete its cycle");
                 }
                 thread::sleep(Duration::from_secs(30));
@@ -36,7 +90,14 @@ pub(super) fn spawn(db: &Path, reader: Option<Reader>, origin: Option<&str>) -> 
     Ok(())
 }
 
-fn cycle(store: &mut Store, reader: &Reader, origin: &str, artifacts: &Path) -> Result<()> {
+fn cycle(
+    store: &mut Store,
+    reader: &Reader,
+    app: Option<&str>,
+    navigation: &mut HashMap<String, String>,
+    origin: &str,
+    artifacts: &Path,
+) -> Result<()> {
     let groups = store.active_groups()?;
     if groups.is_empty() {
         return Ok(());
@@ -48,6 +109,14 @@ fn cycle(store: &mut Store, reader: &Reader, origin: &str, artifacts: &Path) -> 
         return Ok(());
     }
     let bot = OnceCell::new();
+    if let Some(app) = app
+        && bot.get_or_init(|| reader.group_bot()).app_id.as_deref() != Some(app)
+    {
+        for g in groups {
+            store.group_error(&g.id, Some("bot_identity_unavailable"))?;
+        }
+        return Ok(());
+    }
     for mut g in groups {
         let user_count = if g.active {
             g.chat
@@ -82,7 +151,7 @@ fn cycle(store: &mut Store, reader: &Reader, origin: &str, artifacts: &Path) -> 
             .as_deref()
             .context("active Feishu group missing chat ID")?;
         // Failures in a send or pin do not disable inbound discussions.
-        let nav = sync_navigation(store, reader, origin, &g, chat);
+        let nav = sync_navigation(store, reader, origin, &g, chat, app, navigation);
         let send = sync_outbox(store, reader, origin, &g, chat, artifacts);
         let receive = sync_history(store, reader, &g, chat, user_count == Some(1), &bot);
         let error = if receive.is_err() {
@@ -105,6 +174,8 @@ fn sync_navigation(
     origin: &str,
     g: &Binding,
     chat: &str,
+    app: Option<&str>,
+    navigation: &mut HashMap<String, String>,
 ) -> Result<()> {
     if !store.group_live(&g.id)? {
         return Ok(());
@@ -118,9 +189,17 @@ fn sync_navigation(
         text.push_str(&pull.url);
     }
     let mut pinned = g.pinned;
+    // Only the original Feishu app can edit its navigation. Check the sender once
+    // per stored navigation on startup, and keep the old message in the receipt ledger.
+    let replace = match (&g.nav_id, app) {
+        (Some(id), Some(app)) if navigation.get(&g.id) != Some(id) => {
+            !reader.owns_group_navigation(chat, id, app)?
+        }
+        _ => false,
+    };
     let id = match g.nav_id.as_ref() {
-        Some(id) if g.nav_text.as_deref() == Some(text.as_str()) => id.clone(),
-        Some(id) if reader.group_edit(id, &text)? => {
+        Some(id) if !replace && g.nav_text.as_deref() == Some(text.as_str()) => id.clone(),
+        Some(id) if !replace && reader.group_edit(id, &text)? => {
             store.group_nav_sent(&g.id, id, &text)?;
             id.clone()
         }
@@ -132,6 +211,9 @@ fn sync_navigation(
             id
         }
     };
+    if app.is_some() && navigation.get(&g.id) != Some(&id) {
+        navigation.insert(g.id.clone(), id.clone());
+    }
     if !pinned && store.group_live(&g.id)? {
         reader.group_pin(&id, chat)?;
         store.group_nav_pinned(&g.id)?;

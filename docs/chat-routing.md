@@ -132,7 +132,7 @@ Server 收取已绑定群内的普通发言、相互回复和引用，在收到�
 
 Issue 结案后继续收件和合并唤醒，直到用户或 Owner 显式结束群同步。该 Issue 的新 Run 实际开始时按既有规则重开，Owner 决定何时再次结案。[Issue 与 Task 生命周期](task-lifecycle.md)
 
-Server 复用飞书建议配置的本人身份和 `--web-origin`。使用 `tend issue feishu-group <issue>` 查看当前绑定、导航和最近一次同步错误，`create` 创建私有群，`bind <chat-id>` 接入已有私有群（本人和应用均须在群内），`stop` 停止双向同步。HTTP 与 Owner 工具返回的是本地受理结果；群的实际状态及置顶情况由 Server 根据飞书回执更新。
+Server 以 `--feishu-issue-groups-config` 指定的应用和本人身份收发群消息，并用 `--web-origin` 生成导航。省略独立配置的部署沿用飞书建议配置。切换应用时沿用原群和收发记录，新应用在同一个群接替导航。[群桥身份切换](plans/issue-group-identity.md) 使用 `tend issue feishu-group <issue>` 查看当前绑定、导航和最近一次同步错误，`create` 创建私有群，`bind <chat-id>` 接入已有私有群（本人和应用均须在群内），`stop` 停止双向同步。HTTP 与 Owner 工具返回的是本地受理结果；群的实际状态及置顶情况由 Server 根据飞书回执更新。
 
 通过 Bot Open ID 识别结构化 @ 依赖同一 CLI profile 的机器人信息。官方 `lark-cli` 从 v1.0.94 起保留 `bot/v3/info` 的 `open_id`。版本较旧或读取失败时，如果无其他可验证的应用身份，不能确认的 @ 按默认延时处理。 [Lark CLI 输出修复](https://github.com/larksuite/cli/pull/2601)
 

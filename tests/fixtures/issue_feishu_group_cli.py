@@ -10,9 +10,11 @@ import time
 
 root = Path(__file__).resolve().parent
 args = sys.argv[1:]
-assert args[-2:] == ["--profile", "fixture-user"] and not os.environ.get("TEND_TOKEN")
+profile = args[-1]
+assert args[-2] == "--profile" and profile in {"fixture-user", "fixture-groups"} and not os.environ.get("TEND_TOKEN")
+app = "cli_newgroup" if profile == "fixture-groups" else "cli_group"
 args = args[:-2]
-owner = "ou_owner"
+owner = "ou_newowner" if profile == "fixture-groups" else "ou_owner"
 chats = {"oc_group", "oc_group2", "oc_group3"}
 
 
@@ -28,7 +30,7 @@ def arg(flag):
 if args == ["whoami"]:
     emit({"brand": "feishu", "identity": "user", "available": True, "onBehalfOf": {"openId": owner}})
 if args == ["whoami", "--as", "bot"]:
-    emit({"brand": "feishu", "identity": "bot", "available": True, "appId": "cli_group"})
+    emit({"brand": "feishu", "identity": "bot", "available": True, "appId": app})
 if args[:3] == ["im", "images", "create"]:
     method, path, flags = "POST", "/open-apis/im/v1/images", args[3:]
 else:
@@ -129,7 +131,7 @@ elif method == "POST" and path.endswith("/messages"):
     with db:
         db.execute("INSERT INTO attempts VALUES(?,?)", (key, text))
         db.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?,?,?,?,?,?)",
-                   (mid, int(time.time() * 1000), "app", "cli_group", "Tend", text, None, chat))
+                   (mid, int(time.time() * 1000), "app", app, "Tend", text, None, chat))
         assert tuple(db.execute("SELECT text,chat FROM messages WHERE id=?", (mid,)).fetchone()) == (text, chat)
         if body["msg_type"] == "post":
             db.execute("INSERT OR IGNORE INTO posts VALUES(?,?)", (mid, body["content"]))

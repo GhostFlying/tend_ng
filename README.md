@@ -194,6 +194,8 @@ Keep the Telegram bot token in a private file readable by Server and start the d
 
 `tend chat channels main` shows each channel's backlog and unconfirmed sends. When a provider has accepted a delivery but its receipt was lost, inspect the destination chat first. If the message exists, use `tend chat channels main <delivery-id> received <provider-message-id>` to restore its exact reply mapping. If it is absent, use `tend chat channels main <delivery-id> retry`. Other messages can be delivered while the original receipt is pending. [Channel contract and platform limits](docs/plans/main-chat-channels.md)
 
+To use this same Feishu bot in Issue groups, pass `--feishu-issue-groups-config /path/to/groups.json`. Its JSON takes `app_id`, `owner_open_id`, `cli` and optional `profile` from the Feishu entry above. This profile also needs the owner's user authorization for group history and threaded search. Before switching, add the new bot to existing bound groups and grant it permission to pin messages. The suggestions scanner keeps its own configuration. Deployments without this flag continue using their existing suggestions profile for groups. [Issue group cutover](docs/plans/issue-group-identity.md)
+
 ## Web sign-in over HTTPS
 
 To use Web remotely or enable **Remember this browser (30 days)**, put a trusted TLS endpoint in front of the Server. Give the Web instance a dedicated hostname and configure its exact public origin. For example:
