@@ -15,7 +15,7 @@ mod media;
 
 const HISTORY: &str = "/open-apis/im/v1/messages";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
     #[serde(default = "default_cli")]
@@ -49,6 +49,7 @@ pub(super) fn connect(config: Config) -> Result<Box<dyn Provider>> {
     }))
 }
 
+#[derive(Clone)]
 struct Feishu {
     config: Config,
     verified: bool,
@@ -168,6 +169,7 @@ impl Feishu {
                     return Ok(IncomingKind::Message {
                         text,
                         reply_to: parent,
+                        individual_reaction: true,
                         files,
                     });
                 }
@@ -324,6 +326,71 @@ fn checkpoint(cursor: String) -> Incoming {
 }
 
 impl Provider for Feishu {
+    fn reaction_client(&self) -> Box<dyn Provider> {
+        Box::new(self.clone())
+    }
+
+    fn set_processing(
+        &mut self,
+        target: &str,
+        add: bool,
+        still_wants_add: &dyn Fn() -> Result<bool>,
+    ) -> Result<()> {
+        self.verify()?;
+        ensure!(is_id(target, "om_"), "invalid Feishu reaction target");
+        let path = format!("{HISTORY}/{target}/reactions");
+        // Read back the authenticated app's own reaction, including when a
+        // previous POST or DELETE succeeded but its response was lost.
+        let mut token = "";
+        let mut page;
+        loop {
+            let mut params = json!({"reaction_type":"OnIt","page_size":50});
+            if !token.is_empty() {
+                params["page_token"] = json!(token);
+            }
+            page = self.json(
+                &[
+                    "api",
+                    "GET",
+                    &path,
+                    "--as",
+                    "bot",
+                    "--params",
+                    &params.to_string(),
+                ],
+                None,
+            )?;
+            let (rows, next) = page_rows(&page, params["page_token"].as_str().unwrap_or_default())?;
+            if let Some(own) = rows.iter().find(|r| {
+                r["operator"]["operator_type"] == "app"
+                    && r["operator"]["operator_id"] == self.config.app_id
+                    && r["reaction_type"]["emoji_type"] == "OnIt"
+            }) {
+                if !add {
+                    let id = own["reaction_id"]
+                        .as_str()
+                        .filter(|id| protocol::valid_id(id))
+                        .context("invalid Feishu reaction receipt")?;
+                    self.json(
+                        &["api", "DELETE", &format!("{path}/{id}"), "--as", "bot"],
+                        None,
+                    )?;
+                }
+                return Ok(());
+            }
+            let Some(next) = next else { break };
+            token = next;
+        }
+        // Pagination may have outlasted the turn or the delivery of its reply.
+        if add && still_wants_add()? {
+            self.json(
+                &["api", "POST", &path, "--as", "bot", "--data", "-"],
+                Some(br#"{"reaction_type":{"emoji_type":"OnIt"}}"#),
+            )?;
+        }
+        Ok(())
+    }
+
     fn replay_window_seconds(&self) -> Option<i64> {
         Some(3500)
     }

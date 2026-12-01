@@ -48,6 +48,38 @@ if args[0] == "api":
     assert flag("--as") == "bot"
     params = json.loads(flag("--params", "{}"))
     body = json.loads(flag("--data", "{}"))
+    if "/reactions" in path:
+        target, _, *rest = path.split("/messages/")[1].split("/")
+        assert (messages / target).exists()
+        record = files / f"reaction-{target}"
+        own = {"reaction_id": "own-id", "reaction_type": {"emoji_type": "OnIt"},
+               "operator": {"operator_type": "app", "operator_id": app}}
+        if method == "GET":
+            hold = data_dir / "hold-reaction-list"
+            if hold.exists():
+                (data_dir / "reaction-list-started").touch()
+                deadline = time.monotonic() + 40
+                while hold.exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.05)
+            assert params["reaction_type"] == "OnIt"
+            if "page_token" not in params:
+                foreign = {**own, "reaction_id": "foreign", "operator": {"operator_type": "app", "operator_id": "cli_other"}}
+                response({"items": [foreign], "has_more": True, "page_token": "next"})
+            response({"items": [own] if record.exists() else [], "has_more": False})
+        if method == "POST":
+            assert body["reaction_type"] == own["reaction_type"] and not record.exists()
+            record.touch()
+        else:
+            assert method == "DELETE" and rest == ["own-id"]
+            record.unlink()
+        with (files / "reaction-log").open("a") as log:
+            print(method, target, file=log)
+        drop = data_dir / ("drop-reaction-" + method)
+        if drop.exists():
+            drop.unlink()
+            sys.exit("lost fixture reaction response")
+        response(own if method == "POST" else {})
     if method == "GET" and "/resources/" in path:
         name = path.rsplit("/", 1)[-1]
         Path(flag("--output")).write_bytes((files / name).read_bytes())

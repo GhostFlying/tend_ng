@@ -17,6 +17,7 @@ import {
   issueTitle,
   mergeMessages,
   mergeMainChatMessages,
+  mainReceipt,
   operationId,
   readAttentionStatus,
   readMessages,
@@ -434,6 +435,7 @@ const MessageRow = memo(function MessageRow({
   message,
   source,
   linkedReplyIssues,
+  receiptLabel,
   showReference,
   sourceChat,
   descendant,
@@ -445,6 +447,7 @@ const MessageRow = memo(function MessageRow({
 }: {
   message: Message;
   source?: Message;
+  receiptLabel?: string | null;
   linkedReplyIssues?: ReadonlySet<string>;
   showReference: boolean;
   sourceChat: string;
@@ -578,7 +581,8 @@ const MessageRow = memo(function MessageRow({
       {progress ? (
         <DiscussionProgress items={progress} pending={pending} />
       ) : (
-        pending && <span className="message-state">已收到</span>
+        pending &&
+        receiptLabel && <span className="message-state">{receiptLabel}</span>
       )}
       {message.router_error && (
         <span className="message-state error">{message.router_error}</span>
@@ -1268,6 +1272,7 @@ export function Chat({
 }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [receiptSnapshot, setReceiptSnapshot] = useState<ReceiptSnapshot>();
+  const [mainQueue, setMainQueue] = useState<Page["main_queue"]>();
   const [latestIds, setLatestIds] = useState(() => new Set<string>());
   const [sourceChat, setSourceChat] = useState(chatId);
   const [chatKind, setChatKind] = useState<Page["chat_kind"] | "missing">();
@@ -1371,6 +1376,7 @@ export function Chat({
               return;
             }
             page = result.page;
+            setMainQueue(page.main_queue);
             mainChatEtag.current = result.etag;
           } else {
             page = await readMessages(undefined, signal, issue, chatId);
@@ -1753,6 +1759,7 @@ export function Chat({
         message={message}
         source={source}
         linkedReplyIssues={linkedReplies.get(message.id)}
+        receiptLabel={mainReceipt(message, mainChat ? mainQueue : undefined)}
         showReference={showReference}
         sourceChat={sourceChat}
         descendant={descendant}

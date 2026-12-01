@@ -28,7 +28,9 @@ Router 的个人助理职责、主 Chat 与 Issue Chat 的对话边界、Attenti
 
 ### 收件与回复
 
-发送消息后，Server 持久收件，Chat 显示已收到。Router 在 Server 本地提交派发并取得操作 ID。主 Chat 在同一事务中保存一条回复原输入的受理消息，并附目标 Issue 链接。新派发和向已有 Issue 入队补充都不等 Router 的最终回复或 Runner 领取。仅保存待办、读取回执或派发失败不会生成受理消息。缺少合格 Runner 时，原派发记录显示待分配原因。Owner 开工、处理完成和结果送回 Chat 分别有实际证据。 [Agent 工具与本地受理](agent-tools.md)
+普通主 Chat 持久收件后显示「已收到」。Router 确认该原消息的原生回合启动后，Web 原位显示「处理中」，Telegram 和飞书在本人原话或对应同步副本上分别添加 👀 和 OnIt。进展留言保留状态。最终答复或有效派单回执在 Web 可读、在各私聊完整送达时，各端分别收起；异常终止直接收尾。渠道重试沿原消息和 Bot 身份对账。Telegram 原生相册共用一个表情位置，其成员的逐条状态显示在 Web 和飞书副本；Telegram 单独发送的图片和文件可以原位标记。[实施与验证](plans/main-chat-processing.md)
+
+Router 在 Server 本地提交派发并取得操作 ID。主 Chat 在同一事务中保存一条回复原输入的受理消息，并附目标 Issue 链接。新派发和向已有 Issue 入队补充都不等 Router 的最终回复或 Runner 领取。仅保存待办、读取回执或派发失败不会生成受理消息。缺少合格 Runner 时，原派发记录显示待分配原因。Owner 开工、处理完成和结果送回 Chat 分别有实际证据。 [Agent 工具与本地受理](agent-tools.md)
 
 需要读仓库或多步核验的项目调查优先派给 `investigation` Agent，已有匹配 Issue 则复用。Router 自行承担耗时工作时，在开始多步工具作业前用 `tend_publish_progress` 给原输入发布一句具体进展。进展和派发回执是完整消息，由正常轮询在当前回合读到。普通直接回答不发进展，原生 commentary 不投递到 Chat。 [验证计划](plans/main-chat-router-feedback.md)
 

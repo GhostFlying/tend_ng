@@ -294,6 +294,7 @@ export type Message = {
   created_at?: number | null;
   reply_to: string | null;
   router_state: "queued" | "awaiting_turn" | "completed" | "failed" | null;
+  main_queue_seq?: number;
   router_error: string | null;
   artifacts?: Artifact[];
   issue_ids?: string[];
@@ -491,7 +492,13 @@ export type IssueInputReceipts = {
   batches: IssueInputReceipt[];
 };
 
+export type MainQueue = {
+  first_pending: number | null;
+  activity: "processing" | "accepted" | null;
+};
+
 export type Page = {
+  main_queue?: MainQueue;
   messages: Message[];
   next_before: number | null;
   title?: string;
@@ -1270,6 +1277,17 @@ export async function download(file: Artifact) {
   link.download = file.name;
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function mainReceipt(message: Message, queue?: MainQueue) {
+  const seq = message.main_queue_seq;
+  if (seq === undefined || !queue) return "已收到";
+  if (queue.first_pending === null || seq < queue.first_pending) return null;
+  if (seq === queue.first_pending) {
+    if (queue.activity === "accepted") return null;
+    if (queue.activity === "processing") return "处理中";
+  }
+  return "已收到";
 }
 
 export function mergeMainChatMessages(saved: Message[], page: Message[]) {

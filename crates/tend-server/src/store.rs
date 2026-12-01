@@ -24,6 +24,7 @@ mod issue_receipts;
 mod issue_review_receipts;
 mod issue_title;
 mod main_channels;
+mod main_processing;
 pub(crate) mod maintenance;
 mod native_replies;
 mod notification;
@@ -141,7 +142,8 @@ const TELEGRAM_ALBUM_SCHEMA: i64 = 81;
 const ISSUE_GROUP_MARKDOWN_SCHEMA: i64 = 82;
 const REVIEW_GROUP_SCHEMA: i64 = 83;
 const TOKEN_MODEL_SAMPLE_SCHEMA: i64 = 84;
-pub(crate) const SCHEMA_VERSION: i64 = TOKEN_MODEL_SAMPLE_SCHEMA;
+const MAIN_PROCESSING_SCHEMA: i64 = 85;
+pub(crate) const SCHEMA_VERSION: i64 = MAIN_PROCESSING_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -523,6 +525,9 @@ impl Store {
         if version < REVIEW_GROUP_SCHEMA {
             feishu_groups::review::migrate(&tx)?;
         }
+        if version < MAIN_PROCESSING_SCHEMA && !tx.table_exists(None, "main_processing_inputs")? {
+            tx.execute_batch(include_str!("store/main_processing.sql"))?;
+        }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -738,6 +743,13 @@ impl Store {
             Ok((
                 row.get::<_, i64>(0)?,
                 Message {
+                    main_queue_seq: if kind == ChatKind::Main
+                        && row.get::<_, Option<String>>(6)?.is_none()
+                    {
+                        row.get(5)?
+                    } else {
+                        None
+                    },
                     channel_origin: None,
                     id: row.get(1)?,
                     author: if row.get::<_, bool>(12)? {
@@ -809,6 +821,11 @@ impl Store {
         }
         let messages = page.into_iter().rev().map(|(_, message)| message).collect();
         Ok(Some(MessagePage {
+            main_queue: if kind == ChatKind::Main && before == i64::MAX {
+                Some(main_processing::queue(&self.db)?)
+            } else {
+                None
+            },
             messages,
             next_before,
             chat_kind: Some(kind),
@@ -1152,6 +1169,15 @@ impl Store {
     }
 
     pub fn save_turn_id(&self, attempt: &str, turn: &str) -> Result<()> {
+        self.bind_native_turn(attempt, turn, false)
+    }
+
+    pub fn bind_native_turn(
+        &self,
+        attempt: &str,
+        turn: &str,
+        live_main_router: bool,
+    ) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         ensure!(
             tx.execute(
@@ -1162,6 +1188,9 @@ impl Store {
             "turn does not match the saved attempt"
         );
         agent_metering::bind(&tx, attempt, turn)?;
+        if live_main_router {
+            main_processing::started(&tx, attempt)?;
+        }
         Ok(tx.commit()?)
     }
 
@@ -1185,6 +1214,7 @@ impl Store {
         if answers.is_empty() {
             reports::publish_fallback(&tx, seq)?;
         }
+        let mut final_replies = Vec::new();
         for (index, answer) in answers.iter().enumerate() {
             let id = protocol::new_id();
             tx.execute(
@@ -1196,7 +1226,11 @@ impl Store {
             if index + 1 == answers.len() {
                 reports::attach(&tx, &id, seq)?;
             }
+            if !answer.text.trim().is_empty() {
+                final_replies.push(id);
+            }
         }
+        main_processing::finished(&tx, seq, &final_replies, error.is_some())?;
         tx.commit()?;
         Ok(())
     }

@@ -614,7 +614,7 @@ struct DispatchHandler<'a> {
 
 impl TurnHandler for DispatchHandler<'_> {
     fn started(&mut self, turn_id: &str) -> Result<()> {
-        self.store.save_turn_id(self.attempt_id, turn_id)
+        self.store.bind_native_turn(self.attempt_id, turn_id, true)
     }
 
     fn request_usage(&mut self, thread: &str, turn: &str, response: codex_app::usage::Response) {

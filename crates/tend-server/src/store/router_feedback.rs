@@ -19,11 +19,12 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
 // The caller owns the dispatch or relay transaction and its replay identity.
 // A committed acceptance does not imply a Runner claimed the work.
 pub(super) fn accept_work(db: &Connection, source: &str, issue: &str, text: &str) -> Result<()> {
-    if let Some((seq, _)) = insert_reply(db, source, text)? {
+    if let Some((seq, reply)) = insert_reply(db, source, text)? {
         db.execute(
             "INSERT INTO router_chat_feedback(message_seq, issue_id) VALUES (?1, ?2)",
             params![seq, issue],
         )?;
+        super::main_processing::acceptance(db, source, &reply)?;
     }
     Ok(())
 }

@@ -114,7 +114,12 @@ impl Store {
                 IncomingKind::Ignore => String::new(),
                 IncomingKind::Unsupported { reason } => reason.clone(),
                 IncomingKind::LocalNotice { text } => text.clone(),
-                IncomingKind::Message { text, reply_to, .. } => {
+                IncomingKind::Message {
+                    text,
+                    reply_to,
+                    individual_reaction,
+                    ..
+                } => {
                     let reply = reply_to
                         .as_deref()
                         .map(|id| mapped(&tx, binding, id))
@@ -136,8 +141,9 @@ impl Store {
                         } else if let Accepted::Received(receipt) =
                             Self::accept_in_transaction(&tx, "main", &request)?
                         {
-                            tx.execute("INSERT INTO main_channel_map(binding,provider_id,message,incoming) VALUES(?1,?2,?3,1)",
-                                params![binding,input.message_id,receipt.message_id])?;
+                            tx.execute("INSERT INTO main_channel_map(binding,provider_id,message,incoming,individual_reaction)
+                                        VALUES(?1,?2,?3,1,?4)",
+                                params![binding,input.message_id,receipt.message_id,individual_reaction])?;
                             // The INSERT trigger fires before the ingress receipt exists.
                             tx.execute("DELETE FROM main_channel_events WHERE binding=?1 AND message=?2 AND kind='message'",
                                 params![binding,receipt.message_id])?;
@@ -511,6 +517,7 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let empty = parts.is_empty();
         let mut albums = albums.into_iter().peekable();
         let mut anchor = None;
         for (index, part) in parts.into_iter().enumerate() {
@@ -543,6 +550,9 @@ impl Store {
             "UPDATE main_channel_events SET prepared=1 WHERE seq=?1",
             [event],
         )?;
+        if empty {
+            super::main_processing::delivery_progress(&tx, event)?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -744,12 +754,14 @@ impl Store {
             AND m.provider_id=json_extract(p.body,'$.content.Edit.target') AND m.provider_id=?2",
             params![seq, remote],
         )?;
-        tx.execute(
+        let event = tx.query_row(
             "UPDATE main_channel_parts SET state='sent',remote=?2,error=NULL,
              body=CASE WHEN json_type(body,'$.telegram_entities')='array' THEN '{\"native_quote\":true}' ELSE '{}' END
-             WHERE seq=?1",
+             WHERE seq=?1 RETURNING event",
             params![seq, remote],
+            |row| row.get(0),
         )?;
+        super::main_processing::delivery_progress(tx, event)?;
         Ok(true)
     }
 

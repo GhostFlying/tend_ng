@@ -4,6 +4,7 @@ import {
   issueLink,
   issueTitle,
   mergeMainChatMessages,
+  mainReceipt,
   mergeMessages,
 } from "./api";
 import type { Message } from "./api";
@@ -20,6 +21,19 @@ function message(id: string): Message {
 }
 
 describe("chat pages", () => {
+  it("updates a cached off-page receipt when the ordinary queue advances", () => {
+    const old = { ...message("a"), main_queue_seq: 18 };
+    const next = { ...message("b"), main_queue_seq: 21 };
+    const active = { first_pending: 18, activity: "processing" as const };
+    expect(mainReceipt(old, active)).toBe("处理中");
+    expect(mainReceipt(next, active)).toBe("已收到");
+    expect(mainReceipt(old, { ...active, activity: "accepted" })).toBeNull();
+    expect(mainReceipt(old, { ...active, first_pending: 21 })).toBeNull();
+    expect(
+      mainReceipt(next, { first_pending: null, activity: null }),
+    ).toBeNull();
+  });
+
   it("reuses unchanged main Chat rows but updates old receipts and appends a reply", () => {
     const older = message("older");
     const settled = {

@@ -19,6 +19,7 @@ pub(crate) enum IncomingKind {
         text: String,
         reply_to: Option<String>,
         files: Vec<IncomingFile>,
+        individual_reaction: bool,
     },
     Approve {
         provider_message_id: String,
@@ -79,6 +80,13 @@ pub(crate) trait Provider: Send {
     fn binding_id(&self) -> String;
     fn receive(&mut self, cursor: Option<&str>) -> Result<Vec<Incoming>>;
     fn send(&mut self, out: &Outgoing) -> Result<Vec<String>>;
+    fn reaction_client(&self) -> Box<dyn Provider>;
+    fn set_processing(
+        &mut self,
+        target: &str,
+        add: bool,
+        still_wants_add: &dyn Fn() -> Result<bool>,
+    ) -> Result<()>;
     fn accepted(&mut self, _input: &Incoming, _feedback: &str) {}
     fn can_replay_send(&self) -> bool {
         true
@@ -158,6 +166,7 @@ pub(crate) fn prepare(
         for ((platform, mut provider), (_, binding)) in providers.into_iter().zip(scope) {
             let path = path.clone();
             let origin = origin.clone();
+            spawn_reactions(&path, platform, binding.clone(), provider.reaction_client())?;
             let mut store = crate::Store::open(&path)?;
             std::thread::Builder::new()
                 .name("main-chat-channel".to_owned())
@@ -188,6 +197,42 @@ pub(crate) fn prepare(
         }
         Ok(())
     })
+}
+
+// A slow reaction must not occupy the binding's normal send/receive loop.
+fn spawn_reactions(
+    path: &std::path::Path,
+    platform: &'static str,
+    binding: String,
+    mut provider: Box<dyn Provider>,
+) -> Result<()> {
+    let mut store = crate::Store::open(path)?;
+    std::thread::Builder::new()
+        .name("main-chat-reactions".to_owned())
+        .spawn(move || {
+            loop {
+                match store.next_processing_reaction(&binding) {
+                    Ok(Some(action)) => {
+                        let result = provider.set_processing(&action.target, action.add, &|| {
+                            store.still_wants_processing(&binding, &action)
+                        });
+                        if let Err(error) = &result {
+                            eprintln!("main Chat {platform} reaction: {error}");
+                        }
+                        match store.processing_reaction_result(&binding, &action, result.is_ok()) {
+                            Ok(()) => continue,
+                            Err(error) => {
+                                eprintln!("main Chat {platform} reaction receipt: {error}")
+                            }
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(error) => eprintln!("main Chat {platform} reaction lookup: {error}"),
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        })?;
+    Ok(())
 }
 
 fn receive(

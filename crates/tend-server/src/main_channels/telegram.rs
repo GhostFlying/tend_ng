@@ -34,6 +34,7 @@ fn default_base() -> String {
     "https://api.telegram.org".into()
 }
 
+#[derive(Clone)]
 struct Telegram {
     config: Config,
     token: String,
@@ -413,6 +414,7 @@ impl Telegram {
             .as_i64()
             .map(|id| id.to_string());
         Ok(IncomingKind::Message {
+            individual_reaction: message["media_group_id"].is_null(),
             text,
             files,
             reply_to,
@@ -573,6 +575,38 @@ impl Cursor {
 }
 
 impl Provider for Telegram {
+    fn reaction_client(&self) -> Box<dyn Provider> {
+        Box::new(self.clone())
+    }
+
+    fn set_processing(
+        &mut self,
+        target: &str,
+        add: bool,
+        still_wants_add: &dyn Fn() -> Result<bool>,
+    ) -> Result<()> {
+        self.verify()?;
+        let message: i64 = target.parse().context("invalid Telegram reaction target")?;
+        ensure!(message > 0, "invalid Telegram message ID");
+        if add && !still_wants_add()? {
+            return Ok(());
+        }
+        let reaction = if add {
+            json!([{"type":"emoji","emoji":"👀"}])
+        } else {
+            json!([])
+        };
+        ensure!(
+            self.call(
+                "setMessageReaction",
+                json!({"chat_id":self.config.chat_id,
+            "message_id":message,"reaction":reaction})
+            )? == true,
+            "missing Telegram reaction receipt"
+        );
+        Ok(())
+    }
+
     fn binding_id(&self) -> String {
         format!(
             "{}:{}:{}",

@@ -190,7 +190,7 @@ Start Server with `--main-channels-config /path/to/channels.json` and `--web-ori
 }
 ```
 
-Keep the Telegram bot token in a private file readable by Server and start the dedicated bot in your personal DM. Use your numeric Telegram identity and its private chat, and a bot without a competing webhook or updates consumer. Use the Feishu bot profile that has access to this user's P2P history, messaging and file APIs. The open ID belongs to this app; use the bot/user P2P chat ID. Files, delayed reports, quotes and proposal approvals follow the same canonical main conversation.
+Keep the Telegram bot token in a private file readable by Server and start the dedicated bot in your personal DM. Use your numeric Telegram identity and its private chat, and a bot without a competing webhook or updates consumer. Use the Feishu bot profile that has access to this user's P2P history, messaging and file APIs, plus read and write access for message reactions. The open ID belongs to this app; use the bot/user P2P chat ID. Files, delayed reports, quotes and proposal approvals follow the same canonical main conversation.
 
 `tend chat channels main` shows each channel's backlog and unconfirmed sends. When a provider has accepted a delivery but its receipt was lost, inspect the destination chat first. If the message exists, use `tend chat channels main <delivery-id> received <provider-message-id>` to restore its exact reply mapping. For a Telegram album, supply all `album_size` IDs in photo order in the same command. Use `tend chat channels main <delivery-id> retry` only if the message or all album members are absent. Other messages can be delivered while the original receipt is pending. [Channel contract and platform limits](docs/plans/main-chat-channels.md)
 

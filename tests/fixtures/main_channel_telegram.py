@@ -4,7 +4,7 @@ from email.parser import BytesParser
 from email.policy import default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from threading import Thread
+from threading import Event, Thread
 import time
 
 
@@ -17,6 +17,10 @@ class Telegram:
         self.rejected_photos = set()
         self.initial_text = {}
         self.resources = {}
+        self.reactions = []
+        self.hold_reaction_on = None
+        self.reaction_started = Event()
+        self.release_reaction = Event()
         self.unavailable = False
 
     def input(self, message_id, **fields):
@@ -84,6 +88,16 @@ def telegram():
             elif method == "getUpdates":
                 offset = int(fields.get("offset", 0))
                 result = [r for r in state.updates if r["update_id"] >= offset][:int(fields.get("limit", 100))]
+            elif method == "setMessageReaction":
+                assert fields["chat_id"] == 42
+                reaction = fields["reaction"]
+                assert reaction in ([], [{"type": "emoji", "emoji": "👀"}])
+                target = fields["message_id"]
+                if target == state.hold_reaction_on and reaction:
+                    state.reaction_started.set()
+                    assert state.release_reaction.wait(timeout=45)
+                state.reactions.append((target, bool(reaction)))
+                result = True
             elif method == "getFile":
                 key = fields["file_id"]
                 result = {"file_id": key, "file_path": key, "file_size": len(state.resources[key])}

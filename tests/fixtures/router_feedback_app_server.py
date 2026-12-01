@@ -72,7 +72,14 @@ for line in sys.stdin:
             client = params["clientUserMessageId"]
             turn = str(uuid.uuid4())
             text = params["input"][-1]["text"]
-            context = "\n".join(item["text"] for item in params["input"][:-1])
+            context = "\n".join(item["text"] for item in params["input"][:-1] if item["type"] == "text")
+            processing = (root / "processing-case").exists()
+            if processing:
+                # The test deliberately sends identical originals. The fixture
+                # gates the serial turns by arrival; the product sees no label.
+                slot = next(label for label in "ABC" if not (root / f"attempt-{label}").exists())
+                (root / f"attempt-{slot}").touch()
+                hold(f"start-{slot}")
             respond(request, {"turn": {"id": turn, "status": "inProgress", "items": []}})
 
             def notify(method, **fields):
@@ -99,7 +106,24 @@ for line in sys.stdin:
                 return True
 
             item = {"type": "userMessage", "clientId": client}
-            if text == case["dispatch_request"]:
+            if processing:
+                if slot == "A":
+                    if (root / "hold-progress").exists():
+                        hold("publish-progress")
+                    tool("tend_publish_progress", {"text": "正在核对结果。"})
+                    hold("finish-A")
+                    answer = "已核对。"
+                elif slot == "B":
+                    hold("dispatch-B")
+                    tool("tend_dispatch_issue", work)
+                    hold("finish-B")
+                    answer = "TEND_NO_UPDATE"
+                else:
+                    hold("finish-C")
+                    notify("turn/completed", turn={"id": turn, "status": "failed", "items": [],
+                                                   "error": {"message": "Fixture interrupted"}})
+                    continue
+            elif text == case["dispatch_request"]:
                 saved = root / "dispatch-held"
                 if not saved.exists():
                     receipt = tool("tend_dispatch_issue", work)

@@ -79,7 +79,16 @@ pub enum RouterState {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MainActivity {
+    Processing,
+    Accepted,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_queue_seq: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_origin: Option<String>,
     pub id: String,
@@ -111,7 +120,15 @@ pub struct DiscussionProgress {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+pub struct MainQueue {
+    pub first_pending: Option<i64>,
+    pub activity: Option<MainActivity>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct MessagePage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_queue: Option<MainQueue>,
     pub messages: Vec<Message>,
     pub next_before: Option<i64>,
     // Older Servers don't report the conversation type.

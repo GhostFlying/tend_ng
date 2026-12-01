@@ -54,7 +54,11 @@ try {
           .locator(".message")
           .filter({ has: page.getByText(text, { exact: true }) });
         await feedback.waitFor();
-        await user.getByText("已收到", { exact: true }).waitFor();
+        if (name === "progress") {
+          await user.getByText("处理中", { exact: true }).waitFor();
+        } else {
+          assert.equal(await user.locator(".message-state").count(), 0);
+        }
         assert.equal(await feedback.count(), 1);
         assert.equal(await page.getByText(fixture.answer).count(), 0);
         assert.equal(await page.locator("vite-error-overlay").count(), 0);
