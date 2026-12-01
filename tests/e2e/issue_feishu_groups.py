@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import selectors
 import sqlite3
 import subprocess
 import sys
@@ -24,9 +25,26 @@ def runner_command(binary, root, *flags):
 
 
 @contextmanager
-def running_runner(binary, root, env):
+def fixture_process_lifetime():
+    # An in-flight provider can finish its SQLite write after the server exits.
+    # EOF on an inherited pipe joins those descendants across server restarts.
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb", buffering=0) as reader:
+        try:
+            yield (write_fd,)
+        finally:
+            os.close(write_fd)
+            with selectors.DefaultSelector() as selector:
+                selector.register(reader, selectors.EVENT_READ)
+                if not selector.select(30):
+                    raise TimeoutError("Fixture descendants still running after shutdown")
+            assert reader.read(1) == b""
+
+
+@contextmanager
+def running_runner(binary, root, env, *, pass_fds=()):
     with (root / "runner.log").open("w+") as log:
-        runner = subprocess.Popen(runner_command(binary, root), stderr=log, env=env)
+        runner = subprocess.Popen(runner_command(binary, root), stderr=log, env=env, pass_fds=pass_fds)
         try:
             yield
         except BaseException:
@@ -61,14 +79,15 @@ def setup_provider(root, address):
     return env, provider, config
 
 
-def run(args, root):
+def run(args, root, pass_fds):
     address = free_port()
     prepare(root, free_port())
     env, provider, config = setup_provider(root, address)
 
     def start(groups=None):
         return server(args.server, root, env, listen=address, web_origin="https://tend.example",
-                      feishu_config=config, feishu_groups_config=groups, github_cli="/bin/false", codebase_cli="/bin/false")
+                      feishu_config=config, feishu_groups_config=groups, github_cli="/bin/false", codebase_cli="/bin/false",
+                      pass_fds=pass_fds)
 
     def cli(*words):
         raw = subprocess.run([args.cli, *words], capture_output=True, text=True, env=env, timeout=10)
@@ -81,7 +100,7 @@ def run(args, root):
     def timeline():
         return cli("issue", "messages", "#1")["messages"]
 
-    with running_runner(args.runner, root, env):
+    with running_runner(args.runner, root, env, pass_fds=pass_fds):
         with start():
             wait_for(lambda: cli("runner", "list"), bool)
             original = cli("chat", "send", "main", REQUEST)["message_id"]
@@ -230,7 +249,6 @@ def run(args, root):
             fallback = wait_for(group, lambda g: g["state"] == "active" and g["navigation_pinned"], timeout=45)
             assert fallback["chat_id"] == "oc_group3"
             assert sql(provider, "SELECT avatar FROM creations ORDER BY rowid") == [("img_avatar_1",), (None,)]
-    print("PASS Issue Feishu group: private bot-created group with avatar, lost creation receipt and default avatar fallback, bound CLI, user history and thread replies, batched Owner turn, initial PR navigation, one new MR notice and updated pin after lost send receipt, bot reply, restart replay and stop")
 
 
 if __name__ == "__main__":
@@ -238,4 +256,6 @@ if __name__ == "__main__":
     for name in ("server", "cli", "runner"):
         parser.add_argument(name, type=lambda path: Path(path).resolve())
     with tempfile.TemporaryDirectory(prefix="tend-issue-group-") as directory:
-        run(parser.parse_args(), Path(directory))
+        with fixture_process_lifetime() as pass_fds:
+            run(parser.parse_args(), Path(directory), pass_fds)
+    print("PASS Issue Feishu group: private bot-created group with avatar, lost creation receipt and default avatar fallback, bound CLI, user history and thread replies, batched Owner turn, initial PR navigation, one new MR notice and updated pin after lost send receipt, bot reply, restart replay and stop")
