@@ -174,9 +174,16 @@ def run(args, root):
         # A new app takes over the same binding and pin without replaying the
         # public messages, even when the navigation text itself is unchanged.
         groups.write_text(json.dumps({**settings, "app_id": "cli_newgroup"}))
-        with sqlite3.connect(provider) as db:
-            db.execute("INSERT INTO messages VALUES('om_newowner',?,'user','ou_newowner','Owner','New profile reply','om_owner','oc_group')",
-                       (int(time.time()*1000)-2000,))
+        def queue_before_restart(message_id, author_id, name, text, parent):
+            # History ends at the current whole second. Let the new message's
+            # second close while the server is stopped so its first poll sees it.
+            created = time.time_ns() // 1_000_000
+            with sqlite3.connect(provider) as db:
+                db.execute("INSERT INTO messages VALUES(?,?,'user',?,?,?,?,'oc_group')",
+                           (message_id, created, author_id, name, text, parent))
+            wait_for(lambda: int(time.time()), lambda now: now > created // 1000)
+
+        queue_before_restart("om_newowner", "ou_newowner", "Owner", "New profile reply", "om_owner")
         with start(groups):
             wait_for(group, lambda g: g["last_error"] is None and g["navigation_pinned"])
             rows = wait_for(timeline, lambda r: any(m["text"] == "New profile reply" for m in r))
@@ -185,9 +192,7 @@ def run(args, root):
             assert group()["binding_id"] == receipt["binding_id"]
             assert sql(provider, "SELECT count(*) FROM messages WHERE author='cli_newgroup' AND text LIKE '%/issues/1%'") == [(1,)]
             assert sql(provider, "SELECT count(*) FROM messages WHERE text=?", notice) == [(1,)]
-        with sqlite3.connect(provider) as db:
-            db.execute("INSERT INTO messages VALUES('om_after_restart',?,'user','ou_colleague','Ada','After restart',NULL,'oc_group')",
-                       (int(time.time()*1000)-2000,))
+        queue_before_restart("om_after_restart", "ou_colleague", "Ada", "After restart", None)
         with start(groups):
             rows = wait_for(timeline, lambda r: any(m["text"] == "After restart" for m in r))
             wait_for(group, lambda g: g["navigation_pinned"] and g["last_error"] is None)
