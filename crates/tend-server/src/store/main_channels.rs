@@ -218,6 +218,8 @@ enum Content {
 #[derive(Serialize, Deserialize)]
 struct SavedPart {
     content: Content,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    telegram_entities: Vec<serde_json::Value>,
     parent: Option<String>,
     silent: bool,
     version: Option<u32>,
@@ -225,7 +227,11 @@ struct SavedPart {
 
 // Use the same public message and nested state as the Web main conversation.
 // Lifecycle events only invalidate this projection; their payloads are private.
-fn render_channel_message(message: &Message, origin: Option<&str>) -> Vec<SavedPart> {
+fn render_channel_message(
+    message: &Message,
+    origin: Option<&str>,
+    mirror_header: Option<&str>,
+) -> Vec<SavedPart> {
     use protocol::AttentionState;
     let user = matches!(message.author, Author::User);
     let mut text = message.text.clone();
@@ -288,7 +294,7 @@ fn render_channel_message(message: &Message, origin: Option<&str>) -> Vec<SavedP
             }
         }
     }
-    if user {
+    if user && mirror_header.is_none() {
         let sender = match message.channel_origin.as_deref() {
             Some("telegram") => " Telegram",
             Some("feishu") => "飞书",
@@ -300,7 +306,9 @@ fn render_channel_message(message: &Message, origin: Option<&str>) -> Vec<SavedP
     } else if matches!(message.author, Author::Maintenance) {
         text = format!("Tend 维护\n{text}");
     }
-    if let Some(error) = &message.router_error {
+    if mirror_header.is_none()
+        && let Some(error) = &message.router_error
+    {
         text = format!("{error}\n{text}");
     }
     if let Some(origin) = origin {
@@ -311,25 +319,40 @@ fn render_channel_message(message: &Message, origin: Option<&str>) -> Vec<SavedP
             }
         }
     }
-    let mut bodies = chunks(text.trim());
-    // Keep mutable question controls on one quotable native message.
-    if message.attention.is_some() && bodies.len() > 1 {
-        bodies.truncate(1);
-        bodies[0].push('…');
-        if let Some(o) = origin {
-            bodies[0].push_str(&format!("\n{o}/#message-{}", message.id));
-        }
-    }
     let part = |content, version| SavedPart {
         content,
+        telegram_entities: Vec::new(),
         parent: message.reply_to.clone(),
         silent: user,
         version,
     };
-    let mut parts: Vec<_> = bodies
+    let mut parts: Vec<_> = if let Some(header) = mirror_header {
+        crate::main_channels::telegram_mirror::chunks(
+            header,
+            &text,
+            message.router_error.as_deref(),
+        )
         .into_iter()
-        .map(|t| part(Content::Text(t), version))
-        .collect();
+        .map(|(text, telegram_entities)| SavedPart {
+            telegram_entities,
+            ..part(Content::Text(text), None)
+        })
+        .collect()
+    } else {
+        let mut bodies = chunks(text.trim());
+        // Keep mutable question controls on one quotable native message.
+        if message.attention.is_some() && bodies.len() > 1 {
+            bodies.truncate(1);
+            bodies[0].push('…');
+            if let Some(o) = origin {
+                bodies[0].push_str(&format!("\n{o}/#message-{}", message.id));
+            }
+        }
+        bodies
+            .into_iter()
+            .map(|t| part(Content::Text(t), version))
+            .collect()
+    };
     for file in &message.artifacts {
         parts.push(part(
             if file.available {
@@ -395,6 +418,33 @@ impl Store {
             .and_then(|p| p.messages.into_iter().find(|m| m.id == id)))
     }
 
+    fn telegram_mirror_header(&self, m: &Message, platform: &str) -> Result<Option<&'static str>> {
+        if platform != "telegram" || !matches!(m.author, Author::User) {
+            return Ok(None);
+        }
+        if m.discussion_id.is_some()
+            && let Some(source) = self.discussion_handoff_source(&m.id)?
+        {
+            use super::discussion::HandoffMode;
+            return Ok(Some(match source {
+                HandoffMode::Manual(_) => "你 · 来自讨论",
+                HandoffMode::WithSource {
+                    feishu_bridge: true,
+                    ..
+                } => "你 · 来自飞书建议 · Codex 代转",
+                HandoffMode::WithSource { .. } | HandoffMode::LegacyQuick(_) => {
+                    "你 · 来自讨论 · Codex 代转"
+                }
+            }));
+        }
+        Ok(Some(match m.channel_origin.as_deref() {
+            Some("web") => "你 · 来自 Web",
+            Some("cli") => "你 · 来自 CLI",
+            Some("feishu") => "你 · 来自飞书",
+            _ => "你 · 来自 Tend",
+        }))
+    }
+
     fn prepare_channel_event(&mut self, binding: &str, origin: Option<&str>) -> Result<bool> {
         let event: Option<(i64, String, Option<String>, Option<String>, String)> = self
             .db
@@ -414,6 +464,7 @@ impl Store {
         if kind == "notice" {
             parts.push(SavedPart {
                 content: Content::Text(detail.context("missing channel notice")?),
+                telegram_entities: Vec::new(),
                 parent: None,
                 silent: false,
                 version: None,
@@ -422,21 +473,32 @@ impl Store {
             && let Some(m) = self.channel_message(&id)?
         {
             if kind == "message" {
-                parts = render_channel_message(&m, origin);
+                parts =
+                    render_channel_message(&m, origin, self.telegram_mirror_header(&m, &platform)?);
                 if platform == "telegram" {
                     albums = telegram_albums(&parts, &m);
                 }
             } else {
                 // Only the sent bot-owned copy of the public row is editable.
-                let target:Option<String>=self.db.query_row(
-                    "SELECT p.remote FROM main_channel_events e JOIN main_channel_parts p ON p.event=e.seq
+                let target:Option<(String, bool)>=self.db.query_row(
+                    "SELECT p.remote, json_extract(p.body,'$.native_quote') IS 1 FROM main_channel_events e JOIN main_channel_parts p ON p.event=e.seq
                      WHERE e.binding=?1 AND e.message=?2 AND e.kind='message' AND p.state='sent'
                        AND NOT EXISTS (SELECT 1 FROM main_channel_map x
                            WHERE x.binding=p.binding AND x.provider_id=p.remote AND x.artifact_id IS NOT NULL)
                        AND p.seq=(SELECT min(first.seq) FROM main_channel_parts first WHERE first.event=e.seq)
-                     LIMIT 1",params![binding,id],|r|r.get(0)).optional()?;
-                if let Some(target) = target
-                    && let Some(mut anchor) = render_channel_message(&m, origin).into_iter().next()
+                     LIMIT 1",params![binding,id],|r|Ok((r.get(0)?, r.get(1)?))).optional()?;
+                if let Some((target, native_quote)) = target
+                    && let Some(mut anchor) = render_channel_message(
+                        &m,
+                        origin,
+                        if native_quote {
+                            self.telegram_mirror_header(&m, &platform)?
+                        } else {
+                            None
+                        },
+                    )
+                    .into_iter()
+                    .next()
                     && let Content::Text(text) = anchor.content
                 {
                     anchor.content = Content::Edit { target, text };
@@ -516,7 +578,8 @@ impl Store {
                     [seq],|r|r.get(0)).optional()?;
                 if let Some(id) = id
                     && let Some(m) = self.channel_message(&id)?
-                    && let Some(current) = render_channel_message(&m, origin).into_iter().next()
+                    && let Some(current) =
+                        render_channel_message(&m, origin, None).into_iter().next()
                 {
                     saved = current;
                     self.db.execute(
@@ -541,11 +604,13 @@ impl Store {
                 Content::Text(text) => Part::Text {
                     text,
                     approval_version: saved.version,
+                    telegram_entities: saved.telegram_entities,
                 },
                 Content::Edit { target, text } => Part::Edit {
                     target,
                     text,
                     approval_version: saved.version,
+                    telegram_entities: saved.telegram_entities,
                 },
                 Content::File { .. } if album.is_some() => {
                     Part::Album(self.channel_album(seq, db)?)
@@ -680,7 +745,9 @@ impl Store {
             params![seq, remote],
         )?;
         tx.execute(
-            "UPDATE main_channel_parts SET state='sent',remote=?2,error=NULL,body='{}' WHERE seq=?1",
+            "UPDATE main_channel_parts SET state='sent',remote=?2,error=NULL,
+             body=CASE WHEN json_type(body,'$.telegram_entities')='array' THEN '{\"native_quote\":true}' ELSE '{}' END
+             WHERE seq=?1",
             params![seq, remote],
         )?;
         Ok(true)

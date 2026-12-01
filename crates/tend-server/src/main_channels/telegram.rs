@@ -161,8 +161,21 @@ impl Telegram {
         api_response(request, method, false)
     }
 
-    fn deliver_text(&self, mut args: Value, text: &str, editing: bool) -> Result<Value> {
-        let native = super::markdown::telegram_body(&mut args, text);
+    fn deliver_text(
+        &self,
+        mut args: Value,
+        text: &str,
+        entities: &[Value],
+        editing: bool,
+    ) -> Result<Value> {
+        let native = if entities.is_empty() {
+            super::markdown::telegram_body(&mut args, text)
+        } else {
+            args["text"] = json!(text);
+            args["entities"] = json!(entities);
+            args["link_preview_options"] = json!({"is_disabled":true});
+            "sendMessage"
+        };
         let method = if editing { "editMessageText" } else { native };
         let send = |method: &str, body: &Value| {
             api_response(
@@ -601,10 +614,11 @@ impl Provider for Telegram {
                 target,
                 text,
                 approval_version,
+                telegram_entities,
             } => {
                 let request = json!({"chat_id":self.config.chat_id,"message_id":target.parse::<i64>()?,
                     "reply_markup":approval_keyboard(*approval_version)});
-                return match self.deliver_text(request, text, true) {
+                return match self.deliver_text(request, text, telegram_entities, true) {
                     Ok(result)
                         if result["message_id"]
                             .as_i64()
@@ -633,11 +647,12 @@ impl Provider for Telegram {
             Part::Text {
                 text,
                 approval_version,
+                telegram_entities,
             } => {
                 if approval_version.is_some() {
                     args["reply_markup"] = approval_keyboard(*approval_version);
                 }
-                self.deliver_text(args, text, false)?
+                self.deliver_text(args, text, telegram_entities, false)?
             }
             Part::File { name, path } => {
                 let len = std::fs::metadata(path)?.len();

@@ -61,11 +61,12 @@ class Channels:
         return next(iter(hits), None)
 
 
-def api(address, path, data=None):
+def api(address, path, data=None, *, client=None):
     conn = HTTPConnection(address, timeout=6)
     try:
         conn.request("GET" if data is None else "POST", path, json.dumps(data) if data is not None else None,
-                     {"Authorization": "Bearer fixture-local", "Content-Type": "application/json"})
+                     {"Authorization": "Bearer fixture-local", "Content-Type": "application/json",
+                      **({"X-Tend-Chat-Client": client} if client else {})})
         reply = conn.getresponse()
         body = reply.read()
         assert 200 <= reply.status < 300, (reply.status, path, body)
@@ -88,12 +89,17 @@ def exercise(root, binary, tg):
         tg.input(30, text=start)
         tg.input(30, text=start)
         eventually(lambda: bridge.telegram_text("已连接 Tend 主会话"))
-        first = api(address, path, {"operation_id": "original-web-op", "text": "Hello, Tend."})["message_id"]
+        first = api(address, path, {"operation_id": "original-web-op", "text": "Hello, Tend."}, client="web")["message_id"]
         for channel in (bridge.feishu_text, bridge.telegram_text):
             eventually(lambda: channel("Hello, Tend."))
             eventually(lambda: channel("Hello from the Router."))
+        _, web = bridge.telegram_text("Hello, Tend.")
+        assert web["text"] == "你 · 来自 Web\nHello, Tend."
+        assert [e["type"] for e in web["entities"]] == ["bold", "blockquote"]
+        assert "entities" not in bridge.telegram_text("Hello from the Router.")[1]
         bridge.feishu_input("om_user_one", {"text": "Next input."})
         tg_message, mirror = eventually(lambda: bridge.telegram_text("Next input."))
+        assert mirror["text"] == "你 · 来自飞书\nNext input."
         assert mirror["disable_notification"] is True, mirror
         eventually(lambda: bridge.telegram_text("The next input was consumed."))
         eventually(lambda: bridge.feishu_text("The next input was consumed."))

@@ -352,6 +352,7 @@ impl Provider for Feishu {
                 target,
                 text,
                 approval_version,
+                ..
             } => {
                 ensure!(is_id(target, "om_"), "invalid mapped Feishu edit target");
                 let (ty, content) =
@@ -390,6 +391,7 @@ impl Provider for Feishu {
             Part::Text {
                 text,
                 approval_version,
+                ..
             } => super::markdown::feishu_body(&approval_text(text, *approval_version)),
             Part::File { name, path } => self.upload_file(name, path)?,
             Part::Album(_) => anyhow::bail!("photo albums are only supported by Telegram"),

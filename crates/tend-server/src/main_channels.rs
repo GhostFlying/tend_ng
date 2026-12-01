@@ -4,6 +4,7 @@ use std::path::PathBuf;
 mod feishu;
 pub(crate) mod markdown;
 mod telegram;
+pub(crate) mod telegram_mirror;
 pub(crate) use telegram::{ALBUM_LIMIT, photo_compatible};
 
 #[derive(Debug)]
@@ -46,10 +47,12 @@ pub(crate) enum Part {
         target: String,
         text: String,
         approval_version: Option<u32>,
+        telegram_entities: Vec<serde_json::Value>,
     },
     Text {
         text: String,
         approval_version: Option<u32>,
+        telegram_entities: Vec<serde_json::Value>,
     },
     File {
         name: String,

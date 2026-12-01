@@ -22,4 +22,5 @@ subtle = "2.6"
 tiny_http.workspace = true
 ureq = { workspace = true, features = ["tls"] }
 url = "2.5"
+linkify = "0.10"
 pulldown-cmark = { version = "0.13", default-features = false }

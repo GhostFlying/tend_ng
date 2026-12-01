@@ -3,14 +3,14 @@ use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEn
 use serde_json::{Value, json};
 
 const LIMIT: usize = 3500; // Reserve room for the per-channel approval instruction.
-fn parse(text: &str) -> Parser<'_> {
+pub(super) fn parse(text: &str) -> Parser<'_> {
     Parser::new_ext(
         text,
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
     )
 }
 
-fn web_url(url: &str) -> bool {
+pub(super) fn web_url(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| {
         matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none()
     })
