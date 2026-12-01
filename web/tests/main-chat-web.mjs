@@ -313,27 +313,32 @@ async function inspectPhone() {
     const expanded = () => editor.waitFor({ state: "visible" });
 
     await expanded();
-    await position(0.97);
-    const screenshotTop = (await measure()).top;
+    await position(1);
     await page.screenshot({
       path: join(screenshots, "main-chat-mobile-expanded.png"),
     });
-    await wheel(8);
+    await wheel(-8);
     await page.waitForTimeout(80);
     assert.equal(
       await expand.isVisible(),
       false,
-      "short motion is below the threshold",
+      "short upward motion inside the latest zone stays expanded",
     );
-    await swipe(1);
+    await swipe(-1);
     await collapsed();
-    await timeline.evaluate((view, top) => {
-      view.scrollTop = top;
-    }, screenshotTop);
+    await position(0.7);
     await page.screenshot({
       path: join(screenshots, "main-chat-mobile-collapsed.png"),
     });
-    await swipe(-1);
+    await page.waitForTimeout(400);
+    await timeline.evaluate((view) => {
+      view.scrollTop = view.scrollHeight - view.clientHeight - 40;
+    });
+    await swipe(1);
+    await until(
+      async () => (await measure()).end < 2,
+      "touch returned to the latest messages",
+    );
     await expanded();
     assert.equal(
       await editor.evaluate((node) => document.activeElement === node),
@@ -347,6 +352,13 @@ async function inspectPhone() {
     await position(0.65);
     await page.keyboard.press("PageDown");
     await collapsed();
+    await wheel(120);
+    await page.waitForTimeout(100);
+    assert.equal(
+      await expand.isVisible(),
+      true,
+      "scrolling down inside history stays collapsed",
+    );
     await page.waitForTimeout(400);
     for (const moveFocus of [
       () => page.keyboard.press("Tab"),
@@ -375,17 +387,22 @@ async function inspectPhone() {
     await focusTimeline();
     await position(0.65);
     await page.keyboard.press("PageUp");
+    await page.waitForTimeout(100);
+    assert.equal(
+      await expand.isVisible(),
+      true,
+      "paging up inside history stays collapsed",
+    );
+    await page.keyboard.press("End");
     await expanded();
 
     await position(1);
     const initialHeight = (await measure()).height;
     const bottom = (await measure()).top;
     await wheel(-40);
-    await page.waitForTimeout(100);
-    await wheel(39);
     await collapsed();
     assert.ok(
-      Math.abs((await measure()).top - (bottom - 1)) < 3,
+      Math.abs((await measure()).top - (bottom - 40)) < 4,
       "collapse preserves top even near the end",
     );
     assert.ok((await measure()).height - initialHeight >= 80);

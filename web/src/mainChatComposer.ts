@@ -2,8 +2,9 @@ import { useCallback, useLayoutEffect, useRef } from "react";
 import type { RefObject } from "react";
 
 const phone = "(max-width: 760px)";
-// Keep the direction threshold and short gesture window aligned with Discussion.
-const threshold = 24;
+// Keep the latest-row threshold and short gesture window aligned with Discussion.
+const latestZone = 24;
+const bottomZone = 2;
 const gestureWindow = 350;
 const collapsedAttribute = "data-main-composer-collapsed";
 const readingInset = "--main-chat-reading-inset";
@@ -40,8 +41,7 @@ export function useMainChatComposer(
     const media = window.matchMedia(phone);
     let collapsed = false;
     let composing = false;
-    let travel = 0;
-    let gesture = 0;
+    let leftLatest = false;
     let gestureAt = -Infinity;
     let touch: { x: number; y: number } | undefined;
     let [top, height, range] = position();
@@ -56,7 +56,6 @@ export function useMainChatComposer(
 
     function clearIntent(clearInset = false) {
       gestureAt = -Infinity;
-      travel = 0;
       if (clearInset) timeline.style.removeProperty(readingInset);
       [top, height, range] = position();
     }
@@ -80,46 +79,42 @@ export function useMainChatComposer(
       timeline.scrollTop = scrollTop;
       editor.setSelectionRange(...selection);
       clearIntent();
+      leftLatest = next && range - height - top > bottomZone;
     }
 
-    function mark(direction: number) {
-      if (!media.matches || !direction) return;
+    function mark() {
+      if (!media.matches) return;
       if (timeline.clientHeight !== height || timeline.scrollHeight !== range)
         clearIntent();
-      if (performance.now() - gestureAt > gestureWindow) travel = 0;
-      gesture = Math.sign(direction);
       gestureAt = performance.now();
     }
 
     function onScroll() {
       const [next, newHeight, newRange] = position();
-      const delta = next - top;
       top = next;
       if (newHeight !== height || newRange !== range) {
         clearIntent();
         return;
       }
-      if (!media.matches || !delta) return;
-      if (
-        composing ||
-        (!collapsed && dock.matches(":focus-within")) ||
-        performance.now() - gestureAt > gestureWindow
-      ) {
-        travel = 0;
+      if (!media.matches || performance.now() - gestureAt > gestureWindow)
+        return;
+      if (composing) return;
+      const latest = newRange - newHeight - next <= latestZone;
+      if (collapsed) {
+        if (!latest) {
+          leftLatest = true;
+          return;
+        }
+        if (leftLatest && newRange - newHeight - next <= bottomZone)
+          setCollapsed(false);
         return;
       }
-      if (Math.sign(delta) !== gesture) {
-        travel = 0;
-        return;
-      }
-      travel = Math.max(0, travel + delta * (collapsed ? -1 : 1));
-      if (travel >= threshold || (collapsed && delta < 0 && next <= 1))
-        setCollapsed(!collapsed);
+      if (!latest && !dock.matches(":focus-within")) setCollapsed(true);
     }
 
     function wheel(event: WheelEvent) {
       if (!event.ctrlKey && Math.abs(event.deltaY) > Math.abs(event.deltaX))
-        mark(event.deltaY);
+        mark();
     }
 
     function trackTouch(event: TouchEvent, moving = true) {
@@ -127,7 +122,7 @@ export function useMainChatComposer(
       const next = finger && { x: finger.clientX, y: finger.clientY };
       if (touch && next && moving) {
         const delta = touch.y - next.y;
-        if (Math.abs(delta) > Math.abs(touch.x - next.x)) mark(delta);
+        if (Math.abs(delta) > Math.abs(touch.x - next.x)) mark();
       }
       touch = next;
     }
@@ -155,9 +150,13 @@ export function useMainChatComposer(
         event.metaKey
       )
         return;
-      if (["ArrowDown", "PageDown", "End"].includes(event.key)) mark(1);
-      if (["ArrowUp", "PageUp", "Home"].includes(event.key)) mark(-1);
-      if (event.key === " ") mark(event.shiftKey ? -1 : 1);
+      if (
+        ["ArrowDown", "PageDown", "End", "ArrowUp", "PageUp", "Home"].includes(
+          event.key,
+        ) ||
+        event.key === " "
+      )
+        mark();
     }
 
     function onMedia() {
