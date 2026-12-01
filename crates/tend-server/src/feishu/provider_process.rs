@@ -14,7 +14,7 @@ use std::{
 
 pub(crate) const MODE: &str = "--internal-feishu-provider";
 const STARTED: u8 = 1;
-pub(super) const EDIT_ERROR_CODE: &str = "--tend-feishu-edit-error-code";
+pub(crate) const EDIT_ERROR_CODE: &str = "--tend-feishu-edit-error-code";
 
 pub(crate) fn command(cli: &Path, limit: Duration, grace: Duration) -> io::Result<Command> {
     // On Linux, use the running image even if its installed path was replaced.

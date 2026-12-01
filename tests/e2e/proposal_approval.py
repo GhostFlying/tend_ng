@@ -96,6 +96,7 @@ def main():
         if args.channels:
             from main_chat_channels import Channels, eventually, telegram
             channels = Channels(root, resources.enter_context(telegram()))
+            channels.tg.unavailable = args.channels == "feishu"
         with server(args.server, root, env, listen=address, web_dir=WEB / "dist" if args.web else None,
                     main_channels_config=channels.file if channels else None):
             try:
@@ -137,8 +138,8 @@ def main():
                 wait_for(lambda: read("issue", "read", issue), lambda result: result["status"] == "waiting")
 
                 if channels:
-                    old_tg, _ = eventually(lambda: channels.telegram_text("方案 v1 ·"))
-                    first_dm = eventually(lambda: channels.feishu_text("方案 v1 ·"))
+                    old_tg = None if channels.tg.unavailable else eventually(lambda: channels.telegram_text("查看 v1 报告"))[0]
+                    first_dm = eventually(lambda: channels.feishu_text("查看 v1 报告"))
                     assert "/approve" in first_dm["body"]["content"]
 
                 read("issue", "message", issue, REVISION)
@@ -288,20 +289,30 @@ def main():
                     assert operation["operation_id"] == approval_id and "proposal" not in operation["action"]
 
                 if channels:
-                    tg_v2, visible = eventually(lambda: channels.telegram_text("方案 v2 ·"))
+                    channels.tg.unavailable = False
+                    tg_v2, visible = eventually(lambda: channels.telegram_text("查看 v2 报告"))
                     [action] = visible["reply_markup"]["inline_keyboard"][0]
                     assert action["callback_data"] == "tend:approve:2"
-                    dm_v2 = eventually(lambda: channels.feishu_text("方案 v2 ·"))
-                    channels.tg.approve(old_tg, 1)
+                    dm_v2 = eventually(lambda: channels.feishu_text("查看 v2 报告"))
+                    if old_tg:
+                        assert tg_v2["message_id"] == old_tg["message_id"]
+                    else:
+                        assert "查看 v2 报告" in channels.tg.initial_text[tg_v2["message_id"]]
+                    assert dm_v2["message_id"] == first_dm["message_id"]
+                    channels.tg.approve(tg_v2, 1)
                     eventually(lambda: channels.telegram_text("该版本已不能批准"))
+                    channels.feishu_input("om_old_version", {"text": "/approve v1"}, parent=first_dm["message_id"])
+                    eventually(lambda: channels.feishu_text("该版本已不能批准"))
                     assert sql("server", "SELECT count(*) FROM proposal_decisions") == [(0,)]
                     if args.channels == "telegram":
                         channels.tg.approve(tg_v2, 2)
                     else:
-                        channels.feishu_input("om_decision", {"text": "/approve"}, parent=dm_v2["message_id"])
+                        channels.feishu_input("om_decision", {"text": "/approve v2"}, parent=dm_v2["message_id"])
                     stored = eventually(lambda: proposal()["status"].get("decision"))
-                    eventually(lambda: channels.telegram_text("已批准方案 v2"))
-                    eventually(lambda: channels.feishu_text("已批准方案 v2"))
+                    edited, fields = eventually(lambda: channels.telegram_text("你批准了 v2"))
+                    decided = eventually(lambda: channels.feishu_text("你批准了 v2"))
+                    assert edited["message_id"] == tg_v2["message_id"] and not fields["reply_markup"]["inline_keyboard"]
+                    assert decided["message_id"] == first_dm["message_id"] and "/approve" not in decided["body"]["content"]
                 elif args.web:
                     subprocess.run(["node", WEB / "tests/proposal-approval.mjs"], cwd=WEB,
                                    env={**env, "TEND_ISSUE": issue, "TEND_QUESTION_ID": question}, check=True)

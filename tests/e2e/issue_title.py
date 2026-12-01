@@ -36,10 +36,10 @@ class Fixture:
                     "TEND_TOKEN": "issue-title-fixture", "CODEX_HOME": str(root / "codex")}
         (root / "codex").mkdir()
 
-    def start_server(self, binary=None):
+    def start_server(self, binary=None, *, main_channels_config=None):
         return server(binary or self.args.server, self.root, self.env, listen=self.address,
                       web_dir=WEB / "dist" if self.args.web else None,
-                      router_fixture=self.app_fixture, router_name="Tend")
+                      router_fixture=self.app_fixture, router_name="Tend", main_channels_config=main_channels_config)
 
     def command(self, *flags, binary=None, instance="runner"):
         # Registration and execution must freeze the same fixture launcher.

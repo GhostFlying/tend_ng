@@ -29,7 +29,7 @@ Telegram retains unconsumed incoming updates for up to 24 hours. The public Bot 
 
 ### Feishu deployment
 
-Configure the existing authorized lark-cli profile, verified bot app ID, owner's open ID for that app, and its P2P chat ID. The private chat can be resolved from the owner’s account using the app’s bot open ID and the chat_p2p/batch_query API. The worker checks the application identity and private chat type, reads only that chat, and accepts messages only from the bound owner. It polls the history API and needs no WebSocket or event callback. Normal operation requires permission to read that DM and its attachments, send bot messages, and upload files and images. Reply to the exact proposal message with `/approve` to authorize its displayed version.
+Configure the existing authorized lark-cli profile, verified bot app ID, owner's open ID for that app, and its P2P chat ID. The private chat can be resolved from the owner’s account using the app’s bot open ID and the chat_p2p/batch_query API. The worker checks the application identity and private chat type, reads only that chat, and accepts messages only from the bound owner. It polls the history API and needs no WebSocket or event callback. Normal operation requires permission to read that DM and its attachments, send bot messages, and upload files and images. Reply to the exact proposal message with its visible version, e.g. `/approve v2`, to authorize its displayed version.
 
 ### Bot startup links
 

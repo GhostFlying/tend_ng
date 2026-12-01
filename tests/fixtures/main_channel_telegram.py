@@ -12,6 +12,7 @@ class Telegram:
     def __init__(self):
         self.updates = []
         self.sent = []
+        self.initial_text = {}
         self.resources = {}
         self.unavailable = False
 
@@ -68,6 +69,10 @@ def telegram():
                 result = {"file_id": key, "file_path": key, "file_size": len(state.resources[key])}
             elif method == "answerCallbackQuery":
                 result = True
+            elif method == "editMessageText":
+                assert int(fields["chat_id"]) == 42
+                [(result, previous)] = [(m, f) for m, f in state.sent if m["message_id"] == fields["message_id"]]
+                previous.update(fields)
             elif method in ("sendMessage", "sendPhoto", "sendDocument"):
                 if state.unavailable:
                     denied = json.dumps({"ok": False, "error_code": 429, "description": "Too Many Requests",
@@ -81,6 +86,7 @@ def telegram():
                 assert int(fields["chat_id"]) == 42, fields
                 result = {"message_id": 1000 + len(state.sent), "date": int(time.time()),
                           "chat": {"id": 42, "type": "private"}, "from": {"id": 123, "is_bot": True}}
+                state.initial_text[result["message_id"]] = fields.get("text")
                 state.sent.append((result, fields))
             else:
                 raise AssertionError(method)

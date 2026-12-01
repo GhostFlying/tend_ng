@@ -40,6 +40,11 @@ pub(crate) struct Incoming {
 }
 
 pub(crate) enum Part {
+    Edit {
+        target: String,
+        text: String,
+        approval_version: Option<u32>,
+    },
     Text {
         text: String,
         approval_version: Option<u32>,
@@ -71,6 +76,15 @@ pub(crate) trait Provider: Send {
         None
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct EditUnavailable;
+impl std::fmt::Display for EditUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "platform no longer allows editing the message")
+    }
+}
+impl std::error::Error for EditUnavailable {}
 
 #[derive(Debug)]
 pub(crate) struct DeliveryUncertain;
@@ -223,6 +237,17 @@ fn deliver(
                 if let Some(problem) = error.downcast_ref::<DeliveryUnsupported>() {
                     store.fallback_channel_file(seq, origin, &problem.0)?;
                     continue;
+                }
+                if matches!(out.part, Part::Edit { .. }) {
+                    // Retrying the same replacement cannot duplicate a message.
+                    // A definitive rejection (e.g. deleted target) is kept as a
+                    // diagnostic without blocking subsequent public messages.
+                    if error.is::<EditUnavailable>() {
+                        store.skip_channel_edit(seq)?;
+                        continue;
+                    }
+                    store.fail_channel_part(seq, false)?;
+                    return Err(error);
                 }
                 // An ambiguous send with a provider deduplication key keeps its
                 // original start time. Other failures require a known retry policy.

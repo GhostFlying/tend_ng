@@ -87,6 +87,15 @@ pub(super) fn connect(config: Config) -> Result<Box<dyn Provider>> {
     }))
 }
 
+fn approval_keyboard(version: Option<u32>) -> Value {
+    match version {
+        Some(n) => {
+            json!({"inline_keyboard":[[{"text":"批准此版本","callback_data":format!("{APPROVAL_PREFIX}{n}")}]]})
+        }
+        None => json!({"inline_keyboard":[]}),
+    }
+}
+
 fn telegram_http(local: bool, proxy_url: Option<&str>) -> Result<ureq::Agent> {
     let mut builder = ureq::AgentBuilder::new()
         .try_proxy_from_env(!local)
@@ -376,6 +385,7 @@ fn too_large() -> IncomingKind {
 struct ApiRejection {
     code: i64,
     too_large: bool,
+    unmodified: bool,
 }
 impl std::fmt::Display for ApiRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -418,6 +428,9 @@ fn api_response(
             code: json["error_code"]
                 .as_i64()
                 .unwrap_or(i64::from(http_status)),
+            unmodified: json["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("message is not modified")),
             too_large: json["description"]
                 .as_str()
                 .is_some_and(|s| s.contains("file is too big")),
@@ -508,14 +521,48 @@ impl Provider for Telegram {
                 json!({"message_id":target.parse::<i64>()?,"allow_sending_without_reply":true});
         }
         let result = match &out.part {
+            Part::Edit {
+                target,
+                text,
+                approval_version,
+            } => {
+                let request = json!({"chat_id":self.config.chat_id,"message_id":target.parse::<i64>()?,
+                    "text":text,"link_preview_options":{"is_disabled":true},
+                    "reply_markup":approval_keyboard(*approval_version)});
+                return match self.call("editMessageText", request) {
+                    Ok(result)
+                        if result["message_id"]
+                            .as_i64()
+                            .map(|id| id.to_string())
+                            .as_ref()
+                            == Some(target) =>
+                    {
+                        Ok(target.clone())
+                    }
+                    Ok(_) => bail!("wrong Telegram edit receipt"),
+                    Err(e)
+                        if e.downcast_ref::<ApiRejection>()
+                            .is_some_and(|r| r.unmodified) =>
+                    {
+                        Ok(target.clone())
+                    }
+                    Err(e)
+                        if e.downcast_ref::<ApiRejection>()
+                            .is_some_and(|r| r.code == 400) =>
+                    {
+                        Err(super::EditUnavailable.into())
+                    }
+                    Err(e) => Err(e),
+                };
+            }
             Part::Text {
                 text,
                 approval_version,
             } => {
                 args["text"] = json!(text);
                 args["link_preview_options"] = json!({"is_disabled":true});
-                if let Some(version) = approval_version {
-                    args["reply_markup"] = json!({"inline_keyboard":[[{"text":"批准此版本","callback_data":format!("{APPROVAL_PREFIX}{version}")}]]});
+                if approval_version.is_some() {
+                    args["reply_markup"] = approval_keyboard(*approval_version);
                 }
                 api_response(
                     self.http

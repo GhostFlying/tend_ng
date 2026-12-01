@@ -136,7 +136,8 @@ const ISSUE_REVIEW_COMMENT_RECEIPTS_SCHEMA: i64 = 75;
 const ISSUE_BUSINESS_DELIVERY_SCHEMA: i64 = 76;
 const MAIN_CHAT_CHANNELS_SCHEMA: i64 = 77;
 const WORKSPACE_RETENTION_SCHEMA: i64 = 78;
-pub(crate) const SCHEMA_VERSION: i64 = WORKSPACE_RETENTION_SCHEMA;
+const MAIN_CHANNEL_UPDATES_SCHEMA: i64 = 79;
+pub(crate) const SCHEMA_VERSION: i64 = MAIN_CHANNEL_UPDATES_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -503,6 +504,9 @@ impl Store {
         }
         if version < WORKSPACE_RETENTION_SCHEMA {
             retention::migrate(&tx)?;
+        }
+        if version < MAIN_CHANNEL_UPDATES_SCHEMA {
+            tx.execute_batch(include_str!("store/main_channel_updates.sql"))?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

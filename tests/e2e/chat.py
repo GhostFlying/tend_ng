@@ -87,7 +87,10 @@ def lose_first_response(upstream, drop_when=lambda _reply: True, *, after_header
             self.forward(drop=False)
 
         def do_POST(self):
-            self.forward(drop=True)
+            # The independent maintenance poll can precede Runner registration.
+            # Keep its real response while injecting losses only on the tested traffic.
+            retention = self.path.startswith("/api/v1/runners/") and self.path.endswith("/workspace-retention")
+            self.forward(drop=not retention)
 
         def do_PUT(self):
             if block_upload():

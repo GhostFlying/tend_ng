@@ -128,7 +128,8 @@ impl Store {
                     let target = mapped(&tx, binding, provider_message_id)?;
                     let mut outcome = "这条消息没有可批准的对应方案。";
                     if let Some((message, Some(exact))) = target {
-                        if *version == 0 || *version == exact {
+                        outcome = "该版本已不能批准，请查看最新方案。";
+                        if *version == exact {
                             let id:String=tx.query_row("SELECT a.id FROM attentions a JOIN chat_messages m ON m.seq=a.question_seq WHERE m.id=?1",
                                 [message],|r|r.get(0))?;
                             let result = proposals::record_approval(
@@ -185,6 +186,7 @@ fn mapped(db: &Connection, binding: &str, external: &str) -> Result<Option<(Stri
 #[derive(Serialize, Deserialize)]
 enum Content {
     Text(String),
+    Edit { target: String, text: String },
     File { id: String, name: String },
 }
 #[derive(Serialize, Deserialize)]
@@ -213,149 +215,191 @@ fn chunks(text: &str) -> Vec<String> {
     chunks
 }
 
-impl Store {
-    fn render_channel_message(
-        &self,
-        message: &Message,
-        kind: &str,
-        detail: Option<&str>,
-        origin: Option<&str>,
-    ) -> Result<Vec<SavedPart>> {
-        let user = kind == "message" && matches!(message.author, Author::User);
-        let mut text = message.text.clone();
-        let mut version = None;
-        let mut parent = message.reply_to.clone();
-        if kind == "message" {
-            if user {
-                let sender = match message.channel_origin.as_deref() {
-                    Some("telegram") => " Telegram",
-                    Some("feishu") => "飞书",
-                    Some("web") => " Web",
-                    Some("cli") => " CLI",
-                    _ => " Tend",
-                };
-                text = format!("你 · 来自{sender}\n{text}");
-            } else if matches!(message.author, Author::Maintenance) {
-                text = format!("Tend 维护\n{text}");
-            }
-            if let Some(origin) = origin {
-                for number in &message.issue_numbers {
-                    let link = format!("{origin}/issues/{number}");
-                    if !text.contains(&link) {
-                        text.push_str(&format!("\n{link}"));
-                    }
-                }
-            }
-        } else {
-            parent = Some(message.id.clone());
-            if kind == "failure" {
-                text = detail.unwrap_or("Tend 未能处理这条消息。").to_owned();
-            }
-        }
-        if let Some(status) = &message.attention {
-            let fact = self
-                .attention("main", &status.id)?
-                .context("missing public attention")?;
-            match kind {
-                "answer" => {
-                    text = if let Some(d) =
-                        status.proposal.as_ref().and_then(|p| p.decision.as_ref())
-                    {
-                        format!("已批准方案 v{}", d.version)
+// Use the same public message and nested state as the Web main conversation.
+// Lifecycle events only invalidate this projection; their payloads are private.
+fn render_channel_message(message: &Message, origin: Option<&str>) -> Vec<SavedPart> {
+    use protocol::AttentionState;
+    let user = matches!(message.author, Author::User);
+    let mut text = message.text.clone();
+    let mut version = None;
+    if let Some(status) = &message.attention {
+        if let Some(proposal) = &status.proposal {
+            let url = origin.map(|o| format!("{o}/issues/{}", proposal.issue_id));
+            let mut lines = Vec::new();
+            if let Some(d) = &proposal.decision {
+                lines.push(
+                    if d.continuation_run_id.is_some() {
+                        "Agent 已接续"
                     } else {
-                        format!("已回答\n{}", fact.answer.unwrap_or_default())
-                    };
+                        "已批准，等待接续"
+                    }
+                    .to_owned(),
+                );
+                lines.push(format!("你批准了 v{}", d.version));
+                if let Some(url) = url {
+                    lines.push(format!("查看批准记录 {url}#message-approval-{}", d.id));
                 }
-                "withdrawn" => {
-                    text = "问题已撤回".to_owned();
-                    if let Some(reason) =
-                        status.withdrawal.as_ref().and_then(|w| w.reason.as_deref())
-                    {
-                        text.push_str(&format!("\n{reason}"));
-                    }
+                if d.continuation_blocked {
+                    lines.push(
+                        "原 Task 未能开始接续。批准仍保存在原 Task，没有转交给其他 Task。".into(),
+                    );
                 }
-                "message" | "revision" if status.proposal.is_some() => {
-                    let p = status.proposal.as_ref().unwrap();
-                    let visible = if kind == "revision" {
-                        detail.context("missing revision")?.parse::<u32>()?
-                    } else {
-                        // If publishing the question was delayed, the first visible revision can already be >1.
-                        self.db.query_row("SELECT coalesce(min(CAST(detail AS INTEGER))-1,?2) FROM main_channel_events
-                            WHERE message=?1 AND kind='revision'",params![message.id,p.version],|r|r.get(0))?
-                    };
-                    let (title,question,action):(String,String,String)=self.db.query_row(
-                        "SELECT title,question,action FROM proposal_versions WHERE attention_id=?1 AND version=?2",
-                        params![status.id,visible],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-                    if kind == "revision" {
-                        text.clear();
-                    }
-                    text.push_str(&format!(
-                        "\n方案 v{visible} · {title}\n{question}\n{action}"
-                    ));
-                    if visible == p.version && p.can_approve {
-                        version = Some(visible);
-                    }
-                }
-                _ => (),
-            }
-        }
-        let mut parts: Vec<_> = chunks(text.trim())
-            .into_iter()
-            .map(|body| SavedPart {
-                content: Content::Text(body),
-                parent: parent.clone(),
-                silent: user,
-                version: None,
-            })
-            .collect();
-        if let Some(last) = parts.last_mut() {
-            last.version = version;
-        }
-        if kind == "message" {
-            for file in &message.artifacts {
-                let content = if file.available {
-                    Content::File {
-                        id: file.id.clone(),
-                        name: file.name.clone(),
-                    }
+            } else {
+                lines.push("待你决定".to_owned());
+                lines.push(proposal.question.clone());
+                if proposal.can_approve {
+                    lines.push(proposal.action.clone());
+                    version = Some(proposal.version);
                 } else {
-                    Content::Text(format!("{} · 原件暂不可用", file.name))
-                };
-                parts.push(SavedPart {
-                    content,
-                    parent: parent.clone(),
-                    silent: user,
-                    version: None,
-                });
+                    lines.push("当前不可批准".into());
+                }
+                lines.push(format!(
+                    "查看 v{} 报告{}",
+                    proposal.version,
+                    url.map(|u| format!(" {u}")).unwrap_or_default()
+                ));
+            }
+            if proposal.decision.is_some() || text != proposal.question {
+                lines.push(format!("原问题：{text}"));
+            }
+            text = lines.join("\n");
+        } else {
+            let label = match status.state {
+                AttentionState::Withdrawn => "问题已撤回",
+                AttentionState::Delivered => "Agent 已接续",
+                AttentionState::Answered if status.issue_reply.is_some() => "答复已记录",
+                AttentionState::Answered => "决定已转交",
+                _ => "待你决定",
+            };
+            text = format!("{label}\n{text}");
+            if let Some(reason) = status.withdrawal.as_ref().and_then(|w| w.reason.as_deref()) {
+                text.push_str(&format!("\n撤回原因\n{reason}"));
+            }
+            if let Some(reply) = &status.issue_reply {
+                text.push_str(&format!("\n在 Issue 页答复\n{reply}"));
             }
         }
-        Ok(parts)
+    }
+    if user {
+        let sender = match message.channel_origin.as_deref() {
+            Some("telegram") => " Telegram",
+            Some("feishu") => "飞书",
+            Some("web") => " Web",
+            Some("cli") => " CLI",
+            _ => " Tend",
+        };
+        text = format!("你 · 来自{sender}\n{text}");
+    } else if matches!(message.author, Author::Maintenance) {
+        text = format!("Tend 维护\n{text}");
+    }
+    if let Some(error) = &message.router_error {
+        text = format!("{error}\n{text}");
+    }
+    if let Some(origin) = origin {
+        for number in &message.issue_numbers {
+            let link = format!("{origin}/issues/{number}");
+            if !text.contains(&link) {
+                text.push_str(&format!("\n{link}"));
+            }
+        }
+    }
+    let mut bodies = chunks(text.trim());
+    // Keep mutable question controls on one quotable native message.
+    if message.attention.is_some() && bodies.len() > 1 {
+        bodies.truncate(1);
+        bodies[0].push('…');
+        if let Some(o) = origin {
+            bodies[0].push_str(&format!("\n{o}/#message-{}", message.id));
+        }
+    }
+    let part = |content, version| SavedPart {
+        content,
+        parent: message.reply_to.clone(),
+        silent: user,
+        version,
+    };
+    let mut parts: Vec<_> = bodies
+        .into_iter()
+        .map(|t| part(Content::Text(t), version))
+        .collect();
+    for file in &message.artifacts {
+        parts.push(part(
+            if file.available {
+                Content::File {
+                    id: file.id.clone(),
+                    name: file.name.clone(),
+                }
+            } else {
+                Content::Text(format!("{} · 原件暂不可用", file.name))
+            },
+            None,
+        ));
+    }
+    parts
+}
+
+impl Store {
+    fn channel_message(&self, id: &str) -> Result<Option<Message>> {
+        let seq: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT seq FROM chat_messages WHERE id=?1 AND chat_id='main'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(seq) = seq else {
+            return Ok(None);
+        };
+        Ok(self
+            .message_window("main", seq + 1, 1)?
+            .and_then(|p| p.messages.into_iter().find(|m| m.id == id)))
     }
 
     fn prepare_channel_event(&mut self, binding: &str, origin: Option<&str>) -> Result<bool> {
-        let event:Option<(i64,String,Option<String>,Option<i64>)>=self.db.query_row(
-            "SELECT e.seq,e.kind,e.detail,m.seq FROM main_channel_events e LEFT JOIN chat_messages m ON m.id=e.message
-             WHERE e.binding=?1 AND e.prepared=0 ORDER BY e.seq LIMIT 1",[binding],
-             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-        let Some((event, kind, detail, seq)) = event else {
+        let event: Option<(i64, String, Option<String>, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT seq,kind,detail,message FROM main_channel_events
+             WHERE binding=?1 AND prepared=0 ORDER BY seq LIMIT 1",
+                [binding],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((event, kind, detail, id)) = event else {
             return Ok(false);
         };
-        let parts = if let Some(seq) = seq {
-            let message = self
-                .message_window("main", seq + 1, 1)?
-                .and_then(|p| p.messages.into_iter().next());
-            match message {
-                Some(m) => self.render_channel_message(&m, &kind, detail.as_deref(), origin)?,
-                None => Vec::new(),
-            }
-        } else {
-            vec![SavedPart {
+        let mut parts = Vec::new();
+        if kind == "notice" {
+            parts.push(SavedPart {
                 content: Content::Text(detail.context("missing channel notice")?),
                 parent: None,
                 silent: false,
                 version: None,
-            }]
-        };
+            });
+        } else if let Some(id) = id
+            && let Some(m) = self.channel_message(&id)?
+        {
+            if kind == "message" {
+                parts = render_channel_message(&m, origin);
+            } else {
+                // Only the sent bot-owned copy of the public row is editable.
+                let target:Option<String>=self.db.query_row(
+                    "SELECT p.remote FROM main_channel_events e JOIN main_channel_parts p ON p.event=e.seq
+                     WHERE e.binding=?1 AND e.message=?2 AND e.kind='message' AND p.state='sent'
+                       AND p.seq=(SELECT min(first.seq) FROM main_channel_parts first WHERE first.event=e.seq)
+                     LIMIT 1",params![binding,id],|r|r.get(0)).optional()?;
+                if let Some(target) = target
+                    && let Some(mut anchor) = render_channel_message(&m, origin).into_iter().next()
+                    && let Content::Text(text) = anchor.content
+                {
+                    anchor.content = Content::Edit { target, text };
+                    anchor.parent = None;
+                    anchor.silent = true;
+                    parts.push(anchor);
+                }
+            }
+        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -396,13 +440,34 @@ impl Store {
                 }
                 return Ok(None);
             };
+            let mut saved: SavedPart = serde_json::from_str(&encoded)?;
+            if state == "ready" && matches!(saved.content, Content::Text(_)) {
+                // A retry after a known failed send may now be delivering an
+                // older question for the first time. Persist its current state
+                // and exact version before crossing the provider boundary.
+                let id: Option<String>=self.db.query_row(
+                    "SELECT e.message FROM main_channel_parts p JOIN main_channel_events e ON e.seq=p.event
+                     JOIN chat_messages m ON m.id=e.message JOIN attentions a ON a.question_seq=m.seq
+                     WHERE p.seq=?1 AND e.kind='message' AND p.seq=(SELECT min(seq) FROM main_channel_parts WHERE event=e.seq)",
+                    [seq],|r|r.get(0)).optional()?;
+                if let Some(id) = id
+                    && let Some(m) = self.channel_message(&id)?
+                    && let Some(current) = render_channel_message(&m, origin).into_iter().next()
+                {
+                    saved = current;
+                    self.db.execute(
+                        "UPDATE main_channel_parts SET body=?2 WHERE seq=?1",
+                        params![seq, serde_json::to_string(&saved)?],
+                    )?;
+                }
+            }
             if state == "sending"
+                && !matches!(saved.content, Content::Edit { .. })
                 && (!replayable || replay_window.is_some_and(|limit| age >= limit))
             {
                 self.fail_channel_part(seq, true)?;
                 continue;
             }
-            let saved: SavedPart = serde_json::from_str(&encoded)?;
             let reply_to=match saved.parent {
                 Some(id)=>self.db.query_row("SELECT provider_id FROM main_channel_map WHERE binding=?1 AND message=?2 ORDER BY incoming DESC,rowid LIMIT 1",
                     params![binding,id],|r|r.get::<_,String>(0)).optional()?,
@@ -410,6 +475,11 @@ impl Store {
             };
             let part = match saved.content {
                 Content::Text(text) => Part::Text {
+                    text,
+                    approval_version: saved.version,
+                },
+                Content::Edit { target, text } => Part::Edit {
+                    target,
                     text,
                     approval_version: saved.version,
                 },
@@ -435,15 +505,33 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A delayed operator receipt can make the original editable after a
+        // state change already skipped this destination. Re-read that row.
+        tx.execute("INSERT INTO main_channel_events(binding,message,kind)
+            SELECT e.binding,e.message,'refresh' FROM main_channel_parts p JOIN main_channel_events e ON e.seq=p.event
+            WHERE p.seq=?1 AND p.state='unknown' AND e.kind='message' AND EXISTS
+              (SELECT 1 FROM main_channel_events updates WHERE updates.binding=e.binding AND updates.message=e.message
+                  AND updates.seq>e.seq AND updates.prepared AND updates.kind!='message')",[seq])?;
         tx.execute("INSERT INTO main_channel_map(binding,provider_id,message,incoming,version)
             SELECT p.binding,?2,e.message,0,json_extract(p.body,'$.version') FROM main_channel_parts p
-            JOIN main_channel_events e ON e.seq=p.event WHERE p.seq=?1 AND e.message IS NOT NULL",
+            JOIN main_channel_events e ON e.seq=p.event WHERE p.seq=?1 AND e.message IS NOT NULL AND json_type(p.body,'$.content.Edit') IS NULL",
             params![seq,remote])?;
+        tx.execute(
+            "UPDATE main_channel_map AS m SET version=json_extract(p.body,'$.version')
+            FROM main_channel_parts p WHERE p.seq=?1 AND m.binding=p.binding AND NOT m.incoming
+            AND m.provider_id=json_extract(p.body,'$.content.Edit.target') AND m.provider_id=?2",
+            params![seq, remote],
+        )?;
         tx.execute(
             "UPDATE main_channel_parts SET state='sent',remote=?2,error=NULL,body='{}' WHERE seq=?1",
             params![seq, remote],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn skip_channel_edit(&mut self, seq: i64) -> Result<()> {
+        self.db.execute("UPDATE main_channel_parts SET state='skipped',error='original message no longer editable',body='{}' WHERE seq=?1",[seq])?;
         Ok(())
     }
 

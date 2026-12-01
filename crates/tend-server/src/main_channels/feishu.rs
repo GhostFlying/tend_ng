@@ -135,16 +135,22 @@ impl Feishu {
             .map(str::to_owned);
         let ty = raw["msg_type"].as_str().unwrap_or_default();
         let text = visible_message_text(raw).unwrap_or_default();
-        if ty == "text" && text.trim() == "/approve" {
-            let Some(provider_message_id) = parent else {
-                return Ok(IncomingKind::Unsupported {
-                    reason: "请引用具体版本的待批准消息，再回复 /approve。".into(),
+        if ty == "text" && text.split_whitespace().next() == Some("/approve") {
+            let mut args = text.split_whitespace().skip(1);
+            let version = args
+                .next()
+                .and_then(|s| s.strip_prefix('v'))
+                .and_then(|n| n.parse::<u32>().ok())
+                .filter(|n| *n > 0);
+            if let (Some(provider_message_id), Some(version), None) = (parent, version, args.next())
+            {
+                return Ok(IncomingKind::Approve {
+                    provider_message_id,
+                    version,
                 });
-            };
-            // The persisted copy identifies the exact version the user is quoting.
-            return Ok(IncomingKind::Approve {
-                provider_message_id,
-                version: 0,
+            }
+            return Ok(IncomingKind::Unsupported {
+                reason: "请引用待批准消息，按显示的版本回复 /approve vN。".into(),
             });
         }
         match ty {
@@ -342,22 +348,61 @@ impl Provider for Feishu {
     fn send(&mut self, out: &Outgoing) -> Result<String> {
         self.verify()?;
         let (ty, content) = match &out.part {
-            Part::Text {
+            Part::Edit {
+                target,
                 text,
                 approval_version,
             } => {
-                let mut text = text.clone();
-                if let Some(version) = approval_version {
-                    text.push_str(&format!(
-                        "\n\n批准第 {version} 版：请引用本条消息回复 /approve。"
-                    ));
+                ensure!(is_id(target, "om_"), "invalid mapped Feishu edit target");
+                let body = json!({"msg_type":"text","content":json!({"text":approval_text(text,*approval_version)}).to_string()});
+                let output = self.run(
+                    &[
+                        provider_process::EDIT_ERROR_CODE,
+                        "api",
+                        "PUT",
+                        &format!("{HISTORY}/{target}"),
+                        "--as",
+                        "bot",
+                        "--data",
+                        "-",
+                    ],
+                    None,
+                    Some(&serde_json::to_vec(&body)?),
+                )?;
+                let response: Value = serde_json::from_slice(&output)?;
+                ensure!(response["identity"] == "bot", "unexpected Feishu identity");
+                if response["ok"] == false
+                    && matches!(response["error"]["code"].as_i64(), Some(230072 | 230075))
+                {
+                    return Err(super::EditUnavailable.into());
                 }
-                ("text", json!({"text":text}))
+                ensure!(
+                    response["ok"] == true
+                        && response["data"]["message_id"]
+                            .as_str()
+                            .is_none_or(|id| id == target),
+                    "missing Feishu edit receipt"
+                );
+                return Ok(target.clone());
             }
+            Part::Text {
+                text,
+                approval_version,
+            } => (
+                "text",
+                json!({"text":approval_text(text,*approval_version)}),
+            ),
             Part::File { name, path } => self.upload_file(name, path)?,
         };
         self.dispatch(out, ty, content)
             .map_err(|error| error.context(super::DeliveryUncertain))
+    }
+}
+
+fn approval_text(text: &str, version: Option<u32>) -> String {
+    match version {
+        Some(n) => format!("{text}\n\n请引用本条消息回复 /approve v{n}。"),
+        None => text.to_owned(),
     }
 }
 
@@ -384,10 +429,10 @@ mod tests {
     #[test]
     fn only_exact_owner_direct_replies_can_approve_the_original_version() {
         let cli = fixture();
-        let mut msg = row("/approve");
+        let mut msg = row("/approve v2");
         msg["parent_id"] = json!("om_version");
         assert!(
-            matches!(cli.user_input(&msg,"om_1").unwrap(),IncomingKind::Approve{provider_message_id,version:0} if provider_message_id=="om_version")
+            matches!(cli.user_input(&msg,"om_1").unwrap(),IncomingKind::Approve{provider_message_id,version:2} if provider_message_id=="om_version")
         );
         msg["sender"]["sender_type"] = json!("app");
         assert!(matches!(

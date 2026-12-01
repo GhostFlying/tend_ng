@@ -62,6 +62,15 @@ if args[0] == "api":
         items = [row for row in items if start <= int(row["create_time"]) < end]
         items.sort(key=lambda row: (int(row["create_time"]), row["message_id"]))
         response({"has_more": False, "items": items})
+    if method == "PUT":
+        target = messages / path.rsplit("/", 1)[-1]
+        previous = json.loads(target.read_text())
+        assert previous["sender"]["sender_type"] == "app"
+        previous["body"] = {"content": body["content"]}
+        updated = target.with_suffix(".writing")
+        updated.write_text(json.dumps(previous))
+        updated.replace(target)
+        response({})
     if method == "POST" and (path == "/open-apis/im/v1/messages" or path.endswith("/reply")):
         if (data_dir / "lark-unavailable").exists():
             sys.exit("fixture bot unavailable")

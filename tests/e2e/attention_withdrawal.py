@@ -10,6 +10,7 @@ import tempfile
 from threading import Event
 
 from issue_title import Fixture
+from main_chat_channels import Channels, eventually, telegram
 from chat import lose_first_response, wait_for
 from issue_chat import TESTS, WEB
 
@@ -62,7 +63,10 @@ def historical_owner(args, root, *, handoff=False):
             assignment = original["contract"]["placement"]["assignment_id"]
             old_runs = f.sql("SELECT id, observation FROM task_runs WHERE task_id = ?", task)
             old_messages = f.cli("issue", "messages", issue)["messages"]
-    with f.start_server(), ExitStack() as stack:
+    with ExitStack() as stack:
+        # Both personal channels start after the historical question was published.
+        channels = Channels(root, stack.enter_context(telegram()))
+        stack.enter_context(f.start_server(main_channels_config=channels.file))
         if handoff:
             stack.enter_context(f.run(binary=args.old_runner))
             stack.enter_context(f.run(instance="successor"))
@@ -85,6 +89,11 @@ def historical_owner(args, root, *, handoff=False):
         new = f.read("legacy-withdrawn.json")
         recorded = expect(f, question, "withdrawn")
         assert new["receipt"]["operation_id"] == recorded["withdrawal"]["operation_id"]
+        public_question = recorded["question_message_id"]
+        eventually(lambda: f.sql("SELECT count(*) FROM main_channel_events WHERE message=? AND prepared", public_question) == [(2,)])
+        assert f.sql("SELECT count(*) FROM main_channel_parts p JOIN main_channel_events e ON p.event=e.seq WHERE e.message=?",
+                     public_question) == [(0,)]
+        assert not channels.telegram_text("问题已撤回") and not channels.feishu_text("问题已撤回")
         assert recorded["withdrawal"]["feedback_message_id"] == note
         assert new["contract"]["placement"]["assignment_id"] == expected_assignment
         assert not (root / f"resumed-{original['thread']}.json").exists()
@@ -109,11 +118,14 @@ def historical_owner(args, root, *, handoff=False):
 def exercise(args, root):
     f = Fixture(args, root, APP_FIXTURE)
     offline, hold_coordinator = Event(), Event()
-    with f.start_server(), lose_first_response(
+    with ExitStack() as resources, telegram() as tg, lose_first_response(
         f.address, drop_when=lambda reply: bool(reply.get("applied_attention_withdrawals")),
         block_requests=lambda _: offline.is_set(),
         hold_response=lambda _, reply: hold_coordinator.is_set() and bool(reply.get("applied_attention_withdrawals")),
-    ) as (proxy, posted), f.run(proxy):
+    ) as (proxy, posted):
+        channels = Channels(root, tg)
+        resources.enter_context(f.start_server(main_channels_config=channels.file))
+        resources.enter_context(f.run(proxy))
         profile = f.owners_ready()[0]["profile"]
 
         def start(title, name):
@@ -128,6 +140,8 @@ def exercise(args, root):
         issue, task, ids = start(sample.WORK, "work-questions.json")
         proposal_issue, proposal_task, proposal = start(sample.PROPOSE, "proposal-question.json")
         first = expect(f, ids["first"], "awaiting_user")
+        tg_question, _ = eventually(lambda: channels.telegram_text(sample.FIRST))
+        fs_question = eventually(lambda: channels.feishu_text(sample.FIRST))
         for name in ("keep", "race"):
             expect(f, ids[name], "awaiting_user")
         expect(f, other_question, "awaiting_user")
@@ -206,6 +220,10 @@ def exercise(args, root):
         metadata = fact["withdrawal"]
         assert metadata["operation_id"] == op and metadata["feedback_message_id"] == feedback
         assert metadata["agent_id"] == "worker" and metadata["reason"] == sample.REASON
+        tg_updated, tg_fields = eventually(lambda: channels.telegram_text(sample.REASON))
+        fs_updated = eventually(lambda: channels.feishu_text(sample.REASON))
+        assert tg_updated["message_id"] == tg_question["message_id"] and sample.FIRST in tg_fields["text"]
+        assert fs_updated["message_id"] == fs_question["message_id"] and sample.FIRST in fs_updated["body"]["content"]
         [history] = [row for row in timeline() if row.get("attention_withdrawal")]
         assert history["attention_withdrawal"] == metadata and history["reply_to"] == feedback
         assert history["text"] == sample.FIRST and history["run_id"] == one["run_id"]
