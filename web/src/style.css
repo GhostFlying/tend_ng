@@ -1002,6 +1002,27 @@ a {
 .composer-error {
   padding: 0 4px 8px;
 }
+.web-update {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-bottom: 8px;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bubble);
+  font-size: 13px;
+}
+.web-update .text-button {
+  min-height: 32px;
+}
+.web-update .text-button:first-of-type {
+  color: var(--label);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 
 .connect {
   padding: 64px 24px;
@@ -1129,6 +1150,9 @@ a {
     height: 44px;
   }
   .attach-file {
+    min-height: 44px;
+  }
+  .web-update .text-button {
     min-height: 44px;
   }
   .artifact-image-dialog-stage {

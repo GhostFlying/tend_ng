@@ -51,6 +51,14 @@ import { DeliveryReceipts, IssueDeliveryRow } from "./IssueDelivery";
 import { IssueReviewReceipts } from "./IssueReviewReceipts";
 import { pollChat } from "./chatPolling";
 import { useMainChatComposer } from "./mainChatComposer";
+import {
+  discardRefreshDraft,
+  loadRefreshDraft,
+  refreshDraftId,
+  saveRefreshDraft,
+} from "./mainChatRefreshDraft";
+import type { MainChatFile, RefreshDraft } from "./mainChatRefreshDraft";
+import { useWebUpdate } from "./webUpdate";
 
 function OrdinaryChatAttention({
   chat,
@@ -680,6 +688,9 @@ function Composer({
   standalone,
   dock,
   onExpand,
+  editingLocked,
+  initialRefreshDraft,
+  onRestoreReply,
 }: {
   issue?: string;
   chatId: string;
@@ -691,6 +702,9 @@ function Composer({
   standalone?: Standalone;
   dock?: RefObject<HTMLElement | null>;
   onExpand?: () => void;
+  editingLocked?: RefObject<boolean>;
+  initialRefreshDraft?: string | null;
+  onRestoreReply?: (reply: string | null) => void;
 }) {
   const key = pendingKey(chatId, issue);
   const [pending] = useState(() => savedMessage(chatId, issue));
@@ -701,12 +715,11 @@ function Composer({
     return record && "receipt" in record ? record : undefined;
   });
   const acceptsFiles = !issue && !standalone && chatId === "main";
+  const update = useWebUpdate(acceptsFiles);
   const filePicker = useRef<HTMLInputElement>(null);
   const uploadingNow = useRef(false);
   const [uploading, setUploading] = useState(false);
-  const [files, setFiles] = useState<
-    { key: string; name: string; file?: File; id?: string }[]
-  >(() =>
+  const [files, setFiles] = useState<MainChatFile[]>(() =>
     (pending?.attachment_ids ?? []).map((id, i) => ({
       key: id,
       id,
@@ -714,9 +727,17 @@ function Composer({
     })),
   );
   const sending = delivery !== undefined || uploading;
+  const preparing = useRef<AbortController | null>(null);
+  const composing = useRef(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [recovering, setRecovering] = useState<"loading" | "failed" | null>(
+    initialRefreshDraft ? "loading" : null,
+  );
+  const [restored, setRestored] = useState<string>();
+  const draftBusy = refreshing || recovering !== null;
 
   function selectFiles(selected: File[]) {
-    if (!selected.length || sending) return;
+    if (!selected.length || sending || editingLocked?.current) return;
     setFiles((old) => [
       ...old,
       ...selected.map((file) => ({
@@ -732,6 +753,94 @@ function Composer({
   });
 
   const mention = standalone && /(?:^|\s)@([^\s@]*)$/.exec(text);
+
+  useLayoutEffect(() => () => preparing.current?.abort(), []);
+
+  const applyDraft = useEffectEvent((draft: RefreshDraft, id: string) => {
+    attempt.current = draft.attempt;
+    setText(draft.text);
+    setFiles(draft.files);
+    onRestoreReply?.(draft.replyId);
+    setRestored(id);
+    setRecovering(null);
+  });
+
+  useEffect(() => {
+    if (recovering !== "loading" || !initialRefreshDraft) return;
+    let cancelled = false;
+    void loadRefreshDraft(initialRefreshDraft).then(
+      (draft) => {
+        if (!cancelled) applyDraft(draft, initialRefreshDraft);
+      },
+      () => {
+        if (!cancelled) setRecovering("failed");
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [initialRefreshDraft, recovering]);
+
+  useLayoutEffect(() => {
+    if (restored && editingLocked) editingLocked.current = false;
+  }, [restored, editingLocked]);
+
+  useEffect(() => {
+    if (restored) void discardRefreshDraft(restored).catch(() => {});
+  }, [restored]);
+
+  function abandonRestore() {
+    if (initialRefreshDraft)
+      void discardRefreshDraft(initialRefreshDraft).catch(() => {});
+    if (editingLocked) editingLocked.current = false;
+    setRecovering(null);
+  }
+
+  function cancelRefresh() {
+    preparing.current?.abort();
+    if (editingLocked) editingLocked.current = false;
+    setRefreshing(false);
+  }
+
+  async function refreshWeb() {
+    if (
+      !editingLocked ||
+      editingLocked.current ||
+      sending ||
+      uploadingNow.current
+    )
+      return;
+    if (composing.current) {
+      setError("请先完成当前文字输入，再刷新。");
+      return;
+    }
+    const controller = new AbortController();
+    preparing.current = controller;
+    editingLocked.current = true;
+    setRefreshing(true);
+    setError("");
+    const href = window.location.href;
+    let id: string | undefined;
+    try {
+      if (text || replyId || files.length || attempt.current)
+        id = await saveRefreshDraft(
+          { text, replyId, files, attempt: attempt.current },
+          controller.signal,
+        );
+      controller.signal.throwIfAborted();
+      if (window.location.href !== href) throw new Error("Page changed");
+      window.location.reload();
+    } catch {
+      if (id) void discardRefreshDraft(id).catch(() => {});
+      if (!controller.signal.aborted) {
+        editingLocked.current = false;
+        setRefreshing(false);
+        setError("没有刷新。暂时无法保存草稿，请稍后重试。");
+      }
+    } finally {
+      if (preparing.current === controller) preparing.current = null;
+    }
+  }
 
   const finishSend = useEffectEvent(
     (outcome: SendOutcome, sent: PendingMessage) => {
@@ -766,6 +875,7 @@ function Composer({
       (!value && !files.length) ||
       uploadingNow.current ||
       sending ||
+      editingLocked?.current ||
       (record && "receipt" in record)
     )
       return;
@@ -832,8 +942,14 @@ function Composer({
       }
       value={text}
       rows={2}
-      readOnly={sending}
+      readOnly={sending || draftBusy}
       onChange={(event) => setText(event.target.value)}
+      onCompositionStart={() => {
+        composing.current = true;
+      }}
+      onCompositionEnd={() => {
+        composing.current = false;
+      }}
       onPaste={
         acceptsFiles
           ? (event) => {
@@ -861,6 +977,53 @@ function Composer({
   return (
     <footer ref={dock} className="dock">
       <div className="lane">
+        {(refreshing || (update.available && !recovering)) && (
+          <div className="web-update">
+            <span role="status">
+              {refreshing ? "正在保存草稿…" : "发现 Web 新版本"}
+            </span>
+            <button
+              type="button"
+              className="text-button"
+              disabled={sending || refreshing}
+              onClick={() => void refreshWeb()}
+            >
+              保留草稿并刷新
+            </button>
+            <button
+              type="button"
+              className="text-button"
+              onClick={refreshing ? cancelRefresh : update.dismiss}
+            >
+              {refreshing ? "取消刷新" : "稍后"}
+            </button>
+          </div>
+        )}
+        {recovering && (
+          <div className="web-update">
+            {recovering === "loading" ? (
+              <span role="status">正在恢复刷新前的草稿…</span>
+            ) : (
+              <>
+                <span role="alert">暂时无法恢复草稿。</span>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => setRecovering("loading")}
+                >
+                  重试恢复
+                </button>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={abandonRestore}
+                >
+                  放弃恢复
+                </button>
+              </>
+            )}
+          </div>
+        )}
         {error && (
           <p className="error composer-error" role="alert">
             {error}
@@ -883,7 +1046,7 @@ function Composer({
                 className="text-button"
                 type="button"
                 onClick={onCancelReply}
-                disabled={sending}
+                disabled={sending || draftBusy}
               >
                 取消引用
               </button>
@@ -897,7 +1060,7 @@ function Composer({
                   <button
                     type="button"
                     aria-label={`移除 ${item.name}`}
-                    disabled={sending}
+                    disabled={sending || draftBusy}
                     onClick={() =>
                       setFiles((items) =>
                         items.filter((file) => file.key !== item.key),
@@ -950,7 +1113,7 @@ function Composer({
                 <button
                   type="button"
                   className="attach-file"
-                  disabled={sending}
+                  disabled={sending || draftBusy}
                   onClick={() => filePicker.current?.click()}
                 >
                   <svg
@@ -980,7 +1143,7 @@ function Composer({
               type="submit"
               className="send"
               aria-label="发送"
-              disabled={sending || (!text.trim() && !files.length)}
+              disabled={sending || draftBusy || (!text.trim() && !files.length)}
             >
               <svg
                 aria-hidden="true"
@@ -1045,10 +1208,14 @@ export function Chat({
   const [replyId, setReplyId] = useState(
     () => savedMessage(chatId, issue)?.reply_to ?? null,
   );
+  const mainChat = !issue && !standalone && chatId === "main";
+  const [initialRefreshDraft] = useState(() =>
+    mainChat ? refreshDraftId() : null,
+  );
+  const editingLocked = useRef(!!initialRefreshDraft);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const ownTimeline = useRef<HTMLElement>(null);
   const timeline = standalone?.timeline ?? ownTimeline;
-  const mainChat = !issue && !standalone && chatId === "main";
   const dock = useRef<HTMLElement>(null);
   const { beforePosition, focusEditor } = useMainChatComposer(
     mainChat,
@@ -1071,6 +1238,7 @@ export function Chat({
   );
   const replyToMessage = useCallback(
     (question: Message) => {
+      if (editingLocked.current) return;
       setReplyId(question.id);
       focusEditor();
     },
@@ -1645,6 +1813,9 @@ export function Chat({
           standalone={standalone}
           dock={mainChat ? dock : undefined}
           onExpand={mainChat ? focusEditor : undefined}
+          editingLocked={mainChat ? editingLocked : undefined}
+          initialRefreshDraft={initialRefreshDraft}
+          onRestoreReply={setReplyId}
           onCancelReply={() => setReplyId(null)}
           onSent={(sentReply) => {
             standalone?.onPromptAccepted?.();

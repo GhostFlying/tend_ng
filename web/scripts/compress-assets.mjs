@@ -1,12 +1,31 @@
 import { readdir, readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { URL } from "node:url";
 import { promisify } from "node:util";
 import { brotliCompress, constants, gzip } from "node:zlib";
 
 const assets = new URL("../dist/assets/", import.meta.url);
-for (const name of await readdir(assets)) {
-  // Match the Vite content-hashed JS/CSS representations the Server serves.
-  if (!/^.+-[\w-]{8}\.(js|css)$/.test(name)) continue;
+const entry = new URL("../dist/index.html", import.meta.url);
+const names = (await readdir(assets))
+  .filter((name) => /^.+-[\w-]{8}\.(js|css)$/.test(name))
+  .sort();
+const html = (await readFile(entry, "utf8")).replace(
+  /^ {4}<meta name="tend-web-build" content="[a-f0-9]{64}">\n/m,
+  "",
+);
+// Names from Vite cover entry, lazy chunks and CSS. Include the unmarked
+// HTML so an HTML-only change also updates the revision.
+const revision = createHash("sha256")
+  .update(JSON.stringify([html, names]))
+  .digest("hex");
+await writeFile(
+  entry,
+  html.replace(
+    "</head>",
+    `  <meta name="tend-web-build" content="${revision}">\n  </head>`,
+  ),
+);
+for (const name of names) {
   const bytes = await readFile(new URL(name, assets));
   const [br, gz] = await Promise.all([
     promisify(brotliCompress)(bytes, {
