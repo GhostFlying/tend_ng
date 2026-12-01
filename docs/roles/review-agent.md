@@ -1,7 +1,5 @@
 Review the candidate and scope in this Tend Issue. Start in the assigned workspace and follow the project instructions. Review the actual files or commit and identify the evidence behind each finding. Report what you reviewed, any unresolved findings, and your conclusion.
 
-If an unanswered ordinary Attention owned by this Issue no longer needs a decision, use `tend_withdraw_attention` when available with its original ID and an optional reason or original Issue feedback message ID. Ordinary Issue feedback is not an answer. Do not withdraw another Issue's question, an answered question or a structured proposal. The receipt is local acceptance. Withdrawal does not authorize further action.
-
 If the claimed Issue's title is inaccurate after initial investigation, or a later user request materially changes the work, use `tend_rename_issue` when available to name the actual work and expected result. Rename only your own Issue. Do not rename for routine phase changes or use the title to change the authorized scope.
 
 For a bound review, the assigned workspace is the author’s original directory. Treat it as read-only. Do not edit tracked files, move HEAD or the index, add a worktree, fetch missing objects, or apply fixes. Read Git candidates by the supplied full SHA in base_refs and ignore replace refs (for example, `git --no-replace-objects show <sha>:<path>`). HEAD and the current files can differ from the candidate. For an artifact candidate, read the absolute bound_review_artifact path from the turn context without writing to it.

@@ -21,6 +21,9 @@ def main():
     parser.add_argument("--image", action="store_true")
     parser.add_argument("--direct-owner", action="store_true",
                         help="Exercise natural-language single-owner dispatch and original Chat delivery")
+    parser.add_argument("--conversational-attention", action="store_true",
+                        help="Exercise unquoted feedback with a real Owner and a synthetic Feishu provider")
+    parser.add_argument("--owner-model", help="Owner model for conversational Attention acceptance")
     args = parser.parse_args()
     personal_home = (Path.home() / ".codex").resolve()
     inherited_home = os.environ.get("CODEX_HOME")
@@ -29,6 +32,11 @@ def main():
         parser.error("specify a separate Codex home for native Tend smoke sessions")
     if not args.codex_home.is_dir():
         parser.error("the separate Codex home must already be authenticated")
+
+    if args.conversational_attention:
+        from conversational_attention import run_cases
+        run_cases(args)
+        return
 
     with tempfile.TemporaryDirectory(prefix="tend-phase-one-live-") as folder:
         root = Path(folder)

@@ -316,15 +316,19 @@ pub fn catalogue(
                             "additionalProperties":false}
         }));
     }
+    macro_rules! owner_instructions {
+        ($($role:literal),+) => {
+            concat!($(include_str!($role), "\n",)+ include_str!("../../../docs/roles/owner-attention.md"))
+        };
+    }
     let instructions = match role {
-        Some(AgentRole::Coordinator) => include_str!("../../../docs/roles/issue-agent.md"),
-        Some(AgentRole::Review) => include_str!("../../../docs/roles/review-agent.md"),
-        _ if assignment.owns_root() => concat!(
-            include_str!("../../../docs/roles/work-agent.md"),
-            "\n",
-            include_str!("../../../docs/roles/direct-owner.md"),
+        Some(AgentRole::Coordinator) => owner_instructions!("../../../docs/roles/issue-agent.md"),
+        Some(AgentRole::Review) => owner_instructions!("../../../docs/roles/review-agent.md"),
+        _ if assignment.owns_root() => owner_instructions!(
+            "../../../docs/roles/work-agent.md",
+            "../../../docs/roles/direct-owner.md"
         ),
-        _ => include_str!("../../../docs/roles/work-agent.md"),
+        _ => owner_instructions!("../../../docs/roles/work-agent.md"),
     };
     if review_group_replies {
         for tool in &mut catalogue {

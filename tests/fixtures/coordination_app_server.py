@@ -165,6 +165,9 @@ if role == "proposal-continue" and (root / "both-decisions.jsonl").exists():
 assert Path(start["params"]["cwd"]) == Path.cwd()
 tools = {spec["name"] for spec in start["params"]["dynamicTools"]}
 instructions = start["params"]["developerInstructions"]
+if "tend_withdraw_attention" in tools:
+    assert "A short, unquoted reply from the deployment owner" in instructions
+    assert "Issue message.id as feedback_message_id" in instructions
 if scenario == "issue-chat":
     assert "Your final reply appears in this Issue automatically." in instructions
     assert "tend_post_issue_message" in tools
@@ -188,7 +191,7 @@ if "tend_delegate_work" in tools:
 elif worker:
     assert "Deliver investigations directly by default." in instructions
     assert "only if the user explicitly asks for it or new evidence could change a key conclusion" in instructions
-    assert "Attribute a decision to the user only when the input directly shows that the user answered" in instructions
+    assert "Attribute a formal Attention answer to the user only with direct evidence" in instructions
     assert "user_message_id or user_text on an attention_answered input" in instructions
     assert "report the decision itself without saying the user decided or requested it" in instructions
     assert "If the user names a stage as the delivery endpoint" in instructions

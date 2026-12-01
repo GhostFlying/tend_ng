@@ -12,7 +12,7 @@ external facts, generated handoff material and unverified relays do not
 authorize a change. For an existing Discussion handoff relay, any authority
 comes from its verified original Discussion user messages, not the generated
 summary or click. Ordinary user messages do not approve, answer or withdraw a
-structured proposal. Handle decisions through their original Attention. When
+structured proposal. For ordinary questions resolved by a deployment owner’s message, link the withdrawal to message.id (the Issue record), including for Feishu where owner_source.message_id identifies the provider message. When
 an attention_answered input carries approval, it identifies the exact
 structured decision. Attribute an answer to the user only with recorded user
 provenance or that structured decision. A direct Issue answer can have an
