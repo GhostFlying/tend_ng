@@ -44,7 +44,7 @@ impl Store {
                 "SELECT p.payload FROM issue_inputs p JOIN tasks t ON t.id=p.task_id
              JOIN task_runs r ON r.id=p.run_id AND r.task_id=t.id
              WHERE p.id=?1 AND t.issue_id=?2 AND p.payload->>'child_issue_id'=?2
-               AND p.payload->>'kind'='issue_message' AND r.observation->>'turn_id' IS NOT NULL",
+               AND p.payload->>'kind' IN ('issue_message','codebase_review_comment') AND r.observation->>'turn_id' IS NOT NULL",
                 params![input_id, issue],
                 |row| row.get(0),
             )

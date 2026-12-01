@@ -1337,18 +1337,12 @@ pub(super) fn pending_inputs_at(
             let mut input: IssueInput = serde_json::from_str(&payload)?;
             if owner_input {
                 match input.cause {
-                    IssueInputCause::IssueMessage { .. } => {
+                    IssueInputCause::IssueMessage { .. }
+                    | IssueInputCause::CodebaseReviewComment { .. } => {
                         super::issue_chat::project_owner_source(db, &mut input)?
                     }
                     IssueInputCause::AttentionAnswered { .. } => {
                         super::attention::project_owner_answer(db, &mut input)?
-                    }
-                    IssueInputCause::CodebaseReviewComment { ref mut review_message,.. } => {
-                        if let Some(local)=db.query_row("SELECT local_id FROM issue_review_routes WHERE source=? AND local_id IS NOT NULL",[&input.input_id],|r|r.get::<_,String>(0)).optional()? {
-                            let mut message=super::issue_chat::message(db,&local)?;
-                            super::issue_chat::project_message_source(db,&mut message)?;
-                            *review_message=Some(Box::new(message));
-                        }
                     }
                     _ => {}
                 }

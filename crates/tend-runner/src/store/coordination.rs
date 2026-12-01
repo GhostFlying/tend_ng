@@ -117,19 +117,18 @@ impl Store {
         let exclude = run
             .inputs
             .iter()
-            .filter_map(|input| match &input.cause {
-                IssueInputCause::IssueMessage { message } => message.owner_instruction_source(),
-                _ => None,
-            })
+            .filter_map(OwnerMessageHistory::from_input)
+            .map(|item| item.source)
             .collect::<Vec<_>>();
         let mut query = self.0.prepare_cached(
             "SELECT i.payload FROM local_runs r JOIN local_issue_inputs i ON i.run_id = r.id
              WHERE r.assignment_id = ?1 AND r.id != ?2 AND r.turn_id IS NOT NULL
                AND r.rowid > coalesce((SELECT rowid FROM local_runs WHERE id=?4 AND assignment_id=?1), 0)
-               AND i.child_issue_id = ?3 AND i.payload->>'kind' = 'issue_message'
+               AND i.child_issue_id = ?3 AND ((i.payload->>'kind' = 'issue_message'
                AND (i.payload->'message'->'owner_source'->>'origin' IN ('issue_user','chat_user','feishu_owner')
                     OR (i.payload->'message'->'owner_source' IS NULL
-                        AND i.payload->'message'->>'kind' = 'user' AND i.payload->'message'->>'author' = 'user'))
+                        AND i.payload->'message'->>'kind' = 'user' AND i.payload->'message'->>'author' = 'user')))
+                    OR (i.payload->>'kind'='codebase_review_comment' AND i.payload->'review_message'->'owner_source'->>'origin'='feishu_owner'))
              ORDER BY i.rowid DESC",
         )?;
         let local = query.query_map(
@@ -879,13 +878,22 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
             (
                 IssueInputCause::CodebaseReviewComment {
                     review_message: saved,
+                    comment: saved_comment,
                     ..
                 },
                 IssueInputCause::CodebaseReviewComment {
                     review_message: supplied,
+                    comment: supplied_comment,
                     ..
                 },
-            ) => compare_projection(saved, supplied),
+            ) => {
+                let review = compare_projection(saved, supplied);
+                let locator = compare_projection(
+                    &mut saved_comment.feishu_source,
+                    &supplied_comment.feishu_source,
+                );
+                (review.0 || locator.0, review.1 || locator.1)
+            }
             _ => (false, false),
         };
         ensure!(*input == original, "parent input changes its original fact");
@@ -1153,6 +1161,16 @@ mod feishu_group_tests {
         );
         projection["message"]["feishu_report_quote"]["report_id"] = json!("wrong_report");
         assert!(accept_input(&db, &serde_json::from_value(projection)?).is_err());
+        let mut native = json!({"assignment_id":"assignment","input_id":"native","child_issue_id":"issue","child_task_id":"task","kind":"codebase_review_comment",
+            "summary":"Codebase comment","mode":"required","comment":{"id":"1","source":"thread_comment","repository":"lynx/test","number":1,
+                "url":"https://code.byted.org/lynx/test/merge_requests/1","created_at":"2026-11-30T08:00:00Z","body":"Reviewer comment"}});
+        let legacy = serde_json::from_value(native.clone())?;
+        accept_input(&db, &legacy)?;
+        native["comment"]["feishu_source"] = json!({"chat_id":"oc_one","message_id":"om_one"});
+        accept_input(&db, &serde_json::from_value(native.clone())?)?;
+        accept_input(&db, &legacy)?;
+        native["comment"]["feishu_source"]["chat_id"] = json!("oc_different");
+        assert!(accept_input(&db, &serde_json::from_value(native)?).is_err());
         Ok(())
     }
 

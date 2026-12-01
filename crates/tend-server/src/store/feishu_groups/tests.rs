@@ -1128,6 +1128,76 @@ fn only_the_same_feishu_locator_on_the_same_native_mr_coalesces_in_either_order(
 }
 
 #[test]
+fn late_review_identity_recovers_owner_confirmation_and_ambiguous_replies() -> Result<()> {
+    let (mut store, _) = setup()?;
+    let b = review_binding(&mut store, "issue", 17, "oc_a")?;
+    let _other = review_binding(&mut store, "child", 18, "oc_a")?;
+    let mr = protocol::PullRef::parse(b.review_url.as_ref().unwrap()).unwrap();
+    let root = || input("om_root", true, "Proceed with the quoted plan.", None);
+    let answer = || Incoming {
+        immediate: true,
+        ..input("om_reply", false, "One additional concern", Some("om_root"))
+    };
+    store.ingest_group_message(&b, "oc_a", root())?;
+    store.ingest_group_message(&b, "oc_a", answer())?;
+    assert!(store.due_review_originals(&b, "oc_a")?.is_empty());
+    for facts in [
+        vec![],
+        vec![serde_json::from_value(json!({
+            "source":"thread_comment","repository":mr.repository,"number":mr.number,"url":mr.url(),"id":"1","body":"Proceed with the quoted plan.",
+            "created_at":"2026-11-30T08:00:00Z","feishu_source":{"chat_id":"oc_a","message_id":"om_root"}
+        }))?],
+    ] {
+        let snapshot = store.codebase_poll_started(&mr)?;
+        store.observe_codebase_comments(&mr, &Ok(facts), snapshot)?;
+    }
+    coordination::flush_pending(&store.db, "task")?;
+    let native: String =
+        store
+            .db
+            .query_row("SELECT input_id FROM issue_review_native", [], |r| r.get(0))?;
+    store.db.execute_batch(r#"INSERT INTO task_runs(id,assignment_id,task_id,observation) VALUES('claimed','assign','task','{"turn_id":"native"}')"#)?;
+    assert_eq!(
+        store.db.execute(
+            "UPDATE issue_inputs SET run_id='claimed' WHERE id=?",
+            [&native]
+        )?,
+        1
+    );
+    assert_eq!(store.due_review_originals(&b, "oc_a")?, ["om_root"]);
+    store.ingest_group_message(&b, "oc_a", root())?;
+    store.ingest_group_message(&b, "oc_a", root())?;
+    assert_eq!(store.due_review_originals(&b, "oc_a")?, ["om_reply"]);
+    store.ingest_group_message(&b, "oc_a", answer())?;
+    let pending = coordination::pending_inputs_at(
+        &store.db,
+        "runner",
+        Some("task"),
+        2,
+        false,
+        true,
+        i64::MAX,
+    )?;
+    assert_eq!(pending.len(), 2);
+    let owner = protocol::OwnerMessageHistory::from_input(&pending[0].input).unwrap();
+    assert_eq!(owner.text.as_deref(), Some(root().text));
+    assert!(protocol::OwnerMessageHistory::from_input(&pending[1].input).is_none());
+    let original = store
+        .read_owner_original("runner", "assign", &native)?
+        .unwrap();
+    assert_eq!(original.source, owner.source);
+    assert_eq!(
+        store
+            .read_owner_history("runner", "assign")?
+            .unwrap()
+            .messages,
+        [original]
+    );
+    assert!(store.due_review_originals(&b, "oc_a")?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn review_forwarding_stays_in_tend_and_an_explicit_work_reply_keeps_its_destination() -> Result<()>
 {
     let (mut store, work) = setup()?;

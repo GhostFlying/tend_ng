@@ -77,16 +77,22 @@ impl Store {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let ids = {
-            let mut stmt=tx.prepare("SELECT n.provider_id FROM issue_review_native n
+            let mut stmt=tx.prepare("SELECT provider_id FROM (SELECT n.provider_id,n.retry_at FROM issue_review_native n
                 WHERE n.issue_id=? AND n.url=? AND n.chat=? AND n.retry_at<=unixepoch()
                 AND NOT EXISTS(SELECT 1 FROM issue_group_inbox f WHERE f.chat=n.chat AND f.provider_id=n.provider_id)
-                GROUP BY n.provider_id ORDER BY min(n.retry_at),n.provider_id LIMIT 32")?;
+                UNION ALL SELECT u.provider_id,u.retry_at FROM issue_review_unresolved u
+                WHERE u.chat=?3 AND u.retry_at<=unixepoch() AND EXISTS (
+                    SELECT 1 FROM issue_group_inbox f JOIN issue_group_bindings b ON b.id=f.binding
+                    WHERE f.chat=u.chat AND b.issue_id=?1 AND b.review_url=?2 AND
+                        (f.provider_id IN (u.parent_id,u.root_id) OR f.thread_id=u.thread_id)))
+                GROUP BY provider_id ORDER BY min(retry_at),provider_id LIMIT 32")?;
             stmt.query_map(params![binding.issue, binding.review_url, chat], |r| {
                 r.get::<_, String>(0)
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
         for id in &ids {
+            tx.execute("UPDATE issue_review_unresolved SET retry_at=unixepoch()+300 WHERE chat=? AND provider_id=?",[chat,id])?;
             tx.execute("UPDATE issue_review_native SET retry_at=unixepoch()+300 WHERE chat=? AND provider_id=?",[chat,id])?;
         }
         tx.commit()?;

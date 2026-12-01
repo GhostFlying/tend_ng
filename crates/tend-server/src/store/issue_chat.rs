@@ -163,10 +163,20 @@ pub(super) fn message(db: &Connection, id: &str) -> Result<IssueMessage> {
 /// Only follow durable forwarding links. The displayed author/time of a
 /// relay belong to the relay, not the user whose original words it carries.
 pub(super) fn project_owner_source(db: &Connection, input: &mut IssueInput) -> Result<()> {
-    let IssueInputCause::IssueMessage { message } = &mut input.cause else {
-        return Ok(());
-    };
-    project_message_source(db, message)
+    match &mut input.cause {
+        IssueInputCause::IssueMessage { message } => project_message_source(db, message),
+        IssueInputCause::CodebaseReviewComment { review_message, .. } => {
+            let local = db.query_row("SELECT local_id FROM issue_review_routes WHERE source=? AND local_id IS NOT NULL",
+                [&input.input_id], |row| row.get::<_,String>(0)).optional()?;
+            if let Some(local) = local {
+                let mut original = message(db, &local)?;
+                project_message_source(db, &mut original)?;
+                *review_message = Some(Box::new(original));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(super) fn project_message_source(db: &Connection, message: &mut IssueMessage) -> Result<()> {
@@ -267,8 +277,10 @@ pub(super) fn owner_message_history(
          JOIN task_runs r ON r.id = p.run_id
          WHERE t.issue_id = ?1 AND p.run_id IS NOT NULL
            AND json_extract(r.observation, '$.turn_id') IS NOT NULL
-           AND p.payload->>'kind' = 'issue_message'
-           AND p.payload->'message'->>'kind' IN ('user', 'relay')
+           AND ((p.payload->>'kind' = 'issue_message' AND p.payload->'message'->>'kind' IN ('user', 'relay'))
+                OR (p.payload->>'kind'='codebase_review_comment' AND EXISTS(
+                    SELECT 1 FROM issue_review_routes x JOIN issue_group_inbox f ON f.local_id=x.local_id
+                    WHERE x.source=p.id AND f.is_owner)))
            AND p.payload->>'child_issue_id' = ?1
          ORDER BY p.rowid DESC",
     )?;

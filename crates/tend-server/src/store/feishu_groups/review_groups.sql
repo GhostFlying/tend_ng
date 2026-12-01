@@ -19,6 +19,11 @@ CREATE TABLE IF NOT EXISTS review_group_watches (
 CREATE INDEX IF NOT EXISTS review_group_due ON review_group_watches(due_at,url);
 CREATE INDEX IF NOT EXISTS issue_group_thread ON issue_group_inbox(chat,thread_id) WHERE thread_id IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS issue_review_unresolved (
+    chat TEXT NOT NULL, provider_id TEXT NOT NULL, parent_id TEXT, thread_id TEXT, root_id TEXT,
+    retry_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat,provider_id)
+);
+
 -- A NULL local_id records mixed origins. Such an output stays in Tend.
 CREATE TABLE IF NOT EXISTS issue_review_routes (
     source TEXT PRIMARY KEY, local_id TEXT REFERENCES issue_group_inbox(local_id), native_input TEXT
