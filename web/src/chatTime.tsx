@@ -78,6 +78,41 @@ export function ChatTimeScope({
   const [active, setActive] = useState<string | null>(null);
   const [focused, setFocused] = useState<string | null>(null);
   const [hovered, setHovered] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!enabled) return;
+    let timer = 0;
+    function schedule() {
+      window.clearTimeout(timer);
+      const current = new Date(Date.now());
+      const next = new Date(current);
+      next.setDate(next.getDate() + 1);
+      next.setHours(0, 0, 0, 50);
+      timer = window.setTimeout(
+        () => {
+          setNow(Date.now());
+          schedule();
+        },
+        Math.max(1_000, next.getTime() - current.getTime()),
+      );
+    }
+    function refresh() {
+      setNow(Date.now());
+      schedule();
+    }
+    function visibility() {
+      if (document.visibilityState === "visible") refresh();
+    }
+    refresh();
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }, [enabled]);
 
   useEffect(() => {
     if (!enabled) {
@@ -209,7 +244,7 @@ export function ChatTimeScope({
         active,
         focused,
         hovered,
-        now: Date.now(),
+        now,
       }}
     >
       {children}

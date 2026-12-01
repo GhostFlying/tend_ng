@@ -10,11 +10,13 @@ import { collectPageErrors } from "./console-errors.mjs";
 const here = dirname(fileURLToPath(import.meta.url));
 const dist = join(here, "..", "dist");
 const screenshots = process.env.TEND_SCREENSHOTS;
-const fixedNow = Date.parse("2026-11-30T04:00:00Z");
+const fixedNow = Date.parse("2026-11-30T15:59:59Z");
 const at = (value) => Math.floor(Date.parse(value) / 1000);
 const baseIssueTitle = "核对长消息时间和投递收件证据及";
 let currentIssueTitle = baseIssueTitle;
 let awaitingStart = false;
+let mainChatNotModified = 0;
+let mainChatOk = 0;
 const longText = Array.from(
   { length: 60 },
   (_, index) =>
@@ -55,7 +57,7 @@ const mainMessages = [
     id: "main-old",
     text: `更早的交付。\n\n${longText}`,
     author: "router",
-    created_at: at("2026-11-20T00:00:00Z"),
+    created_at: at("2026-11-23T01:30:00Z"),
     reply_to: "main-today",
     router_state: null,
     router_error: null,
@@ -585,7 +587,7 @@ async function verifyMain(page, size) {
     "09:09:00",
     "昨天 10:15:30",
     "周五 09:30:00",
-    "2026-11-20 08:00:00",
+    "周一 09:30:00",
   ]);
   for (const time of await times.all()) await waitForOpacity(time, 0);
   assert.equal(await page.locator("[data-time-row]").count(), 5);
@@ -788,6 +790,44 @@ async function verifyMain(page, size) {
       path: join(screenshots, `main-chat-times-long-${size}.png`),
     });
   }
+  const clockBodyBox = await longBody.boundingBox();
+  const clockSlotBox = await longRow.locator(".chat-time-slot").boundingBox();
+  const notModified = mainChatNotModified;
+  const ok = mainChatOk;
+  await page.evaluate(() =>
+    globalThis.__setTendNow(Date.parse("2026-12-01T00:00:01+08:00")),
+  );
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#message-main-old .chat-line-time")
+        ?.textContent === "2026-11-23 09:30:00",
+    undefined,
+    { timeout: 5000 },
+  );
+  for (
+    let waited = 0;
+    mainChatNotModified === notModified && waited < 4000;
+    waited += 100
+  ) {
+    await page.waitForTimeout(100);
+  }
+  assert(mainChatNotModified > notModified);
+  assert.equal(mainChatOk, ok);
+  await assertLiftedTimeVisible(page, longRow);
+  assert.deepEqual(await longBody.boundingBox(), clockBodyBox);
+  assert.deepEqual(
+    await longRow.locator(".chat-time-slot").boundingBox(),
+    clockSlotBox,
+  );
+  await page.evaluate((now) => {
+    globalThis.__setTendNow(now);
+    document.defaultView?.dispatchEvent(new Event("focus"));
+  }, fixedNow);
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#message-main-old .chat-line-time")
+        ?.textContent === "周一 09:30:00",
+  );
   if (size === "desktop") await page.mouse.move(2, 2);
   else await page.locator(".header h1").tap();
   await waitForOpacity(longRow.locator(".chat-line-time"), 0);
@@ -807,6 +847,7 @@ async function verifyMain(page, size) {
       path: join(screenshots, `main-chat-times-${size}.png`),
     });
   }
+  assert(mainChatNotModified > 0);
 }
 
 async function verifyIssue(page, size) {
@@ -1273,9 +1314,10 @@ async function verifyIssue(page, size) {
   const bodyBefore = await midnightBody.boundingBox();
   const widthBefore = (await midnightTime.boundingBox())?.width;
   assert.equal(await midnightTime.textContent(), "10:00:00");
-  await page.evaluate(() =>
-    globalThis.__setTendNow(Date.parse("2026-12-01T00:00:01+08:00")),
-  );
+  await page.evaluate(() => {
+    globalThis.__setTendNow(Date.parse("2026-12-01T00:00:01+08:00"));
+    document.defaultView?.dispatchEvent(new Event("focus"));
+  });
   await page.waitForFunction(
     () =>
       document.querySelector(
@@ -1292,7 +1334,10 @@ async function verifyIssue(page, size) {
   assert.deepEqual(await midnightBody.boundingBox(), bodyBefore);
   assert.equal((await midnightTime.boundingBox())?.width, widthBefore);
 
-  await page.evaluate((now) => globalThis.__setTendNow(now), fixedNow);
+  await page.evaluate((now) => {
+    globalThis.__setTendNow(now);
+    document.defaultView?.dispatchEvent(new Event("focus"));
+  }, fixedNow);
   await page.waitForFunction(
     () =>
       document.querySelector("#message-issue-long .chat-line-time")
@@ -1310,9 +1355,10 @@ async function verifyIssue(page, size) {
   else await midnightLongBody.tap();
   await waitForOpacity(page.locator("#message-issue-long .chat-line-time"), 1);
   await assertLiftedTimeVisible(page, page.locator("#message-issue-long"));
-  await page.evaluate(() =>
-    globalThis.__setTendNow(Date.parse("2026-12-01T00:00:01+08:00")),
-  );
+  await page.evaluate(() => {
+    globalThis.__setTendNow(Date.parse("2026-12-01T00:00:01+08:00"));
+    document.defaultView?.dispatchEvent(new Event("focus"));
+  });
   await page.waitForFunction(
     () =>
       document.querySelector("#message-issue-long .chat-line-time")
@@ -1372,6 +1418,8 @@ try {
   ]) {
     currentIssueTitle = baseIssueTitle;
     awaitingStart = false;
+    mainChatNotModified = 0;
+    mainChatOk = 0;
     const context = await browser.newContext({
       viewport: { width, height },
       locale: "zh-CN",
@@ -1400,9 +1448,19 @@ try {
         return route.fulfill({ status: 204 });
       }
       if (path === "/api/v1/chats/main/messages") {
+        const etag = '"chat-line-times-fixture"';
+        if (request.headers()["if-none-match"] === etag) {
+          mainChatNotModified++;
+          return route.fulfill({
+            status: 304,
+            headers: { ETag: etag },
+          });
+        }
+        mainChatOk++;
         return route.fulfill({
           status: 200,
           contentType: "application/json",
+          headers: { ETag: etag },
           body: JSON.stringify({
             title: "Tend",
             chat_id: "main",
