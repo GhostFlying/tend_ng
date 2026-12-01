@@ -1819,6 +1819,82 @@ a.agent-name-link:focus-visible {
   background: var(--active);
 }
 
+.board-column-pages {
+  margin-top: 18px;
+}
+
+.board-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  text-align: center;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    color 120ms ease,
+    background-color 120ms ease;
+}
+
+.board-more:is(:focus-visible, :active) {
+  color: var(--label);
+  background: var(--active);
+}
+
+@media (hover: hover) {
+  .board-more:hover {
+    color: var(--label);
+    background: var(--active);
+  }
+}
+
+.board-more:disabled {
+  color: var(--muted);
+  background: transparent;
+  cursor: default;
+  opacity: 1;
+}
+
+.board-more svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.5;
+}
+
+.board-column-page-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 44px;
+  padding: 8px 12px;
+  color: var(--board-tertiary);
+  font-size: 12px;
+  text-align: center;
+}
+
+.board-column-page-error .text-button {
+  color: var(--board-secondary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 @media (max-width: 760px) {
   .board {
     padding: 0 16px;

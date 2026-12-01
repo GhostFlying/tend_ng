@@ -85,7 +85,7 @@ try {
       0,
     );
     assert.equal(
-      await backlog.getByRole("button", { name: "加载更早" }).count(),
+      await backlog.getByRole("button", { name: "显示更多 Issue" }).count(),
       0,
     );
     if (screenshots) {

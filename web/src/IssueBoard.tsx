@@ -129,14 +129,45 @@ function FeedControls({
   error,
   loadMore,
   retry,
+  column = false,
 }: {
   more: boolean;
   pending: boolean;
   error: boolean;
   loadMore: () => void;
   retry: () => void;
+  column?: boolean;
 }) {
   if (!more && !error) return null;
+  if (column) {
+    return (
+      <div className="board-column-pages">
+        {error ? (
+          <div className="board-column-page-error">
+            <span role="alert">暂时无法读取这一页。</span>
+            <button className="text-button" type="button" onClick={retry}>
+              重试
+            </button>
+          </div>
+        ) : (
+          <button
+            className="board-more"
+            disabled={pending}
+            type="button"
+            aria-busy={pending || undefined}
+            onClick={loadMore}
+          >
+            <span>{pending ? "正在加载…" : "显示更多 Issue"}</span>
+            {!pending && (
+              <svg aria-hidden="true" viewBox="0 0 12 12">
+                <path d="m3 4.5 3 3 3-3" />
+              </svg>
+            )}
+          </button>
+        )}
+      </div>
+    );
+  }
   return (
     <div className="board-pages">
       {error && <span role="alert">暂时无法读取这一页。</span>}
@@ -215,7 +246,7 @@ function ColumnCards({
         ) : (
           <p className="board-empty">暂无 Issue</p>
         ))}
-      <FeedControls {...controls} more={!!feed?.next_before} />
+      <FeedControls {...controls} more={!!feed?.next_before} column />
     </>
   );
 }

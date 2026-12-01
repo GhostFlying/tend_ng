@@ -188,16 +188,153 @@ try {
       await page.setViewportSize({ width, height });
     }
 
-    async function append(stage, cursor, want) {
-      await readNetwork(
-        page,
-        (p) => p.get("stage") === stage && p.get("before") === cursor,
-        () => scope(stage).getByRole("button", { name: "加载更早" }).click(),
+    const more = scope("backlog").locator(".board-more");
+    await more.scrollIntoViewIfNeeded();
+    const moreBox = await more.boundingBox();
+    const contentBox = await scope("backlog")
+      .locator(".board-column-content")
+      .boundingBox();
+    assert(moreBox && contentBox);
+    assert.equal(Math.round(moreBox.width), Math.round(contentBox.width));
+    assert.equal(
+      await more.evaluate(
+        (node) => globalThis.getComputedStyle(node).backgroundColor,
+      ),
+      "rgba(0, 0, 0, 0)",
+    );
+    if (mobile) {
+      assert(moreBox.height >= 44, `touch target is ${moreBox.height}px`);
+      await capture(page, "board-more-mobile.png");
+      const point = {
+        x: moreBox.x + moreBox.width / 2,
+        y: moreBox.y + moreBox.height / 2,
+      };
+      await page.mouse.move(point.x, point.y);
+      await page.mouse.down();
+      await page.waitForTimeout(160);
+      assert.notEqual(
+        await more.evaluate(
+          (node) => globalThis.getComputedStyle(node).backgroundColor,
+        ),
+        "rgba(0, 0, 0, 0)",
       );
-      await exactLength(page, cards(stage), want);
+      await capture(page, "board-more-mobile-pressed.png");
+      await page.mouse.move(0, 0);
+      await page.mouse.up();
+      await page.waitForTimeout(160);
+      assert.equal(
+        await more.evaluate(
+          (node) => globalThis.getComputedStyle(node).backgroundColor,
+        ),
+        "rgba(0, 0, 0, 0)",
+      );
+    } else {
+      await capture(page, "board-more-desktop.png");
+      await more.hover();
+      await page.waitForTimeout(160);
+      assert.notEqual(
+        await more.evaluate(
+          (node) => globalThis.getComputedStyle(node).backgroundColor,
+        ),
+        "rgba(0, 0, 0, 0)",
+      );
+      await capture(page, "board-more-desktop-hover.png");
+      await page.mouse.move(0, 0);
+      await page.waitForTimeout(160);
+      await page.locator(cards("backlog")).last().focus();
+      await page.keyboard.press("Tab");
+      assert.equal(
+        await page.evaluate(() =>
+          document.activeElement?.classList.contains("board-more"),
+        ),
+        true,
+      );
+      const focusStyle = await more.evaluate((node) => {
+        const style = globalThis.getComputedStyle(node);
+        return {
+          background: style.backgroundColor,
+          outline: style.outlineStyle,
+          width: style.outlineWidth,
+        };
+      });
+      assert.notEqual(focusStyle.background, "rgba(0, 0, 0, 0)");
+      assert.equal(focusStyle.outline, "solid");
+      assert.equal(focusStyle.width, "2px");
+      await capture(page, "board-more-desktop-focus.png");
+      await page.evaluate(() => document.activeElement?.blur());
     }
 
-    await append("backlog", "v1.3172.backlog-172", 100);
+    async function append(stage, cursor, want, { screenshot = false } = {}) {
+      const pattern = /\/api\/v1\/issue-board\/view\?/;
+      let release;
+      let seen;
+      const gate = new Promise((resolve) => {
+        release = resolve;
+      });
+      const intercepted = new Promise((resolve) => {
+        seen = resolve;
+      });
+      const handler = async (route) => {
+        const params = boardParams(route.request());
+        if (
+          params?.get("view") === "column" &&
+          params.get("stage") === stage &&
+          params.get("before") === cursor
+        ) {
+          seen();
+          await gate;
+        }
+        await route.continue();
+      };
+      await page.route(pattern, handler);
+      const button = scope(stage).locator(".board-more");
+      const before = await button.boundingBox();
+      const response = page.waitForResponse((res) => {
+        const params = boardParams(res.request());
+        return (
+          params?.get("view") === "column" &&
+          params.get("stage") === stage &&
+          params.get("before") === cursor
+        );
+      });
+      await button.click();
+      await intercepted;
+      assert.equal(await button.getAttribute("aria-busy"), "true");
+      assert.equal(await button.isDisabled(), true);
+      assert.equal((await button.textContent())?.trim(), "正在加载…");
+      const pending = await button.boundingBox();
+      assert(before && pending);
+      assert.equal(Math.round(pending.height), Math.round(before.height));
+      assert.equal(await scope(stage).locator(".board-more svg").count(), 0);
+      const pageRequests = () =>
+        requests.filter(
+          (params) =>
+            params.get("view") === "column" &&
+            params.get("stage") === stage &&
+            params.get("before") === cursor,
+        ).length;
+      const started = pageRequests();
+      await button.evaluate((node) => node.click());
+      await page.waitForTimeout(100);
+      assert.equal(pageRequests(), started);
+      if (screenshot) {
+        await button.scrollIntoViewIfNeeded();
+        await capture(
+          page,
+          `board-more-${mobile ? "mobile" : "desktop"}-loading.png`,
+        );
+      }
+      release();
+      const result = await response;
+      assert.equal(result.status(), 200, result.url());
+      await page.unroute(pattern, handler);
+      await exactLength(page, cards(stage), want);
+      return (await result.json()).next_before;
+    }
+
+    const secondCursor = await append("backlog", "v1.3172.backlog-172", 100, {
+      screenshot: true,
+    });
     assert.match(
       await page.locator(cards("backlog")).nth(49).textContent(),
       /172$/,
@@ -209,11 +346,58 @@ try {
     if (mobile) await tab("done").click();
     await exactLength(page, cards("done"), 50);
     await append("done", "v1.5013.done-013", 62);
+    assert.equal(await scope("done").locator(".board-more").count(), 0);
     if (mobile) {
       assert.equal(await page.locator(cards("backlog")).count(), 0);
       await tab("backlog").click();
     }
     await exactLength(page, cards("backlog"), 100);
+    assert(secondCursor);
+    const failedPattern = /\/api\/v1\/issue-board\/view\?/;
+    const failHandler = async (route) => {
+      const params = boardParams(route.request());
+      if (
+        params?.get("view") === "column" &&
+        params.get("stage") === "backlog" &&
+        params.get("before") === secondCursor
+      ) {
+        await route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          body: '{"error":"fixture"}',
+        });
+        return;
+      }
+      await route.continue();
+    };
+    await page.route(failedPattern, failHandler);
+    await scope("backlog").locator(".board-more").click();
+    await scope("backlog").getByRole("alert").waitFor();
+    assert.equal(
+      (await scope("backlog").getByRole("alert").textContent())?.trim(),
+      "暂时无法读取这一页。",
+    );
+    await page.unroute(failedPattern, failHandler);
+    await readNetwork(
+      page,
+      (p) =>
+        p.get("view") === "column" &&
+        p.get("stage") === "backlog" &&
+        p.get("before") === secondCursor,
+      () =>
+        scope("backlog")
+          .getByRole("button", { name: "重试", exact: true })
+          .click(),
+    );
+    await exactLength(page, cards("backlog"), 150);
+    const injectedFailure = errors.findIndex((message) =>
+      message.includes("500"),
+    );
+    assert(
+      injectedFailure >= 0,
+      "expected the injected page failure to reach the browser",
+    );
+    errors.splice(injectedFailure, 1);
     await headers(page, mobile, countValues);
 
     for (const [value, count] of [
@@ -232,7 +416,9 @@ try {
       await exactLength(page, cards("backlog"), count);
     }
     assert.equal(
-      await scope("backlog").getByRole("button", { name: "加载更早" }).count(),
+      await scope("backlog")
+        .getByRole("button", { name: "显示更多 Issue" })
+        .count(),
       0,
     );
     assert.match(
@@ -413,5 +599,5 @@ try {
   await browser.close();
 }
 console.log(
-  "PASS desktop and mobile counts, independent page order, four limits, mobile network scope, search, filters, detail return, and manual refresh",
+  "PASS desktop and mobile counts, column entry states, loading guards, retry, independent page order, four limits, mobile network scope, search, filters, detail return, and manual refresh",
 );
