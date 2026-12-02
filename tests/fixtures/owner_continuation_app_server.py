@@ -54,7 +54,9 @@ def route_turn(is_router):
 
 
 def finish(params, final=None):
-    history = {"id": app.turn, "status": "completed", "items": [
+    # This fixture accepts only the initial user item. A full history page
+    # lets the Runner recover a concurrent, unanswered steer as queued input.
+    history = {"id": app.turn, "status": "completed", "itemsView": "full", "items": [
         {"type": "userMessage", "clientId": params["clientUserMessageId"]},
     ]}
     if final is not None:
