@@ -327,16 +327,17 @@ impl Service {
         let attached = store.discussion_refs(chat)?;
         // Re-check current attachment membership, but retain the elected version,
         // link and label throughout the prompt for an already-clicked handoff.
-        let refs = if let Some(quick) = &quick {
-            quick
-                .references
-                .iter()
-                .filter(|reference| attached.iter().any(|current| current.id == reference.id))
-                .cloned()
-                .collect()
+        let elected = if let Some(quick) = &quick {
+            quick.references.clone()
+        } else if ordinary_turn {
+            store.turn_references(chat, &input.message_id, input.message_seq)?
         } else {
-            attached
+            attached.clone()
         };
+        let refs: Vec<_> = elected
+            .into_iter()
+            .filter(|reference| attached.iter().any(|current| current.id == reference.id))
+            .collect();
         let mut feishu = Vec::new();
         for elected in &refs {
             let selected = match &elected.source {
@@ -393,6 +394,11 @@ impl Service {
                     recover_progress(&store, &attempt.id, &attempt.thread_id, &turn);
                 }
                 return finish(&mut store, &input, quick.as_ref(), &attempt.id, turn);
+            }
+            // recover has confirmed the original process stopped. A repository
+            // attachment already committed by that turn still needs its read.
+            if store.finish_scope_refresh(&attempt.id)? {
+                return Ok(());
             }
             if attempt.number - after_attempt >= router::MAX_ATTEMPTS {
                 return store.finish(
@@ -979,6 +985,7 @@ impl TurnHandler for DiscussionTools<'_> {
                     self.store.attach_turn_repo(
                         self.chat,
                         &reference,
+                        self.input_seq,
                         refresh.then_some(self.attempt_id),
                     )?;
                     json!({"reference":reference,"continue_with_refreshed_scope":refresh})
@@ -1144,7 +1151,7 @@ fn finish(
     attempt: &str,
     turn: Turn,
 ) -> Result<()> {
-    if turn.status == TurnStatus::Completed && store.finish_scope_refresh(attempt)? {
+    if store.finish_scope_refresh(attempt)? {
         return Ok(());
     }
     if turn.status != TurnStatus::Completed {

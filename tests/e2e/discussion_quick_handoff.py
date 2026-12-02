@@ -88,6 +88,17 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
             assert failed["operation_id"] == first["operation_id"]
             assert "not configured" in failed["request"]["error"]
             assert not main_handoffs(unconfigured)
+            fallback = cli("discussion", "create")["chat_id"]
+            cli("chat", "send", fallback, "只同步手动编辑的结论。")
+            failed_edit_job = cli("discussion", "handoff-now", fallback)["operation_id"]
+            wait_state(fallback, "failed")
+            draft_id = cli("discussion", "draft-manual", fallback)["id"]
+            edited = json.dumps({"draft_id": draft_id, "goal": "手动结论", "decisions": "", "constraints": "",
+                                 "authorization_end": "只同步"})
+            edit_receipt = cli("discussion", "handoff", fallback, edited, "manual-recovery")
+            assert edit_receipt["message_id"] and edit_receipt["handoff"]["operation_id"] == failed_edit_job
+            assert status(fallback)["request"]["generation"] == 2 and len(main_handoffs(fallback)) == 1
+            assert cli("discussion", "handoff", fallback, edited, "manual-recovery") == edit_receipt
             draft_only = cli("discussion", "create")["chat_id"]
             draft = cli("discussion", "draft-manual", draft_only)["id"]
             assert cli("discussion", "draft-read", draft_only, draft)["draft_request"]["draft"]["goal"] == ""
@@ -435,6 +446,7 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
                 sync_chat = cli("discussion", "create")["chat_id"]
                 for name in ("sync-turn-started", "sync-tool-release"):
                     (home / name).unlink(missing_ok=True)
+                elected_ref = cli("discussion", "attach", sync_chat, "pull", OLD_REF)
                 trigger = cli("chat", "send", sync_chat, "只同步仓库归属设计，把结论发给主 Chat")["message_id"]
                 wait_for((home / "sync-turn-started").exists, bool)
                 operation = status(sync_chat)["operation_id"]
@@ -442,12 +454,15 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
                 assert not main_handoffs(sync_chat)
                 if click_first:
                     cli("discussion", "handoff-now", sync_chat, operation)
+                cli("discussion", "detach", sync_chat, elected_ref["id"])
+                cli("discussion", "attach", sync_chat, "pull", NEW_REF)
                 cli("chat", "send", sync_chat, "LATER_INPUT：新增不同工作。")
                 (home / "sync-tool-release").touch()
                 destination = wait_state(sync_chat, "sent", operation)["request"]["message_id"]
                 [sync] = wait_for(lambda: main_handoffs(sync_chat), lambda rows: rows and rows[0]["router_state"] == "completed")
                 assert destination == sync["id"] and trigger in sync["text"] and "LATER_INPUT" not in sync["text"]
                 assert "每轮是否注入仓库 ID 仍待定" in sync["text"]
+                assert OLD_REF in sync["text"] and NEW_REF not in sync["text"]
                 edit = json.dumps({"draft_id": preview, "goal": "Edited sync of the same design", "decisions": "",
                                    "constraints": "", "authorization_end": "Design only"})
                 receipt = cli("discussion", "handoff", sync_chat, edit)
@@ -474,7 +489,7 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
                 subprocess.run([args.node, WEB / "tests/discussion-quick-handoff.mjs"],
                                env={**env, "TEND_TEST_CLI": str(args.cli),
                                     "TEND_SCREENSHOTS": str(args.screenshots),
-                                    "TEND_TEST_APP_HOME": str(home), "TEND_TEST_SYNC_CHAT": sync_chat},
+                                    "TEND_TEST_APP_HOME": str(home)},
                                check=True, timeout=120)
 
 

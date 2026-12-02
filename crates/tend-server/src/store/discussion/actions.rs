@@ -1,4 +1,4 @@
-use super::{DiscussionReference, Store, insert_ref, quick_status, record_handoff};
+use super::{DiscussionReference, Store, insert_ref, quick_status, read_refs, record_handoff};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -9,6 +9,9 @@ pub(in crate::store) fn migrate_actions(db: &Connection) -> Result<()> {
              draft_id TEXT PRIMARY KEY REFERENCES discussion_drafts(id),
              prompt_seq INTEGER REFERENCES chat_messages(seq),
              requires_final INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS discussion_prompt_references(
+             prompt_seq INTEGER PRIMARY KEY REFERENCES chat_messages(seq), refs TEXT NOT NULL
          );
          CREATE TABLE IF NOT EXISTS discussion_thread_tools(
              thread_id TEXT PRIMARY KEY, revision INTEGER NOT NULL
@@ -35,7 +38,51 @@ pub(super) fn pin_source(db: &Connection, draft: &str, anchor: Option<i64>) -> R
     Ok(())
 }
 
+pub(in crate::store) fn pin_prompt_references(
+    db: &Connection,
+    chat: &str,
+    message: &str,
+) -> Result<()> {
+    let refs = serde_json::to_string(&read_refs(db, chat)?)?;
+    db.execute(
+        "INSERT INTO discussion_prompt_references(prompt_seq,refs)
+        SELECT seq,?3 FROM chat_messages WHERE chat_id=?1 AND id=?2 ON CONFLICT DO NOTHING",
+        params![chat, message, refs],
+    )?;
+    Ok(())
+}
+
 impl Store {
+    pub fn turn_references(
+        &self,
+        chat: &str,
+        message: &str,
+        seq: i64,
+    ) -> Result<Vec<DiscussionReference>> {
+        if let Some(raw) = self
+            .db
+            .query_row(
+                "SELECT refs FROM discussion_prompt_references WHERE prompt_seq=?1",
+                [seq],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(serde_json::from_str(&raw)?);
+        }
+        // Pending legacy inputs have no acceptance snapshot. Elect once before
+        // the first turn with the new tools, including across process restarts.
+        let tx = self.db.unchecked_transaction()?;
+        pin_prompt_references(&tx, chat, message)?;
+        let raw: String = tx.query_row(
+            "SELECT refs FROM discussion_prompt_references WHERE prompt_seq=?1",
+            [seq],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
     pub fn remember_discussion_tools(&self, thread: &str, revision: i64) -> Result<()> {
         self.db.execute(
             "INSERT INTO discussion_thread_tools(thread_id,revision) VALUES(?1,?2)",
@@ -48,12 +95,16 @@ impl Store {
         &mut self,
         chat: &str,
         reference: &DiscussionReference,
+        prompt_seq: i64,
         refresh: Option<&str>,
     ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         insert_ref(&tx, chat, reference)?;
+        tx.execute("UPDATE discussion_prompt_references SET refs=json_insert(refs,'$[#]',json(?2))
+            WHERE prompt_seq=?1 AND NOT EXISTS(SELECT 1 FROM json_each(refs) WHERE value->>'id'=?3)",
+            params![prompt_seq,serde_json::to_string(reference)?,reference.id])?;
         if let Some(attempt) = refresh {
             tx.execute(
                 "INSERT OR IGNORE INTO discussion_scope_refresh(attempt_id) VALUES(?1)",

@@ -228,14 +228,20 @@ try {
         "PASS failed prior operation remains retryable while a fresh prompt can transfer after reload",
       );
     }
-    await page.goto(
-      `${base}/discussions?chat=${process.env.TEND_TEST_SYNC_CHAT}`,
-    );
+    const design = cli("discussion", "create", "仓库归属设计").chat_id;
+    await page.goto(`${base}/discussions?chat=${design}`);
+    const designInput = page.getByRole("textbox", { name: "在讨论中发消息" });
+    await designInput.fill("只同步仓库归属设计，把结论发给主 Chat");
+    await designInput.press("Enter");
     await page
       .getByText("按需查询的触发条件已确定；每轮是否注入仓库 ID 仍待定。", {
         exact: true,
       })
       .waitFor();
+    await page
+      .getByRole("link", { name: "查看主 Chat 消息 ↗", exact: true })
+      .waitFor();
+    assert.equal(mainCount(design), 1);
     await shoot(page, `${name}-language-sync`);
     await context.close();
     console.log(

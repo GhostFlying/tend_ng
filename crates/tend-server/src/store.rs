@@ -751,7 +751,10 @@ impl Store {
             return Ok(Accepted::InvalidAttachment);
         }
         let receipt = insert_chat_input(tx, chat_id, request)?;
-        discussion::accept_title(tx, chat_id, &request.text)?;
+        if kind == ChatKind::Discussion {
+            discussion::accept_title(tx, chat_id, &request.text)?;
+            discussion::pin_prompt_references(tx, chat_id, &receipt.message_id)?;
+        }
 
         Ok(Accepted::Received(receipt))
     }

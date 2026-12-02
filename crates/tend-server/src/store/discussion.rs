@@ -1,7 +1,7 @@
 mod actions;
 pub(super) mod progress;
 mod quick;
-pub(super) use actions::migrate_actions;
+pub(super) use actions::{migrate_actions, pin_prompt_references};
 
 use super::{Store, timing};
 use anyhow::{Result, ensure};
@@ -406,7 +406,9 @@ impl Store {
             .transpose()?
             .unwrap_or(Value::Null);
         let mut st = self.db.prepare(
-            "SELECT message_id, draft_id FROM discussion_handoffs WHERE chat_id=?1 ORDER BY rowid DESC",
+            "SELECT h.message_id,COALESCE(e.draft_id,h.draft_id) FROM discussion_handoffs h
+             LEFT JOIN discussion_edit_sends e ON e.quick_operation=h.operation_id AND e.body IS NOT NULL
+             WHERE h.chat_id=?1 ORDER BY h.rowid DESC",
         )?;
         meta["handoffs"] = json!(st.query_map([chat], |r| {
             let id: String = r.get(0)?;
@@ -770,10 +772,15 @@ impl Store {
                 AND m.seq<(SELECT dm.seq FROM discussion_drafts d JOIN chat_messages dm ON dm.id=d.message_id WHERE d.id=?2)"),
             params![chat,request.draft_id], |r| r.get(0))?;
         let operation = quick::operation_for_prompt(&tx, chat, anchor)?;
-        let first = quick_status(&tx, chat, &operation)?.request.is_none();
+        let prior = quick_status(&tx, chat, &operation)?.request;
+        let failed_generation = prior
+            .as_ref()
+            .filter(|job| job.status == protocol::DiscussionQuickState::Failed)
+            .map(|job| job.generation);
+        let use_edit = prior.is_none() || failed_generation.is_some();
         let quick_request = protocol::DiscussionQuickRequest {
             operation_id: operation.clone(),
-            retry_generation: None,
+            retry_generation: failed_generation,
         };
         if !matches!(
             quick::request_for_prompt(&tx, chat, &quick_request, anchor)?,
@@ -781,10 +788,17 @@ impl Store {
         ) {
             return Ok(Change::Conflict);
         }
-        let body = first.then(|| edited_body(&request.draft, &refs, &target));
+        let body = use_edit.then(|| edited_body(&request.draft, &refs, &target));
         tx.execute("INSERT INTO discussion_edit_sends(operation_id,draft_id,quick_operation,intent,body) VALUES(?1,?2,?3,?4,?5)",
             params![request.operation_id,request.draft_id,operation,intent,body])?;
-        if first {
+        if use_edit {
+            // A user-confirmed edit can deliver even when the model could
+            // not produce a final answer or generate the earlier summary.
+            tx.execute(
+                "UPDATE discussion_action_sources SET requires_final=0 WHERE draft_id=(
+                SELECT draft_id FROM discussion_quick_handoffs WHERE operation_id=?1)",
+                [&operation],
+            )?;
             tx.execute(
                 "UPDATE discussion_quick_handoffs SET references_snapshot=?2 WHERE operation_id=?1",
                 params![operation, serde_json::to_string(&refs)?],
