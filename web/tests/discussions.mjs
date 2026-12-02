@@ -796,7 +796,7 @@ try {
       await pull.getAttribute("href"),
       "https://github.com/demo/quickstart/pull/7",
     );
-    await page.getByRole("button", { name: "附加资料" }).click();
+    await page.getByRole("button", { name: "收起资料", exact: true }).click();
     await composer.fill("看看我选中的资料，再建议第一版写什么。");
     await composer.press("Enter");
     await visible(
