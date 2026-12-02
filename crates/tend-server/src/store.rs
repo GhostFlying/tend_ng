@@ -154,7 +154,8 @@ const CQ_WATCH_SCHEMA: i64 = 88;
 const FEISHU_BOARD_SCHEMA: i64 = 89;
 const MR_LIFECYCLE_SCHEMA: i64 = 90;
 const TIMER_WAIT_SCHEMA: i64 = 91;
-pub(crate) const SCHEMA_VERSION: i64 = TIMER_WAIT_SCHEMA;
+const BOARD_ROUTER_RECOVERY_SCHEMA: i64 = 92;
+pub(crate) const SCHEMA_VERSION: i64 = BOARD_ROUTER_RECOVERY_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -173,6 +174,7 @@ pub struct Input {
     pub legacy_quick_handoff: bool,
     pub handoff_source: Option<discussion::HandoffSource>,
     pub feishu_handoff_bridge: bool,
+    pub board_handoff: Option<feishu::board_recovery::BoardInput>,
     pub handoff_background: bool,
     pub seq: i64,
     pub message_seq: i64,
@@ -568,6 +570,9 @@ impl Store {
         if version < TIMER_WAIT_SCHEMA {
             timer::migrate(&tx)?;
         }
+        if version < BOARD_ROUTER_RECOVERY_SCHEMA {
+            feishu::board_recovery::migrate(&tx)?;
+        }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -940,6 +945,7 @@ impl Store {
                             legacy_quick_handoff: false,
                             handoff_source: None,
                             feishu_handoff_bridge: false,
+                            board_handoff: None,
                             handoff_background: false,
                             seq: row.get(0)?,
                             message_id: row.get(8)?,
@@ -998,6 +1004,9 @@ impl Store {
                 } => {
                     input.handoff_source = Some(source);
                     input.feishu_handoff_bridge = feishu_bridge;
+                    if feishu_bridge {
+                        input.board_handoff = self.board_router_input(&input.message_id, None)?;
+                    }
                 }
                 LegacyQuick(source_chat) => {
                     input.legacy_quick_handoff = true;
@@ -1237,6 +1246,16 @@ impl Store {
     }
 
     pub fn finish(&mut self, seq: i64, answers: &[Answer<'_>], error: Option<&str>) -> Result<()> {
+        self.settle_router_input(seq, answers, error, None)
+    }
+
+    pub fn settle_router_input(
+        &mut self,
+        seq: i64,
+        answers: &[Answer<'_>],
+        error: Option<&str>,
+        retryable_board_attempt: Option<&str>,
+    ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1252,6 +1271,9 @@ impl Store {
         )?;
         if updated == 0 {
             return Ok(());
+        }
+        if let (Some(attempt), Some(error)) = (retryable_board_attempt, error) {
+            feishu::board_recovery::record_attempt_failure(&tx, seq, attempt, error)?;
         }
         if answers.is_empty() {
             reports::publish_fallback(&tx, seq)?;

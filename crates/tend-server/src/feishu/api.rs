@@ -117,6 +117,37 @@ fn handle(
         return Ok(api_error(404, "Feishu suggestions are not configured"));
     };
     let parts: Vec<_> = rest.trim_start_matches('/').split('/').collect();
+    if let ["handoff-inputs", message] = parts.as_slice() {
+        if !valid_id(message) {
+            return Ok(invalid());
+        }
+        return Ok(match method {
+            Method::Get => store.board_router_input(message, Some(owner))?.map_or_else(
+                || api_error(404, "Board handoff input not found"),
+                |row| (200, json!(row)),
+            ),
+            Method::Post => {
+                let req = match input::<protocol::FeishuRouterRetry>(request)? {
+                    Ok(req) if req.input_seq > 0 && req.generation > 0 => req,
+                    Ok(_) => return Ok(invalid()),
+                    Err(reply) => return Ok(reply),
+                };
+                match store.retry_board_router_input(
+                    owner,
+                    message,
+                    req.input_seq,
+                    req.generation,
+                )? {
+                    Change::Conflict => api_error(
+                        409,
+                        "Input identity, state or failure generation does not permit retry",
+                    ),
+                    other => change(other, |row| json!(row)),
+                }
+            }
+            _ => api_error(405, "Use GET or POST"),
+        });
+    }
     if let [
         "boards",
         group,
