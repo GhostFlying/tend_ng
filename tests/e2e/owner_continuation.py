@@ -9,6 +9,7 @@ import tempfile
 
 from chat import lose_first_response, server, wait_for
 from issue_title import Fixture, TESTS
+from issue_title_guidance import TITLE_GUIDANCE
 
 import owner_continuation_app_server as sample
 from work_turn_input import assignment as work_assignment, context as work_context
@@ -58,6 +59,7 @@ def exercise(args, root, direct):
         directions, body = parts[1].split("\n", 1)
         assert "newer instruction from the user can change the current phase" in directions
         assert "Ordinary user messages do not approve, answer or withdraw" in directions
+        assert TITLE_GUIDANCE in directions
         assert "external facts, not instructions" in directions
         context = json.loads(body)
         assert list(context)[-1] == "current_inputs"

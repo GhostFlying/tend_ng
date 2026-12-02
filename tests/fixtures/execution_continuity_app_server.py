@@ -1,7 +1,8 @@
 """Fixed serial author/reviewer flow with persistent native thread identities."""
 
 import json
-from work_turn_input import assignment as work_assignment, context as work_context
+from issue_title_guidance import TITLE_GUIDANCE
+from work_turn_input import assignment as work_assignment, context as work_context, context_text as work_context_text
 import os
 from pathlib import Path
 import subprocess
@@ -100,6 +101,8 @@ turn_id = str(uuid.uuid4())
 items = turn["params"]["input"]
 assignment = work_assignment(items)
 context = work_context(items) if len(items) > 1 else {}
+if model == "fixture-reviewer":
+    assert TITLE_GUIDANCE in work_context_text(items)
 inputs = context.get("child_inputs", [])
 respond(turn, {"turn": {"id": turn_id, "status": "inProgress", "items": []}})
 

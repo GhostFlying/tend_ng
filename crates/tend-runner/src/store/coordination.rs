@@ -2,8 +2,8 @@ use super::{Store, run::LocalRun};
 use anyhow::{Result, ensure};
 use codex_app::ToolCall;
 use protocol::{
-    IssueDelivery, IssueInput, IssueInputCause, OwnerHistorySnapshot, OwnerMessageHistory,
-    WorkAction, WorkOperation,
+    AgentRole, IssueDelivery, IssueInput, IssueInputCause, OwnerHistorySnapshot,
+    OwnerMessageHistory, WorkAction, WorkOperation,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -192,7 +192,9 @@ impl Store {
         history: &crate::owner_input::History,
     ) -> Result<Option<String>> {
         let owner = run.assignment.uses_owner_input();
+        let review = run.assignment.role() == Some(AgentRole::Review);
         if !owner
+            && !review
             && run.inputs.is_empty()
             && run.assignment.followup.is_none()
             && resumed
@@ -320,7 +322,8 @@ impl Store {
         } else {
             None
         };
-        if run.inputs.is_empty()
+        if !review
+            && run.inputs.is_empty()
             && followup.is_none()
             && recovery.is_none()
             && review_artifact.is_none()
@@ -374,10 +377,18 @@ impl Store {
             snapshot["child_inputs"] = serde_json::to_value(&run.inputs)?;
             snapshot.to_string()
         };
+        let title_direction = include_str!("../../../../docs/roles/owner-title-guidance.md")
+            .trim()
+            .replace('\n', " ");
         let owner_direction = if owner {
-            include_str!("../../../../docs/roles/owner-turn-input.md")
-                .trim()
-                .replace('\n', " ")
+            format!(
+                "{} {title_direction}",
+                include_str!("../../../../docs/roles/owner-turn-input.md")
+                    .trim()
+                    .replace('\n', " ")
+            )
+        } else if review {
+            title_direction
         } else {
             String::new()
         };

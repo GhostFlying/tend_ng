@@ -1,7 +1,8 @@
 """Fixed native calls exercising a root Work Agent and a root coordinator."""
 
 import json
-from work_turn_input import assignment as work_assignment, context as work_context
+from issue_title_guidance import TITLE_GUIDANCE
+from work_turn_input import assignment as work_assignment, context as work_context, context_text as work_context_text
 from pathlib import Path
 import subprocess
 import sys
@@ -81,6 +82,12 @@ if owner["category"] != "review" and title != "legacy":
     for rule in ("existing merge gates", "remote main SHA", "only if the user explicitly asks",
                  "one responsible Agent", "End the current turn"):
         assert rule in instructions, rule
+if title != "legacy":
+    assert TITLE_GUIDANCE in instructions
+    if "tend_rename_issue" in tools:
+        assert "original subject or object" in tools["tend_rename_issue"]["description"]
+if owner["category"] == "review":
+    assert TITLE_GUIDANCE in work_context_text(items)
 
 if title == "cq":
     assert "cq" in tools["tend_waitfor"]["inputSchema"]["properties"]["event"]["enum"]

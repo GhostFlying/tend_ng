@@ -208,7 +208,7 @@ pub fn catalogue(
         catalogue.push(json!({
             "type": "function", "name": RENAME,
             "description": format!(
-                "Rename only the Issue you currently own. Give its concrete work and expected outcome in at most {} UTF-8 bytes. This receipt is Runner-local acceptance, not a Server-applied title or a scope change.",
+                "Rename only the Issue you currently own. Keep the title anchored to its original subject or object and still-valid main work and expected outcome, not just the latest step, in at most {} UTF-8 bytes. This receipt is Runner-local acceptance, not a Server-applied title or a scope change.",
                 protocol::MAX_ISSUE_TITLE_BYTES,
             ),
             "inputSchema": {"type":"object","properties":{"title":{"type":"string"}},
@@ -331,7 +331,9 @@ pub fn catalogue(
     }
     macro_rules! owner_instructions {
         ($($role:literal),+) => {
-            concat!($(include_str!($role), "\n",)+ include_str!("../../../docs/roles/owner-attention.md"))
+            concat!($(include_str!($role), "\n",)+
+                    include_str!("../../../docs/roles/owner-title-guidance.md"), "\n",
+                    include_str!("../../../docs/roles/owner-attention.md"))
         };
     }
     let instructions = match role {
