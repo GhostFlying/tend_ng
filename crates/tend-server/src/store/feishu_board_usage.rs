@@ -27,7 +27,13 @@ impl Store {
                 },
             )
             .optional()?;
-        Ok(last.and_then(|(state, process)| (state == "interrupted").then_some(process)))
+        Ok(last.and_then(|(state, process)| {
+            matches!(
+                state.as_str(),
+                "interrupted" | "superseded" | "untracked" | "muted" | "ignored"
+            )
+            .then_some(process)
+        }))
     }
 
     pub(crate) fn record_board_meter_proof(

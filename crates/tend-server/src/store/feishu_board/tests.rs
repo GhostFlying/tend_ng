@@ -323,7 +323,11 @@ fn individual_tracking_survives_reassessment_and_releases_the_last_wake() -> Res
         status: "open".into(),
     };
     item.todos.push(wait("build"));
-    s.board_finish(&first, &[item], std::slice::from_ref(&ask))?;
+    let mut peer = change(&ask, 0);
+    peer.id = "separate".into();
+    peer.state = "waiting".into();
+    peer.todos[0].assignee = "other".into();
+    s.board_finish(&first, &[item, peer], std::slice::from_ref(&ask))?;
     let ready = message("om_ready", 200);
     s.board_observe(OWNER, CHAT, "test", &ready, false, 201)?;
     let run = s.board_claim(OWNER, 501)?.unwrap();
@@ -331,6 +335,9 @@ fn individual_tracking_survives_reassessment_and_releases_the_last_wake() -> Res
         s.board_remove_todo(OWNER, CHAT, "app-capacity", "bundle", 1)?,
         super::super::discussion::Change::Ok(())
     ));
+    assert!(!s.board_current(&run)?);
+    assert!(s.board_finish(&run, &[], &[]).is_err());
+    let run = s.board_claim(OWNER, 502)?.unwrap();
     let detail = s.board_detail(true, OWNER, CHAT, None, 10)?.unwrap();
     assert_eq!(detail["mine_count"], 0);
     assert_eq!(detail["waiting_count"], 1);
@@ -346,7 +353,15 @@ fn individual_tracking_survives_reassessment_and_releases_the_last_wake() -> Res
     updated.todos.push(wait("recycled-old-assignment"));
     updated.evidence_ids.push(ask.id.clone());
     updated.todos[2].assignment_source = Some(ready.id.clone());
-    s.board_finish(&run, &[updated], &[ready, ask.clone()])?;
+    let mut delegated = change(&ready, 1);
+    delegated.id = "separate".into();
+    delegated.todos[0].assignment_source = Some(ready.id.clone());
+    s.board_finish(&run, &[updated, delegated], &[ready, ask.clone()])?;
+    assert_eq!(
+        s.board_detail(true, OWNER, CHAT, None, 10)?.unwrap()["mine_count"],
+        2
+    );
+    s.board_ignore_item(OWNER, CHAT, "separate", 2, true)?;
     let detail = s.board_detail(true, OWNER, CHAT, None, 10)?.unwrap();
     assert_eq!(detail["mine_count"], 1);
     assert_eq!(detail["waiting_count"], 0);

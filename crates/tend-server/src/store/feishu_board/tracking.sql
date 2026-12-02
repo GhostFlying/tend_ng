@@ -5,6 +5,11 @@ CREATE TABLE IF NOT EXISTS feishu_todo_removals (
     FOREIGN KEY(owner_identity,chat_id,item_id) REFERENCES feishu_board_items
 );
 CREATE INDEX IF NOT EXISTS feishu_removals_by_group ON feishu_todo_removals(owner_identity,chat_id,seq);
+CREATE TABLE IF NOT EXISTS feishu_removal_sources (
+    owner_identity TEXT NOT NULL,chat_id TEXT NOT NULL,message_id TEXT NOT NULL,
+    decision INTEGER NOT NULL REFERENCES feishu_todo_removals(seq),
+    PRIMARY KEY(owner_identity,chat_id,message_id,decision)
+) WITHOUT ROWID;
 CREATE VIEW IF NOT EXISTS feishu_open_responsibilities AS
 SELECT i.owner_identity,i.chat_id,i.id AS item_id,t.value->>'id' AS todo_id,i.ignored,coalesce(t.value->>'tracking_after',0) AS tracking_after,
        CASE t.value->>'assignee' WHEN 'me' THEN 'mine' ELSE 'waiting' END AS kind
