@@ -47,6 +47,9 @@ def run(binary, cli, baseline, root):
 
     source = {"id": item, "revision": 1, "title": "首屏核对", "evidence": [
         {"id": "om_qa_anchor", "text": "fixture-original", "href": "https://applink.feishu.cn/fixture"}]}
+    legacy_tools = home / "legacy-read-only-tools"
+    if baseline:
+        legacy_tools.touch()
     with server(baseline or binary, root, env, **options):
         call("chat", "send", "main", "Hello, Tend.")
         wait_for(lambda: call("chat", "read", "main")["messages"],
@@ -72,6 +75,7 @@ def run(binary, cli, baseline, root):
         assert sql(db, "SELECT count(*) FROM router_attempts WHERE seq=?", seq) == [(0,)]
         sql(db, "UPDATE feishu_board_items SET revision=2,body='{}' WHERE id=?", item)
 
+    legacy_tools.unlink(missing_ok=True)
     (root / "app.startup-failure").unlink(missing_ok=True)
     (root / "app.configured-mcp").touch()
     failed_turn = root / "app.board-turn-failure"

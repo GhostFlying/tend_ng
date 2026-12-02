@@ -809,12 +809,13 @@ impl Store {
         tx.execute("INSERT INTO discussion_edit_sends(operation_id,draft_id,quick_operation,intent,body) VALUES(?1,?2,?3,?4,?5)",
             params![request.operation_id,request.draft_id,operation,intent,body])?;
         if use_edit {
-            // A user-confirmed edit can deliver even when the model could
-            // not produce a final answer or generate the earlier summary.
+            // An edit can deliver without a model answer. Pre-94 quick handoffs
+            // also need the recovered draft's source when they first use an edit.
             tx.execute(
-                "UPDATE discussion_action_sources SET requires_final=0 WHERE draft_id=(
-                SELECT draft_id FROM discussion_quick_handoffs WHERE operation_id=?1)",
-                [&operation],
+                "INSERT INTO discussion_action_sources(draft_id,prompt_seq,requires_final)
+                 SELECT draft_id,?2,0 FROM discussion_quick_handoffs WHERE operation_id=?1
+                 ON CONFLICT(draft_id) DO UPDATE SET requires_final=0",
+                params![operation, anchor],
             )?;
             tx.execute(
                 "UPDATE discussion_quick_handoffs SET references_snapshot=?2 WHERE operation_id=?1",

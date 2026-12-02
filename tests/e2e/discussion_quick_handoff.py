@@ -23,6 +23,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=lambda s: Path(s).resolve())
     parser.add_argument("cli", type=lambda s: Path(s).resolve())
+    parser.add_argument("--v91-server", type=lambda s: Path(s).resolve(),
+                        help="seed the upgrade case with an actual schema 91 Server")
     parser.add_argument("--screenshots", type=lambda s: Path(s).resolve())
     parser.add_argument("--node", default="node")
     args = parser.parse_args()
@@ -80,7 +82,29 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
                      lambda rows: any(r["author"] == "discussion" and r["reply_to"] == message for r in rows))
             return message
 
+        with server(args.v91_server or args.server, root, env, listen=address):
+            fallback = cli("discussion", "create")["chat_id"]
+            original = cli("chat", "send", fallback, "只同步手动编辑的结论。")["message_id"]
+            failed_edit_job = cli("discussion", "handoff-now", fallback)["operation_id"]
+            wait_state(fallback, "failed")
+            source_draft = cli("discussion", "draft-manual", fallback)["id"]
+            later = cli("chat", "send", fallback, "后到的独立请求。")["message_id"]
+
+        # CI builds one revision. Remove its source metadata from this isolated
+        # fixture to exercise the same migration from the v93 main schema.
+        with sqlite3.connect(db) as connection:
+            if not args.v91_server:
+                for table in ("discussion_edit_sends", "discussion_scope_refresh", "discussion_thread_tools",
+                              "discussion_prompt_references", "discussion_action_sources"):
+                    connection.execute(f"DROP TABLE {table}")
+                connection.execute("PRAGMA user_version=93")
+            legacy_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            assert legacy_version == (91 if args.v91_server else 93)
+
         with server(args.server, root, env, listen=address):
+            assert sql(db, "PRAGMA user_version")[0][0] >= 94
+            assert sql(db, "SELECT count(*) FROM feishu_board_router_failures") == [(0,)]
+            assert sql(db, "SELECT count(*) FROM feishu_tracking_settings") == [(0,)]
             unconfigured = cli("discussion", "create")["chat_id"]
             foreign = cli("chat", "send", unconfigured, "Compare a local CSV export. No implementation.")["message_id"]
             first = cli("discussion", "handoff-now", unconfigured)
@@ -88,12 +112,6 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
             assert failed["operation_id"] == first["operation_id"]
             assert "not configured" in failed["request"]["error"]
             assert not main_handoffs(unconfigured)
-            fallback = cli("discussion", "create")["chat_id"]
-            cli("chat", "send", fallback, "只同步手动编辑的结论。")
-            failed_edit_job = cli("discussion", "handoff-now", fallback)["operation_id"]
-            wait_state(fallback, "failed")
-            source_draft = cli("discussion", "draft-manual", fallback)["id"]
-            later = cli("chat", "send", fallback, "后到的独立请求。")["message_id"]
             recovery = ("discussion", "draft-manual", fallback, "recovery-draft", "--from-draft", source_draft)
             draft_id = cli(*recovery)["id"]
             assert cli(*recovery)["id"] == draft_id
@@ -108,6 +126,12 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
             [delivered] = main_handoffs(fallback)
             assert "只同步手动编辑的结论" in delivered["text"] and later not in delivered["text"]
             assert "后到的独立请求" not in delivered["text"]
+            destination = edit_receipt["message_id"]
+            assert delivered["id"] == destination and f"#message-{original}" in delivered["text"]
+            assert "手动结论" in delivered["text"]
+            [link] = cli("discussion", "read", fallback)["handoffs"]
+            assert link["href"] == f"/#message-{destination}"
+            assert status(fallback, failed_edit_job)["request"]["message_id"] == destination
             assert cli("discussion", "handoff", fallback, edited, "manual-recovery") == edit_receipt
             draft_only = cli("discussion", "create")["chat_id"]
             draft = cli("discussion", "draft-manual", draft_only)["id"]
@@ -118,6 +142,8 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
         options = dict(listen=address, discussion_config=config, github_cli=github,
                        web_dir=WEB / "dist" if args.screenshots else None)
         with server(args.server, root, env, **options):
+            say(fallback, "升级恢复完成后继续这个讨论。")
+            print(f"PASS v{legacy_version} failed handoff recovered at the original input with one destination and a live queue")
             # The request accepted while no executor existed resumes by its
             # original ID after changing only this temporary Server config.
             cli("discussion", "handoff-retry", unconfigured, failed["operation_id"], "1")
