@@ -273,7 +273,7 @@ fn digest(bytes: &[u8]) -> Digest {
 }
 
 // A present but invalid or duplicated Authorization header must never fall back to cookies.
-fn bearer(request: &Request, auth: &str) -> Option<bool> {
+pub(super) fn bearer(request: &Request, auth: &str) -> Option<bool> {
     let mut values = request
         .headers()
         .iter()
@@ -383,7 +383,14 @@ fn web_route(method: &Method, url: &str) -> bool {
                 "messages" | "overview" | "attention-replies" | "token-usage" | "title-history",
             ],
         )
-        | (Method::Post, ["issues", id, "messages" | "start" | "state" | "backlog"]) => issue(id),
+        | (
+            Method::Post,
+            [
+                "issues",
+                id,
+                "messages" | "start" | "state" | "backlog" | "feishu-group",
+            ],
+        ) => issue(id),
         (Method::Get, ["issues", id, "deliveries", entry]) => {
             issue(id) && entry.parse::<i64>().is_ok_and(|seq| seq > 0)
         }

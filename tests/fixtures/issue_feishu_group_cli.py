@@ -58,6 +58,8 @@ elif path == "/open-apis/im/v1/chats" and method == "POST":
     assert identity == "bot" and params["user_id_type"] == "open_id" and params["set_bot_manager"]
     assert body["owner_id"] == owner and body["chat_type"] == "private" and body["chat_mode"] == "group"
     assert "Tend #1" in body["name"]
+    if (root / "hold-group-create").exists():
+        sys.exit(1)
     with db:
         db.execute("INSERT OR IGNORE INTO creations VALUES(?,?,?,?)",
                    (params["uuid"], body["owner_id"], body["chat_type"], body.get("avatar")))

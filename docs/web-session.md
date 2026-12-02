@@ -32,6 +32,8 @@ Server 原生监听 HTTP。远程 Web 由同机可信 TLS 入口终止 TLS 并�
 
 前端引导先读取会话状态。已登录 API 的 401 会结束当前前端会话、停止旧轮询并保留 URL，迟到的旧请求不结束新会话。403、Server 错误和断网不退出。退出成功后以 BroadcastChannel 通知同源标签取消旧检查并复查，尚未完成初始检查的标签也处理该通知。在途的手动登录尝试会被取消，迟到的会话确认不恢复登录或清除旧 key。没有 Web Locks 时仍遵循相同的取消规则。退化时使用无凭据 storage 事件与恢复焦点复查。旧 `tend.token.v1` 不参与自动登录，只有手动换取并确认 Cookie 可用后才清理本标签的旧 key。浏览器拒绝存储时显示恢复方法。
 
+Issue 详情响应包含工作群和评审群链接；浏览器会话可用同源 POST 向 `/api/v1/issues/<issue>/feishu-group` 提交 `create`。同一命令端点的 `bind` 和 `stop` 仍只接受共享 Bearer。
+
 ## 隔离验证
 
 用 devcontainer 构建，先运行 Rust 工作区及 Web 检查。以下测试只用临时数据库、固定 App Server fixture 和 dummy token。省略 `--web` 可只验证 HTTP/SQLite/Bearer 边界（同主干 CI）。带 `--web` 时由测试进程创建本地 TLS 入口和临时 Chromium profile，不访问已部署服务。浏览器环境需有 OpenSSL、Playwright Chromium 和对应系统依赖。

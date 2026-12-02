@@ -263,6 +263,7 @@ export type IssueOverviewData = {
   source_message_id: string;
   children: IssueReference[];
   pulls: PullLink[];
+  feishu_group?: IssueGroupView;
   artifacts: IssueDelivery[];
   reports?: IssueDeliveryReport[];
   decisions?: IssueDecision[];
@@ -813,6 +814,28 @@ export async function readIssueTitleHistory(
 export async function readIssueOverview(issue: string, signal: AbortSignal) {
   const path = `/api/v1/issues/${encodeURIComponent(issue)}/overview?agent_roster=1`;
   return (await request(path, { signal })).json() as Promise<IssueOverviewData>;
+}
+
+export type IssueGroupStatus = {
+  state: "unbound" | "pending" | "active" | "stopped";
+  group_url?: string | null;
+  last_error?: string | null;
+};
+
+export type IssueGroupView = IssueGroupStatus & {
+  creation_enabled: boolean;
+  review_groups: { mr_url: string; group_url: string | null }[];
+};
+
+export async function createIssueGroup(issue: string, operation: string) {
+  const path = `/api/v1/issues/${encodeURIComponent(issue)}/feishu-group`;
+  return (
+    await request(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "create", operation_id: operation }),
+    })
+  ).json() as Promise<IssueGroupStatus>;
 }
 
 export type TokenField = {

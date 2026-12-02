@@ -57,6 +57,53 @@ fn count(db: &Connection, sql: &str) -> Result<i64> {
     Ok(db.query_row(sql, [], |r| r.get(0))?)
 }
 
+#[test]
+fn create_does_not_release_delayed_owner_work() -> Result<()> {
+    let (mut store, binding) = setup()?;
+    store
+        .db
+        .execute("UPDATE tasks SET status='completed'", [])?;
+    store.ingest_group_message(
+        &binding,
+        "oc_test",
+        input("om_delayed", false, "For the next batch", None),
+    )?;
+    let deadline = "SELECT wake_at FROM issue_inputs WHERE task_id='task' AND run_id IS NULL";
+    let before = count(&store.db, deadline)?;
+    assert!(before > 0);
+    assert_eq!(
+        store.create_group_from_web("issue", "web-create")?["binding_id"],
+        binding.id
+    );
+    assert_eq!(count(&store.db, deadline)?, before);
+    assert_eq!(count(&store.db, "SELECT count(*) FROM tasks")?, 1);
+    assert_eq!(count(&store.db, "SELECT count(*) FROM issue_inputs")?, 1);
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_input_flushes")?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_web_create_cannot_restart_a_stopped_pending_group() -> Result<()> {
+    let (mut store, _) = setup()?;
+    let pending = store.create_group_from_web("child", "first")?;
+    assert_eq!(pending["state"], "pending");
+    let stopped = store.change_group("child", "stop-child", "stop", None)?;
+    assert_eq!(stopped["state"], "stopped");
+    assert!(stopped["group_url"].is_null());
+    for operation in ["first", "stale", "stale"] {
+        assert_eq!(store.create_group_from_web("child", operation)?, stopped);
+    }
+    let resumed = store.change_group("child", "explicit-resume", "create", None)?;
+    assert_eq!(resumed["state"], "pending");
+    assert_ne!(resumed["binding_id"], pending["binding_id"]);
+    assert_eq!(store.create_group_from_web("child", "stale")?, stopped);
+    assert_eq!(store.create_group_from_web("child", "new-view")?, resumed);
+    Ok(())
+}
+
 fn apply_group_operation(store: &Store, id: &str, action: Value) -> Result<()> {
     let runner = serde_json::from_value(json!({"runner_id":"runner","host_id":"host","repos":[],
         "agents":[],"slot_limit":1,"running_slots":1,"available_for_assignment":0}))?;

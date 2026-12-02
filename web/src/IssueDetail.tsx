@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   chatLink,
   download,
@@ -14,6 +14,7 @@ import type {
   Artifact,
   IssueDelivery,
   IssueDeliveryReport,
+  IssueGroupStatus,
   IssueOverviewData,
   IssueProposal,
   ProposalVersion,
@@ -28,6 +29,7 @@ import { ArtifactImage, isImageArtifactName } from "./ArtifactImage";
 import { Chat } from "./Chat";
 import { ChatLineTime, useTimeRow } from "./chatTime";
 import { IssueAttention } from "./IssueAttention";
+import { IssueGroupEntry } from "./IssueGroupEntry";
 import { IssueTitleTimeline } from "./IssueTitleTimeline";
 import { IssueTokenUsage } from "./IssueTokenUsage";
 import { Markdown } from "./Markdown";
@@ -387,9 +389,11 @@ function DeliveredReports({
 function IssueSummary({
   data,
   onRefresh,
+  onGroupAccepted,
 }: {
   data: IssueOverviewData;
   onRefresh: () => void;
+  onGroupAccepted: (receipt: IssueGroupStatus) => void;
 }) {
   const reports = data.reports ?? [];
   const decisions = data.decisions ?? [];
@@ -431,6 +435,13 @@ function IssueSummary({
               <a href="#issue-discussion">跳到 Issue 对话</a>
               <a href="#issue-properties">工作属性</a>
             </>
+          )}
+          {data.feishu_group && (
+            <IssueGroupEntry
+              issue={data.id}
+              group={data.feishu_group}
+              onAccepted={onGroupAccepted}
+            />
           )}
         </nav>
         {data.objective.trim() && <Objective text={data.objective} />}
@@ -606,11 +617,29 @@ function IssueProperties({ data }: { data: IssueOverviewData }) {
         <section>
           <h3>{pullSectionTitle(data.pulls)}</h3>
           <ul>
-            {data.pulls.map((pull) => (
-              <li key={pull.url}>
-                <PullAssociation pull={pull} />
-              </li>
-            ))}
+            {data.pulls.map((pull) => {
+              const groups =
+                data.feishu_group?.review_groups.flatMap(
+                  ({ mr_url, group_url }) =>
+                    mr_url === pull.url && group_url ? [group_url] : [],
+                ) ?? [];
+              return (
+                <li key={pull.url}>
+                  <PullAssociation pull={pull} />
+                  {groups.map((url, index) => (
+                    <a
+                      className="review-group-link"
+                      key={url}
+                      href={url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      打开评审群{groups.length > 1 && ` ${index + 1}`}
+                    </a>
+                  ))}
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}
@@ -654,15 +683,17 @@ export function IssueDetail({
 }) {
   const [data, setData] = useState<IssueOverviewData | null>(null);
   const [refresh, setRefresh] = useState(0);
+  const groupRevision = useRef(0);
   const [error, setError] = useState("");
 
   useEffect(() => {
     const controller = new AbortController();
     let timer: number;
     async function update() {
+      const revision = groupRevision.current;
       try {
         const result = await readIssueOverview(issue, controller.signal);
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && revision === groupRevision.current) {
           setData(result);
           setError("");
           onOverview(result);
@@ -709,6 +740,23 @@ export function IssueDetail({
               {data ? (
                 <IssueSummary
                   data={data}
+                  onGroupAccepted={(receipt) => {
+                    groupRevision.current++;
+                    setData((current) =>
+                      current?.feishu_group &&
+                      !current.feishu_group.group_url &&
+                      current.feishu_group.state === data.feishu_group?.state
+                        ? {
+                            ...current,
+                            feishu_group: {
+                              ...current.feishu_group,
+                              ...receipt,
+                            },
+                          }
+                        : current,
+                    );
+                    setRefresh((value) => value + 1);
+                  }}
                   onRefresh={() => setRefresh((value) => value + 1)}
                 />
               ) : (

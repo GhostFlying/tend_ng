@@ -37,8 +37,10 @@ pub(super) fn status(db: &Connection, issue: &str) -> Result<Value> {
         ON b.issue_id=w.issue_id AND b.review_url=w.url WHERE w.issue_id=? ORDER BY w.url,b.chat_id")?;
     let rows = stmt
         .query_map([issue], |r| {
+            let chat = r.get::<_, Option<String>>(1)?;
             Ok(json!({
-                "mr_url":r.get::<_,String>(0)?, "chat_id":r.get::<_,Option<String>>(1)?,
+                "mr_url":r.get::<_,String>(0)?, "chat_id":chat,
+                "group_url":chat.as_deref().map(super::group_url),
                 "state":r.get::<_,Option<String>>(2)?, "last_error":r.get::<_,Option<String>>(3)?,
                 "binding_id":r.get::<_,Option<String>>(4)?
             }))

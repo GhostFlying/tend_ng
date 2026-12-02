@@ -129,7 +129,13 @@ inputs = work_context(items)["child_inputs"] if len(items) > 1 else []
 messages = [i for i in inputs if i["kind"] == "issue_message"]
 terminal = {}
 native_items = []
-if (root / "report-case.json").exists():
+if (root / "race-group-create").exists():
+    assert not inputs
+    (root / "owner-ready").touch()
+    wait_file("release-owner-create")
+    receipt = call("tend_manage_feishu_group", {"action": "create"})
+    (root / "owner-create-operation").write_text(receipt["operation_id"])
+elif (root / "report-case.json").exists():
     if messages:
         with (root / "report-quotes.jsonl").open("a") as output:
             output.write(json.dumps(messages) + "\n")

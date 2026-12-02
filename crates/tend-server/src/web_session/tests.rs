@@ -82,6 +82,7 @@ fn cookie_routes_are_explicit_and_method_specific() {
         (Method::Get, "/api/v1/issues/%2342/title-history?before=12"),
         (Method::Post, "/api/v1/issues/42/attentions/question/answer"),
         (Method::Post, "/api/v1/issues/42/start"),
+        (Method::Post, "/api/v1/issues/42/feishu-group"),
         (Method::Post, "/api/v1/issues/%2342/backlog"),
         (Method::Post, "/api/v1/issues/42/state"),
         (

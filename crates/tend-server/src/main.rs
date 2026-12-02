@@ -416,6 +416,7 @@ fn main() -> Result<()> {
             handle(
                 &mut store,
                 &mut request,
+                &auth,
                 &router_profile,
                 &artifact_root,
                 retention,
@@ -513,6 +514,7 @@ fn main_chat_response(request: &Request, body: &Value) -> Result<tiny_http::Resp
 fn handle(
     store: &mut Store,
     request: &mut Request,
+    auth: &str,
     router: &Value,
     artifact_root: &Path,
     retention: store::retention::Policy,
@@ -564,12 +566,21 @@ fn handle(
                 if !protocol::valid_id(&command.operation_id) || !command.change.valid() {
                     return Ok(api_error(400, "invalid Feishu group action or chat ID"));
                 }
-                let result = store.change_group(
-                    &issue,
-                    &command.operation_id,
-                    command.change.action.as_str(),
-                    command.change.chat_id.as_deref(),
-                )?;
+                let result = if web_session::bearer(request, auth) == Some(true) {
+                    store.change_group(
+                        &issue,
+                        &command.operation_id,
+                        command.change.action.as_str(),
+                        command.change.chat_id.as_deref(),
+                    )?
+                } else if command.change.action == protocol::FeishuGroupAction::Create {
+                    store.create_group_from_web(&issue, &command.operation_id)?
+                } else {
+                    return Ok(api_error(
+                        403,
+                        "binding or stopping a group requires a Tend token",
+                    ));
+                };
                 Ok((
                     if result.get("error").is_some() {
                         409
@@ -1016,6 +1027,7 @@ fn handle(
         return Ok(match store.issue_overview(issue_id)? {
             Some(issue) => {
                 let mut value = serde_json::to_value(issue)?;
+                value["feishu_group"] = store.issue_group_view(issue_id)?;
                 if query == "agent_roster=1" {
                     value["agent_roster"] = json!({
                         "runners": store.agent_preview_roster()?,

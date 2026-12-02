@@ -20,6 +20,10 @@ pub(super) fn migrate_report_parts(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn group_url(chat: &str) -> String {
+    format!("https://applink.feishu.cn/client/chat/open?openChatId={chat}")
+}
+
 fn status(db: &Connection, issue: &str, binding: Option<&str>) -> Result<Value> {
     Ok(db.query_row(
         "SELECT id,state,chat_id,last_error,pinned FROM issue_group_bindings
@@ -28,9 +32,15 @@ fn status(db: &Connection, issue: &str, binding: Option<&str>) -> Result<Value> 
             let chat = row.get::<_,Option<String>>(2)?;
             Ok(json!({"issue_id":issue, "binding_id":row.get::<_,String>(0)?,
                 "state":row.get::<_,String>(1)?, "chat_id":chat,
-                "group_url":chat.map(|id| format!("https://applink.feishu.cn/client/chat/open?openChatId={id}")),
+                "group_url":chat.as_deref().map(group_url),
                 "last_error":row.get::<_,Option<String>>(3)?, "navigation_pinned":row.get::<_,bool>(4)?}))
         }).optional()?.unwrap_or_else(||json!({"issue_id":issue,"state":"unbound"})))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreatePolicy {
+    KeepStopped,
+    AllowResume,
 }
 
 // Used inside the HTTP command or the Runner operation transaction. An expected
@@ -41,6 +51,7 @@ pub(crate) fn operate(
     operation: &str,
     action: &str,
     chat: Option<&str>,
+    policy: CreatePolicy,
 ) -> Result<Value> {
     if let Some((saved_issue, saved_action, saved_chat, binding)) = db
         .query_row(
@@ -79,8 +90,9 @@ pub(crate) fn operate(
     }
     let current = db
         .query_row(
-            "SELECT id,chat_id FROM issue_group_bindings WHERE issue_id=? AND review_url IS NULL AND state!='stopped'",
-            [issue],
+            "SELECT id,chat_id FROM issue_group_bindings WHERE issue_id=? AND review_url IS NULL
+             AND (state!='stopped' OR ?) ORDER BY rowid DESC LIMIT 1",
+            params![issue, policy == CreatePolicy::KeepStopped],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
         )
         .optional()?;
@@ -129,7 +141,8 @@ pub(crate) fn operate(
         "INSERT INTO issue_group_operations(id,issue_id,action,chat,binding) VALUES(?,?,?,?,?)",
         params![operation, issue, action, chat, binding],
     )?;
-    if let Some(previous) = coordination::latest_task(db, issue)?
+    if action != "create"
+        && let Some(previous) = coordination::latest_task(db, issue)?
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM issue_inputs WHERE task_id=? AND run_id IS NULL AND wake_at IS NOT NULL)",
             [&previous], |row| row.get::<_,bool>(0),
@@ -227,9 +240,15 @@ impl Store {
         )? {
             return Ok(None);
         }
-        let mut group = status(&self.db, issue, None)?;
-        group["review_groups"] = review::status(&self.db, issue)?;
-        Ok(Some(group))
+        Ok(Some(self.issue_group_view(issue)?))
+    }
+    pub fn issue_group_view(&self, issue: &str) -> Result<Value> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut group = status(&tx, issue, None)?;
+        group["creation_enabled"] = json!(enabled(&tx)?);
+        group["review_groups"] = review::status(&tx, issue)?;
+        tx.commit()?;
+        Ok(group)
     }
     pub fn change_group(
         &mut self,
@@ -238,10 +257,23 @@ impl Store {
         action: &str,
         chat: Option<&str>,
     ) -> Result<Value> {
+        self.group_command(issue, operation, action, chat, CreatePolicy::AllowResume)
+    }
+    pub fn create_group_from_web(&mut self, issue: &str, operation: &str) -> Result<Value> {
+        self.group_command(issue, operation, "create", None, CreatePolicy::KeepStopped)
+    }
+    fn group_command(
+        &mut self,
+        issue: &str,
+        operation: &str,
+        action: &str,
+        chat: Option<&str>,
+        policy: CreatePolicy,
+    ) -> Result<Value> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = operate(&tx, issue, operation, action, chat)?;
+        let result = operate(&tx, issue, operation, action, chat, policy)?;
         tx.commit()?;
         Ok(result)
     }

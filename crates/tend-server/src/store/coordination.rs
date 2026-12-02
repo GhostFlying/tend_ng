@@ -455,6 +455,7 @@ pub fn apply(
                     &operation.operation_id,
                     change.action.as_str(),
                     change.chat_id.as_deref(),
+                    super::feishu_groups::CreatePolicy::AllowResume,
                 )?;
             }
         }

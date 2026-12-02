@@ -175,6 +175,30 @@
   text-underline-offset: 3px;
 }
 
+.detail-jumps .group-create {
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--label);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.detail-jumps .group-create:disabled {
+  color: var(--muted);
+  cursor: default;
+  text-decoration: none;
+}
+
+.detail-properties .review-group-link {
+  display: block;
+  width: fit-content;
+  padding-block: 2px;
+}
+
 .issue-objective {
   margin-top: 16px;
   font-size: 14px;
