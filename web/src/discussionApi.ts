@@ -169,10 +169,11 @@ export const requestDraft = (
   chat: string,
   operation_id: string,
   manual = false,
+  source_draft_id?: string,
 ) =>
   request<{ id: string }>(`/${chat}/draft`, {
     method: "POST",
-    body: { operation_id, manual },
+    body: { operation_id, manual, source_draft_id },
   });
 export const sendDraft = (chat: string, body: SendDraft) =>
   request<{ message_id: string | null; handoff?: QuickHandoff }>(

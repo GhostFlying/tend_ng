@@ -8,7 +8,8 @@ pub(in crate::store) fn migrate_actions(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS discussion_action_sources(
              draft_id TEXT PRIMARY KEY REFERENCES discussion_drafts(id),
              prompt_seq INTEGER REFERENCES chat_messages(seq),
-             requires_final INTEGER NOT NULL DEFAULT 0
+             requires_final INTEGER NOT NULL DEFAULT 0,
+             source_draft_id TEXT REFERENCES discussion_drafts(id)
          );
          CREATE TABLE IF NOT EXISTS discussion_prompt_references(
              prompt_seq INTEGER PRIMARY KEY REFERENCES chat_messages(seq), refs TEXT NOT NULL
@@ -25,17 +26,43 @@ pub(in crate::store) fn migrate_actions(db: &Connection) -> Result<()> {
              quick_operation TEXT NOT NULL REFERENCES discussion_quick_handoffs(operation_id),
              intent TEXT NOT NULL, body TEXT
          );
-         CREATE INDEX IF NOT EXISTS discussion_edits_by_operation ON discussion_edit_sends(quick_operation);"
+         CREATE UNIQUE INDEX IF NOT EXISTS discussion_selected_edit ON discussion_edit_sends(quick_operation) WHERE body IS NOT NULL;"
     )?;
     Ok(())
 }
 
-pub(super) fn pin_source(db: &Connection, draft: &str, anchor: Option<i64>) -> Result<()> {
+pub(super) fn pin_source(
+    db: &Connection,
+    draft: &str,
+    anchor: Option<i64>,
+    original: Option<&str>,
+) -> Result<()> {
     db.execute(
-        "INSERT INTO discussion_action_sources(draft_id,prompt_seq) VALUES(?1,?2)",
-        params![draft, anchor],
+        "INSERT INTO discussion_action_sources(draft_id,prompt_seq,source_draft_id) VALUES(?1,?2,?3)",
+        params![draft, anchor, original],
     )?;
     Ok(())
+}
+
+/// Only drafts created before source pinning need to reconstruct their original prefix.
+pub(super) fn draft_prompt(
+    db: &Connection,
+    chat: &str,
+    draft: &str,
+) -> rusqlite::Result<Option<i64>> {
+    db.query_row(
+        &format!(
+            "SELECT CASE WHEN s.draft_id IS NOT NULL THEN s.prompt_seq ELSE (
+             SELECT MAX(m.seq) FROM chat_messages m WHERE m.chat_id=d.chat_id
+             AND {real_prompt} AND m.seq<dm.seq) END
+         FROM discussion_drafts d JOIN chat_messages dm ON dm.id=d.message_id
+         LEFT JOIN discussion_action_sources s ON s.draft_id=d.id
+         WHERE d.chat_id=?1 AND d.id=?2",
+            real_prompt = super::REAL_PROMPT
+        ),
+        params![chat, draft],
+        |r| r.get(0),
+    )
 }
 
 pub(in crate::store) fn pin_prompt_references(

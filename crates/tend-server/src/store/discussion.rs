@@ -574,20 +574,27 @@ impl Store {
         chat: &str,
         id: &str,
         manual: bool,
+        source_draft: Option<&str>,
     ) -> Result<Change<()>> {
         let (tx, timing) = timing::begin(&mut self.db, "discussion_draft")?;
-        let original: Option<(String, bool, bool)> = tx.query_row(
-            "SELECT chat_id, manual, EXISTS(SELECT 1 FROM discussion_quick_handoffs q WHERE q.draft_id=d.id)
-               FROM discussion_drafts d WHERE id=?1",
+        let original: Option<(String, bool, Option<String>, bool)> = tx.query_row(
+            "SELECT chat_id, manual,s.source_draft_id, EXISTS(SELECT 1 FROM discussion_quick_handoffs q WHERE q.draft_id=d.id)
+               FROM discussion_drafts d LEFT JOIN discussion_action_sources s ON s.draft_id=d.id WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?)),
         ).optional()?;
-        if let Some((original, was_manual, quick)) = original {
-            return Ok(if original == chat && was_manual == manual && !quick {
-                Change::Ok(())
-            } else {
-                Change::Conflict
-            });
+        if let Some((original, was_manual, original_source, quick)) = original {
+            return Ok(
+                if original == chat
+                    && was_manual == manual
+                    && original_source.as_deref() == source_draft
+                    && !quick
+                {
+                    Change::Ok(())
+                } else {
+                    Change::Conflict
+                },
+            );
         }
         let used: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE operation_id=?1)",
@@ -597,9 +604,19 @@ impl Store {
         if used || Self::reserved_chat_operation(&tx, id)? {
             return Ok(Change::Conflict);
         }
-        let anchor = quick::latest_prompt(&tx, chat)?;
+        let anchor = if let Some(source) = source_draft {
+            if !manual {
+                return Ok(Change::Invalid);
+            }
+            let Some(anchor) = actions::draft_prompt(&tx, chat, source).optional()? else {
+                return Ok(Change::Missing);
+            };
+            anchor
+        } else {
+            quick::latest_prompt(&tx, chat)?
+        };
         insert_draft_input(&tx, chat, id, manual, DRAFT_PROMPT)?;
-        actions::pin_source(&tx, id, anchor)?;
+        actions::pin_source(&tx, id, anchor, source_draft)?;
         timing::commit(tx, timing)?;
         Ok(Change::Ok(()))
     }
@@ -767,10 +784,7 @@ impl Store {
                 )
             },
         );
-        let anchor: Option<i64> = tx.query_row(
-            &format!("SELECT MAX(m.seq) FROM chat_messages m WHERE m.chat_id=?1 AND {REAL_PROMPT}
-                AND m.seq<(SELECT dm.seq FROM discussion_drafts d JOIN chat_messages dm ON dm.id=d.message_id WHERE d.id=?2)"),
-            params![chat,request.draft_id], |r| r.get(0))?;
+        let anchor = actions::draft_prompt(&tx, chat, &request.draft_id)?;
         let operation = quick::operation_for_prompt(&tx, chat, anchor)?;
         let prior = quick_status(&tx, chat, &operation)?.request;
         let failed_generation = prior
@@ -787,6 +801,9 @@ impl Store {
             Change::Ok(_)
         ) {
             return Ok(Change::Conflict);
+        }
+        if failed_generation.is_some() {
+            tx.execute("UPDATE discussion_edit_sends SET body=NULL WHERE quick_operation=?1 AND body IS NOT NULL",[&operation])?;
         }
         let body = use_edit.then(|| edited_body(&request.draft, &refs, &target));
         tx.execute("INSERT INTO discussion_edit_sends(operation_id,draft_id,quick_operation,intent,body) VALUES(?1,?2,?3,?4,?5)",
@@ -1066,7 +1083,7 @@ mod tests {
         let mut store = Store::initialize(std::path::Path::new(":memory:"))?;
         let chat = new_discussion(&mut store, None)?;
         assert_eq!(title(&store, &chat)?, UNTITLED_DISCUSSION);
-        store.request_discussion_draft(&chat, "hidden", true)?;
+        store.request_discussion_draft(&chat, "hidden", true, None)?;
         assert_eq!(title(&store, &chat)?, UNTITLED_DISCUSSION);
         let long = "完整标题 ".repeat(250);
         let raw = format!("   开头　\n\r\t{long}\u{2002}结尾  ");
@@ -1109,7 +1126,7 @@ mod tests {
         let manual_other = new_discussion(&mut store, None)?;
         let blank = new_discussion(&mut store, None)?;
         for chat in [&backfill, &draft_only] {
-            store.request_discussion_draft(chat, &protocol::new_id(), true)?;
+            store.request_discussion_draft(chat, &protocol::new_id(), true, None)?;
         }
         for chat in [&backfill, &explicit_default, &manual_default, &manual_other] {
             store.db.execute(
@@ -1262,7 +1279,7 @@ mod tests {
             [],
         )?;
         assert!(matches!(
-            store.request_discussion_draft("same_name_with_draft", "draft-op", false)?,
+            store.request_discussion_draft("same_name_with_draft", "draft-op", false, None)?,
             Change::Ok(())
         ));
         let tx = store.db.transaction()?;

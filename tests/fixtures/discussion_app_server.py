@@ -247,7 +247,7 @@ for line in sys.stdin:
                 result = read(request, thread, turn, "lookup", "tend_attach_discussion_repo",
                               {"query": query, "continue_read": False})
                 answer = json.loads(result["contentItems"][0]["text"])["status"]
-            elif case == "只同步仓库归属设计，把结论发给主 Chat":
+            elif case in ("只同步仓库归属设计，把结论发给主 Chat", "编辑先发送，稍后请求同步"):
                 (home / "sync-turn-started").touch()
                 wait_for_gate("sync-tool-release")
                 result = read(request, thread, turn, "send", "tend_send_discussion_handoff", {})
@@ -437,6 +437,8 @@ for line in sys.stdin:
             failed_transition = case == "关联 example 仓库并查阅 README" and answer == "等待只读范围刷新。"
             history = {"id": turn, "status": "failed" if failed_transition or case == "Hold before failed quick handoff"
                        else "completed", "items": items}
+            if case == "编辑先发送，稍后请求同步":
+                history["status"] = "interrupted"
             with ledger:
                 ledger.execute("INSERT INTO turns VALUES (?,?,?,?,?,?)",
                                (turn, thread, text, context, json.dumps(history), json.dumps(roots)))

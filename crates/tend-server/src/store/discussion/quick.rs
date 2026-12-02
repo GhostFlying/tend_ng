@@ -228,7 +228,7 @@ pub(super) fn request_for_prompt(
         let (thread, frontier) = native_frontier(db, chat)?;
         let draft_id = protocol::new_id();
         insert_draft_input(db, chat, &draft_id, false, PROMPT)?;
-        super::actions::pin_source(db, &draft_id, anchor)?;
+        super::actions::pin_source(db, &draft_id, anchor, None)?;
         db.execute(
                 "INSERT INTO discussion_quick_handoffs(operation_id,draft_id,references_snapshot,native_thread_id,native_turn_frontier)
                  VALUES(?1,?2,?3,?4,?5)",
@@ -292,7 +292,8 @@ impl Store {
         }
         tx.execute(
             "UPDATE discussion_action_sources SET requires_final=1
-            WHERE draft_id=(SELECT draft_id FROM discussion_quick_handoffs WHERE operation_id=?1)",
+            WHERE draft_id=(SELECT draft_id FROM discussion_quick_handoffs WHERE operation_id=?1)
+              AND NOT EXISTS(SELECT 1 FROM discussion_edit_sends WHERE quick_operation=?1 AND body IS NOT NULL)",
             [&request.operation_id],
         )?;
         timing::commit(tx, clock)?;

@@ -296,6 +296,7 @@ export function HandoffDialog({
         const { draft_request } = await readDraft(chat, controller.signal, id);
         if (controller.signal.aborted) return;
         setRecord(draft_request);
+        if (!id && draft_request) setId(draft_request.id);
         if (
           draft_request?.status === "queued" ||
           draft_request?.handoff?.request?.status === "queued"
@@ -315,16 +316,34 @@ export function HandoffDialog({
     };
   }, [chat, id, reload, requestKey]);
 
-  async function generate(manual = false) {
+  const recovery = useRef<{ source: string; id: string } | undefined>(
+    undefined,
+  );
+  async function generate(manual = false, source?: string) {
     if (busy) return;
-    const operation = id && !record && !manual ? id : operationId();
+    if (source && recovery.current?.source !== source) {
+      recovery.current = { source, id: operationId() };
+    }
+    const operation =
+      source && recovery.current
+        ? recovery.current.id
+        : id && !record && !manual
+          ? id
+          : operationId();
     setBusy(true);
     setError("");
     setSent("");
-    save(requestKey, operation);
-    setId(operation);
+    if (!source) {
+      save(requestKey, operation);
+      setId(operation);
+    }
     try {
-      await requestDraft(chat, operation, manual);
+      await requestDraft(chat, operation, manual, source);
+      if (source) {
+        save(requestKey, operation);
+        setId(operation);
+      }
+      recovery.current = undefined;
       setRecord(undefined);
       setReload((value) => value + 1);
     } catch (error) {
@@ -398,7 +417,7 @@ export function HandoffDialog({
               type="button"
               className="discussion-secondary"
               disabled={busy}
-              onClick={() => void generate(true)}
+              onClick={() => void generate(true, record.id)}
             >
               手动填写
             </button>
@@ -446,7 +465,12 @@ export function HandoffDialog({
                   type="button"
                   className="discussion-secondary"
                   disabled={busy}
-                  onClick={() => void generate(true)}
+                  onClick={() =>
+                    void generate(
+                      true,
+                      record?.status === "failed" ? record.id : undefined,
+                    )
+                  }
                 >
                   手动填写
                 </button>
