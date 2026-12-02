@@ -434,7 +434,8 @@ for line in sys.stdin:
             items = [{"type": "userMessage", "clientId": client_id},
                      *progress_history,
                      {"type": "agentMessage", "id": f"{turn}-answer", "phase": "final_answer", "text": answer}]
-            history = {"id": turn, "status": "failed" if case == "Hold before failed quick handoff"
+            failed_transition = case == "关联 example 仓库并查阅 README" and answer == "等待只读范围刷新。"
+            history = {"id": turn, "status": "failed" if failed_transition or case == "Hold before failed quick handoff"
                        else "completed", "items": items}
             with ledger:
                 ledger.execute("INSERT INTO turns VALUES (?,?,?,?,?,?)",

@@ -389,12 +389,22 @@ export function HandoffDialog({
               生成另一份草稿
             </button>
           </div>
+        ) : record?.handoff?.request?.status === "failed" ? (
+          <>
+            <p className="error" role="alert">
+              转交失败：{record.handoff.request.error}
+            </p>
+            <button
+              type="button"
+              className="discussion-secondary"
+              disabled={busy}
+              onClick={() => void generate(true)}
+            >
+              手动填写
+            </button>
+          </>
         ) : record?.handoff?.request ? (
-          <p role="status">
-            {record.handoff.request.status === "failed"
-              ? `转交失败：${record.handoff.request.error ?? ""}`
-              : "转交已排队，正在等待主 Chat 消息回执。"}
-          </p>
+          <p role="status">转交已排队，正在等待主 Chat 消息回执。</p>
         ) : record?.draft ? (
           <HandoffFields
             key={record.id}

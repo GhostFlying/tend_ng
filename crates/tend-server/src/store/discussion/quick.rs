@@ -279,9 +279,17 @@ impl Store {
             operation_id,
             retry_generation: None,
         };
+        let first = quick_status(&tx, chat, &request.operation_id)?
+            .request
+            .is_none();
         let Change::Ok(receipt) = request_for_prompt(&tx, chat, &request, Some(anchor))? else {
             anyhow::bail!("turn handoff operation conflicts with an existing request")
         };
+        if first {
+            tx.execute("UPDATE discussion_quick_handoffs SET references_snapshot=(
+                SELECT refs FROM discussion_prompt_references WHERE prompt_seq=?2) WHERE operation_id=?1",
+                params![request.operation_id,anchor])?;
+        }
         tx.execute(
             "UPDATE discussion_action_sources SET requires_final=1
             WHERE draft_id=(SELECT draft_id FROM discussion_quick_handoffs WHERE operation_id=?1)",
