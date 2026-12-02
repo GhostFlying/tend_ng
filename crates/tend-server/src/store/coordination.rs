@@ -476,6 +476,8 @@ pub fn apply(
                 return Ok(true);
             }
             flush_pending(db, &source_task)?;
+            super::timer::withdraw(db, &source_task)?;
+            super::timer::discard_unread(db, &source_task)?;
             db.execute(
                 "UPDATE external_watches SET state='withdrawn' WHERE task_id=?1
                  AND mode='wait' AND state='active' AND condition->>'event'='cq'",
@@ -640,6 +642,10 @@ pub fn apply(
                     reason: reason.clone(),
                 },
             )?;
+            if state == "cancelled" {
+                super::timer::withdraw(db, &source_task)?;
+                super::timer::discard_unread(db, &source_task)?;
+            }
         }
         WorkAction::WatchExternal { condition, mode } => {
             super::external::register(
@@ -655,7 +661,22 @@ pub fn apply(
             }
         }
         WorkAction::ConfirmExternal { .. } => {}
-        WorkAction::ClearExternalWaits => super::external::clear_waits(db, &source_task)?,
+        WorkAction::WaitUntil { timer } => {
+            let Some(deadline) = timer.deadline_ms() else {
+                return Ok(false);
+            };
+            if !runner.timer_waits
+                || !has_turn
+                || !matches!(role, AgentRole::Work | AgentRole::Coordinator)
+            {
+                return Ok(false);
+            }
+            super::timer::register(db, &operation.operation_id, &source_task, timer, deadline)?;
+        }
+        WorkAction::ClearExternalWaits => {
+            super::external::clear_waits(db, &source_task)?;
+            super::timer::discard_unread(db, &source_task)?;
+        }
         WorkAction::FindPull { task_id } => {
             super::discovery::queue(
                 db,
@@ -1345,6 +1366,7 @@ pub(super) fn pending_inputs_at(
         shared_reviews,
         codebase_review_comments,
         false,
+        false,
         now,
     )
 }
@@ -1357,6 +1379,7 @@ pub(super) fn pending_inputs_for(
     shared_reviews: bool,
     codebase_review_comments: bool,
     cq_watches: bool,
+    timer_waits: bool,
     now: i64,
 ) -> Result<Vec<IssueDelivery>> {
     // An ordinary Codebase cohort can become partly staged when its Issue
@@ -1381,6 +1404,7 @@ pub(super) fn pending_inputs_for(
              AND (?4 >= 2 OR json_extract(i.payload, '$.kind') NOT IN ('review_finished','review_requested'))
              AND (?6 OR json_extract(i.payload, '$.kind') != 'review_requested')
              AND (?8 OR i.payload->'fact'->>'event' IS NOT 'cq')
+             AND (?9 OR i.payload->>'kind' != 'timer_due')
              AND (i.payload->>'kind' != 'codebase_review_comment' OR (?7 AND ?4 >= 2))
              AND ((i.payload->>'kind' != 'codebase_review_comment'
                    AND NOT EXISTS(SELECT 1 FROM mr_state_deliveries d WHERE d.input_id=i.id))
@@ -1414,6 +1438,7 @@ pub(super) fn pending_inputs_for(
                 shared_reviews,
                 codebase_review_comments,
                 cq_watches,
+                timer_waits,
             ],
             |row| {
                 Ok((
@@ -1640,8 +1665,17 @@ mod tests {
             [cq.to_string()],
         )?;
         for (capable, expected) in [(false, 1), (true, 2)] {
-            let received =
-                pending_inputs_for(&db, "runner", Some("owner"), 2, true, false, capable, due)?;
+            let received = pending_inputs_for(
+                &db,
+                "runner",
+                Some("owner"),
+                2,
+                true,
+                false,
+                capable,
+                false,
+                due,
+            )?;
             assert_eq!(received.len(), expected);
             assert!(
                 received

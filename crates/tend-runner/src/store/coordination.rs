@@ -761,6 +761,18 @@ impl Store {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let owner_feature = match &operation.action {
+            WorkAction::WaitUntil { .. } => {
+                ensure!(
+                    can_schedule_timer(
+                        &tx,
+                        assignment_id,
+                        &run.id,
+                        run.assignment.issue_cancelled_at_assignment
+                    )?,
+                    "Reopen the closed or cancelled Issue before scheduling a check"
+                );
+                Some(("timer_waits", &run.assignment.issue_id))
+            }
             WorkAction::WatchExternal { condition, .. }
                 if condition.event == protocol::ExternalKind::Cq =>
             {
@@ -826,6 +838,16 @@ impl Store {
                 serialized
             ],
         )?;
+        if matches!(
+            operation.action,
+            WorkAction::ClearExternalWaits | WorkAction::CloseIssue { .. }
+        ) || matches!(&operation.action, WorkAction::SetIssueState { state,.. } if state == "cancelled")
+        {
+            tx.execute(
+                "DELETE FROM local_issue_inputs WHERE assignment_id=?1 AND run_id IS NULL AND payload->>'kind'='timer_due'",
+                [assignment_id],
+            )?;
+        }
         tx.execute(
             "INSERT INTO run_outbox (id, assignment_id, observation, record_kind)
              VALUES (?1, ?2, ?3, 'operation')",
@@ -852,6 +874,14 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
     let Some(received_order) = received_order else {
         return Ok(());
     };
+    if let IssueInputCause::TimerDue { watch_id, .. } = &input.cause
+        && !db.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM local_task_intents o WHERE o.assignment_id=?1 AND o.id=?2 AND {OPEN_EXTERNAL_WAIT})"),
+            params![assignment_id, watch_id], |row| row.get::<_,bool>(0),
+        )?
+    {
+        return Ok(());
+    }
     let payload = serde_json::to_string(input)?;
     let inserted = db.execute(
         "INSERT INTO local_issue_inputs (id, assignment_id, child_issue_id, payload)
@@ -1141,20 +1171,67 @@ pub(super) fn waiting_for_review(db: &Connection, assignment: &str) -> Result<bo
     )?)
 }
 
-pub(super) fn waiting_for_external(db: &Connection, assignment: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM local_task_intents o
-          WHERE o.assignment_id = ?1 AND o.rowid > coalesce((
+pub(super) const OPEN_EXTERNAL_WAIT: &str = "o.rowid > coalesce((
              SELECT MAX(c.rowid) FROM local_task_intents c WHERE c.assignment_id = ?1
                AND json_extract(c.operation, '$.action.kind') IN ('clear_external_waits','close_issue')
-          ), -2000000000) AND json_extract(o.operation, '$.action.kind') = 'watch_external'
-            AND json_extract(o.operation, '$.action.mode') = 'wait'
+          ), -2000000000) AND ((o.operation->'action'->>'kind' = 'wait_until' AND
+            o.rowid > coalesce((SELECT MAX(c.rowid) FROM local_task_intents c WHERE c.assignment_id=?1
+              AND c.operation->'action'->>'kind'='set_issue_state' AND c.operation->'action'->>'state'='cancelled'),
+              -2000000000)) OR
+            (o.operation->'action'->>'kind' = 'watch_external' AND o.operation->'action'->>'mode' = 'wait'))
             AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i WHERE i.assignment_id = ?1
-                AND i.run_id IS NOT NULL AND json_extract(i.payload, '$.kind') = 'external_fact'
+                AND i.run_id IS NOT NULL AND i.payload->>'kind' IN ('external_fact','timer_due')
                 AND json_extract(i.payload, '$.watch_id') = o.id
-                AND coalesce(i.payload->'fact'->>'state','') != 'node_failure'))",
+                AND coalesce(i.payload->'fact'->>'state','') != 'node_failure')";
+
+pub(super) fn waiting_for_external(db: &Connection, assignment: &str) -> Result<bool> {
+    Ok(db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM local_task_intents o WHERE o.assignment_id = ?1 AND {OPEN_EXTERNAL_WAIT})"),
         [assignment], |row| row.get(0),
     )?)
+}
+
+fn can_schedule_timer(
+    db: &Connection,
+    assignment: &str,
+    run: &str,
+    initially_cancelled: bool,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT operation->'action'->>'state' IS 'open'
+         FROM local_work_operations WHERE assignment_id=?1 AND
+         (operation->'action'->>'kind'='set_issue_state' OR
+          (run_id=?2 AND operation->'action'->>'kind'='close_issue'))
+         ORDER BY rowid DESC LIMIT 1),NOT ?3)",
+        params![assignment, run, initially_cancelled],
+        |row| row.get(0),
+    )?)
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+
+    #[test]
+    fn next_run_reopens_a_close_but_not_a_cancellation() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE local_work_operations(assignment_id,run_id,operation)")?;
+        let record = |run, kind, state| {
+            db.execute(
+            "INSERT INTO local_work_operations VALUES('claim',?1,json_object('action',json_object('kind',?2,'state',?3)))",
+            params![run,kind,state],
+        )
+        };
+        record("a", "close_issue", "")?;
+        assert!(!can_schedule_timer(&db, "claim", "a", false)?);
+        assert!(can_schedule_timer(&db, "claim", "b", false)?);
+        record("b", "set_issue_state", "cancelled")?;
+        assert!(!can_schedule_timer(&db, "claim", "c", false)?);
+        record("c", "set_issue_state", "open")?;
+        assert!(can_schedule_timer(&db, "claim", "c", true)?);
+        assert!(!can_schedule_timer(&db, "successor", "d", true)?);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1277,6 +1354,7 @@ mod feishu_group_tests {
                 false,
                 false,
                 enabled,
+                false,
                 false,
                 false,
                 false,

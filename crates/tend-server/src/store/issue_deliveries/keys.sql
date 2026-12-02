@@ -51,7 +51,7 @@ LEFT JOIN task_runs sent ON sent.id=op.operation->>'run_id' AND sent.assignment_
     AND sent.task_id=p.payload->>'child_task_id' AND sent.task_id=author.task_id
 LEFT JOIN tasks sender ON sender.id=sent.task_id AND sender.issue_id=original.issue_id
 LEFT JOIN issue_delivery_entries e ON e.seq=m.entry_seq
-WHERE p.payload->>'kind' IN ('external_fact','codebase_review_comment','issue_closed',
+WHERE p.payload->>'kind' IN ('timer_due','external_fact','codebase_review_comment','issue_closed',
     'issue_message','attention_requested','attention_answered','artifact_available',
     'no_candidate','review_finished','review_requested','task_cancelled','task_stopped')
   AND (p.payload->>'kind'!='issue_message' OR m.entry_seq IS NOT NULL)

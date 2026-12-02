@@ -116,6 +116,8 @@ Server 在应用请求的事务内核对实际作者 Assignment、未完成的�
 
 ## PR / CI 的 subscribe 和 waitfor
 
+**一次性定时检查。** 已协商 `timer_waits` 的 Owner 也可登记带时区的绝对截止时间和原因。登记本身不释放 slot；即使到期先于本轮停妥，输入也不抢占该 Run。Server 的现有调度器按截止索引认领预约，在同一短事务保存到期事实和原 Task 的有序输入。Runner 断线时保留输入；兼容的同 Host 接替方接收未消费意图并从 Server 重取该 Task 的未消费输入，不单凭交接的排队状态启动空回合。普通消息不解除预约；清除等待、结案或停止不会把过时的定时输入移给后继 Task。
+
 Agent 的等待入口为 `waitfor`。`subscribe` 和 `waitfor` 共用按来源、对象、适用版本及判定条件描述的匹配。首期支持 PR 状态和 CI 检查，例如等待某个 PR 合入，或等待特定提交的指定检查到达终态。需要区分检查的运行或 attempt 时，条件携带对应身份。
 
 - **`subscribe`** 把命中的事实经所属 Runner 送到订阅者的输入队列。当前执行可以继续，事件按 Optional / Required 和合并唤醒约定处理。

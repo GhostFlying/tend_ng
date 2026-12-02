@@ -1,6 +1,22 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimerWait {
+    pub due_at: String,
+    pub reason: String,
+}
+
+impl TimerWait {
+    pub fn deadline_ms(&self) -> Option<i64> {
+        if self.reason.trim().is_empty() || self.reason.len() > 2048 {
+            return None;
+        }
+        let time = chrono::DateTime::parse_from_rfc3339(&self.due_at).ok()?;
+        Some(time.timestamp_millis() + i64::from(time.timestamp_subsec_nanos() % 1_000_000 != 0))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalCondition {
     pub url: String,
     pub event: ExternalKind,

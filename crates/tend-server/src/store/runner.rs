@@ -429,6 +429,8 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
         } else {
             workspace_key
         };
+        let issue_cancelled_at_assignment =
+            profile.timer_waits && dispatch.issue_state == "cancelled";
         let followup = previous
             .map(|id| {
                 super::followup::context(
@@ -452,6 +454,7 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
         };
         let assignment = TaskAssignment {
             placement,
+            issue_cancelled_at_assignment,
             agent_role: protocol::legacy_agent_role(&category.id)
                 .is_none()
                 .then_some(category.role),
@@ -796,6 +799,7 @@ impl Store {
                 review_group_replies: true,
                 independent_group_posts: true,
                 cq_watches: profile.cq_watches,
+                timer_waits: profile.timer_waits,
                 additional_work_delegation: true,
                 agent_categories: profile
                     .dynamic_categories
@@ -826,6 +830,7 @@ impl Store {
                     profile.shared_reviews,
                     profile.codebase_review_comments,
                     profile.cq_watches,
+                    profile.timer_waits,
                     cutoff,
                 )?,
                 controls,
@@ -1102,6 +1107,7 @@ impl Store {
             profile.shared_reviews,
             profile.codebase_review_comments,
             profile.cq_watches,
+            profile.timer_waits,
             coordination::input_cutoff(&tx)?,
         )?;
         let uploads = super::artifacts::pending(
@@ -1144,6 +1150,7 @@ impl Store {
             review_group_replies: true,
             independent_group_posts: true,
             cq_watches: profile.cq_watches,
+            timer_waits: profile.timer_waits,
             additional_work_delegation: true,
             agent_categories: catalogue.filter(|_| profile.dynamic_categories),
             workspace_reclaims,
@@ -1293,6 +1300,7 @@ mod tests {
                 codebase_review_comments: false,
                 direct_issue_owners: false,
                 cq_watches: false,
+                timer_waits: false,
                 dynamic_categories: false,
                 terminal_usage: false,
             },

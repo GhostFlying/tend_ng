@@ -45,6 +45,7 @@ mod run;
 mod runner;
 mod short_numbers;
 mod tend_review;
+mod timer;
 mod timing;
 mod token_usage;
 pub(crate) use token_usage::range::Window as TokenUsageWindow;
@@ -152,7 +153,8 @@ const ISSUE_INPUT_STEER_SCHEMA: i64 = 87;
 const CQ_WATCH_SCHEMA: i64 = 88;
 const FEISHU_BOARD_SCHEMA: i64 = 89;
 const MR_LIFECYCLE_SCHEMA: i64 = 90;
-pub(crate) const SCHEMA_VERSION: i64 = MR_LIFECYCLE_SCHEMA;
+const TIMER_WAIT_SCHEMA: i64 = 91;
+pub(crate) const SCHEMA_VERSION: i64 = TIMER_WAIT_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -562,6 +564,9 @@ impl Store {
             codebase_lifecycle::migrate(&tx)?;
             codebase_comments::migrate_windows(&tx)?;
             feishu_groups::review::migrate_link_scope(&tx)?;
+        }
+        if version < TIMER_WAIT_SCHEMA {
+            timer::migrate(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

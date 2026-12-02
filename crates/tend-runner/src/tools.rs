@@ -37,6 +37,7 @@ pub fn catalogue(
     review_group_replies: bool,
     independent_group_posts: bool,
     cq_watches: bool,
+    timer_waits: bool,
 ) -> (&'static str, Vec<Value>) {
     let role = assignment.role();
     let mut post = json!({
@@ -76,12 +77,27 @@ pub fn catalogue(
             "For cq, supply the exact CQ build ID on the Codebase MR, state terminal; omit check and head_sha. Delivers failed node attempts before the build result."
         );
     }
-    let waitfor = json!({
+    let mut waitfor = json!({
         "type":"function", "name":"tend_waitfor",
         "description":"Persist an external condition and end this turn. New facts resume this Task. Set state to terminal for any terminal CI conclusion.",
         "inputSchema":{"type":"object","properties":condition_schema,
                        "required":["url","event","state"],"additionalProperties":false}
     });
+    if timer_waits && assignment.uses_owner_input() {
+        let schema = &mut waitfor["inputSchema"];
+        schema["properties"]["event"]["enum"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("timer"));
+        schema["required"] = json!(["event"]);
+        schema["properties"]["due_at"] = json!({"type":"string",
+            "description":"For timer only: absolute RFC 3339 time with timezone."});
+        schema["properties"]["reason"] = json!({"type":"string",
+            "description":"For timer only: what to check once on wake (1–2048 UTF-8 bytes)."});
+        waitfor["description"] = json!(
+            "Persist a condition, then end this turn. For a one-time timer provide only event=timer, due_at and reason. For pull/ci/cq provide url and state; terminal matches any terminal CI conclusion."
+        );
+    }
     let mut subscribe_properties = condition_schema;
     subscribe_properties["required"] = json!({"type":"boolean"});
     let subscribe = json!({
@@ -603,6 +619,27 @@ pub fn action(
             })
         }
         "tend_waitfor" | "tend_subscribe" => {
+            if call.arguments["event"] == "timer" {
+                ensure!(
+                    call.tool == "tend_waitfor"
+                        && run.assignment.uses_owner_input()
+                        && call
+                            .arguments
+                            .as_object()
+                            .is_some_and(|args| args.len() == 3),
+                    "Only an Issue Owner may wait for a timer; supply only event, due_at and reason"
+                );
+                let timer: protocol::TimerWait = serde_json::from_value(call.arguments.clone())?;
+                ensure!(
+                    timer.deadline_ms().is_some(),
+                    "Use an absolute RFC 3339 due_at with timezone and a nonblank reason of at most 2048 bytes"
+                );
+                return Ok(WorkAction::WaitUntil { timer });
+            }
+            ensure!(
+                call.arguments.get("due_at").is_none() && call.arguments.get("reason").is_none(),
+                "due_at and reason are only valid for a timer wait"
+            );
             let mut condition: protocol::ExternalCondition =
                 serde_json::from_value(call.arguments.clone())?;
             ensure!(

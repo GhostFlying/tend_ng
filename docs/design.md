@@ -152,6 +152,8 @@ Codebase MR 评审评论按每个直接关联的 Issue 分别基线、去重和�
 
 一期的 PR / CI `subscribe` 和 `waitfor` 共用明确的事件匹配条件。`subscribe` 把命中的事实递给订阅者。条件尚未满足时，`waitfor` 同时登记条件和当前 Task 的暂停意图，Runner 确认执行停妥后归还 slot。原 Task 继续独占其已分配的工作目录。条件命中后，原 Task 随外部事件批次重新排队，取得 slot 后在原目录续跑。 [任务等待与续跑](task-lifecycle.md)
 
+没有适配事件的平台可由 Owner 登记一次性定时 `waitfor`。Server 在截止时间到达后的首次调度将「到期检查」而非平台结果交给原 Task，不经 Router、不合成 PR、不创建后续 Task。停妥、slot、目录和同机接替沿用上述等待契约。其他输入可以先唤醒 Owner，不自动消费预约。[接口及回执](agent-tools.md) · [隔离验收](plans/owner-timer-wait.md)
+
 等待期间，用户的普通补充、改变方向的消息和 Attention 答复及时唤醒对应 Owner。原 Task 取得 slot 后处理新输入，Owner 根据原等待状态和新事实决定下一步。 [等待期间的用户输入](task-lifecycle.md#等待期间的用户输入)
 
 ## 5. 同步、持久化和恢复

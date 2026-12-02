@@ -186,6 +186,7 @@ impl Store {
                 ("review_group_replies", reply.review_group_replies),
                 ("independent_group_posts", reply.independent_group_posts),
                 ("cq_watches", reply.cq_watches),
+                ("timer_waits", reply.timer_waits),
                 (
                     "additional_work_delegation",
                     reply.additional_work_delegation,
@@ -401,7 +402,7 @@ impl Store {
                                         protocol::WorkAction::WatchExternal {
                                             mode: protocol::WatchMode::Wait,
                                             ..
-                                        }
+                                        } | protocol::WorkAction::WaitUntil { .. }
                                     )
                                 })
                             }),

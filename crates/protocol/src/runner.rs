@@ -87,6 +87,8 @@ pub struct RunnerProfile {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cq_watches: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timer_waits: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dynamic_categories: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal_usage: bool,
@@ -124,6 +126,8 @@ pub struct Placement {
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TaskAssignment {
     pub placement: Placement,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub issue_cancelled_at_assignment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_role: Option<AgentRole>,
     pub task_id: String,
@@ -265,6 +269,8 @@ pub struct RunnerSyncReply {
     pub independent_group_posts: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cq_watches: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timer_waits: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub additional_work_delegation: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -420,6 +426,9 @@ pub enum WorkAction {
         condition: crate::ExternalCondition,
         mode: crate::WatchMode,
     },
+    WaitUntil {
+        timer: crate::TimerWait,
+    },
     ClearExternalWaits,
     ConfirmExternal {
         fact_id: String,
@@ -459,6 +468,11 @@ pub struct IssueInput {
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IssueInputCause {
+    TimerDue {
+        watch_id: String,
+        #[serde(flatten)]
+        timer: crate::TimerWait,
+    },
     ExternalFact {
         watch_id: String,
         fact_id: String,

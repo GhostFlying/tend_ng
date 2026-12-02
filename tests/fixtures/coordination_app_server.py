@@ -183,7 +183,7 @@ if "tend_delegate_work" in tools:
     assert "Before opening a human Attention" in instructions
     assert "only a future-stage condition" in instructions
     assert "does not itself justify a question now" in instructions
-    assert "supported GitHub PR/CI conditions" in instructions
+    assert "Prefer the event-specific Tend wait" in instructions and "one bounded authorized observation" in instructions
     assert "keep an unsupported external state pending" in instructions
     assert "Open tend_request_attention only when the current step genuinely needs the user" in instructions
     assert "withdraw any ordinary Attention that the clarification has made obsolete" in instructions
@@ -201,7 +201,7 @@ elif worker:
     assert "does not itself justify a question now" in instructions
     assert "Open tend_request_attention only when the current step genuinely needs the user" in instructions
     assert "the exact action, the responsible person, and the evidence" in instructions
-    assert "supported GitHub PR/CI conditions" in instructions
+    assert "Prefer the event-specific Tend wait" in instructions and "one bounded authorized observation" in instructions
     assert "keep an unsupported external state pending" in instructions
     assert "withdraw any ordinary Attention that the clarification has made obsolete" in instructions
     assert "do not treat an ordinary Attention as a structured proposal" in instructions

@@ -2,6 +2,8 @@
 
 Owner 的 `tend_waitfor` / `tend_subscribe` 也支持已协商的 Codebase `cq`：提供规范 MR URL、`run_id`（正整数 CQ build ID）及 `state: "terminal"`，不填 `head_sha` 或 `check`。无需为同一构建后来失败的节点或最终结果再登记。程序仅陈述事实，是否调查、重试、修复或请用户介入由 Owner 按当前授权决定。可登记等待时停止本轮，不循环读终端。
 
+只有 Owner 的 `tend_waitfor` 可预约一次检查，例如 `{"event":"timer","due_at":"2026-12-03T10:30:00+08:00","reason":"只读检查 TTP 审核是否已有结论"}`。提供带时区的 RFC 3339 时间和非空原因（最多 2048 字节），无需 URL。每次新登记独立；同一调用重放复用操作 ID。工具受理后结束回合。同步时已过期的预约无需重设。到期输入 `timer_due` 带原 `watch_id`、时间和原因；它不是平台结论或新的授权。`tend_clear_waits` 撤回当前 Task 尚未消费的定时等待，`tend pr watches <issue>` 可核对登记和到期事实。
+
 一期采用 **Skill + 本机注入 Tend 工具**。Agent 以非沙箱模式运行。Router 的工具由本机 Server 处理，Issue Agent、Work Agent 和 Review Agent 的工具由运行它们的本机 Runner 处理。需要代码的工作使用上层派发所分配的目录。Skill 按角色说明工具、参数、回执和建议的工作方式。Agent 结合项目的实际要求决定步骤。用户 CLI 覆盖全部公开能力，与 Web 使用同一套 Server API。Agent 调用与用户 API 共用业务处理、权限校验和回执，各自携带实际调用身份。
 
 ## 调用接口

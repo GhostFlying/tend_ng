@@ -30,6 +30,7 @@
 
 - GitHub PR / CI 由 Server 使用自己的只读权限采集。Runner 管理本机仓库与 Git 访问。采集范围来自已关联或明确登记的对象。 [外部事实](docs/design.md#pr-和-ci-事实的采集与投递)
 - Lynx Codebase CQ 节点仅按 Owner 明确登记的 MR 和 build 只读采集。节点失败不结束整轮等待。能登记时结束回合，不循环读终端；查因、重试、修复和请用户处理由 Owner 按交付终点与授权决定。
+- 外部平台没有适配事件时，Owner 优先登记一次定时 `waitfor`，结束回合释放 slot。到期只做一次有界检查，再按实际情况及已有授权决定重试、再次预约或收尾；不以常驻 shell 或 systemd 占位。
 
 ## 开发与验证
 

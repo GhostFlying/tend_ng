@@ -467,6 +467,9 @@ fn schedule(
         if let Err(error) = store.release_external() {
             eprintln!("Release external facts: {error:#}");
         }
+        if let Err(error) = store.release_due_timers() {
+            eprintln!("Release due timers: {error:#}");
+        }
         if let Err(error) = store.release_codebase_comments() {
             eprintln!("Release Codebase review comments: {error:#}");
         }
