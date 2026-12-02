@@ -148,11 +148,29 @@ fn cutover_preserves_rules_and_destination_owned_and_metering_tables() -> Result
     let dir = crate::store::feishu_usage::tests::TempDir::new()?;
     let path = dir.0.join("upgrade.db");
     let mut s = Store::initialize(&path)?;
-    s.db.execute_batch("PRAGMA user_version=88; DROP TABLE feishu_board_epoch;")?;
+    s.db.execute_batch(
+        "PRAGMA user_version=86;
+         DROP TABLE issue_input_steers;
+         DROP TABLE cq_fact_keys;
+         DROP TABLE cq_polls;
+         DROP TABLE feishu_board_epoch;",
+    )?;
     s.set_feishu_chat_ignored(OWNER, "oc_muted", true)?;
     s.db.execute(
         "INSERT INTO feishu_scan VALUES(?1,10,10,'idle',NULL)",
         [OWNER],
+    )?;
+    // A completed scan leaves a maintenance cursor referencing its checkpoint.
+    s.db.execute(
+        "INSERT INTO maintenance_scan_progress(owner,advanced_at,completed_through,completed_at)
+         VALUES(?1,10,10,10)",
+        [OWNER],
+    )?;
+    s.db.execute_batch(
+        "INSERT INTO maintenance_cases(id,kind,subject,status,first_seen,last_seen,changed_at,revision,fault)
+         VALUES('old-case','feishu_scan_stalled','source','recovered',1,8,10,2,'{}');
+         INSERT INTO chat_messages(id,chat_id,text) VALUES('old-note','main','已恢复');
+         INSERT INTO maintenance_notes VALUES('old-case',2,'main','old-note');",
     )?;
     s.db.execute(
         "INSERT INTO feishu_suggestions(id,owner,chat_id,first_at,last_at,updated_at,evidence)
@@ -191,6 +209,28 @@ fn cutover_preserves_rules_and_destination_owned_and_metering_tables() -> Result
     );
     assert_eq!(cutoff, s.board_cutover()?);
     assert_eq!(s.feishu_checkpoint(OWNER)?, None);
+    assert_eq!(
+        s.db.query_row("SELECT COUNT(*) FROM maintenance_scan_progress", [], |r| {
+            r.get::<_, i64>(0)
+        })?,
+        0
+    );
+    assert_eq!(
+        s.db.query_row(
+            "SELECT m.text FROM maintenance_cases c JOIN maintenance_notes n ON n.case_id=c.id
+         JOIN chat_messages m ON m.id=n.message_id WHERE c.id='old-case' AND c.status='recovered'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "已恢复"
+    );
+    assert_eq!(
+        s.db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r
+            .get::<_, i64>(
+            0
+        ))?,
+        0
+    );
     assert!(s.feishu_chat_rule(OWNER, "oc_muted")?.ignored);
     assert_eq!(
         s.db.query_row("SELECT count(*) FROM feishu_suggestions", [], |r| r

@@ -21,6 +21,7 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
         db.execute_batch(
             "DELETE FROM feishu_discussion_links;
                           DELETE FROM feishu_suggestions;
+                          DELETE FROM maintenance_scan_progress;
                           DELETE FROM feishu_scan;",
         )?;
     }
