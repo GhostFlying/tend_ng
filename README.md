@@ -27,7 +27,7 @@ target/release/tend-server --db .local/server/tend.sqlite \
   --router-cwd .local/server --web-dir web/dist
 ```
 
-To describe which components or capabilities each repository owns, place an optional JSON object beside the Server database. Replace the database extension with `repo-descriptions.json` (in this example, `.local/server/tend.repo-descriptions.json`). Key each description by the exact registered ID, for example `{"lynx": "Krypton and XElement are components of Lynx."}`. The Router's read-only directory looks up the file on demand, so an atomic file replacement takes effect on the next query. Only IDs reported by current Runner registrations appear. IDs without a description are still available.
+To describe which components or capabilities each repository owns, place an optional JSON object beside the Server database. Replace the database extension with `repo-descriptions.json` (in this example, `.local/server/tend.repo-descriptions.json`). Key each description by the exact registered ID, for example `{"lynx": "Krypton and XElement are components of Lynx."}`. The Router's read-only directory looks up the file on demand, so an atomic file replacement takes effect on the next query. Only IDs reported by current Runner registrations appear. IDs without a description are still available. If descriptions cannot be read or an entry has an invalid type, the tool returns the registered IDs, any readable descriptions and a `description_warning`.
 
 In a second shell, create `.local/runner/config.json`. Replace the example repository path with a local clone that has an `origin` remote.
 

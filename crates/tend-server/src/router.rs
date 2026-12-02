@@ -831,23 +831,10 @@ impl TurnHandler for DispatchHandler<'_> {
                 {
                     return Ok(tool_error("Provide the full task intent"));
                 }
-                let descriptions = match read_repo_descriptions(self.repo_descriptions) {
-                    Ok(descriptions) => descriptions,
-                    Err(error) => {
-                        return Ok(tool_error(&format!(
-                            "Cannot read repository descriptions: {error}"
-                        )));
-                    }
-                };
-                let repositories: Vec<_> = self
-                    .store
-                    .registered_repo_ids()?
-                    .into_iter()
-                    .map(|id| json!({"id": id, "description": descriptions.get(&id)}))
-                    .collect();
+                let ids = self.store.registered_repo_ids()?;
                 Ok(ToolOutput {
                     success: true,
-                    body: json!({"repositories": repositories}),
+                    body: repository_directory(ids, self.repo_descriptions),
                 })
             }
             "tend_agent_candidates" => {
@@ -1032,7 +1019,31 @@ impl DispatchHandler<'_> {
     }
 }
 
-fn read_repo_descriptions(path: &Path) -> Result<HashMap<String, String>> {
+fn repository_directory(ids: Vec<String>, path: &Path) -> Value {
+    let (descriptions, warning) = match read_repo_descriptions(path) {
+        Ok(entries) => {
+            let warning = entries.values().any(|value| !value.is_string()).then(|| {
+                "Repository descriptions must be strings. Invalid entries were omitted.".to_owned()
+            });
+            (entries, warning)
+        }
+        Err(error) => (
+            HashMap::new(),
+            Some(format!("Cannot read repository descriptions: {error}")),
+        ),
+    };
+    let repositories: Vec<_> = ids
+        .into_iter()
+        .map(|id| json!({"id": id, "description": descriptions.get(&id).and_then(Value::as_str)}))
+        .collect();
+    let mut directory = json!({"repositories": repositories});
+    if let Some(warning) = warning {
+        directory["description_warning"] = json!(warning);
+    }
+    directory
+}
+
+fn read_repo_descriptions(path: &Path) -> Result<HashMap<String, Value>> {
     match std::fs::File::open(path) {
         Ok(file) => Ok(serde_json::from_reader(file)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),

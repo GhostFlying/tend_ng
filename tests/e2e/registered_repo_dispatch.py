@@ -85,13 +85,17 @@ def exercise(args, root, env):
         replay, _ = exchange(address, "main", "Replay once.", "The second attempt answered.",
                              "--reply-to", followup["id"])
 
-        def check_directory(expected):
-            answer = json.dumps([{"id": repo, "description": desc} for repo, desc in expected],
-                                sort_keys=True)
+        def check_directory(expected, *, warned=False):
+            rows = [{"id": repo, "description": desc} for repo, desc in expected]
+            answer = json.dumps({"repositories": rows, "warned": warned}, sort_keys=True)
             exchange(address, "directory", ownership.DIRECTORY, answer)
 
         check_directory([("catalog-canary", None), ("host-app", labels["host-app"]), ("lynx", labels["lynx"])])
         register(address, "runner-b", ["another"])
+        descriptions.write_text(json.dumps({"removed": None, "lynx": labels["lynx"], "another": 42}))
+        check_directory([("another", None), ("lynx", labels["lynx"])], warned=True)
+        descriptions.write_text("{")
+        check_directory([("another", None), ("lynx", None)], warned=True)
         descriptions.write_text(json.dumps({"lynx": "Updated ownership."}))
         check_directory([("another", None), ("lynx", "Updated ownership.")])
         descriptions.unlink()
