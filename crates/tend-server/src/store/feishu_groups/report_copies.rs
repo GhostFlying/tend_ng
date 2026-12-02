@@ -4,17 +4,17 @@ use rusqlite::{Connection, params};
 
 pub(crate) fn stage_post(db: &Connection, message: &str, run: &str) -> Result<()> {
     db.execute(
-        "INSERT INTO issue_group_post_decisions(seq,run_id)
+        &format!("WITH consumed AS ({}) INSERT INTO issue_group_post_decisions(seq,run_id)
          SELECT post.seq,m.run_id FROM issue_messages m
          JOIN issues i ON i.id=m.issue_id AND i.parent_issue_id IS NULL
          JOIN issue_group_bindings b ON b.issue_id=i.id AND b.review_url IS NULL AND b.state!='stopped'
          JOIN issue_group_outbox post ON post.binding=b.id AND post.kind='message_post' AND post.source=m.id
-         WHERE m.id=?1 AND m.run_id=?2 AND (m.reply_to IS NULL OR m.reply_to=(
+         WHERE m.id=:message AND m.run_id=:run AND (m.reply_to IS NULL OR m.reply_to=(
              SELECT CASE WHEN count(*)=1 THEN min(input.payload->'message'->>'id') END
-             FROM task_runs run JOIN json_each(run.observation,'$.input_ids') ids
-             JOIN issue_inputs input ON input.id=ids.value
-             WHERE run.id=?2 AND input.run_id=run.id AND input.payload->>'kind'='issue_message'))",
-        params![message, run],
+             FROM consumed ids JOIN issue_inputs input ON input.id=ids.id
+             WHERE input.run_id=:run AND input.payload->>'kind'='issue_message'))",
+             crate::store::coordination::CONSUMED_INPUTS),
+        rusqlite::named_params! {":message":message,":run":run},
     )?;
     Ok(())
 }

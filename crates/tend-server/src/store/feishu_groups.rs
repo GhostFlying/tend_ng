@@ -833,7 +833,11 @@ fn deliver_discussion(
         summary,
         cause: IssueInputCause::IssueMessage { message },
     };
-    coordination::enqueue_with_window(db, task, input, now, !immediate)
+    coordination::enqueue_with_window(db, task, input, now, !immediate)?;
+    if immediate {
+        coordination::prefer_issue_steer(db, task, id)?;
+    }
+    Ok(())
 }
 
 pub(super) fn deliver_unassigned(db: &Connection, task: &str) -> Result<()> {

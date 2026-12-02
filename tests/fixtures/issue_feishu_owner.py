@@ -1,5 +1,6 @@
 """An Issue Owner that replies once to a batch of ordinary group messages."""
 import json
+import select
 from work_turn_input import assignment as work_assignment, context as work_context
 from pathlib import Path
 import sys
@@ -150,7 +151,21 @@ elif (root / "queue-mode").exists():
             call("tend_propose_approval", {"version": 1, "title": "Queue fixture", "report_id": report,
                  "artifact_id": file, "question": "Approve the fixture?", "action": "Use the tested fixture",
                  "highlights": ["Fixture only"]})
-            wait_file("queue-finish-first")
+            while not (root / "queue-finish-first").exists():
+                if not select.select([sys.stdin], [], [], 0.1)[0]:
+                    continue
+                command = read()
+                if command["method"] == "thread/turns/list":
+                    respond(command, {"data": [], "nextCursor": None})
+                    continue
+                assert command["method"] == "turn/steer", command
+                args = command["params"]
+                message = json.loads(args["input"][0]["text"])
+                assert args["expectedTurnId"] == turn and args["threadId"] == thread
+                assert args["clientUserMessageId"] == message["message"]["id"] == message["input_id"]
+                with (root / "group-steers.jsonl").open("a") as output:
+                    output.write(json.dumps(message) + "\n")
+                respond(command, {"turnId": turn})
         else:
             wait_file("queue-finish-blocker")
 elif messages and (root / "report-mirror.txt").exists():

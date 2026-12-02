@@ -287,12 +287,13 @@ pub(crate) fn capture(
         return Ok(());
     }
     // Mixed threads or ordinary and review inputs have no implicit addressee.
-    db.execute("INSERT OR IGNORE INTO issue_review_routes(source,local_id,native_input)
-        SELECT ?1,CASE WHEN count(*)=count(f.local_id) AND count(DISTINCT json_array(f.binding,coalesce(f.thread_id,f.provider_id)))=1
+    db.execute(&format!("WITH consumed AS ({}) INSERT OR IGNORE INTO issue_review_routes(source,local_id,native_input)
+        SELECT :source,CASE WHEN count(*)=count(f.local_id) AND count(DISTINCT json_array(f.binding,coalesce(f.thread_id,f.provider_id)))=1
             THEN min(f.local_id) END,CASE WHEN count(r.native_input)=count(*) AND count(DISTINCT r.native_input)=1 THEN min(r.native_input) END
-        FROM task_runs run JOIN json_each(run.observation,'$.input_ids') ids
-        JOIN issue_inputs i ON i.id=ids.value AND i.run_id=run.id LEFT JOIN issue_review_routes r ON r.source=coalesce(i.payload->'message'->>'id',i.id)
+        FROM consumed ids JOIN issue_inputs i ON i.id=ids.id AND i.run_id=:run
+        LEFT JOIN issue_review_routes r ON r.source=coalesce(i.payload->'message'->>'id',i.id)
         LEFT JOIN issue_group_inbox f ON f.local_id=r.local_id
-        WHERE run.id=?2 HAVING count(r.source)>0", params![source,run])?;
+        HAVING count(r.source)>0",crate::store::coordination::CONSUMED_INPUTS),
+        rusqlite::named_params! {":source":source,":run":run})?;
     Ok(())
 }

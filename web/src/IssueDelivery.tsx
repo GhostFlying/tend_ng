@@ -29,6 +29,12 @@ const modeLabels: Record<string, string> = {
   review_assignment: "首次审阅派发",
 };
 
+function receiptLabel(receipt: IssueDeliveryReceipt) {
+  return receipt.mode === "steer" && receipt.state === "received"
+    ? "已送达当前回合"
+    : stateLabels[receipt.state];
+}
+
 function IssueRef({ issue }: { issue: IssueDeliveryIssue }) {
   return (
     <a title={issue.title} href={issueLink(issue.id, issue.number)}>
@@ -75,7 +81,7 @@ function EvidenceList({
           <div className="issue-delivery-meta">
             <IssueRef issue={receipt.target_issue} />
             <strong>{receipt.agent_name || "收件 Owner 未确认"}</strong>
-            <span data-state={receipt.state}>{stateLabels[receipt.state]}</span>
+            <span data-state={receipt.state}>{receiptLabel(receipt)}</span>
             {receipt.mode && (
               <span>{modeLabels[receipt.mode] ?? receipt.mode}</span>
             )}
@@ -324,7 +330,7 @@ export function DeliveryReceipts({
       next_after ||
       (many && !receipts.every((item) => item.state === receipt.state))
         ? "查看各自收件状态"
-        : stateLabels[receipt.state];
+        : receiptLabel(receipt);
     return `${who} · ${state}`;
   }
   return (

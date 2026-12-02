@@ -1227,6 +1227,50 @@ fn release_terminal_windows(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn prefer_issue_steer(db: &Connection, task: &str, input: &str) -> Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO issue_input_steers(input_id,run_id)
+         SELECT ?2,r.id FROM tasks t JOIN task_runs r ON r.assignment_id=t.current_assignment
+         WHERE t.id=?1 AND r.task_id=t.id AND t.status='running'
+           AND r.observation->'phase'->>'state'='started'
+           AND r.observation->>'turn_id' IS NOT NULL AND r.observation->>'thread_id' IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM issue_parks WHERE issue_id=t.issue_id)
+           AND NOT EXISTS(SELECT 1 FROM task_controls c WHERE c.assignment_id=t.current_assignment
+               AND c.state='pending' AND c.action->>'kind'='stop')
+         ORDER BY r.rowid DESC LIMIT 1",
+        params![task, input],
+    )?;
+    Ok(())
+}
+
+pub(super) const CONSUMED_INPUTS: &str = "
+    SELECT ids.value AS id,0 AS phase,ids.key AS seq FROM task_runs r
+    CROSS JOIN json_each(r.observation,'$.input_ids') ids WHERE r.id=:run
+    UNION ALL SELECT input_id,1,rowid FROM issue_input_steers
+    WHERE run_id=:run AND receipt_id IS NOT NULL";
+
+pub(super) fn confirm_issue_steer(
+    db: &Connection,
+    runner: &str,
+    ack: &protocol::IssueSteerReceipt,
+) -> Result<bool> {
+    let changed = db.execute(
+        "UPDATE issue_input_steers SET receipt_id=?1,received_ms=coalesce(received_ms,CAST(unixepoch('subsec')*1000 AS INTEGER))
+         WHERE input_id=?2 AND run_id=?3 AND (receipt_id IS NULL OR receipt_id=?1)
+           AND EXISTS(SELECT 1 FROM task_runs r JOIN runner_assignments a ON a.id=r.assignment_id
+               JOIN issue_inputs p ON p.id=?2 AND p.task_id=r.task_id AND (p.run_id IS NULL OR p.run_id=r.id)
+               WHERE r.id=?3 AND a.id=?4 AND a.runner_id=?5)",
+        params![ack.event_id,ack.input_id,ack.run_id,ack.assignment_id,runner],
+    )?;
+    if changed != 0 {
+        db.execute(
+            "UPDATE issue_inputs SET run_id=?2 WHERE id=?1 AND run_id IS NULL",
+            params![ack.input_id, ack.run_id],
+        )?;
+    }
+    Ok(changed != 0)
+}
+
 pub fn pending_inputs(
     db: &Connection,
     runner: &str,
@@ -1317,7 +1361,9 @@ pub(super) fn pending_inputs_at(
          ), page AS MATERIALIZED (
            SELECT seq, task_id, wake_at, flush_id FROM ready ORDER BY received, seq LIMIT ?2
          )
-         SELECT payload, assignment_id, owner_input FROM ready
+         SELECT payload, assignment_id, owner_input,
+                (SELECT s.run_id FROM issue_input_steers s JOIN task_runs r ON r.id=s.run_id
+                 WHERE s.input_id=ready.payload->>'input_id' AND r.assignment_id=ready.assignment_id) FROM ready
          WHERE seq IN (SELECT seq FROM page)
             OR (?4 >= 2 AND (task_id, wake_at) IN (SELECT task_id, wake_at FROM page WHERE wake_at IS NOT NULL))
             OR (?4 >= 2 AND (task_id, flush_id) IN (SELECT task_id, flush_id FROM page WHERE flush_id IS NOT NULL))
@@ -1340,11 +1386,12 @@ pub(super) fn pending_inputs_at(
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, bool>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             },
         )?
         .map(|value| {
-            let (payload, assignment_id, owner_input) = value?;
+            let (payload, assignment_id, owner_input, steer_run_id) = value?;
             let mut input: IssueInput = serde_json::from_str(&payload)?;
             if owner_input {
                 match input.cause {
@@ -1359,6 +1406,7 @@ pub(super) fn pending_inputs_at(
                 }
             }
             Ok(IssueDelivery {
+                steer_run_id,
                 assignment_id,
                 input,
             })

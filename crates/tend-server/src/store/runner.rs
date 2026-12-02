@@ -595,6 +595,7 @@ impl Store {
             RunnerRecord::Run(run) => &run.assignment_id,
             RunnerRecord::Operation(op) => &op.assignment_id,
             RunnerRecord::Control(ack) => &ack.assignment_id,
+            RunnerRecord::IssueSteered(ack) => &ack.assignment_id,
             RunnerRecord::Handoff(proof) => &proof.assignment_id,
         });
         Ok(request
@@ -975,6 +976,12 @@ impl Store {
                         ProofReceipt::AwaitingOriginals => {}
                         ProofReceipt::Rejected => return Ok(None),
                     }
+                }
+                RunnerRecord::IssueSteered(ack) => {
+                    if !coordination::confirm_issue_steer(&tx, &profile.runner_id, &ack)? {
+                        return Ok(None);
+                    }
+                    confirmed_operations.push(ack.event_id);
                 }
                 RunnerRecord::Control(ack) => {
                     if !super::control::acknowledge(&tx, &profile.runner_id, &ack)? {

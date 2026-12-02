@@ -90,6 +90,8 @@ pub struct Client {
 pub struct Turn {
     pub id: String,
     pub status: TurnStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_view: Option<String>,
     pub items: Vec<Value>,
     pub error: Option<TurnError>,
 }
@@ -201,6 +203,9 @@ pub trait TurnHandler {
     ) {
     }
     fn observed_user_message(&mut self, _client_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn observed_turn_history(&mut self, _turn: &Turn) -> Result<()> {
         Ok(())
     }
     fn started(&mut self, turn_id: &str) -> Result<()>;
@@ -904,6 +909,19 @@ impl Client {
     }
 
     pub fn steer(&mut self, thread: &str, turn: &str, operation: &str, text: &str) -> Result<bool> {
+        match self.steer_issue_input(thread, turn, operation, text) {
+            Err(error) if error.is::<RpcError>() => Ok(false),
+            result => result,
+        }
+    }
+
+    pub fn steer_issue_input(
+        &mut self,
+        thread: &str,
+        turn: &str,
+        operation: &str,
+        text: &str,
+    ) -> Result<bool> {
         match self.call(
             "turn/steer",
             json!({
@@ -918,7 +936,13 @@ impl Client {
                 );
                 Ok(true)
             }
-            Err(error) if error.is::<RpcError>() => Ok(false),
+            Err(error)
+                if error
+                    .downcast_ref::<RpcError>()
+                    .is_some_and(|rpc| matches!(rpc.code, -32600 | -32601 | -32602)) =>
+            {
+                Ok(false)
+            }
             Err(error) => Err(error),
         }
     }
@@ -1068,11 +1092,13 @@ impl Client {
                         history_due = Instant::now() + Duration::from_secs(10);
                         if let Ok(Some(turn)) =
                             self.find_turn(thread_id, turn_id.as_deref(), client_id)
-                            && turn.status != TurnStatus::InProgress
                         {
-                            // The synchronous history RPC can have queued usage
-                            // and other events while waiting for its response.
-                            history_terminal = Some(turn);
+                            handler.observed_turn_history(&turn)?;
+                            if turn.status != TurnStatus::InProgress {
+                                // The synchronous history RPC can have queued usage
+                                // and other events while waiting for its response.
+                                history_terminal = Some(turn);
+                            }
                         }
                         continue;
                     }
@@ -1472,6 +1498,7 @@ mod answer_tests {
         Turn {
             id: "turn".into(),
             status: TurnStatus::Completed,
+            items_view: None,
             items,
             error: None,
         }
@@ -1564,6 +1591,7 @@ mod answer_tests {
         let mut turn = Turn {
             id: "turn".into(),
             status: TurnStatus::Completed,
+            items_view: None,
             items: vec![
                 json!({"type":"userMessage", "text":"user input"}),
                 json!({"type":"agentMessage", "phase":"commentary", "text":"progress"}),

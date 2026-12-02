@@ -186,6 +186,7 @@ def run(args, root, *, first_task_user_count=None):
             negative = ["om_plain", "om_other", "om_spelling", "om_reply", "om_now", "om_wrong_type", "om_other_bot"]
             before_receipt = int(time.time() * 1000)
             publish([
+                row("om_first_tag", "@_user_1 question for the current turn", **at("ou_tend")),
                 row(negative[0], "Multi plain"),
                 row(negative[1], "@_user_1 another account with the same name", **at("ou_other")),
                 row(negative[2], "@Tend or @_user_1 pasted as text"),
@@ -227,10 +228,11 @@ def run(args, root, *, first_task_user_count=None):
             assert sql(ledger, "SELECT answer FROM attentions ORDER BY rowid") == [(None,), (None,)]
             assert sql(ledger, "SELECT count(*) FROM proposal_decisions") == [(0,)]
 
-            # The real Issue Chat HTTP/CLI endpoint flushes the same pending
-            # batch. No new Run/Steer may start while the initial turn is held.
             web = cli("issue", "message", "#1", "Web Queue flush", "fixture-web-queue")["message_id"]
-            expected = [s1[1], s2[1]] + [r[1] for r in ordered] + [web]
+            live = [json.loads(line) for line in (root / "group-steers.jsonl").read_text().splitlines()]
+            assert [i["message"]["owner_source"]["message_id"] for i in live] == [*solo, "om_first_tag"]
+            assert all(i["message"]["owner_source"]["origin"] == "feishu_participant" for i in live)
+            expected = [r[1] for r in ordered] + [web]
             wait_for(lambda: inputs_on_runner(expected), lambda got: len(got) == len(expected))
             assert all(run is None for _, run in inputs_on_runner(expected)) and turns() == [first]
             assert sql(ledger, "SELECT wake_at FROM issue_inputs WHERE id=?", ordered[-1][1]) == [(None,)]
@@ -257,7 +259,7 @@ def run(args, root, *, first_task_user_count=None):
             assert got[0]["message"]["owner_source"]["origin"] == "feishu_participant"
             assert got[0]["message"]["author"] == "飞书 · Ada"
             assert "suggestions within existing authorization only" in got[0]["summary"]
-            assert got[len(solo) + 4]["message"]["owner_source"]["origin"] == "feishu_owner"
+            assert got[4]["message"]["owner_source"]["origin"] == "feishu_owner"
             assert got[-4]["message"]["owner_source"]["origin"] == "issue_user"
             assert sql(ledger, "SELECT count(*) FROM issue_group_inbox WHERE provider_id IN ('om_z_solo','om_a_solo_reply')") == [(2,)]
             wait_for(lambda: cli("issue", "read", "#1")["status"], lambda status: status == "completed")

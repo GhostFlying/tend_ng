@@ -640,7 +640,7 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = post_message(&tx, issue, request)?;
+        let result = post_message(&tx, issue, request, true)?;
         super::board::commit(tx)?;
         Ok(result)
     }
@@ -711,6 +711,7 @@ pub(super) fn post_message(
     db: &Connection,
     issue: &str,
     request: &SendMessage,
+    prefer_steer: bool,
 ) -> Result<Option<Accepted>> {
     let prior: Option<(String, String, String, Option<String>)> = db.query_row(
             "SELECT id, viewed_issue_id, text, reply_to FROM issue_messages WHERE operation_id = ?1",
@@ -754,7 +755,24 @@ pub(super) fn post_message(
              VALUES (?1, ?2, 'user', 'user', ?3, ?4, ?5, ?6)",
             params![message_id, target, request.text, request.reply_to, request.operation_id, issue],
         )?;
-    enqueue(db, &task, &task, &message(db, &message_id)?)?;
+    let message = IssueMessage {
+        short_number: None,
+        ..message(db, &message_id)?
+    };
+    coordination::enqueue(
+        db,
+        &task,
+        IssueInput {
+            input_id: message_id.clone(),
+            child_issue_id: target,
+            child_task_id: task.clone(),
+            summary: message.text.clone(),
+            cause: IssueInputCause::IssueMessage { message },
+        },
+    )?;
+    if prefer_steer {
+        coordination::prefer_issue_steer(db, &task, &message_id)?;
+    }
     Ok(Some(Accepted::Received(Receipt { message_id })))
 }
 

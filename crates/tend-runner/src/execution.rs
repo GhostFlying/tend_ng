@@ -129,9 +129,17 @@ fn advance(mut store: Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         };
         if let Err(error) = &result
             && run.native_execution.is_some()
-            && !store.has_stop(&run.assignment.placement.assignment_id)?
+            && (!store.has_stop(&run.assignment.placement.assignment_id)?
+                || store.sending_issue_steer(&run.id)?.is_some())
         {
             eprintln!("Native turn for Run {} still unresolved: {error:#}", run.id);
+            return store.retry_native_turn(&run.id);
+        }
+        if let Ok(history) = &result
+            && let Some(input) = store.sending_issue_steer(&run.id)?
+            && let Err(error) = store.reconcile_issue_steer(&run.id, &input, history)
+        {
+            eprintln!("Cannot verify Issue input {input}: {error:#}");
             return store.retry_native_turn(&run.id);
         }
         settle(&mut store, run, &cwd, result, true)?;
@@ -747,6 +755,24 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             turn.status != TurnStatus::InProgress,
             "native turn is not terminal"
         );
+        if let Some(input) = store.sending_issue_steer(&run.id)? {
+            if turn
+                .items
+                .iter()
+                .any(|item| item["type"] == "userMessage" && item["clientId"] == input)
+            {
+                store.observe_issue_steer(&run.id, &input)?;
+            } else {
+                let history = app
+                    .find_turn(&thread_id, Some(&turn.id), &run.id)?
+                    .context("missing original turn for Issue Steer")?;
+                store.reconcile_issue_steer(&run.id, &input, &history)?;
+            }
+            anyhow::ensure!(
+                store.sending_issue_steer(&run.id)?.is_none(),
+                "native history has not confirmed the Issue Steer disposition"
+            );
+        }
         Ok(turn)
     })();
     // A terminal notification alone does not prove the managed process has
@@ -756,7 +782,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         store.release_empty_thread(&run.id, process)?;
     }
     if let Err(error) = &result
-        && !error.is::<StopRequested>()
+        && (!error.is::<StopRequested>() || store.sending_issue_steer(&run.id)?.is_some())
     {
         if may_have_started && !codex_app::rejected_turn_start(error) {
             eprintln!(
@@ -874,6 +900,16 @@ impl Handler<'_> {
                     }
                 }
             }
+        } else if let Some((input, payload)) = store.begin_issue_steer(&run.id, assignment)? {
+            match client.steer_issue_input(thread, turn, &input, &payload) {
+                Ok(true) => store.observe_issue_steer(&run.id, &input)?,
+                Ok(false) => store.queue_issue_steer(&run.id, &input)?,
+                Err(_) => {
+                    if let Ok(Some(history)) = client.find_turn(thread, Some(turn), &run.id) {
+                        store.reconcile_issue_steer(&run.id, &input, &history)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -970,7 +1006,16 @@ impl TurnHandler for Handler<'_> {
     }
 
     fn observed_user_message(&mut self, client_id: &str) -> Result<()> {
+        self.store.observe_issue_steer(&self.run.id, client_id)?;
         self.store.observe_steer(&self.run.id, client_id)
+    }
+
+    fn observed_turn_history(&mut self, turn: &Turn) -> Result<()> {
+        if let Some(input) = self.store.sending_issue_steer(&self.run.id)? {
+            self.store
+                .reconcile_issue_steer(&self.run.id, &input, turn)?;
+        }
+        Ok(())
     }
 
     fn controls(&mut self, client: &mut Client, thread: &str, turn: &str) -> Result<()> {

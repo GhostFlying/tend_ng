@@ -1445,6 +1445,67 @@ fn review_forwarding_stays_in_tend_and_an_explicit_work_reply_keeps_its_destinat
 }
 
 #[test]
+fn steered_question_changes_reply_scope_only_after_confirmed_delivery() -> Result<()> {
+    let (mut store, _) = setup()?;
+    let room = review_binding(&mut store, "issue", 17, "oc_a")?;
+    let mut keys = Vec::<String>::new();
+    for (id, thread) in [("om_first", "omt_first"), ("om_second", "omt_second")] {
+        store.ingest_group_message(
+            &room,
+            "oc_a",
+            Incoming {
+                thread: Some(thread),
+                ..input(id, true, "Which thread?", None)
+            },
+        )?;
+        keys.push(store.db.query_row(
+            "SELECT local_id FROM issue_group_inbox WHERE provider_id=?",
+            [id],
+            |row| row.get(0),
+        )?);
+    }
+    let mut run: protocol::RunObservation = serde_json::from_value(json!({
+        "event_id":"start","assignment_id":"assign","task_id":"task","run_id":"run",
+        "thread_id":"thread","turn_id":"turn","input_ids":[keys[0]],"phase":{"state":"started"}
+    }))?;
+    assert!(crate::store::run::apply(&store.db, "runner", &run)?);
+    coordination::prefer_issue_steer(&store.db, "task", &keys[1])?;
+    review::capture(&store.db, "issue", "before", "run", None, false)?;
+    let destination = |source: &str| -> Result<Option<String>> {
+        Ok(store.db.query_row(
+            "SELECT local_id FROM issue_review_routes WHERE source=?",
+            [source],
+            |row| row.get(0),
+        )?)
+    };
+    assert_eq!(destination("before")?.as_ref(), Some(&keys[0]));
+    let ack = protocol::IssueSteerReceipt {
+        event_id: "ack".into(),
+        assignment_id: "assign".into(),
+        input_id: keys[1].clone(),
+        run_id: "run".into(),
+    };
+    for _ in 0..2 {
+        assert!(coordination::confirm_issue_steer(
+            &store.db, "runner", &ack
+        )?);
+    }
+    review::capture(&store.db, "issue", "after", "run", None, false)?;
+    assert_eq!(destination("after")?, None);
+    run.event_id = "stop".into();
+    run.final_reply = Some("I received both questions.".into());
+    run.phase = serde_json::from_value(json!({"state":"stopped","outcome":"completed"}))?;
+    assert!(crate::store::run::apply(&store.db, "runner", &run)?);
+    assert_eq!(destination("stop")?, None);
+    let (reply_to, sources): (Option<String>,String) = store.db.query_row(
+        "SELECT m.reply_to,r.user_message_ids FROM issue_native_replies r JOIN issue_messages m ON m.id=r.message_id WHERE r.run_id='run'",
+        [], |row| Ok((row.get(0)?,row.get(1)?)))?;
+    assert_eq!(reply_to, None);
+    assert_eq!(serde_json::from_str::<Vec<String>>(&sources)?, keys);
+    Ok(())
+}
+
+#[test]
 fn failed_review_thread_preserves_order_without_blocking_another_thread() -> Result<()> {
     let (mut store, _) = setup()?;
     let b = review_binding(&mut store, "issue", 17, "oc_a")?;

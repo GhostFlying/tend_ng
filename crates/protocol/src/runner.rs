@@ -295,7 +295,16 @@ pub enum RunnerRecord {
     Run(RunObservation),
     Operation(WorkOperation),
     Control(crate::ControlAck),
+    IssueSteered(IssueSteerReceipt),
     Handoff(crate::HandoffProof),
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct IssueSteerReceipt {
+    pub event_id: String,
+    pub input_id: String,
+    pub run_id: String,
+    pub assignment_id: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -427,6 +436,8 @@ pub enum WorkAction {
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct IssueDelivery {
     pub assignment_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_run_id: Option<String>,
     #[serde(flatten)]
     pub input: IssueInput,
 }

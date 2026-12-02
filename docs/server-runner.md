@@ -219,6 +219,8 @@ Issue Chat 消息页用已有的 Run 引用呈现折叠入口。用户点开或�
 
 一期通过普通 API、页面定期查询和 Runner 定期通信完成 Chat、Attention、看板、通知及 Queue 和 Steer。Steer 的实际送达以运行该 Agent 的实例对目标回合的核验和回执为准。
 
+Issue 即时留言随原有序输入带可选 `steer_run_id`；旧 Runner 忽略该提示，继续 Queue。Runner 在原输入上持久记录发送尝试，明确送达才绑定原 Run 并以 `issue_steered` 回传，同一事务写出回执。回执重放不改变确认时间。原生响应不明时用 `clientUserMessageId` 查原 thread/turn 的完整记录，不重发，不因超时转 Queue。只有明确拒收、未尝试，或可核对的终态历史证明未收件时才走原队列。
+
 后续流式 Agent 体验从 App Server 的原生增量事件开始。Router 由 Server 直接转发，工作执行经 Runner 和 Server 转发。SSE 用于订阅指定执行的实时事件，具体转发端点在实现时确定。全屏干预的操作继续走普通 API 和持久投递。完整消息和业务回执按原身份持久保存，重连后可通过普通 API 重读。
 
 ## 首期验收

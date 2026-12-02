@@ -27,7 +27,7 @@ pub struct LocalRun {
 pub(super) fn create_tables(db: &Connection) -> Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
-        version <= 10,
+        version <= 11,
         "unsupported Runner database version {version}"
     );
     if version >= 1 {
@@ -57,6 +57,9 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
         }
         if version < 10 {
             migrate_category_choices(db)?;
+        }
+        if version < 11 {
+            super::issue_steer::create_tables(db)?;
         }
         return Ok(());
     }
@@ -121,6 +124,7 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
     migrate_shared_reviews(db)?;
     migrate_native_handoff(db)?;
     migrate_category_choices(db)?;
+    super::issue_steer::create_tables(db)?;
     Ok(())
 }
 
@@ -842,6 +846,8 @@ pub(super) fn decode_record(payload: &str, kind: &str) -> Result<RunnerRecord> {
         Ok(RunnerRecord::Handoff(serde_json::from_str(payload)?))
     } else if kind == "control" {
         Ok(RunnerRecord::Control(serde_json::from_str(payload)?))
+    } else if kind == "issue_steered" {
+        Ok(RunnerRecord::IssueSteered(serde_json::from_str(payload)?))
     } else {
         Ok(RunnerRecord::Operation(serde_json::from_str(payload)?))
     }

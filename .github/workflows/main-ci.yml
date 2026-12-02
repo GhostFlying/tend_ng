@@ -125,6 +125,7 @@ jobs:
           python3 -B tests/e2e/board_order.py target/release/tend-server target/release/tend
           python3 -B tests/e2e/board_browse.py target/release/tend-server
           python3 -B tests/e2e/issue_input_order.py target/release/tend-server
+          python3 -B tests/e2e/issue_default_steer.py target/release/tend-server target/release/tend target/release/tend-runner
           python3 -B tests/e2e/issue_input_receipts.py target/release/tend-server
           python3 -B tests/e2e/issue_business_deliveries.py target/release/tend-server
           cargo test --release --locked -p tend-server timeline_receipts

@@ -646,6 +646,7 @@ mod tests {
                 &Turn {
                     id: "native-turn".into(),
                     status: TurnStatus::Completed,
+                    items_view: None,
                     items: vec![json!({"type":"userMessage","clientId":client_id,"content":parts})],
                     error: None,
                 },

@@ -2,6 +2,7 @@ mod control;
 mod coordination;
 pub(crate) use coordination::bounded_background;
 mod handoff;
+mod issue_steer;
 mod reclaim;
 mod reconcile;
 pub mod run;

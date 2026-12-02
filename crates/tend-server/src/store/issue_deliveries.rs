@@ -307,14 +307,16 @@ fn read_issue(r: &Row<'_>, n: usize) -> rusqlite::Result<IssueDeliveryIssue> {
 // State is a read of the original input, never a state machine of its own.
 // A prepare/start failure can bind an input ID with no confirmed native turn.
 const RECEIPT_COLUMNS: &str = "
-    p.id,coalesce(p.payload->'message'->>'id',x.attention_source_message),p.payload->>'mode',p.payload->>'watch_id',
+    p.id,coalesce(p.payload->'message'->>'id',x.attention_source_message),
+    CASE WHEN s.receipt_id IS NOT NULL THEN 'steer' ELSE p.payload->>'mode' END,p.payload->>'watch_id',
     source.id,sn.number,source.title,p.payload->>'child_task_id',
     CASE WHEN p.payload->'message'->>'forwarded_from' IS NOT NULL THEN x.forward_run
         ELSE coalesce(p.payload->>'run_id',p.payload->'message'->>'run_id',op.operation->>'run_id') END,
     target.id,tn.number,target.title,p.task_id,x.enqueued_task,a.id,
     a.contract->'placement'->'agent'->>'id',p.run_id,x.enqueued_ms,
-    coalesce(received.recorded_ms,rm.created_at*1000),coalesce(x.due_ms,p.message_due_at),x.batch_key IS NOT NULL,
-    CASE WHEN r.task_id=p.task_id AND r.observation->>'thread_id' IS NOT NULL
+    coalesce(s.received_ms,received.recorded_ms,rm.created_at*1000),coalesce(x.due_ms,p.message_due_at),x.batch_key IS NOT NULL,
+    CASE WHEN s.receipt_id IS NOT NULL AND s.run_id=p.run_id THEN 'received'
+         WHEN r.task_id=p.task_id AND r.observation->>'thread_id' IS NOT NULL
             AND r.observation->>'turn_id' IS NOT NULL AND EXISTS (
                 SELECT 1 FROM json_each(r.observation,'$.input_ids') ids WHERE ids.value=p.id
          ) THEN 'received'
@@ -329,6 +331,7 @@ const RECEIPT_COLUMNS: &str = "
     p.payload->'message'->>'forwarded_from' IS NULL OR x.forward_run IS NOT NULL";
 const RECEIPT_JOINS: &str = "
     CROSS JOIN issue_inputs p ON p.id=x.input_id
+    LEFT JOIN issue_input_steers s ON s.input_id=p.id
     CROSS JOIN tasks t ON t.id=p.task_id
     CROSS JOIN issues target ON target.id=t.issue_id
     CROSS JOIN issue_short_numbers tn ON tn.issue_id=target.id

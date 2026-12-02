@@ -144,7 +144,8 @@ const REVIEW_GROUP_SCHEMA: i64 = 83;
 const TOKEN_MODEL_SAMPLE_SCHEMA: i64 = 84;
 const MAIN_PROCESSING_SCHEMA: i64 = 85;
 const GROUP_REPORT_COPIES_SCHEMA: i64 = 86;
-pub(crate) const SCHEMA_VERSION: i64 = GROUP_REPORT_COPIES_SCHEMA;
+const ISSUE_INPUT_STEER_SCHEMA: i64 = 87;
+pub(crate) const SCHEMA_VERSION: i64 = ISSUE_INPUT_STEER_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -502,6 +503,17 @@ impl Store {
         }
         if version < ISSUE_REVIEW_COMMENT_RECEIPTS_SCHEMA {
             issue_review_receipts::migrate(&tx)?;
+        }
+        if version < ISSUE_INPUT_STEER_SCHEMA {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS issue_input_steers(
+                input_id TEXT PRIMARY KEY REFERENCES issue_inputs(id),
+                run_id TEXT NOT NULL REFERENCES task_runs(id),
+                receipt_id TEXT UNIQUE, received_ms INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS issue_steer_receipts_by_run ON issue_input_steers(run_id)
+                WHERE receipt_id IS NOT NULL;",
+            )?;
         }
         issue_deliveries::initialize(&tx, version < ISSUE_BUSINESS_DELIVERY_SCHEMA)?;
         if version < MAIN_CHAT_CHANNELS_SCHEMA {

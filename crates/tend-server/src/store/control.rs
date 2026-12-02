@@ -450,7 +450,7 @@ impl Store {
             reply_to: None,
         };
         if !matches!(
-            super::issue_chat::post_message(&tx, &issue, &message)?,
+            super::issue_chat::post_message(&tx, &issue, &message, false)?,
             Some(Accepted::Received(_))
         ) {
             return Ok(ResultState::Conflict);

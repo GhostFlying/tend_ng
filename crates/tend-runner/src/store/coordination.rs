@@ -824,6 +824,7 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
     let IssueDelivery {
         assignment_id,
         input,
+        steer_run_id,
     } = delivery;
     let received_order: Option<i64> = db
         .query_row(
@@ -841,6 +842,17 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
          VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO NOTHING",
         params![input.input_id, assignment_id, input.child_issue_id, payload],
     )?;
+    if inserted != 0
+        && let Some(run) = steer_run_id
+        && matches!(&input.cause, IssueInputCause::IssueMessage { message } if message.id == input.input_id)
+    {
+        db.execute(
+            "INSERT INTO local_issue_steers(input_id,run_id,state)
+             SELECT ?1,id,'pending' FROM local_runs WHERE id=?2 AND assignment_id=?3
+               AND state='running' AND turn_id IS NOT NULL",
+            params![input.input_id, run, assignment_id],
+        )?;
+    }
     if inserted == 0 {
         let (original, prior_order, run_id): (String, i64, Option<String>) = db.query_row(
             "SELECT i.payload, a.rowid, i.run_id
@@ -961,7 +973,9 @@ fn compare_projection<T: Clone>(saved: &mut Option<T>, supplied: &Option<T>) -> 
 
 pub(super) fn run_inputs(db: &Connection, run: &str) -> Result<Vec<IssueInput>> {
     let mut statement =
-        db.prepare("SELECT payload FROM local_issue_inputs WHERE run_id = ?1 ORDER BY rowid")?;
+        db.prepare("SELECT payload FROM local_issue_inputs i WHERE run_id = ?1
+            AND NOT EXISTS(SELECT 1 FROM local_issue_steers s WHERE s.input_id=i.id AND s.state='delivered')
+            ORDER BY rowid")?;
     statement
         .query_map([run], |row| row.get::<_, String>(0))?
         .map(|row| Ok(serde_json::from_str(&row?)?))
@@ -1145,6 +1159,7 @@ mod feishu_group_tests {
              INSERT INTO local_runs VALUES('run');",
         )?;
         create_tables(&db)?;
+        super::super::issue_steer::create_tables(&db)?;
         let original: IssueDelivery = serde_json::from_value(json!({
             "assignment_id":"assignment", "input_id":"feedback", "child_issue_id":"issue",
             "child_task_id":"task", "kind":"issue_message", "summary":"Original Feishu quote.",

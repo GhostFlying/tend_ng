@@ -96,13 +96,13 @@ pub(super) fn record(db: &Connection, run: &RunObservation) -> Result<()> {
     super::feishu_groups::review::capture(db, "", &run.event_id, &run.run_id, None, false)?;
     // Use the exact consumed inputs; several questions may be batched in a turn.
     let user_messages: String = db.query_row(
-        "SELECT json_group_array(m.id ORDER BY ids.key) FROM json_each(?1) ids
-         JOIN issue_inputs input ON input.id = ids.value
+        &format!("WITH consumed AS ({}) SELECT json_group_array(m.id ORDER BY ids.phase,ids.seq) FROM consumed ids
+         JOIN issue_inputs input ON input.id = ids.id
          JOIN issue_messages m ON m.id = json_extract(input.payload, '$.message.id')
          JOIN tasks t ON t.id = input.task_id AND t.issue_id = m.issue_id
-         WHERE input.run_id = ?2 AND json_extract(input.payload, '$.kind') = 'issue_message'
-           AND m.kind = 'user'",
-        params![serde_json::to_string(&run.input_ids)?, run.run_id],
+         WHERE input.run_id = :run AND json_extract(input.payload, '$.kind') = 'issue_message'
+           AND m.kind = 'user'",super::coordination::CONSUMED_INPUTS),
+        rusqlite::named_params! {":run": run.run_id},
         |row| row.get(0),
     )?;
     db.execute(
