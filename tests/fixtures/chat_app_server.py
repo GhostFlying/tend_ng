@@ -473,6 +473,9 @@ for line in sys.stdin:
                             assert "in this Discussion before the handoff" in denied["error"]
                 assert fixture_call("tend_read_handoff_source", {"before": 2**63 - 1}) == page
                 answer = "Router 已收到讨论转交，可以在已授权范围内协助。"
+                if "只同步仓库归属设计" in str(page):
+                    assert "每轮是否注入仓库 ID 仍待定" in str(page) and "LATER_INPUT" not in str(page)
+                    answer = "已收到设计结论，每轮是否注入仓库 ID 仍待定。"
                 if "Fixture final instruction for authorized handoff" in str(page):
                     assert page["next_before"], "the original instruction should be on an older page"
                     more = fixture_call("tend_read_handoff_source", {"before": page["next_before"]})

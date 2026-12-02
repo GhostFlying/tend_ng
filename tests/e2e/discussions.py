@@ -19,7 +19,7 @@ from chat import lose_first_response, seed_archived_input, server, wait_for
 from issue_chat import TESTS, WEB, free_port, prepare
 
 DRAFT_TEXT = "讨论转交 · 上下文摘要。"
-ROUTER_REPLY = "Router 已收到核对后的转交，先确认下一步。"
+ROUTER_REPLY = "Router 已收到讨论转交，可以在已授权范围内协助。"
 FIRST_ANSWER = "可以。先区分要讨论的想法与之后可能交给 Router 的工作。"
 INTRO = "Fixture repository: quickstart command."
 
@@ -76,6 +76,8 @@ def setup(root, inspect):
     }))
     settings = root / "runner.json"
     data = json.loads(settings.read_text())
+    subprocess.run(["git", "clone", "--quiet", root / "source", root / "example-docs"], check=True)
+    data["repos"].append({"id": "example-docs", "path": "example-docs"})
     data["repos"].append({"id": "outside-only", "path": "missing-checkout"})
     settings.write_text(json.dumps(data))
     github = root / "fixture-gh"
@@ -377,8 +379,8 @@ def main():
             revived = "Continue after legacy binding loss"
             say(chat, revived, FIRST_ANSWER)
             assert_scope(revived, original)
-            assert sql(native, "SELECT id, found FROM resumes ORDER BY rowid DESC LIMIT 2") == [
-                (original, 1), (missing_legacy_retry, 0)]
+            assert sql(native, "SELECT id, found FROM resumes ORDER BY rowid DESC LIMIT 1") == [(original, 1)]
+            assert not sql(native, "SELECT id FROM resumes WHERE id=?", missing_legacy_retry)
             assert sql(native, "SELECT id FROM threads") == [(original,)]
             assert sql(db, "SELECT thread_id, model FROM router_threads WHERE chat_id=?", chat) == [(original, None)]
             [(context,)] = sql(native, "SELECT context FROM turns WHERE text=?", revived)
@@ -503,6 +505,7 @@ def main():
                 receipt = cli(*send, at=proxy)
                 assert receipt == posted[0][2]
             assert receipt == cli(*send)
+            assert cli("discussion","handoff-now",chat)["request"]["message_id"] == receipt["message_id"]
             cli(*send[:3],json.dumps({**body,"goal":"冲突"}),"send-once",error="HTTP 409")
             main = wait_for(lambda: messages("main"), lambda rows: any(row["text"] == ROUTER_REPLY for row in rows))
             handoffs = [row for row in main if row["text"].startswith(DRAFT_TEXT)]
@@ -561,6 +564,21 @@ def main():
             assert messages(chat)[:len(saved_messages)] == saved_messages
             before_archive = {**cli("discussion", "read", chat), "archived": False}
             saved_messages = messages(chat)
+
+            lookup = cli("discussion", "create")["chat_id"]
+            say(lookup, "查找登记仓库 /tmp/arbitrary", "unknown")
+            say(lookup, "查找登记仓库 e", "ambiguous")
+            assert not cli("discussion", "read", lookup)["references"]
+            lookup_prompt = "关联 example 仓库并查阅 README"
+            source = say(lookup, lookup_prompt, INTRO)["id"]
+            assert len([r for r in messages(lookup) if r["reply_to"] == source]) == 1
+            turns = sql(native, "SELECT thread_id,roots FROM turns WHERE text=? ORDER BY rowid", lookup_prompt)
+            assert len(turns) == 2 and turns[0][0] == turns[1][0]
+            assert [json.loads(row[1]) for row in turns] == [[], [str(checkout)]]
+            [saved] = cli("discussion", "read", lookup)["references"]
+            assert saved == attach(lookup, kind="repo", repo_id="example")
+            assert len(cli("discussion", "read", lookup)["references"]) == 1
+            print("PASS unique registered lookup, same-input continuation and scoped read, ambiguity and unknown repository")
 
             # The inspection tests are done. Release the fixture worker before the
             # browser waits for the normal detail polling cadence.

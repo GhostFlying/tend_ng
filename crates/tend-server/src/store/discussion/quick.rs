@@ -10,7 +10,7 @@ use protocol::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-const PROMPT: &str = "Write the Main Chat handoff message for this standalone discussion. Use the whole relevant discussion within Tend's request boundary, using the saved history tool when earlier context is missing. Write directly to the Main Chat assistant: convey the user's established intent and final outcome as a standalone request, a conclusion to share, or a specific decision they want help with. Do not retell the discussion or use fixed headings or a form. Include only reasons, actual constraints and unresolved choices necessary for the next step. Ignore unrelated last turns, examples, UI/button prompts and the act of transferring; none is a new goal or authorization. Distinguish the user's decisions from the assistant's suggestions and use only real user messages as evidence of authorization. Do not infer a target Issue or turn exploration, a report, or a request for help deciding into an instruction to implement. Where scope matters, state exactly what the user authorized and where it stops. Tend adds the reference list and authorization notice separately. Return only the natural-language message in the user's language, with no JSON, template, or code fence. An explicitly selected Feishu suggestion is substantive context even without a user prompt. Otherwise, if there is nothing substantive to carry over, return exactly TEND_NO_HANDOFF.";
+const PROMPT: &str = "Write the Main Chat handoff message for this standalone discussion. Use the whole relevant discussion within Tend's request boundary, using the saved history tool when earlier context is missing. Write directly to the Main Chat assistant: convey the user's established intent and final outcome as a standalone request, a conclusion to share, or a specific decision they want help with. Do not retell the discussion or use fixed headings or a form. Quote the user's relevant original words with their source message links. Convey the final decision or action plan, supporting evidence and the next step the user actually wants from Main Chat. For a sync-only request carry open items as context without requesting a decision. Include only reasons, actual constraints and unresolved choices necessary for the next step. Ignore unrelated last turns, examples, UI/button prompts and the act of transferring; none is a new goal or authorization. Distinguish the user's decisions from the assistant's suggestions and use only real user messages as evidence of authorization. Do not infer a target Issue or turn exploration, a report, or a request for help deciding into an instruction to implement. Where scope matters, state exactly what the user authorized and where it stops. Tend adds the reference list and authorization notice separately. Return only the natural-language message in the user's language, with no JSON, template, or code fence. An explicitly selected Feishu suggestion is substantive context even without a user prompt. Otherwise, if there is nothing substantive to carry over, return exactly TEND_NO_HANDOFF.";
 
 pub(super) fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -32,6 +32,8 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
 pub struct QuickInput {
     pub operation_id: String,
     pub after_attempt: i64,
+    pub missing_final: bool,
+    pub edited: bool,
     pub references: Vec<DiscussionReference>,
     pub native_thread_id: Option<String>,
     pub native_turn_frontier: Option<String>,
@@ -69,20 +71,39 @@ fn native_frontier(db: &Connection, chat: &str) -> Result<(Option<String>, Optio
 }
 
 fn current_operation(db: &Connection, chat: &str) -> Result<String> {
-    let prompt: Option<String> = db
+    operation_for_prompt(db, chat, latest_prompt(db, chat)?)
+}
+
+pub(super) fn latest_prompt(db: &Connection, chat: &str) -> Result<Option<i64>> {
+    Ok(db
         .query_row(
             &format!(
-                "SELECT m.id FROM chat_messages m WHERE m.chat_id=?1 AND {REAL_PROMPT}
-                 ORDER BY m.seq DESC LIMIT 1"
+                "SELECT m.seq FROM chat_messages m WHERE m.chat_id=?1 AND {REAL_PROMPT}
+           ORDER BY m.seq DESC LIMIT 1"
             ),
             [chat],
-            |row| row.get(0),
+            |r| r.get(0),
         )
-        .optional()?;
-    Ok(format!(
-        "discussion-handoff-{}",
-        prompt.as_deref().unwrap_or(chat)
-    ))
+        .optional()?)
+}
+
+pub(super) fn operation_for_prompt(
+    db: &Connection,
+    chat: &str,
+    anchor: Option<i64>,
+) -> Result<String> {
+    let id = if let Some(seq) = anchor {
+        db.query_row(
+            &format!(
+                "SELECT id FROM chat_messages m WHERE m.chat_id=?1 AND m.seq=?2 AND {REAL_PROMPT}"
+            ),
+            params![chat, seq],
+            |r| r.get::<_, String>(0),
+        )?
+    } else {
+        chat.to_owned()
+    };
+    Ok(format!("discussion-handoff-{id}"))
 }
 
 pub(in crate::store) fn quick_status(
@@ -122,11 +143,13 @@ pub(in crate::store) fn quick_status(
     })
 }
 
-pub(super) const HANDOFF_NOTICE: &str = "讨论转交 · 上下文摘要。不是新的实施授权或命令。仅按原讨论中用户已明确授权的范围推进；待定事项先与用户确认。";
+pub(super) const HANDOFF_NOTICE: &str = "讨论转交 · 上下文摘要。不是新的实施授权或命令。仅按原讨论中用户已明确授权的范围推进；待定事项保留在原授权范围内。";
 
 pub struct HandoffSource {
     pub chat_id: String,
     pub before: i64,
+    pub anchor: Option<i64>,
+    pub reviewed: bool,
 }
 
 impl HandoffSource {
@@ -152,6 +175,15 @@ pub(in crate::store) fn request_quick_in_tx(
     db: &Connection,
     chat: &str,
     request: &DiscussionQuickRequest,
+) -> Result<Change<DiscussionQuickHandoff>> {
+    request_for_prompt(db, chat, request, latest_prompt(db, chat)?)
+}
+
+pub(super) fn request_for_prompt(
+    db: &Connection,
+    chat: &str,
+    request: &DiscussionQuickRequest,
+    anchor: Option<i64>,
 ) -> Result<Change<DiscussionQuickHandoff>> {
     let operation = &request.operation_id;
     let original = quick_status(db, chat, operation)?;
@@ -179,7 +211,9 @@ pub(in crate::store) fn request_quick_in_tx(
             )?;
         }
     } else {
-        if request.retry_generation.is_some() || current_operation(db, chat)? != *operation {
+        if request.retry_generation.is_some()
+            || operation_for_prompt(db, chat, anchor)? != *operation
+        {
             return Ok(Change::Conflict);
         }
         let used: bool = db.query_row(
@@ -194,6 +228,7 @@ pub(in crate::store) fn request_quick_in_tx(
         let (thread, frontier) = native_frontier(db, chat)?;
         let draft_id = protocol::new_id();
         insert_draft_input(db, chat, &draft_id, false, PROMPT)?;
+        super::actions::pin_source(db, &draft_id, anchor)?;
         db.execute(
                 "INSERT INTO discussion_quick_handoffs(operation_id,draft_id,references_snapshot,native_thread_id,native_turn_frontier)
                  VALUES(?1,?2,?3,?4,?5)",
@@ -233,15 +268,62 @@ impl Store {
         Ok(receipt)
     }
 
+    pub fn queue_turn_handoff(
+        &mut self,
+        chat: &str,
+        anchor: i64,
+    ) -> Result<DiscussionQuickHandoff> {
+        let (tx, clock) = timing::begin(&mut self.db, "discussion_turn_handoff")?;
+        let operation_id = operation_for_prompt(&tx, chat, Some(anchor))?;
+        let request = DiscussionQuickRequest {
+            operation_id,
+            retry_generation: None,
+        };
+        let Change::Ok(receipt) = request_for_prompt(&tx, chat, &request, Some(anchor))? else {
+            anyhow::bail!("turn handoff operation conflicts with an existing request")
+        };
+        tx.execute(
+            "UPDATE discussion_action_sources SET requires_final=1
+            WHERE draft_id=(SELECT draft_id FROM discussion_quick_handoffs WHERE operation_id=?1)",
+            [&request.operation_id],
+        )?;
+        timing::commit(tx, clock)?;
+        Ok(receipt)
+    }
+
     pub fn quick_input(&self, message: &str) -> Result<Option<QuickInput>> {
-        self.db.query_row(
-            "SELECT q.operation_id,q.after_attempt,q.references_snapshot,q.native_thread_id,q.native_turn_frontier FROM discussion_drafts d
-               JOIN discussion_quick_handoffs q ON q.draft_id=d.id WHERE d.message_id=?1",
-            [message],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get(3)?, r.get(4)?)),
-        ).optional()?.map(|(operation_id, after_attempt, raw, native_thread_id, native_turn_frontier)| {
-            Ok(QuickInput { operation_id, after_attempt, references: serde_json::from_str(&raw)?, native_thread_id, native_turn_frontier })
-        }).transpose()
+        let row = self.db.query_row(
+            "SELECT q.operation_id,q.after_attempt,q.references_snapshot,q.native_thread_id,q.native_turn_frontier,
+                    s.requires_final IS 1 AND NOT EXISTS(SELECT 1 FROM chat_messages reply
+                       WHERE reply.reply_to=trigger.id AND reply.operation_id IS NULL AND trim(reply.text)!=''),
+                    EXISTS(SELECT 1 FROM discussion_edit_sends e WHERE e.quick_operation=q.operation_id AND e.body IS NOT NULL)
+               FROM discussion_drafts d JOIN discussion_quick_handoffs q ON q.draft_id=d.id
+               LEFT JOIN discussion_action_sources s ON s.draft_id=d.id
+               LEFT JOIN chat_messages trigger ON trigger.seq=s.prompt_seq WHERE d.message_id=?1",
+            [message], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_,String>(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        ).optional()?;
+        row.map(
+            |(
+                operation_id,
+                after_attempt,
+                raw,
+                native_thread_id,
+                native_turn_frontier,
+                missing_final,
+                edited,
+            )| {
+                Ok(QuickInput {
+                    operation_id,
+                    after_attempt,
+                    references: serde_json::from_str(&raw)?,
+                    native_thread_id,
+                    native_turn_frontier,
+                    missing_final,
+                    edited,
+                })
+            },
+        )
+        .transpose()
     }
 
     pub fn finish_quick_handoff(&mut self, seq: i64, quick: &QuickInput, body: &str) -> Result<()> {
@@ -291,10 +373,12 @@ impl Store {
         Ok(self.db.query_row(
             "SELECT h.chat_id, q.operation_id IS NOT NULL,
                     json_extract(h.intent, '$.route_with_source') IS 1, m.seq,
-                    EXISTS(SELECT 1 FROM feishu_handoff_bridges b WHERE b.chat_id=h.chat_id)
+                    EXISTS(SELECT 1 FROM feishu_handoff_bridges b WHERE b.chat_id=h.chat_id), CASE WHEN s.draft_id IS NOT NULL THEN COALESCE(s.prompt_seq,0) END, dest.seq,json_extract(h.intent, '$.mode') IS 'edited'
                FROM discussion_handoffs h JOIN discussion_drafts d ON d.id=h.draft_id
                JOIN chat_messages m ON m.id=d.message_id
-               LEFT JOIN discussion_quick_handoffs q ON q.draft_id=h.draft_id WHERE h.message_id=?1",
+               LEFT JOIN discussion_quick_handoffs q ON q.draft_id=h.draft_id
+               LEFT JOIN discussion_action_sources s ON s.draft_id=h.draft_id
+               JOIN chat_messages dest ON dest.id=h.message_id WHERE h.message_id=?1",
             [message],
             |r| {
                 let chat_id = r.get(0)?;
@@ -302,7 +386,7 @@ impl Store {
                     HandoffMode::Manual(chat_id)
                 } else if r.get::<_, bool>(2)? {
                     HandoffMode::WithSource {
-                        source: HandoffSource { chat_id, before: r.get(3)? },
+                        source: HandoffSource { chat_id, reviewed:r.get(7)?, anchor: r.get(5)?, before: if r.get::<_,Option<i64>>(5)?.is_some() { r.get(6)? } else {r.get(3)?} },
                         feishu_bridge: r.get(4)?,
                     }
                 } else {
@@ -313,7 +397,8 @@ impl Store {
     }
 
     pub fn handoff_history(&self, source: &HandoffSource, before: i64) -> Result<Value> {
-        let mut page = self.discussion_history(&source.chat_id, before.min(source.before))?;
+        let mut page =
+            self.discussion_source_page(&source.chat_id, before.min(source.before), source.anchor)?;
         if let Some(messages) = page["messages"].as_array_mut() {
             for message in messages {
                 if let Some(id) = message["id"].as_str() {
@@ -338,7 +423,7 @@ impl Store {
         let mut messages = Vec::with_capacity(ids.len());
         for id in ids {
             let Some(message) = statement
-                .query_row(params![id, source.chat_id, source.before], |r| {
+                .query_row(params![id, source.chat_id, source.anchor.map_or(source.before, |seq| seq + 1)], |r| {
                     let id = r.get::<_, String>(0)?;
                     Ok(json!({"message_id": id, "href": source.message_href(&id),
                         "text": r.get::<_, String>(1)?, "reply_to": r.get::<_, Option<String>>(2)?}))

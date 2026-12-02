@@ -495,6 +495,7 @@ function DiscussionView({
             <QuickHandoffControl
               chat={chat}
               revision={revision}
+              unsettled={meta.unsettled_handoffs}
               onSent={refreshDetail}
               render={({ action, status }) => (
                 <>

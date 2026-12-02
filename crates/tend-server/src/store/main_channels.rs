@@ -433,7 +433,11 @@ impl Store {
         {
             use super::discussion::HandoffMode;
             return Ok(Some(match source {
-                HandoffMode::Manual(_) => "你 · 来自讨论",
+                HandoffMode::Manual(_)
+                | HandoffMode::WithSource {
+                    source: super::discussion::HandoffSource { reviewed: true, .. },
+                    ..
+                } => "你 · 来自讨论",
                 HandoffMode::WithSource {
                     feishu_bridge: true,
                     ..
