@@ -351,6 +351,22 @@
   border-radius: 10px;
   padding: 12px;
 }
+.discussion-reference-controls {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--bg);
+}
+.discussion-reference-controls button {
+  min-height: 32px;
+  padding-inline: 8px;
+}
+.discussion-bar:has(.discussion-reference-panel) {
+  scroll-padding-top: 56px;
+}
 .discussion-reference-panel label,
 .discussion-handoff-form label:not(.discussion-handoff-references label) {
   display: grid;
@@ -613,6 +629,7 @@
   .discussion-more-actions .discussion-mode {
     flex-basis: 100%;
   }
+  .discussion-reference-controls button,
   .discussion-more-actions :is(button, a),
   .discussion-title-edit button,
   .discussion-quick-status button,

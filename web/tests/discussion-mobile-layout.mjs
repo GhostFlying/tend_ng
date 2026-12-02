@@ -548,6 +548,183 @@ async function verifyToolbarEdges(browser, url) {
   }
 }
 
+async function verifyMaterialPanel(browser, url, mobile) {
+  const page = await browser.newPage({
+    viewport: mobile ? viewport : { width: 1280, height: 840 },
+    isMobile: mobile,
+    hasTouch: mobile,
+  });
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const interact = (button) => (mobile ? button.tap() : button.click());
+  try {
+    await page.route("**/discussions/candidates?*", (route) =>
+      route.fulfill({
+        json: {
+          repos: ["lynx", "tend_ng"],
+          issues: Array.from({ length: 24 }, (_, index) => ({
+            issue_id: "material-" + index,
+            short_number: 265 - index,
+            title: "讨论页资料与消息记录",
+          })),
+        },
+      }),
+    );
+    await page.goto(url);
+    const editor = page.getByRole("textbox", { name: "在讨论中发消息" });
+    await editor.fill(draft);
+    const more = page.getByRole("button", { name: "更多讨论操作" });
+    if (mobile) await interact(more);
+    const open = page.getByRole("button", { name: "附加资料", exact: true });
+    const panel = page.getByRole("region", { name: "附加资料" });
+    await interact(open);
+    const search = panel.getByRole("textbox", { name: "查找仓库或 Issue" });
+    await panel.getByRole("button", { name: "tend_ng 仓库" }).waitFor();
+    const close = panel.getByRole("button", { name: "收起附加资料" });
+    const toolbar = page.locator(".discussion-bar");
+    await toolbar.evaluate((bar) => {
+      bar.scrollTop = bar.scrollHeight;
+    });
+    assert.ok(await toolbar.evaluate((bar) => bar.scrollTop > 0));
+    assert.ok(
+      await close.evaluate((button) => {
+        const { x, y, width, height } = button.getBoundingClientRect();
+        return button.contains(
+          document.elementFromPoint(x + width / 2, y + height / 2),
+        );
+      }),
+      "close stays visible after scrolling through a long panel",
+    );
+    await toolbar.evaluate((bar) => {
+      const input = bar.querySelector(".discussion-reference-panel input");
+      const barTop = bar.getBoundingClientRect().top;
+      const inputTop = input.getBoundingClientRect().top;
+      bar.scrollTop += inputTop - barTop + 4;
+    });
+    await close.focus();
+    await page.keyboard.press("Tab");
+    assert.ok(
+      await search.evaluate((input) => input === document.activeElement),
+      "Tab reaches the search field",
+    );
+    const unobstructed = (target) =>
+      target.evaluate((element) => {
+        const controls = element
+          .closest(".discussion-reference-panel")
+          .querySelector(".discussion-reference-controls");
+        const { top, height } = element.getBoundingClientRect();
+        const controlsBottom = controls.getBoundingClientRect().bottom;
+        return (
+          top >= controlsBottom &&
+          element.contains(
+            document.elementFromPoint(
+              element.getBoundingClientRect().left +
+                element.getBoundingClientRect().width / 2,
+              top + height / 2,
+            ),
+          )
+        );
+      });
+    assert.ok(
+      await unobstructed(search),
+      "the sticky close row does not cover the focused search field",
+    );
+    const firstRepo = panel.getByRole("button", { name: "lynx 仓库" });
+    await page.keyboard.press("Tab");
+    assert.ok(
+      await firstRepo.evaluate((button) => button === document.activeElement),
+      "Tab reaches the first reference choice",
+    );
+    assert.ok(
+      await unobstructed(firstRepo),
+      "the sticky close row does not cover the focused choice",
+    );
+    const dispatchEscape = (target, init) =>
+      target.evaluate(
+        (element, options) =>
+          element.dispatchEvent(
+            new globalThis.KeyboardEvent("keydown", {
+              key: "Escape",
+              bubbles: true,
+              ...options,
+            }),
+          ),
+        init,
+      );
+    await dispatchEscape(firstRepo, { repeat: true });
+    await dispatchEscape(firstRepo, { isComposing: true });
+    assert.equal(
+      await panel.isVisible(),
+      true,
+      "repeated and composing Escape events keep the panel open",
+    );
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "hidden" });
+    assert.ok(
+      await open.evaluate((button) => button === document.activeElement),
+    );
+    assert.equal(await editor.inputValue(), draft);
+    if (mobile) {
+      assert.equal(await more.getAttribute("aria-expanded"), "true");
+      await page.keyboard.press("Escape");
+      assert.equal(await more.getAttribute("aria-expanded"), "false");
+      assert.ok(
+        await more.evaluate((button) => button === document.activeElement),
+      );
+      await interact(more);
+    }
+    await interact(open);
+    await panel.getByRole("button", { name: "tend_ng 仓库" }).waitFor();
+    if (process.env.TEND_SCREENSHOTS) {
+      await page.screenshot({
+        path: join(
+          process.env.TEND_SCREENSHOTS,
+          `materials-${mobile ? "mobile" : "desktop"}-open.png`,
+        ),
+        scale: "css",
+      });
+    }
+    await interact(page.getByRole("button", { name: "收起资料", exact: true }));
+    await panel.waitFor({ state: "hidden" });
+    if (mobile) await interact(page.getByRole("button", { name: /^引用资料/ }));
+    const attached = page.getByRole("list", { name: "已附加资料" });
+    assert.equal(
+      await attached.getByRole("link").count(),
+      detail.references.length,
+    );
+    assert.equal(await editor.inputValue(), draft);
+    if (process.env.TEND_SCREENSHOTS) {
+      await page.screenshot({
+        path: join(
+          process.env.TEND_SCREENSHOTS,
+          `materials-${mobile ? "mobile" : "desktop"}-closed.png`,
+        ),
+        scale: "css",
+      });
+    }
+    if (!mobile) {
+      await interact(open);
+      await panel.getByRole("button", { name: "tend_ng 仓库" }).waitFor();
+      await page.setViewportSize(viewport);
+      await more.waitFor({ state: "visible" });
+      assert.equal(
+        await open.isVisible(),
+        false,
+        "the narrow layout hides the inactive toolbar entry",
+      );
+      await search.press("Escape");
+      await panel.waitFor({ state: "hidden" });
+      assert.ok(
+        await more.evaluate((button) => button === document.activeElement),
+        "focus falls back to the visible more-actions entry",
+      );
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+}
+
 async function verifyDesktopRename(browser, url) {
   const page = await browser.newPage({
     viewport: { width: 1280, height: 840 },
@@ -712,6 +889,8 @@ try {
   const after = await verify(browser, url, false);
   await verifyToolbarEdges(browser, url);
   await verifyDesktopRename(browser, url);
+  await verifyMaterialPanel(browser, url, false);
+  await verifyMaterialPanel(browser, url, true);
   await verifyKeyboardResizeEdges(browser, url);
   const before = base ? await verify(browser, base.url, true) : null;
   if (before) {

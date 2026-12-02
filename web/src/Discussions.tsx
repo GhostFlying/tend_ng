@@ -222,6 +222,8 @@ function DiscussionView({
   const bar = useRef<HTMLElement>(null);
   const timeline = useRef<HTMLElement>(null);
   const moreButton = useRef<HTMLButtonElement>(null);
+  const pickerButton = useRef<HTMLButtonElement>(null);
+  const pickerId = useId();
   const moreId = useId();
   const referencesId = useId();
   const { revealHeader, beforeTimelinePosition } = useDiscussionPhoneLayout(
@@ -369,6 +371,15 @@ function DiscussionView({
     }
   }
 
+  function closePicker() {
+    setPicker(false);
+    if (pickerButton.current?.getClientRects().length) {
+      pickerButton.current.focus();
+    } else {
+      moreButton.current?.focus();
+    }
+  }
+
   if (!meta)
     return (
       <main className="lane discussion-index">
@@ -399,11 +410,20 @@ function DiscussionView({
           !!error
         }
         onKeyDown={(event) => {
-          if (event.key !== "Escape" || !more) return;
-          event.stopPropagation();
-          setMore(false);
-          setPicker(false);
-          moreButton.current?.focus();
+          if (
+            event.key !== "Escape" ||
+            event.repeat ||
+            event.nativeEvent.isComposing
+          )
+            return;
+          if (picker) {
+            event.stopPropagation();
+            closePicker();
+          } else if (more) {
+            event.stopPropagation();
+            setMore(false);
+            moreButton.current?.focus();
+          }
         }}
       >
         <div className="lane discussion-bar-inner">
@@ -534,10 +554,12 @@ function DiscussionView({
                     <button
                       className="discussion-secondary"
                       type="button"
+                      ref={pickerButton}
+                      aria-controls={picker ? pickerId : undefined}
                       aria-expanded={picker}
                       onClick={() => setPicker((value) => !value)}
                     >
-                      附加资料
+                      {picker ? "收起资料" : "附加资料"}
                     </button>
                     <button
                       className="discussion-secondary discussion-archive-action"
@@ -625,7 +647,9 @@ function DiscussionView({
               </ul>
             </details>
           )}
-          {picker && <ReferencePanel add={add} />}
+          {picker && (
+            <ReferencePanel id={pickerId} add={add} onClose={closePicker} />
+          )}
         </div>
       </section>
       <Chat
@@ -720,7 +744,16 @@ function ReferencePicker({
   );
 }
 
-function ReferencePanel({ add }: { add: (source: Source) => Promise<void> }) {
+function ReferencePanel({
+  id,
+  add,
+  onClose,
+}: {
+  id: string;
+  add: (source: Source) => Promise<void>;
+  onClose: () => void;
+}) {
+  const searchId = useId();
   const [query, setQuery] = useState("");
   const [choices, setChoices] = useState<WorkspaceChoice[] | null>(null);
   const [opened, setOpened] = useState<IssueChoice | null>(null);
@@ -758,15 +791,28 @@ function ReferencePanel({ add }: { add: (source: Source) => Promise<void> }) {
     }
   }
   return (
-    <div className="discussion-reference-panel">
-      <label>
-        查找仓库或 Issue{" "}
-        <input
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="输入名称或 #编号"
-        />
-      </label>
+    <section
+      id={id}
+      className="discussion-reference-panel"
+      aria-label="附加资料"
+    >
+      <div className="discussion-reference-controls">
+        <label htmlFor={searchId}>查找仓库或 Issue</label>
+        <button
+          className="text-button"
+          type="button"
+          onClick={onClose}
+          aria-label="收起附加资料"
+        >
+          收起
+        </button>
+      </div>
+      <input
+        id={searchId}
+        value={query}
+        onChange={(event) => setQuery(event.target.value)}
+        placeholder="输入名称或 #编号"
+      />
       <ReferencePicker query={query} onChoose={add} />
       <form
         className="discussion-inline-form"
@@ -839,7 +885,7 @@ function ReferencePanel({ add }: { add: (source: Source) => Promise<void> }) {
           {error}
         </p>
       )}
-    </div>
+    </section>
   );
 }
 
