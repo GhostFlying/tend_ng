@@ -17,6 +17,8 @@ const USAGE: &str = "Usage:
   tend feishu-suggestions restore-chat <oc_chat_id>
   tend feishu-suggestions discuss <oc_chat_id> <item> <revision> [existing-chat]
   tend feishu-suggestions handoff <oc_chat_id> <item> <revision>
+  tend feishu-suggestions input-status <main-message-id>
+  tend feishu-suggestions input-retry <main-message-id> <input-seq> <failed-generation>
   tend feishu-suggestions handoff-status <oc_chat_id> <item> <revision>
   tend feishu-suggestions handoff-retry <oc_chat_id> <item> <revision> <failed-generation>
 
@@ -72,6 +74,17 @@ pub fn run(args: &[String]) -> Result<()> {
             };
             super::checked(request.call())?
         }
+        ["input-status", message] if valid_id(message) => super::checked(
+            http.get(&format!("{root}/handoff-inputs/{message}"))
+                .set("Authorization", &auth)
+                .call(),
+        )?,
+        ["input-retry", message, seq, generation] if valid_id(message) => super::send(
+            &http,
+            &format!("{root}/handoff-inputs/{message}"),
+            &auth,
+            &json!({"input_seq":positive(seq)?, "generation":positive(generation)?}),
+        )?,
         ["sync"] => super::send(&http, &format!("{root}/sync"), &auth, &json!({}))?,
         ["ignored-chats"] => super::checked(
             http.get(&format!("{root}/ignored-chats"))

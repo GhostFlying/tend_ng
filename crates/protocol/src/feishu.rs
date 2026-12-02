@@ -246,3 +246,10 @@ pub struct FeishuIgnoreRequest {
     pub revision: i64,
     pub ignored: bool,
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeishuRouterRetry {
+    pub input_seq: i64,
+    pub generation: i64,
+}

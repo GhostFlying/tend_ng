@@ -265,6 +265,8 @@ for line in sys.stdin:
     params = request.get("params", {})
     match request["method"]:
         case "initialize":
+            if release.with_suffix(".startup-failure").exists():
+                sys.exit(0)
             assert params["capabilities"]["experimentalApi"]
             respond(request, {})
         case "initialized":
@@ -274,6 +276,8 @@ for line in sys.stdin:
             config = {"approval_policy": "never", "web_search": "disabled", "agents":{"enabled": routing_config.get("agents.enabled") != "false"},
                       "mcp_servers": {}, "features": {k.removeprefix("features."): False
                             for k, v in routing_config.items() if k.startswith("features.") and v == "false"}}
+            if release.with_suffix(".configured-mcp").exists():
+                config["mcp_servers"] = {"fixture": {"command": "unused"}}
             respond(request, {"config": config})
         case "thread/start":
             assert params["ephemeral"] is False and params["historyMode"] == "legacy"
@@ -405,6 +409,20 @@ for line in sys.stdin:
             ).fetchone()[0]
             if starts <= case.get("drop_before_start", 0):
                 sys.exit(0)
+            if context and "Tend Feishu board provenance:" in context:
+                assert not routing_only and "transmission only" in context
+                assert "om_qa_anchor" in context and "fixture-original" in context
+                if release.with_suffix(".board-turn-failure").exists():
+                    turn = {"id": turn_id, "status": "failed", "error": {"message": "fixture native failure"},
+                            "items": [{"type": "userMessage", "clientId": params["clientUserMessageId"]}]}
+                    if release.with_suffix(".board-tool-history").exists():
+                        turn["items"].append({"type": "dynamicToolCall", "id": "recorded-tool"})
+                    with database:
+                        database.execute("INSERT INTO turns(thread_id,turn,held) VALUES(?,?,0)",
+                                         (thread_id, json.dumps(turn)))
+                    respond(request, {"turn": {"id": turn_id, "status": "inProgress", "items": []}})
+                    notify("turn/completed", threadId=thread_id, turn={**turn, "items": []})
+                    continue
             if event := case.get("handoff_background"):
                 assert routing_only and "not a current user request" in context
                 assert event["original_message_provenance"]["kind"] == "agent_generated_discussion_handoff"

@@ -71,6 +71,8 @@ jobs:
         run: python3 -B tests/e2e/file_delivery.py target/release/tend-server target/release/tend-runner
       - name: Check isolated Feishu suggestions and recovery
         run: python3 -B tests/e2e/feishu_suggestions.py target/release/tend-server target/release/tend
+      - name: Check original Feishu board Router input recovery
+        run: python3 -B tests/e2e/feishu_board_router.py target/release/tend-server target/release/tend
       - name: Check dedicated Issue group identity and navigation handover
         run: python3 -B tests/e2e/issue_feishu_groups.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check bound Feishu formal reports and restart recovery

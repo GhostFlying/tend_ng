@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 mod assessment;
 mod board_actions;
+pub(crate) mod board_recovery;
 pub(in crate::store) use board_actions::board_action_links;
 pub(crate) mod board_scan;
 pub(crate) use assessment::{AssessmentRecoveryProof, migrate_assessment_sessions};
