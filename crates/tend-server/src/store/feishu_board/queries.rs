@@ -2,17 +2,14 @@ use super::*;
 use crate::store::discussion::Change;
 
 const SUMMARY: &str = "WITH item_counts AS (
-    SELECT i.owner_identity,i.chat_id,
-           SUM(CASE WHEN i.state<>'done' THEN 1 ELSE 0 END) open_count,
-           SUM((SELECT COUNT(*) FROM json_each(i.todos)
-                WHERE value->>'assignee'='me' AND value->>'status'='open')) mine_count
-    FROM feishu_board_items i WHERE i.owner_identity=?1 AND i.ignored=0 GROUP BY i.owner_identity,i.chat_id
+    SELECT owner_identity,chat_id,count(DISTINCT item_id) open_count,sum(kind='mine') mine_count,sum(kind='waiting') waiting_count
+    FROM feishu_personal_todos WHERE owner_identity=?1 GROUP BY owner_identity,chat_id
 ), summary AS (
-    SELECT b.*,COALESCE(c.open_count,0) open_count,COALESCE(c.mine_count,0) mine_count,
-        (SELECT i.title FROM feishu_board_items i
-         WHERE i.owner_identity=b.owner_identity AND i.chat_id=b.chat_id AND i.ignored=0
-         ORDER BY CASE i.state WHEN 'mine' THEN 0 WHEN 'waiting' THEN 1 WHEN 'uncertain' THEN 2 ELSE 3 END,
-         i.id LIMIT 1) headline,
+    SELECT b.*,COALESCE(c.open_count,0) open_count,COALESCE(c.mine_count,0) mine_count,coalesce(c.waiting_count,0) waiting_count,
+        (SELECT i.title FROM feishu_personal_todos t JOIN feishu_board_items i
+            ON i.owner_identity=t.owner_identity AND i.chat_id=t.chat_id AND i.id=t.item_id
+            WHERE t.owner_identity=b.owner_identity AND t.chat_id=b.chat_id ORDER BY t.kind,t.item_id LIMIT 1) headline,
+        CASE WHEN g.mute_until_ms=-1 OR g.mute_until_ms>unixepoch('subsec')*1000 THEN g.mute_until_ms END mute_until_ms,
         g.ignored_at_ms IS NOT NULL ignored
     FROM feishu_boards b LEFT JOIN item_counts c USING(owner_identity,chat_id)
     LEFT JOIN feishu_chat_rules g ON g.owner=b.owner_identity AND g.chat_id=b.chat_id WHERE b.owner_identity=?1
@@ -23,33 +20,54 @@ fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         json!({"chat_id":row.get::<_,String>("chat_id")?,"chat_name":row.get::<_,String>("chat_name")?,
         "task_id":row.get::<_,String>("task_id")?,"open_count":row.get::<_,i64>("open_count")?,
         "mine_count":row.get::<_,i64>("mine_count")?,"source_at":row.get::<_,i64>("source_at")?,
+        "waiting_count":row.get::<_,i64>("waiting_count")?,"mute_until_ms":row.get::<_,Option<i64>>("mute_until_ms")?,
         "headline":row.get::<_,Option<String>>("headline")?,"last_assessed_at":row.get::<_,Option<i64>>("last_assessed_at")?,
         "ignored":row.get::<_,bool>("ignored")?,"error":row.get::<_,Option<String>>("last_error")?}),
     )
 }
 
-fn item_body(text: String, ignored: bool) -> Result<Value> {
+fn item_body(
+    db: &Connection,
+    owner: &str,
+    chat: &str,
+    text: String,
+    ignored: bool,
+) -> Result<Value> {
     let mut v: Value = serde_json::from_str(&text)?;
     v["ignored"] = json!(ignored);
+    let id = v["id"].as_str().unwrap_or_default();
+    let personal: String=db.query_row("SELECT json_group_object(todo_id,kind) FROM feishu_personal_todos WHERE owner_identity=?1 AND chat_id=?2 AND item_id=?3",params![owner,chat,id],|r|r.get(0))?;
+    let removed: String=db.query_row("SELECT json_group_object(todo_id,removed_at_ms) FROM feishu_todo_removals WHERE owner_identity=?1 AND chat_id=?2 AND item_id=?3",params![owner,chat,id],|r|r.get(0))?;
+    let kinds: Value = serde_json::from_str(&personal)?;
+    let removed: Value = serde_json::from_str(&removed)?;
+    for todo in v["todos"].as_array_mut().into_iter().flatten() {
+        let id = todo["id"].as_str().unwrap_or_default().to_owned();
+        todo["tracking"] = kinds[&id].clone();
+        if !removed[&id].is_null() {
+            todo["removed_at_ms"] = removed[&id].clone();
+        }
+    }
     Ok(v)
 }
 
 impl Store {
     pub fn board_list(
         &self,
+        personal: bool,
         owner: &str,
         before: Option<(i64, i64, &str)>,
         limit: usize,
     ) -> Result<Value> {
         let (rank, at, id) = before.unwrap_or((-1, 0, ""));
-        let sql=format!("{SUMMARY} SELECT * FROM ranked WHERE NOT ignored AND (priority>?2 OR
+        let sql=format!("{SUMMARY} SELECT * FROM ranked WHERE NOT ignored AND (NOT ?6 OR open_count>0 OR mute_until_ms IS NOT NULL) AND (priority>?2 OR
             (priority=?2 AND (source_at<?3 OR (source_at=?3 AND chat_id>?4)))) ORDER BY priority,source_at DESC,chat_id LIMIT ?5");
         let mut boards = self
             .db
             .prepare_cached(&sql)?
-            .query_map(params![owner, rank, at, id, limit as i64 + 1], |row| {
-                Ok((row.get::<_, i64>("priority")?, summary(row)?))
-            })?
+            .query_map(
+                params![owner, rank, at, id, limit as i64 + 1, personal],
+                |row| Ok((row.get::<_, i64>("priority")?, summary(row)?)),
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let more = boards.len() > limit;
         boards.truncate(limit);
@@ -78,19 +96,22 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         serialized
             .into_iter()
-            .map(|(s, i)| item_body(s, i))
+            .map(|(s, i)| item_body(&self.db, owner, chat, s, i))
             .collect()
     }
 
     pub fn board_open_items(&self, owner: &str, chat: &str, limit: usize) -> Result<Vec<Value>> {
         let rows=self.db.prepare_cached("SELECT body FROM feishu_board_items WHERE owner_identity=?1 AND chat_id=?2 AND ignored=0
-            AND state<>'done' ORDER BY id LIMIT ?3")?.query_map(params![owner,chat,limit as i64],|r|r.get::<_,String>(0))?
+            AND EXISTS(SELECT 1 FROM feishu_personal_todos t WHERE t.owner_identity=?1 AND t.chat_id=?2 AND t.item_id=feishu_board_items.id) ORDER BY id LIMIT ?3")?.query_map(params![owner,chat,limit as i64],|r|r.get::<_,String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter().map(|s| item_body(s, false)).collect()
+        rows.into_iter()
+            .map(|s| item_body(&self.db, owner, chat, s, false))
+            .collect()
     }
 
     pub fn board_detail(
         &self,
+        personal: bool,
         owner: &str,
         chat: &str,
         before: Option<&str>,
@@ -107,17 +128,16 @@ impl Store {
         };
         let (priority, id) = before.and_then(Self::board_item_cursor).unwrap_or((-1, ""));
         let rows=self.db.prepare_cached("WITH ordered AS (
-            SELECT id,body,ignored,CASE WHEN ignored THEN 4 ELSE CASE state WHEN 'mine' THEN 0
-              WHEN 'waiting' THEN 1 WHEN 'uncertain' THEN 2 ELSE 3 END END priority FROM feishu_board_items
+            SELECT id,body,ignored,CASE WHEN ignored THEN 4 ELSE coalesce((SELECT min(CASE kind WHEN 'mine' THEN 0 ELSE 1 END) FROM feishu_personal_todos t WHERE t.owner_identity=?1 AND t.chat_id=?2 AND t.item_id=i.id), CASE state WHEN 'done' THEN 3 ELSE 2 END) END priority FROM feishu_board_items i
             WHERE owner_identity=?1 AND chat_id=?2)
-            SELECT priority,body,ignored FROM ordered WHERE priority>?3 OR (priority=?3 AND id>?4)
-            ORDER BY priority,id LIMIT ?5")?.query_map(params![owner,chat,priority,id,limit as i64+1],|r|
+            SELECT priority,body,ignored FROM ordered WHERE (NOT ?6 OR priority<2) AND (priority>?3 OR (priority=?3 AND id>?4))
+            ORDER BY priority,id LIMIT ?5")?.query_map(params![owner,chat,priority,id,limit as i64+1,personal],|r|
                 Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let more = rows.len() > limit;
         let mut cursor = None;
         let mut items = Vec::new();
         for (priority, raw, ignored) in rows.into_iter().take(limit) {
-            let item = item_body(raw, ignored)?;
+            let item = item_body(&self.db, owner, chat, raw, ignored)?;
             if more {
                 cursor = Some(format!(
                     "{priority}-{}",
@@ -188,7 +208,7 @@ impl Store {
         let Some((body, ignored)) = found else {
             return Ok(None);
         };
-        let mut item = item_body(body, ignored)?;
+        let mut item = item_body(&self.db, owner, chat, body, ignored)?;
         let mut rows = self
             .db
             .prepare_cached(
@@ -232,6 +252,7 @@ impl Store {
         }
         tx.execute("UPDATE feishu_board_items SET ignored=?4 WHERE owner_identity=?1 AND chat_id=?2 AND id=?3",
             params![owner,chat,id,ignored])?;
+        retire_untracked(&tx, owner, chat)?;
         timing::commit(tx, clock)?;
         Ok(Change::Ok(()))
     }

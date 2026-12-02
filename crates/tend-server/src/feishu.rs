@@ -245,7 +245,7 @@ impl Access<'_> {
                 if store
                     .feishu_chat_rule(self.owner(), chat)
                     .map_err(|_| ScanError::Storage)?
-                    .ignored
+                    .blocked
                 {
                     return Err(ScanError::NotCurrent);
                 }

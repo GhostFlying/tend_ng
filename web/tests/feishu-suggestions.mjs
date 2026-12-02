@@ -15,6 +15,7 @@ const group = {
   chat_name: "移动端测试协作",
   headline: "验证应用 B 的签名",
   mine_count: 1,
+  waiting_count: 1,
   open_count: 2,
   source_at: now,
   last_assessed_at: now,
@@ -57,6 +58,7 @@ const firstItem = {
   todos: [
     {
       id: "verify",
+      tracking: "mine",
       text: "核对应用 B 的签名后回群确认",
       assignee: "me",
       status: "open",
@@ -89,6 +91,8 @@ const quota = {
     },
     {
       id: "apply",
+      tracking: "waiting",
+      owner_next_step: "验收扩容结果",
       text: "确认测试设备额度生效",
       assignee: "other",
       status: "open",
@@ -120,6 +124,8 @@ try {
     desktop: { width: 1440, height: 900 },
     mobile: { width: 390, height: 844 },
   })) {
+    if (process.env.TEND_FEISHU_STAGE && process.env.TEND_FEISHU_STAGE !== name)
+      continue;
     const mobile = name === "mobile";
     const context = await browser.newContext({
       viewport,
@@ -240,6 +246,7 @@ try {
         const body = req.postDataJSON();
         assert.equal(body.revision, 2);
         item.ignored = body.ignored;
+        item.todos[0].tracking = body.ignored ? null : "mine";
         return json({});
       }
       if (pathname === root + "/boards/oc_apps/items/confirm/handoff") {
@@ -259,6 +266,7 @@ try {
     const groupLink = list.getByRole("link", { name: /移动端测试协作/ });
     await groupLink.waitFor();
     assert.equal(await list.locator(".fs-row").count(), 2);
+    await page.getByRole("button", { name: "全部群" }).click();
     if (mobile) {
       await shot("list");
       await groupLink.click();
@@ -266,7 +274,7 @@ try {
     await detail.getByRole("heading", { name: group.chat_name }).waitFor();
     const waiting = detail
       .locator(".fs-items")
-      .filter({ has: page.locator("summary", { hasText: "等他人" }) });
+      .filter({ has: page.locator("summary", { hasText: "我在等" }) });
     await waiting.locator("summary").first().click();
     const itemPanel = detail.getByRole("region", { name: quota.title });
     assert.ok(await itemPanel.getByText(quota.progress).isVisible());
@@ -418,8 +426,34 @@ async function checkServerBoard(page, name, mobile) {
       .count(),
     1,
   );
-  if (mobile) {
-    await page.getByRole("link", { name: "返回群列表" }).click();
-    await row.waitFor();
+  await page.goto(base + path + "&item=" + encodeURIComponent(id));
+  if (!mobile) {
+    await detail.getByRole("button", { name: "静音", exact: true }).click();
+    const menu = page.getByRole("dialog", { name: "群静音时长" });
+    assert.deepEqual(
+      await menu.locator(".fs-mute-options button").allTextContents(),
+      ["1 小时", "2 小时", "4 小时", "8 小时", "1 天", "3 天", "7 天", "永久"],
+    );
+    await menu.getByRole("button", { name: "永久", exact: true }).click();
+    await row.getByText("已永久静音").waitFor();
+    await page.reload();
+    await detail.getByRole("button", { name: "解除静音" }).click();
+    await detail.getByRole("button", { name: "静音", exact: true }).waitFor();
   }
+  const target = mobile ? "验收设备额度" : "等同事发来验收包";
+  await card
+    .getByRole("button", { name: "移出跟踪 " + target, exact: true })
+    .click();
+  const removed = card
+    .locator("li")
+    .filter({ has: page.getByText(target, { exact: true }) })
+    .getByText("已手动移出跟踪");
+  await removed.waitFor();
+  await page.goto(base + "/feishu-suggestions");
+  if (mobile) await row.waitFor({ state: "hidden" });
+  else await row.waitFor();
+  await page.goto(base + path + "&item=" + encodeURIComponent(id));
+  await removed.waitFor();
+  if (!mobile)
+    await card.getByRole("button", { name: "移出跟踪 验收设备额度" }).waitFor();
 }

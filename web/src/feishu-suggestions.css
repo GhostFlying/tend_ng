@@ -818,3 +818,25 @@
 .fs-read-gaps ul {
   padding-left: 1.5em;
 }
+.fs-view-choice,
+.fs-board-controls,
+.fs-mute-options {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+.fs-view-choice {
+  margin: 0.6rem 0;
+}
+.fs-view-choice [aria-pressed="true"] {
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 0.25em;
+}
+.fs-next-step {
+  flex-basis: 100%;
+}
+.fs-todos li {
+  flex-wrap: wrap;
+}

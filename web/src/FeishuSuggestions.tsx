@@ -15,6 +15,9 @@ import {
 import type { Discussion } from "./discussionApi";
 import {
   feishuBoard,
+  muteBoard,
+  removeTodo,
+  setMemberThreshold,
   feishuItem,
   feishuDiscuss,
   feishuFeed,
@@ -32,7 +35,12 @@ import type {
   FeishuIgnoredChat,
   FeishuMessage,
 } from "./feishuApi";
-import { navigate, trackPageVisit } from "./navigation";
+import {
+  navigate,
+  trackPageVisit,
+  replacePageQuery,
+  usePageURL,
+} from "./navigation";
 import { compactTokens, format } from "./tokenDisplay";
 import "./feishu-suggestions.css";
 
@@ -322,7 +330,15 @@ export function FeishuSuggestions({
   const [rules, setRules] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
-  const list = usePages(feishuFeed, reload);
+  const all = usePageURL().searchParams.get("view") === "all";
+  const setAll = (value: boolean) =>
+    replacePageQuery({ view: value ? "all" : "" });
+  const [threshold, setThreshold] = useState<string | null>(null);
+  const readFeed = useCallback(
+    (signal: AbortSignal, before?: string) => feishuFeed(signal, before, all),
+    [all],
+  );
+  const list = usePages(readFeed, reload);
   const data = list.pages[0];
   const scan = data?.scan;
   const boards = [
@@ -364,7 +380,11 @@ export function FeishuSuggestions({
     <main className="fs-page" data-detail={!!selected || legacy}>
       <header className="fs-intro">
         <h1>飞书建议</h1>
-        <a className="fs-back" href={base} aria-label="返回群列表">
+        <a
+          className="fs-back"
+          href={all ? base + "?view=all" : base}
+          aria-label="返回群列表"
+        >
           <NavIcon name="left" /> 群列表
         </a>
         <div className="fs-scan" id="scan-status" tabIndex={-1}>
@@ -399,6 +419,16 @@ export function FeishuSuggestions({
                 >
                   已忽略会话
                 </button>
+                {data?.member_threshold != null && (
+                  <button
+                    onClick={() => {
+                      close();
+                      setThreshold(String(data.member_threshold));
+                    }}
+                  >
+                    大群人数阈值
+                  </button>
+                )}
                 <button disabled={ending} onClick={onDisconnect}>
                   断开连接
                 </button>
@@ -422,6 +452,34 @@ export function FeishuSuggestions({
           {notice}
         </p>
       )}
+      {threshold !== null && (
+        <Dialog title="大群人数阈值" close={() => setThreshold(null)}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void action(async () => {
+                await setMemberThreshold(Number(threshold));
+                setThreshold(null);
+              }, "已保存人数阈值。");
+            }}
+          >
+            <label>
+              超过此人数时，仅在有人 @ 我时研判{" "}
+              <input
+                type="number"
+                required
+                min="1"
+                max="2147483647"
+                value={threshold}
+                onChange={(e) => setThreshold(e.target.value)}
+              />
+            </label>
+            <button className="fs-button" disabled={busy}>
+              保存
+            </button>
+          </form>
+        </Dialog>
+      )}
       {rules && (
         <Dialog title="已忽略会话" close={() => setRules(false)}>
           <IgnoredChats
@@ -434,11 +492,29 @@ export function FeishuSuggestions({
       <div className="fs-layout">
         <section className="fs-feed" aria-label="群列表">
           <div className="fs-list">
-            <h2 className="fs-group">群会话</h2>
+            <div className="fs-view-choice" aria-label="看板范围">
+              {(
+                [
+                  [false, "个人跟踪"],
+                  [true, "全部群"],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={label}
+                  type="button"
+                  className="fs-button"
+                  aria-pressed={all === value}
+                  onClick={() => setAll(value)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <div className="fs-rows">
               {boards.map((board) => (
                 <GroupRow
                   key={board.chat_id}
+                  all={all}
                   board={board}
                   active={active === board.chat_id}
                 />
@@ -446,9 +522,7 @@ export function FeishuSuggestions({
             </div>
             {!boards.length && (
               <p className="fs-empty">
-                {data
-                  ? "暂无群会话。扫描到新的 @ 后，群会出现在这里。"
-                  : "正在读取群会话…"}
+                {data ? "目前没有符合条件的群会话。" : "正在读取群会话…"}
               </p>
             )}
             {list.pages.at(-1)?.next_before && (
@@ -470,7 +544,8 @@ export function FeishuSuggestions({
             </div>
           ) : active ? (
             <GroupDetail
-              key={active}
+              key={active + String(all)}
+              allGroups={all}
               chat={active}
               itemId={selectedItem}
               selectedRevision={selectedRevision}
@@ -492,14 +567,16 @@ export function FeishuSuggestions({
 function GroupRow({
   board: b,
   active,
+  all,
 }: {
   board: BoardSummary;
+  all: boolean;
   active: boolean;
 }) {
   return (
     <a
       className="fs-row"
-      href={detailLink(b.chat_id)}
+      href={detailLink(b.chat_id) + (all ? "&view=all" : "")}
       aria-current={active ? "page" : undefined}
     >
       <span className="fs-row-title">
@@ -510,13 +587,17 @@ function GroupRow({
             : dayOf(b.source_at)}
         </time>
       </span>
+      {b.mute_until_ms && (
+        <span className="fs-row-meta">{muteLabel(b.mute_until_ms)}</span>
+      )}
       {b.headline && <span className="fs-row-meta">{b.headline}</span>}
       <span className={b.mine_count ? "fs-row-pending" : "fs-row-meta"}>
-        {b.mine_count
-          ? `待我 ${b.mine_count} 项`
-          : b.open_count
-            ? `${b.open_count} 项未结`
-            : "暂无未结事项"}
+        {[
+          b.mine_count && `待我处理 ${b.mine_count} 项`,
+          b.waiting_count && `我在等 ${b.waiting_count} 项`,
+        ]
+          .filter(Boolean)
+          .join(" · ") || "暂无个人跟踪"}
       </span>
     </a>
   );
@@ -524,8 +605,8 @@ function GroupRow({
 
 const groups = [
   ["mine", "待我处理"],
-  ["waiting", "等他人"],
-  ["uncertain", "待确认"],
+  ["waiting", "我在等"],
+  ["uncertain", "其他事项"],
   ["done", "已结束"],
   ["ignored", "已忽略"],
 ] as const;
@@ -552,7 +633,23 @@ function sourceGap(code: string) {
 const who = { me: "我", other: "他人", unknown: "责任待确认" };
 const todoStatus = { done: "已完成", withdrawn: "已撤回", open: "待处理" };
 
+const muteOptions = [
+  ["1h", "1 小时"],
+  ["2h", "2 小时"],
+  ["4h", "4 小时"],
+  ["8h", "8 小时"],
+  ["1d", "1 天"],
+  ["3d", "3 天"],
+  ["7d", "7 天"],
+  ["forever", "永久"],
+];
+function muteLabel(until: number) {
+  return until === -1
+    ? "已永久静音"
+    : "静音至 " + stamp(until / 1000);
+}
 function GroupDetail({
+  allGroups,
   chat,
   itemId,
   selectedRevision,
@@ -569,14 +666,32 @@ function GroupDetail({
   refresh: () => void;
   ignored: boolean;
   busy: boolean;
+  allGroups: boolean;
   changeChat: (chat: string, ignored: boolean) => Promise<void>;
 }) {
   const read = useCallback(
-    (signal: AbortSignal, before?: string) => feishuBoard(chat, signal, before),
-    [chat],
+    (signal: AbortSignal, before?: string) =>
+      feishuBoard(chat, signal, before, allGroups || !!itemId),
+    [chat, allGroups, itemId],
   );
   const { pages, error, more, loadingMore } = usePages(read, reload);
   const board = pages[0];
+  const [muteMenu, setMuteMenu] = useState(false);
+  const [muteError, setMuteError] = useState("");
+  const [saving, setSaving] = useState(false);
+  async function mute(duration: string) {
+    setSaving(true);
+    setMuteError("");
+    try {
+      await muteBoard(chat, duration);
+      setMuteMenu(false);
+      refresh();
+    } catch (e) {
+      setMuteError(errorText(e));
+    } finally {
+      setSaving(false);
+    }
+  }
   const [confirm, setConfirm] = useState(false);
   const [linked, setLinked] = useState<{
     item: ItemDetail | null;
@@ -661,21 +776,56 @@ function GroupDetail({
     <article className="fs-detail fs-board" ref={detailRef}>
       <div className="fs-detail-head">
         <h2>{board.chat_name || chat}</h2>
-        <ActionsMenu label="群操作">
-          {(close) => (
+        <div className="fs-board-controls">
+          {board.mute_until_ms ? (
             <button
-              disabled={busy}
-              onClick={() => {
-                close();
-                if (paused) void changeChat(chat, false);
-                else setConfirm(true);
-              }}
+              className="fs-button"
+              disabled={saving}
+              onClick={() => void mute("off")}
             >
-              {paused ? "恢复此会话" : "忽略此会话"}
+              解除静音
+            </button>
+          ) : (
+            <button className="fs-button" onClick={() => setMuteMenu(true)}>
+              静音
             </button>
           )}
-        </ActionsMenu>
+          <ActionsMenu label="群操作">
+            {(close) => (
+              <button
+                disabled={busy}
+                onClick={() => {
+                  close();
+                  if (paused) void changeChat(chat, false);
+                  else setConfirm(true);
+                }}
+              >
+                {paused ? "恢复此会话" : "忽略此会话"}
+              </button>
+            )}
+          </ActionsMenu>
+        </div>
       </div>
+      {muteMenu && (
+        <Dialog title="群静音时长" close={() => setMuteMenu(false)}>
+          <div className="fs-mute-options">
+            {muteOptions.map(([value, label]) => (
+              <button
+                className="fs-button"
+                key={value}
+                disabled={saving}
+                onClick={() => void mute(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </Dialog>
+      )}
+      {muteError && <p role="alert">{muteError}</p>}
+      {board.mute_until_ms && (
+        <p className="fs-byline">{muteLabel(board.mute_until_ms)}</p>
+      )}
       <p className="fs-byline">
         {paused
           ? "会话已忽略"
@@ -728,9 +878,22 @@ function GroupDetail({
         </p>
       )}
       {groups.map(([key, label]) => {
-        const items = all.filter(
-          (i) => (i.ignored ? "ignored" : i.state) === key,
-        );
+        const items = all.flatMap((item) => {
+          const personal = item.todos.filter((t) => t.tracking === key);
+          const full = allGroups || item.id === itemId;
+          if (!full)
+            return personal.length ? [{ ...item, todos: personal }] : [];
+          const category = item.ignored
+            ? "ignored"
+            : item.todos.some((t) => t.tracking === "mine")
+              ? "mine"
+              : item.todos.some((t) => t.tracking === "waiting")
+                ? "waiting"
+                : item.state === "done"
+                  ? "done"
+                  : "uncertain";
+          return category === key ? [item] : [];
+        });
         if (!items.length) return null;
         return (
           <ItemGroup
@@ -752,6 +915,14 @@ function GroupDetail({
           onClick={more}
         >
           更多事项
+        </button>
+      )}
+      {!allGroups && (
+        <button
+          className="fs-button"
+          onClick={() => replacePageQuery({ view: "all", chat })}
+        >
+          查看群内全部事项
         </button>
       )}
       <AssessmentUsage usage={board.assessment_usage} />
@@ -979,8 +1150,30 @@ function ItemCard({
             <li key={todo.id} data-status={todo.status}>
               <span className="fs-todo-text">{todo.text}</span>
               <span className="fs-todo-who">
-                {who[todo.assignee]} · {todoStatus[todo.status]}
+                {todo.removed_at_ms
+                  ? "已手动移出跟踪"
+                  : todo.tracking === "waiting"
+                    ? "我在等"
+                    : who[todo.assignee] + " · " + todoStatus[todo.status]}
               </span>
+              {todo.tracking && (
+                <button
+                  className="fs-button"
+                  type="button"
+                  disabled={busy}
+                  aria-label={"移出跟踪 " + todo.text}
+                  onClick={() =>
+                    void act(() => removeTodo(chat, id, todo.id, revision))
+                  }
+                >
+                  移出跟踪
+                </button>
+              )}
+              {todo.owner_next_step && (
+                <span className="fs-next-step">
+                  到时我会{todo.owner_next_step}
+                </span>
+              )}
             </li>
           ))}
         </ul>

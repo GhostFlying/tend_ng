@@ -149,11 +149,11 @@ impl Store {
     ) -> Result<Vec<(String, String)>> {
         let mut query = self.db.prepare_cached(
             "SELECT s.chat_id,s.message_id FROM feishu_board_sources s
-             LEFT JOIN feishu_chat_rules r ON r.owner=s.owner_identity AND r.chat_id=s.chat_id
+             LEFT JOIN feishu_board_rules r ON r.owner=s.owner_identity AND r.chat_id=s.chat_id
              WHERE s.owner_identity=?1 AND (s.chat_id,s.message_id)>(?2,?3)
-               AND r.ignored_at_ms IS NULL AND (
-                 r.resumed_at_ms IS NULL OR
-                 COALESCE(json_extract(s.body,'$.source.created_millis'),1000*json_extract(s.body,'$.created_at')) >= r.resumed_at_ms)
+               AND NOT coalesce(r.blocked,0) AND EXISTS(SELECT 1 FROM feishu_small_groups g WHERE g.owner_identity=s.owner_identity AND g.chat_id=s.chat_id) AND EXISTS(SELECT 1 FROM feishu_personal_todos t WHERE t.owner_identity=s.owner_identity AND t.chat_id=s.chat_id) AND (
+                 r.observe_from_ms IS NULL OR
+                 COALESCE(json_extract(s.body,'$.source.created_millis'),1000*json_extract(s.body,'$.created_at')) >= r.observe_from_ms)
              ORDER BY s.chat_id,s.message_id LIMIT ?4",
         )?;
         Ok(query

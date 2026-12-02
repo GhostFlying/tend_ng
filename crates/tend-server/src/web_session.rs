@@ -342,10 +342,23 @@ fn web_route(method: &Method, url: &str) -> bool {
                 "ignore" | "discussions" | "handoff",
             ],
         ) => valid(id),
-        (Method::Get, ["feishu-suggestions"]) | (Method::Post, ["feishu-suggestions", "sync"]) => {
-            true
-        }
-        (Method::Get, ["feishu-suggestions", "boards", chat]) => {
+        (Method::Get, ["feishu-suggestions"])
+        | (Method::Post, ["feishu-suggestions", "sync" | "settings"]) => true,
+        (
+            Method::Post,
+            [
+                "feishu-suggestions",
+                "boards",
+                chat,
+                "items",
+                item,
+                "todos",
+                todo,
+                "remove",
+            ],
+        ) => protocol::valid_feishu_chat_id(chat) && valid(item) && valid(todo),
+        (Method::Post, ["feishu-suggestions", "boards", chat, "mute"])
+        | (Method::Get, ["feishu-suggestions", "boards", chat]) => {
             protocol::valid_feishu_chat_id(chat)
         }
         (Method::Get, ["feishu-suggestions", "boards", chat, "items", item])

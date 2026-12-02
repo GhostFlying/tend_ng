@@ -9,6 +9,38 @@ use std::{
     time::Instant,
 };
 
+// Feishu returns user_count as a decimal string. Missing or unavailable
+// membership leaves explicit mentions available and suspends ordinary work.
+pub(super) fn refresh_members(
+    store: &mut Store,
+    reader: &Reader,
+    chat: &str,
+) -> Result<bool, ScanError> {
+    // Serialize membership samples from the scanner and the claim worker so
+    // a slower, earlier response cannot overwrite a newer crossing.
+    static MEMBERSHIP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _sample = MEMBERSHIP.lock().map_err(|_| ScanError::Storage)?;
+    let chats = [chat];
+    let access = Access {
+        scan_chats: Some((store, &chats)),
+        ..reader.access()
+    };
+    let count = access
+        .messages(&["im", "chats", "get", "--as", "user", "--chat-id", chat])
+        .ok()
+        .and_then(|data| {
+            let value = &data["user_count"];
+            value
+                .as_i64()
+                .or_else(|| value.as_str()?.parse().ok())
+                .filter(|n| *n > 0)
+        });
+    let _guard = super::lock_rules(&reader.gate).map_err(|_| ScanError::Storage)?;
+    store
+        .board_member_count(&reader.owner_open_id, chat, count)
+        .map_err(|_| ScanError::Storage)
+}
+
 // Each pass gets one page per source. A busy group cannot hold another group's
 // first @ behind all of its pages. Fixed windows and tokens survive restarts.
 pub(super) fn scan(
@@ -40,6 +72,7 @@ pub(super) fn scan(
             watch.scanned_at,
         ));
     }
+    let mut measured = std::collections::HashSet::new();
     let mut names = HashMap::new();
     let mut last_discovery = Instant::now();
     let mut discovery_end = end;
@@ -62,10 +95,13 @@ pub(super) fn scan(
             let rule = store
                 .feishu_chat_rule(owner, &scope)
                 .map_err(|_| ScanError::Storage)?;
-            if rule.ignored {
+            if rule.blocked {
                 continue;
             }
-            if let Some(ms) = rule.resumed_at_ms {
+            if measured.insert(scope.clone()) && !refresh_members(store, reader, &scope)? {
+                continue;
+            }
+            if let Some(ms) = rule.observe_from_ms {
                 floor = floor.max(ms / 1000);
             }
         }
@@ -213,7 +249,7 @@ fn read_and_record(
                     && store
                         .feishu_chat_rule(access.owner(), chat)
                         .map_err(|_| ScanError::Storage)?
-                        .ignored
+                        .blocked
                 {
                     continue;
                 }
@@ -357,7 +393,7 @@ fn recheck_evidence(store: &mut Store, access: &Access<'_>) -> ScanResult<()> {
         if store
             .feishu_chat_rule(owner, chat)
             .map_err(|_| ScanError::Storage)?
-            .ignored
+            .blocked
         {
             continue;
         }

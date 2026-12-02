@@ -41,6 +41,8 @@ export type BoardSummary = {
   chat_name: string;
   headline: string | null;
   mine_count: number;
+  waiting_count: number;
+  mute_until_ms: number | null;
   open_count: number;
   source_at: number;
   last_assessed_at: number | null;
@@ -58,6 +60,9 @@ export type BoardItem = {
     id: string;
     text: string;
     assignee: "me" | "other" | "unknown";
+    tracking: "mine" | "waiting" | null;
+    owner_next_step?: string;
+    removed_at_ms?: number;
     status: "open" | "done" | "withdrawn";
   }[];
   evidence_ids: string[];
@@ -93,6 +98,7 @@ export type FeishuIgnoredChat = {
 };
 
 export type FeishuFeed = {
+  member_threshold: number | null;
   scan: {
     phase:
       "disabled" | "starting" | "idle" | "running" | "interrupted" | "failed";
@@ -135,15 +141,25 @@ async function request<T>(
 const detailPath = (chat: string) => `/boards/${encodeURIComponent(chat)}`;
 const itemPath = (chat: string, id: string) =>
   `${detailPath(chat)}/items/${encodeURIComponent(id)}`;
-const cursor = (before?: string) =>
-  before ? `?before=${encodeURIComponent(before)}` : "";
-export const feishuFeed = (signal?: AbortSignal, before?: string) =>
-  request<FeishuFeed>(`/boards${cursor(before)}`, { signal });
+
+const viewQuery = (all: boolean, before?: string) =>
+  "?" +
+  new URLSearchParams({
+    view: all ? "all" : "personal",
+    ...(before ? { before } : {}),
+  });
+export const feishuFeed = (
+  signal: AbortSignal,
+  before: string | undefined,
+  all: boolean,
+) => request<FeishuFeed>("/boards" + viewQuery(all, before), { signal });
 export const feishuBoard = (
   chat: string,
-  signal?: AbortSignal,
-  before?: string,
-) => request<BoardDetail>(detailPath(chat) + cursor(before), { signal });
+  signal: AbortSignal,
+  before: string | undefined,
+  all: boolean,
+) =>
+  request<BoardDetail>(detailPath(chat) + viewQuery(all, before), { signal });
 export const feishuItem = (
   chat: string,
   id: string,
@@ -189,3 +205,18 @@ export const feishuHandoff = (
   request<QuickHandoff>(itemPath(chat, id) + "/handoff", {
     body: { revision, retry_generation },
   });
+
+export const removeTodo = (
+  chat: string,
+  item: string,
+  todo: string,
+  revision: number,
+) =>
+  request(
+    itemPath(chat, item) + "/todos/" + encodeURIComponent(todo) + "/remove",
+    { body: { revision } },
+  );
+export const muteBoard = (chat: string, duration: string) =>
+  request(detailPath(chat) + "/mute", { body: { duration } });
+export const setMemberThreshold = (member_threshold: number) =>
+  request("/settings", { body: { member_threshold } });

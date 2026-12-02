@@ -55,7 +55,7 @@ elif args[0] == "whoami":
     print(json.dumps({"brand": "feishu", "identity": "user", "available": True,
                       "onBehalfOf": {"openId": owner, "userName": "小林"}}))
 elif args[:3] == ["im", "chats", "get"]:
-    print(json.dumps({"ok": True, "identity": "user", "data": {"name": "测试协作 " + arg("--chat-id")}}))
+    print(json.dumps({"ok": True, "identity": "user", "data": {"name": "测试协作 " + arg("--chat-id"), "user_count": str(state.get("members", 30))}}))
 elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages/mget"]:
     query = json.loads(arg("--params"))
     page([m for m in messages if m["message_id"] in query["message_ids"]])

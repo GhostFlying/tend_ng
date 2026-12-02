@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 import uuid
 
 root = Path(os.environ["HOME"])
@@ -87,6 +88,10 @@ for line in sys.stdin:
             retain("fixture_turn", {"id": turn, "status": "completed", "items": [user]})
             result(request, {"turn": {"id": turn, "status": "inProgress", "items": []}})
 
+            if "om_slow" in trigger_ids:
+                (root/"slow-pid").write_text(str(os.getpid()))
+                time.sleep(60)
+                raise AssertionError("muted assessment was left running")
             def read(name, arguments):
                 call = str(uuid.uuid4())
                 print(json.dumps({"id": call, "method": "item/tool/call", "params": {
@@ -121,9 +126,27 @@ for line in sys.stdin:
                     revisions["quota"] = old_item["revision"]
             todos = [{"id": "package", "text": text, "assignee": who, "status": status}]
             if state == "waiting":
-                todos.append({"id": "approval", "text": "申请扩容", "assignee": "other", "status": "open"})
-            if "om_reopen" in trigger_ids:
-                todos.append({"id": "approval", "text": "申请扩容", "assignee": "other", "status": "done"})
+                todos.append({"id": "approval", "text": "等额度生效", "assignee": "other", "status": "open","owner_next_step":"验收设备额度"})
+            if "om_reopen" in trigger_ids or "om_observed" in trigger_ids:
+                todos[0]["status"]="done"
+                todos.append({"id":"delivery","text":"等同事发来验收包","assignee":"other","status":"open","owner_next_step":"验证包签名"})
+                todos.append({"id": "approval", "text": "验收设备额度", "assignee": "me", "status": "open"})
+            if "om_after_large" in trigger_ids:
+                earlier = read("feishu_read_messages",{"ids":["om_large_complete"]})
+                assert earlier["messages"][0]["id"]=="om_large_complete"
+                cited.append("om_large_complete")
+                revisions["quota"]=read("feishu_board_item",{"id":"quota"})["revision"]
+                todos = [{"id":key,"text":label,"assignee":"me" if key=="package" else "other","status":"done"}
+                         for key,label in [("package","提供包名"),("delivery","等同事发来验收包"),("approval","申请扩容")]]
+                todos.append({"id":"new-request","text":"确认新版本","assignee":"me","status":"open","assignment_source":"om_after_large"})
+            if "om_final_at" in trigger_ids:
+                previous=read("feishu_board_item",{"id":"quota"})
+                revisions["quota"]=previous["revision"]
+                verified=read("feishu_read_messages",{"ids":["om_verified"]})
+                assert verified["messages"][0]["id"]=="om_verified"
+                cited.append("om_verified")
+                state="done"
+                todos=[{**{k:t[k] for k in ("id","text","assignee")},"status":"done"} for t in previous["todos"]]
             response = {"changes": [{"id": "quota", "expected_revision": revisions.get("quota", 0),
                                      "title": "测试应用扩容", "background": "核对测试容量", "progress": "等待申请" if state == "waiting" else "待确认",
                                      "state": state, "todos": todos, "evidence_ids": cited}]}

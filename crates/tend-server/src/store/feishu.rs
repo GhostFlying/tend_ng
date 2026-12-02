@@ -39,23 +39,31 @@ pub fn source_since(message: &FeishuEvidence, from_ms: Option<i64>) -> bool {
 
 #[derive(Clone, Copy, Default)]
 pub struct ChatRule {
-    pub ignored: bool,
+    pub blocked: bool,
+    pub observe_from_ms: Option<i64>,
     pub resumed_at_ms: Option<i64>,
 }
 
 impl ChatRule {
     pub fn accepts(self, message: &FeishuEvidence) -> bool {
-        !self.ignored && source_since(message, self.resumed_at_ms)
+        !self.blocked && source_since(message, self.observe_from_ms)
     }
 }
 
 pub(super) fn chat_rule(db: &Connection, owner: &str, chat: &str) -> Result<ChatRule> {
-    Ok(db.prepare_cached(
-        "SELECT ignored_at_ms IS NOT NULL,resumed_at_ms FROM feishu_chat_rules WHERE owner=?1 AND chat_id=?2",
-    )?.query_row(params![owner, chat], |r| Ok(ChatRule {
-        ignored: r.get(0)?,
-        resumed_at_ms: r.get(1)?,
-    })).optional()?.unwrap_or_default())
+    Ok(db
+        .prepare_cached(
+            "SELECT blocked,observe_from_ms,resumed_at_ms FROM feishu_board_rules WHERE owner=?1 AND chat_id=?2",
+        )?
+        .query_row(params![owner, chat], |r| {
+            Ok(ChatRule {
+                blocked:r.get(0)?,
+                observe_from_ms:r.get(1)?,
+                resumed_at_ms:r.get(2)?,
+            })
+        })
+        .optional()?
+        .unwrap_or_default())
 }
 
 pub fn migrate(db: &Connection) -> Result<()> {
@@ -226,6 +234,45 @@ impl Store {
         Ok(())
     }
 
+    pub fn board_mute(
+        &mut self,
+        owner: &str,
+        chat: &str,
+        until_ms: Option<i64>,
+    ) -> Result<super::discussion::Change<()>> {
+        use super::discussion::Change;
+        let (tx, clock) = timing::begin(&mut self.db, "board_mute")?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM feishu_boards WHERE owner_identity=?1 AND chat_id=?2)",
+            params![owner, chat],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(Change::Missing);
+        }
+        let now: i64 = tx.query_row(
+            "SELECT CAST(unixepoch('subsec')*1000 AS INTEGER)",
+            [],
+            |r| r.get(0),
+        )?;
+        if let Some(until) = until_ms {
+            if until != -1 && until <= now {
+                return Ok(Change::Conflict);
+            }
+            tx.execute("INSERT INTO feishu_chat_rules(owner,chat_id,version,mute_until_ms) VALUES(?1,?2,1,?3)
+                ON CONFLICT(owner,chat_id) DO UPDATE SET mute_until_ms=?3,version=version+1
+                WHERE mute_until_ms IS NOT ?3",params![owner,chat,until])?;
+            tx.execute("UPDATE feishu_board_inputs SET state='muted' WHERE owner_identity=?1 AND chat_id=?2
+                AND state IN ('queued','running')",params![owner,chat])?;
+            tx.execute("UPDATE feishu_board_runs SET state='muted',finished_at=unixepoch() WHERE owner_identity=?1 AND chat_id=?2 AND state='running'",params![owner,chat])?;
+            tx.execute("UPDATE feishu_boards SET last_error=NULL,retry_at=0,session=NULL,session_home=NULL WHERE owner_identity=?1 AND chat_id=?2",params![owner,chat])?;
+        } else {
+            tx.execute("UPDATE feishu_chat_rules SET mute_until_ms=?3,version=version+1 WHERE owner=?1 AND chat_id=?2 AND (mute_until_ms=-1 OR mute_until_ms>?3)",params![owner,chat,now])?;
+        }
+        timing::commit(tx, clock)?;
+        Ok(Change::Ok(()))
+    }
+
     pub fn feishu_epoch(&self, value: &str) -> Result<Option<i64>> {
         Ok(self
             .db
@@ -281,7 +328,7 @@ impl Store {
         // keep the trigger ids and selected citations independently of this dedup index.
         self.db.execute("DELETE FROM feishu_board_inputs WHERE seq IN (
             SELECT p.seq FROM feishu_board_inputs p JOIN feishu_boards b USING(owner_identity,chat_id)
-            WHERE p.cause='ordinary' AND p.state IN ('done','ignored') AND p.source_at<min(?1,b.scanned_at-?2)
+            WHERE p.cause='ordinary' AND p.state IN ('done','ignored','muted','untracked') AND p.source_at<min(?1,b.scanned_at-?2)
             ORDER BY p.source_at LIMIT 4096)",params![now-RETENTION,RETENTION])?;
         Ok(())
     }
