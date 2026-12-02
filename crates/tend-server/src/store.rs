@@ -156,7 +156,8 @@ const MR_LIFECYCLE_SCHEMA: i64 = 90;
 const TIMER_WAIT_SCHEMA: i64 = 91;
 const BOARD_ROUTER_RECOVERY_SCHEMA: i64 = 92;
 const PERSONAL_FEISHU_SCHEMA: i64 = 93;
-pub(crate) const SCHEMA_VERSION: i64 = PERSONAL_FEISHU_SCHEMA;
+const DISCUSSION_ACTIONS_SCHEMA: i64 = 94;
+pub(crate) const SCHEMA_VERSION: i64 = DISCUSSION_ACTIONS_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -580,6 +581,9 @@ impl Store {
             }
             tx.execute_batch(include_str!("store/feishu_board/tracking.sql"))?;
         }
+        if version < DISCUSSION_ACTIONS_SCHEMA {
+            discussion::migrate_actions(&tx)?;
+        }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -630,7 +634,8 @@ impl Store {
         Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM discussion_handoffs WHERE operation_id=?1)
                  OR EXISTS(SELECT 1 FROM discussion_drafts WHERE id=?1)
-                 OR EXISTS(SELECT 1 FROM discussion_quick_handoffs WHERE operation_id=?1)",
+                 OR EXISTS(SELECT 1 FROM discussion_quick_handoffs WHERE operation_id=?1)
+                 OR EXISTS(SELECT 1 FROM discussion_edit_sends WHERE operation_id=?1)",
             [id],
             |r| r.get(0),
         )?)

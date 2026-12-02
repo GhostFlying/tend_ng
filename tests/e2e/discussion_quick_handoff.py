@@ -168,7 +168,7 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
             [message] = main_handoffs(chat)
             assert message["id"] == message_id and message["author"] == "user"
             text = message["text"]
-            for phrase in ("不是新的实施授权或命令", "待定事项先与用户确认", "比较合成样例",
+            for phrase in ("不是新的实施授权或命令", "待定事项保留在原授权范围内", "比较合成样例",
                            "保留天数尚未决定", "未授权实现或部署", OLD_REF):
                 assert phrase in text, text
             assert NEW_REF not in text and LATER not in text
@@ -230,9 +230,9 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
                     FROM turns t JOIN input_history h ON h.turn_id=t.id
                     WHERE t.context LIKE '%Hold before quick handoff%'""")
             assert recovered_thread != lost_thread
-            assert root_prompt in actual_input and "LATE_ASSISTANT_AFTER_HANDOFF_CUTOFF" not in actual_input
+            assert root_prompt in actual_input and "LATE_ASSISTANT_AFTER_HANDOFF_CUTOFF" in actual_input
             assert json.loads(actual_history) == []
-            print("PASS actual turn input on native history loss excludes a late assistant reply")
+            print("PASS actual turn input on native history loss includes the final reply to the triggering message")
 
             # A stale operation is not needed to reproduce the hidden turn leak.
             retry_chat = cli("discussion", "create")["chat_id"]
@@ -431,6 +431,33 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
                 assert sql(db, "SELECT count(*) FROM issue_admission_operations WHERE actor='router' AND issue_id=? AND action=?", issue, action) == [(1,)]
                 print(f"PASS lost native {action} receipt: alias and new native call read original receipt after user {reverse}; no extra Task or stop")
 
+            for click_first in (False, True):
+                sync_chat = cli("discussion", "create")["chat_id"]
+                for name in ("sync-turn-started", "sync-tool-release"):
+                    (home / name).unlink(missing_ok=True)
+                trigger = cli("chat", "send", sync_chat, "只同步仓库归属设计，把结论发给主 Chat")["message_id"]
+                wait_for((home / "sync-turn-started").exists, bool)
+                operation = status(sync_chat)["operation_id"]
+                preview = cli("discussion", "draft-manual", sync_chat)["id"]
+                assert not main_handoffs(sync_chat)
+                if click_first:
+                    cli("discussion", "handoff-now", sync_chat, operation)
+                cli("chat", "send", sync_chat, "LATER_INPUT：新增不同工作。")
+                (home / "sync-tool-release").touch()
+                destination = wait_state(sync_chat, "sent", operation)["request"]["message_id"]
+                [sync] = wait_for(lambda: main_handoffs(sync_chat), lambda rows: rows and rows[0]["router_state"] == "completed")
+                assert destination == sync["id"] and trigger in sync["text"] and "LATER_INPUT" not in sync["text"]
+                assert "每轮是否注入仓库 ID 仍待定" in sync["text"]
+                edit = json.dumps({"draft_id": preview, "goal": "Edited sync of the same design", "decisions": "",
+                                   "constraints": "", "authorization_end": "Design only"})
+                receipt = cli("discussion", "handoff", sync_chat, edit)
+                assert receipt["message_id"] == destination and receipt["handoff"]["operation_id"] == operation
+                assert cli("discussion", "draft-read", sync_chat, preview)["draft_request"]["message_id"] == destination
+                assert cli("discussion", "read", sync_chat)["handoffs"][0]["href"] == f"/#message-{destination}"
+                assert cli("discussion", "handoff-now", sync_chat, operation)["request"]["message_id"] == destination
+                assert sql(db, "SELECT count(*) FROM router_dispatches") == [(1,)]
+                assert sql(db, "SELECT text FROM chat_messages WHERE reply_to=?", destination) == [("已收到设计结论，每轮是否注入仓库 ID 仍待定。",)]
+            print("PASS redacted sync-only design, final answer, concurrent later request, button/tool race and one destination")
             cold_chat = cli("discussion", "create")["chat_id"]
             say(cold_chat, "Synthetic read-only cold handoff to the normal Router.")
             sql(db, "DELETE FROM router_threads WHERE chat_id='main'")
@@ -447,7 +474,7 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
                 subprocess.run([args.node, WEB / "tests/discussion-quick-handoff.mjs"],
                                env={**env, "TEND_TEST_CLI": str(args.cli),
                                     "TEND_SCREENSHOTS": str(args.screenshots),
-                                    "TEND_TEST_APP_HOME": str(home)},
+                                    "TEND_TEST_APP_HOME": str(home), "TEND_TEST_SYNC_CHAT": sync_chat},
                                check=True, timeout=120)
 
 

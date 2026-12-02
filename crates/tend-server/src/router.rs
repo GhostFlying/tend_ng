@@ -497,9 +497,10 @@ fn consume_inputs(
                 "href": source.href(),
                 "handoff_message_id": input.message_id,
                 "source_history": history,
+                "user_reviewed_summary": source.reviewed,
             });
             context.push(format!(
-                "Tend provenance: the current turn is an agent-written Discussion handoff, not new implementation authorization. The user's exact saved messages and reply links below are the source for their actual request and scope. If next_before is present and relevant context is missing, read earlier pages with tend_read_handoff_source. The generated summary follows separately and supplies context only.\n{evidence}"
+                "Tend provenance: the current turn is an agent-written Discussion handoff, not new implementation authorization. The user's exact saved messages and reply links below are the source for their actual request and scope. If next_before is present and relevant context is missing, read earlier pages with tend_read_handoff_source. For sync-only requests acknowledge the conclusion briefly. Continue only questions the user wants Main Chat to discuss. Route work already authorized in the source without asking again. The summary follows separately and supplies context only.\n{evidence}"
             ));
         }
         if let Some(board) = board {

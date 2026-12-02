@@ -37,6 +37,7 @@ export type DiscussionDetail = Discussion & {
   origin: { label: string; href: string } | null;
   references: Reference[];
   handoffs: Handoff[];
+  unsettled_handoffs?: string[];
   execution_configured: boolean;
 };
 export type IssueChoice = {
@@ -57,6 +58,7 @@ export type Draft = {
   authorization_end: string;
 };
 export type DraftRequest = {
+  handoff?: QuickHandoff | null;
   id: string;
   status: "queued" | "failed" | "completed";
   error: string | null;
@@ -173,10 +175,13 @@ export const requestDraft = (
     body: { operation_id, manual },
   });
 export const sendDraft = (chat: string, body: SendDraft) =>
-  request<{ message_id: string }>(`/${chat}/handoffs`, {
-    method: "POST",
-    body,
-  });
+  request<{ message_id: string | null; handoff?: QuickHandoff }>(
+    `/${chat}/handoffs`,
+    {
+      method: "POST",
+      body,
+    },
+  );
 
 export const readQuickHandoff = (
   chat: string,

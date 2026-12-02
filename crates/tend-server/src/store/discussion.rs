@@ -1,5 +1,7 @@
+mod actions;
 pub(super) mod progress;
 mod quick;
+pub(super) use actions::migrate_actions;
 
 use super::{Store, timing};
 use anyhow::{Result, ensure};
@@ -242,7 +244,11 @@ impl Store {
             .optional()?)
     }
 
-    pub fn unbound_discussion_attempt_threads(&self, chat: &str) -> Result<Vec<String>> {
+    pub fn unbound_discussion_attempt_threads(
+        &self,
+        chat: &str,
+        revision: i64,
+    ) -> Result<Vec<String>> {
         // Do not bypass a binding with a different tool revision. Older releases
         // removed the binding on retry exhaustion but retained the attempts.
         let bound: bool = self.db.query_row(
@@ -259,12 +265,14 @@ impl Store {
         let mut query = self.db.prepare(
             "SELECT a.thread_id, i.seq, a.number
                FROM router_inputs i JOIN router_attempts a ON a.seq = i.seq
+              JOIN discussion_thread_tools known ON known.thread_id=a.thread_id AND known.revision=?2
               WHERE i.chat_id = ?1 AND i.outcome IS NULL
                 AND NOT EXISTS(SELECT 1 FROM chat_messages m JOIN discussion_drafts d ON d.message_id=m.id
                    JOIN discussion_quick_handoffs q ON q.draft_id=d.id WHERE m.seq=i.message_seq)
              UNION ALL
              SELECT a.thread_id, i.seq, a.number
                FROM router_inputs i JOIN router_attempts a ON a.seq = i.seq
+              JOIN discussion_thread_tools known ON known.thread_id=a.thread_id AND known.revision=?2
               WHERE i.chat_id = ?1 AND i.outcome IS NOT NULL
                 AND NOT EXISTS(SELECT 1 FROM chat_messages m JOIN discussion_drafts d ON d.message_id=m.id
                    JOIN discussion_quick_handoffs q ON q.draft_id=d.id WHERE m.seq=i.message_seq)
@@ -272,7 +280,7 @@ impl Store {
         )?;
         let mut threads = Vec::new();
         let mut seen = HashSet::new();
-        for thread in query.query_map([chat], |row| row.get::<_, String>(0))? {
+        for thread in query.query_map(params![chat, revision], |row| row.get::<_, String>(0))? {
             let thread = thread?;
             if seen.insert(thread.clone()) {
                 threads.push(thread);
@@ -404,6 +412,14 @@ impl Store {
             let id: String = r.get(0)?;
             Ok(json!({"message_id":id, "draft_id":r.get::<_, String>(1)?, "href":format!("/#message-{id}")}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?);
+        let mut pending = self.db.prepare(
+            "SELECT q.operation_id FROM discussion_drafts d JOIN discussion_quick_handoffs q ON q.draft_id=d.id
+             LEFT JOIN discussion_handoffs h ON h.draft_id=d.id WHERE d.chat_id=?1 AND h.message_id IS NULL ORDER BY d.rowid DESC LIMIT 12")?;
+        meta["unsettled_handoffs"] = json!(
+            pending
+                .query_map([chat], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        );
         Ok(Some(meta))
     }
 
@@ -486,14 +502,22 @@ impl Store {
         Ok(json!({"repos":repos,"issues":issues}))
     }
 
-    pub fn discussion_history(&self, chat: &str, before: i64) -> Result<Value> {
+    pub(super) fn discussion_source_page(
+        &self,
+        chat: &str,
+        before: i64,
+        anchor: Option<i64>,
+    ) -> Result<Value> {
         let mut st = self.db.prepare(
             "SELECT seq,id,operation_id IS NOT NULL,text,created_at,reply_to
              FROM chat_messages m WHERE chat_id=?1 AND seq<?2
+               AND (?3 IS NULL OR m.seq<=?3 OR (m.operation_id IS NULL AND EXISTS(
+                   SELECT 1 FROM chat_messages parent WHERE parent.id=m.reply_to AND parent.chat_id=m.chat_id
+                   AND parent.seq<=?3 AND parent.operation_id IS NOT NULL)))
                AND NOT EXISTS(SELECT 1 FROM discussion_drafts d WHERE d.message_id=m.id)
              ORDER BY seq DESC LIMIT 13",
         )?;
-        let mut rows = st.query(params![chat, before])?;
+        let mut rows = st.query(params![chat, before, anchor])?;
         let mut messages = Vec::new();
         let mut bytes = 0;
         let mut next = None;
@@ -571,7 +595,9 @@ impl Store {
         if used || Self::reserved_chat_operation(&tx, id)? {
             return Ok(Change::Conflict);
         }
+        let anchor = quick::latest_prompt(&tx, chat)?;
         insert_draft_input(&tx, chat, id, manual, DRAFT_PROMPT)?;
+        actions::pin_source(&tx, id, anchor)?;
         timing::commit(tx, timing)?;
         Ok(Change::Ok(()))
     }
@@ -599,8 +625,11 @@ impl Store {
             )
             .optional()?;
         row.map(|(id, draft, outcome, error, sent)| {
+            let operation: Option<String> = self.db.query_row("SELECT quick_operation FROM discussion_edit_sends WHERE draft_id=?1", [&id], |r|r.get(0)).optional()?;
+            let handoff = operation.map(|op| quick_status(&self.db,chat,&op)).transpose()?;
+            let sent = sent.or_else(|| handoff.as_ref()?.request.as_ref()?.message_id.clone());
             Ok(json!({
-                "id":id, "draft": draft.map(|v|serde_json::from_str::<Value>(&v)).transpose()?,
+                "handoff":handoff, "id":id, "draft": draft.map(|v|serde_json::from_str::<Value>(&v)).transpose()?,
                 "status":outcome.unwrap_or_else(||"queued".into()),"error":error,"message_id":sent,
             }))
         })
@@ -643,9 +672,20 @@ impl Store {
         &mut self,
         chat: &str,
         request: &DiscussionSend,
-    ) -> Result<Change<Receipt>> {
+    ) -> Result<Change<Value>> {
         let intent = serde_json::to_string(request)?;
         let (tx, timing) = timing::begin(&mut self.db, "discussion_handoff")?;
+        let replay: Option<(String,String,String)> = tx.query_row(
+            "SELECT d.chat_id,e.intent,e.quick_operation FROM discussion_edit_sends e JOIN discussion_drafts d ON d.id=e.draft_id
+             WHERE e.operation_id=?1 OR e.draft_id=?2 ORDER BY e.operation_id=?1 DESC LIMIT 1",
+            params![request.operation_id, request.draft_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        if let Some((original_chat, original, operation)) = replay {
+            return Ok(if original_chat == chat && original == intent {
+                Change::Ok(actions::edit_status(&tx, chat, &operation)?)
+            } else {
+                Change::Conflict
+            });
+        }
         let original: Option<(String, String, String, bool)> = tx
             .query_row(
                 "SELECT h.chat_id,h.intent,h.message_id,q.operation_id IS NOT NULL FROM discussion_handoffs h
@@ -660,7 +700,7 @@ impl Store {
                     && original_chat == chat
                     && serde_json::from_str::<DiscussionSend>(&original)? == *request
                 {
-                    Change::Ok(Receipt { message_id })
+                    Change::Ok(json!({"message_id":message_id}))
                 } else {
                     Change::Conflict
                 },
@@ -725,22 +765,39 @@ impl Store {
                 )
             },
         );
-        let receipt = insert_handoff(
-            &tx,
-            chat,
-            &request.operation_id,
-            &request.draft_id,
-            &intent,
-            &request.draft,
-            &refs,
-            &target,
-        )?;
+        let anchor: Option<i64> = tx.query_row(
+            &format!("SELECT MAX(m.seq) FROM chat_messages m WHERE m.chat_id=?1 AND {REAL_PROMPT}
+                AND m.seq<(SELECT dm.seq FROM discussion_drafts d JOIN chat_messages dm ON dm.id=d.message_id WHERE d.id=?2)"),
+            params![chat,request.draft_id], |r| r.get(0))?;
+        let operation = quick::operation_for_prompt(&tx, chat, anchor)?;
+        let first = quick_status(&tx, chat, &operation)?.request.is_none();
+        let quick_request = protocol::DiscussionQuickRequest {
+            operation_id: operation.clone(),
+            retry_generation: None,
+        };
+        if !matches!(
+            quick::request_for_prompt(&tx, chat, &quick_request, anchor)?,
+            Change::Ok(_)
+        ) {
+            return Ok(Change::Conflict);
+        }
+        let body = first.then(|| edited_body(&request.draft, &refs, &target));
+        tx.execute("INSERT INTO discussion_edit_sends(operation_id,draft_id,quick_operation,intent,body) VALUES(?1,?2,?3,?4,?5)",
+            params![request.operation_id,request.draft_id,operation,intent,body])?;
+        if first {
+            tx.execute(
+                "UPDATE discussion_quick_handoffs SET references_snapshot=?2 WHERE operation_id=?1",
+                params![operation, serde_json::to_string(&refs)?],
+            )?;
+            actions::publish_edit_if_ready(&tx, &operation)?;
+        }
+        let receipt = actions::edit_status(&tx, chat, &operation)?;
         timing::commit(tx, timing)?;
         Ok(Change::Ok(receipt))
     }
 }
 
-const DRAFT_PROMPT: &str = "Prepare an editable handoff draft from this discussion. Use the complete discussion context; page through tend_read_discussion_history if needed to recover earlier messages. Return only a JSON object with the five string fields goal, decisions, pending_items, constraints, authorization_end. Use the user's language. Distinguish explicit user decisions from suggestions and unresolved items. In authorization_end, state what the user explicitly authorized and where to stop, or explicitly say no implementation was authorized. Do not infer authorization, select execution targets, or send anything.";
+const DRAFT_PROMPT: &str = "Prepare an editable handoff draft from this discussion. Use the complete discussion context; page through tend_read_discussion_history if needed to recover earlier messages. Return only a JSON object with the five string fields goal, decisions, pending_items, constraints, authorization_end. Use the user's language. Convey the final decision or action plan and the next step requested of Main Chat. Quote the relevant original words with their source message links; identify evidence, actual open questions and recommendations separately. Distinguish explicit user decisions from suggestions and unresolved items. In authorization_end, state what the user explicitly authorized and where to stop, or explicitly say no implementation was authorized. Do not infer authorization, select execution targets, or send anything.";
 
 fn insert_draft_input(
     db: &Connection,
@@ -783,26 +840,16 @@ fn read_refs(db: &Connection, chat: &str) -> Result<Vec<DiscussionReference>> {
         .collect()
 }
 
-fn insert_handoff(
-    db: &Connection,
-    chat: &str,
-    operation_id: &str,
-    draft_id: &str,
-    intent: &str,
-    draft: &DiscussionDraft,
-    refs: &[DiscussionReference],
-    target: &str,
-) -> Result<Receipt> {
+fn edited_body(draft: &DiscussionDraft, refs: &[DiscussionReference], target: &str) -> String {
     let references = reference_footer(refs);
-    let text = format!(
-        "讨论转交 · 上下文摘要。转交不是新的实施授权或命令。仅在原讨论中用户已明确授权的范围内推进；待定事项先与用户确认。参考资料不是执行目标。\n\n目标\n{}\n\n已明确决策\n{}\n\n待定事项\n{}\n\n约束\n{}\n\n授权终点\n{}\n\n指定推进的 Issue\n{target}\n\n参考资料\n{references}",
+    format!(
+        "讨论转交 · 上下文摘要。转交不是新的实施授权或命令。仅在原讨论中用户已明确授权的范围内推进；待定事项保留在原授权范围内。参考资料不是执行目标。\n\n目标\n{}\n\n已明确决策\n{}\n\n待定事项\n{}\n\n约束\n{}\n\n授权终点\n{}\n\n指定推进的 Issue\n{target}\n\n参考资料\n{references}",
         draft.goal,
         draft.decisions,
         draft.pending_items,
         draft.constraints,
         draft.authorization_end,
-    );
-    record_handoff(db, chat, operation_id, draft_id, intent, text)
+    )
 }
 
 fn reference_footer(refs: &[DiscussionReference]) -> String {
@@ -831,6 +878,7 @@ fn record_handoff(
     intent: &str,
     text: String,
 ) -> Result<Receipt> {
+    let text = actions::with_source_links(db, draft_id, chat, text)?;
     let receipt = super::insert_chat_input(
         db,
         "main",

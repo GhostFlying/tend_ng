@@ -50,11 +50,13 @@ function save(key: string, value: unknown) {
 export function QuickHandoffControl({
   chat,
   revision,
+  unsettled,
   onSent,
   render,
 }: {
   chat: string;
   revision: number;
+  unsettled?: string[];
   onSent: () => void;
   render: (controls: { action: ReactNode; status: ReactNode }) => ReactNode;
 }) {
@@ -83,7 +85,10 @@ export function QuickHandoffControl({
     if (message) onSent();
   }, [message, onSent]);
 
+  const unsettledKey = JSON.stringify(unsettled ?? []);
   useEffect(() => {
+    const ids = new Set<string>(JSON.parse(unsettledKey));
+    tracked.forEach(({ operation_id }) => ids.add(operation_id));
     const controller = new AbortController();
     let timer: number | undefined;
     async function poll() {
@@ -95,7 +100,7 @@ export function QuickHandoffControl({
         }
         const [latest, ...previous] = await Promise.allSettled([
           readQuickHandoff(chat, controller.signal),
-          ...tracked.map(({ operation_id }) =>
+          ...Array.from(ids, (operation_id) =>
             readQuickHandoff(chat, controller.signal, operation_id),
           ),
         ]);
@@ -116,7 +121,7 @@ export function QuickHandoffControl({
             .filter(({ request }) => request?.status === "sent")
             .map(({ operation_id }) => operation_id),
         );
-        if (sent.size) {
+        if (tracked.some(({ operation_id }) => sent.has(operation_id))) {
           retain(tracked.filter(({ operation_id }) => !sent.has(operation_id)));
           onSent();
         }
@@ -139,7 +144,7 @@ export function QuickHandoffControl({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [chat, tracked, revision, retain, onSent]);
+  }, [chat, tracked, revision, retain, onSent, unsettledKey]);
 
   async function submit(record: QuickHandoff) {
     const { operation_id, request } = record;
@@ -291,7 +296,10 @@ export function HandoffDialog({
         const { draft_request } = await readDraft(chat, controller.signal, id);
         if (controller.signal.aborted) return;
         setRecord(draft_request);
-        if (draft_request?.status === "queued") {
+        if (
+          draft_request?.status === "queued" ||
+          draft_request?.handoff?.request?.status === "queued"
+        ) {
           timer = window.setTimeout(() => void load(), 900);
         } else if (draft_request && id) {
           save(requestKey, null);
@@ -358,8 +366,8 @@ export function HandoffDialog({
           </button>
         </header>
         <p className="discussion-muted">
-          这是一条独立的手动发送路径。核对草稿后，可选择引用和执行目标。
-          只有点击「发送到主 Chat」才会投递。转交不会扩大原授权。
+          核对草稿后，可选择引用和执行目标。 只有点击「发送到主
+          Chat」才会投递。转交不会扩大原授权。
         </p>
         {error && (
           <p className="error" role="alert">
@@ -381,6 +389,12 @@ export function HandoffDialog({
               生成另一份草稿
             </button>
           </div>
+        ) : record?.handoff?.request ? (
+          <p role="status">
+            {record.handoff.request.status === "failed"
+              ? `转交失败：${record.handoff.request.error ?? ""}`
+              : "转交已排队，正在等待主 Chat 消息回执。"}
+          </p>
         ) : record?.draft ? (
           <HandoffFields
             key={record.id}
@@ -388,6 +402,7 @@ export function HandoffDialog({
             draftId={record.id}
             initial={record.draft}
             references={references}
+            onQueued={() => setReload((value) => value + 1)}
             onSent={(message) => {
               setSent(message);
               onSent();
@@ -440,12 +455,14 @@ function HandoffFields({
   chat,
   draftId,
   initial,
+  onQueued,
   references,
   onSent,
 }: {
   chat: string;
   draftId: string;
   initial: Draft;
+  onQueued: () => void;
   references: Reference[];
   onSent: (message: string) => void;
 }) {
@@ -486,7 +503,8 @@ function HandoffFields({
       const { message_id } = await sendDraft(chat, body);
       save(key, null);
       save(`${key}.edit`, null);
-      onSent(message_id);
+      if (message_id) onSent(message_id);
+      else onQueued();
     } catch (error) {
       if (error instanceof DiscussionError && error.status === 409) {
         try {

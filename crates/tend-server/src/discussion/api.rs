@@ -265,7 +265,7 @@ fn handle(service: &Service, store: &mut Store, request: &mut Request) -> Result
     }
 }
 
-fn build_ref(
+pub(super) fn build_ref(
     service: &Service,
     store: &Store,
     registered: &[String],

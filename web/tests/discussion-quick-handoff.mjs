@@ -228,6 +228,15 @@ try {
         "PASS failed prior operation remains retryable while a fresh prompt can transfer after reload",
       );
     }
+    await page.goto(
+      `${base}/discussions?chat=${process.env.TEND_TEST_SYNC_CHAT}`,
+    );
+    await page
+      .getByText("按需查询的触发条件已确定；每轮是否注入仓库 ID 仍待定。", {
+        exact: true,
+      })
+      .waitFor();
+    await shoot(page, `${name}-language-sync`);
     await context.close();
     console.log(
       `PASS Chromium ${name} ${viewport.width}×${viewport.height}: empty → title → quick queued → persisted failure → manual preview → retry → one receipt → back link`,

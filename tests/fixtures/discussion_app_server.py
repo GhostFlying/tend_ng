@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS turns (id TEXT, thread_id TEXT, text TEXT, context TE
 CREATE TABLE IF NOT EXISTS dropped_turns (text TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS tool_results (turn_id TEXT, arguments TEXT, tool TEXT, result TEXT);
 """)
-tools = {"tend_read_discussion_reference", "tend_read_discussion_delivery", "tend_read_discussion_history"}
+tools = {"tend_attach_discussion_repo", "tend_send_discussion_handoff", "tend_read_discussion_reference", "tend_read_discussion_delivery", "tend_read_discussion_history"}
 
 
 def output(frame):
@@ -231,6 +231,29 @@ for line in sys.stdin:
                     result = read(request, thread, turn, name, name, {})
                     assert not result["success"] and "cannot run tools" in str(result), result
                 answer = "Router 已收到讨论转交，请直接确认需要采取的行动。"
+            elif case == "关联 example 仓库并查阅 README":
+                result = read(request, thread, turn, "attach", "tend_attach_discussion_repo",
+                              {"query": "example", "continue_read": True})
+                association = json.loads(result["contentItems"][0]["text"])
+                assert association["reference"]["id"] == "repo:example"
+                if association["continue_with_refreshed_scope"]:
+                    assert not roots
+                    answer = "等待只读范围刷新。"
+                else:
+                    checkout = next(r["checkout_path"] for r in resources if r["reference"]["id"] == "repo:example")
+                    answer = mock_read(Path(checkout) / "README.md", roots)
+            elif case.startswith("查找登记仓库 "):
+                query = case.removeprefix("查找登记仓库 ")
+                result = read(request, thread, turn, "lookup", "tend_attach_discussion_repo",
+                              {"query": query, "continue_read": False})
+                answer = json.loads(result["contentItems"][0]["text"])["status"]
+            elif case == "只同步仓库归属设计，把结论发给主 Chat":
+                (home / "sync-turn-started").touch()
+                wait_for_gate("sync-tool-release")
+                result = read(request, thread, turn, "send", "tend_send_discussion_handoff", {})
+                receipt = json.loads(result["contentItems"][0]["text"])
+                assert receipt["request"]["status"] == "queued" and receipt["request"]["message_id"] is None
+                answer = "按需查询的触发条件已确定；每轮是否注入仓库 ID 仍待定。"
             elif case == "Read attached":
                 issue_id, other_id, file_id, other_file_id = text.removeprefix("Read attached: ").split()
                 resource = next(row for row in resources if row["reference"]["kind"] == "repo")
@@ -296,6 +319,10 @@ for line in sys.stdin:
                 history_page = read(request, thread, turn, "quick-history", "tend_read_discussion_history", {})
                 assert history_page["success"], history_page
                 current = json.loads(history_page["contentItems"][0]["text"])["messages"]
+                if any(m["text"].startswith("只同步仓库归属设计") for m in current):
+                    final = next(m for m in current if m["text"].startswith("按需查询的触发条件已确定"))
+                    assert final["href"] and not any("LATER_INPUT" in m["text"] for m in current)
+                    answer = f"只同步设计。{final['text']} [讨论结论]({final['href']})"
                 if "Feishu evidence explicitly selected" in context:
                     assert "applink.feishu.cn" in context
                     assert "不相关的群聊" not in context
