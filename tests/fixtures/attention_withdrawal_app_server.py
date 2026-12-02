@@ -189,12 +189,17 @@ def owner(assignment, inputs, recovery):
         raise AssertionError((title, item))
 
 
+def send_history(request):
+    assert request["params"]["itemsView"] == "full"
+    tail = Path(os.environ["CODEX_HOME"]) / f"{request['params']['threadId']}-tail.json"
+    rows = [json.loads(tail.read_text())] if tail.is_file() else []
+    app.reply(request, {"data": rows, "nextCursor": None})
+
+
 def turn(router_session):
     request = app.receive()
     while not router_session and request["method"] == "thread/turns/list":
-        thread = request["params"]["threadId"]
-        tail = Path(os.environ["CODEX_HOME"]) / f"{thread}-tail.json"
-        app.reply(request, {"data": [json.loads(tail.read_text())], "nextCursor": None})
+        send_history(request)
         request = app.receive()
     assert request["method"] == "turn/start", request
     app.turn = str(uuid.uuid4())
@@ -217,7 +222,7 @@ def turn(router_session):
         if final:
             items.append({"type": "agentMessage", "phase": "final_answer", "id": app.turn + "-final",
                           "text": final})
-    finished = {"id": app.turn, "status": "failed" if failed else "completed", "items": items}
+    finished = {"id": app.turn, "status": "failed" if failed else "completed", "itemsView": "full", "items": items}
     if failed:
         finished["error"] = {"message": "Synthetic provider failure after withdrawal"}
     if not router_session:
@@ -237,6 +242,9 @@ if __name__ == "__main__":
         app.receive("initialized")
         request = app.receive()
         home = Path(os.environ["CODEX_HOME"])
+        if request["method"] == "thread/turns/list":
+            send_history(request)
+            sys.exit(0)
         if request["method"] == "thread/resume":
             # A viable idle thread can resume, but keeps its saved tool catalogue.
             params = request["params"]
