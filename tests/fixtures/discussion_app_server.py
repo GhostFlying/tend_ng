@@ -35,7 +35,10 @@ CREATE TABLE IF NOT EXISTS turns (id TEXT, thread_id TEXT, text TEXT, context TE
 CREATE TABLE IF NOT EXISTS dropped_turns (text TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS tool_results (turn_id TEXT, arguments TEXT, tool TEXT, result TEXT);
 """)
-tools = {"tend_attach_discussion_repo", "tend_send_discussion_handoff", "tend_read_discussion_reference", "tend_read_discussion_delivery", "tend_read_discussion_history"}
+tools = {"tend_read_discussion_reference", "tend_read_discussion_delivery", "tend_read_discussion_history"}
+if not (home / "legacy-read-only-tools").exists():
+    tools.update({"tend_attach_discussion_repo", "tend_send_discussion_handoff"})
+
 
 
 def output(frame):
