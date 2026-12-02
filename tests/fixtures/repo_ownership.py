@@ -28,9 +28,11 @@ def respond(text, call):
         call("tend_dispatch_issue", {"objective": text, "title": text, "repo_ids": ["host-app"],
                                      "category": "implementation"})
     else:
-        rows = call("tend_query_repositories", {"intent": text})["repositories"]
+        directory = call("tend_query_repositories", {"intent": text})
+        rows = directory["repositories"]
         if text == DIRECTORY:
-            return json.dumps(rows, sort_keys=True)
+            return json.dumps({"repositories": rows, "warned": bool(directory.get("description_warning"))},
+                              sort_keys=True)
         owners = {row["description"]: row["id"] for row in rows}
         repo = owners["Krypton renderer and XElement components."]
         if text == AMBIGUOUS:
