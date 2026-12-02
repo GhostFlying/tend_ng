@@ -88,7 +88,12 @@ export type BoardDetail = BoardSummary & {
 };
 export type ItemDetail = BoardItem & {
   history_next_before: number | null;
-  history: { revision: number; run_id: string; body: BoardItem }[];
+  history: {
+    revision: number;
+    run_id: string;
+    removed_todos?: string[];
+    body: BoardItem;
+  }[];
 };
 
 export type FeishuIgnoredChat = {

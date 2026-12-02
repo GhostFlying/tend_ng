@@ -324,6 +324,9 @@ fn individual_tracking_survives_reassessment_and_releases_the_last_wake() -> Res
     };
     item.todos.push(wait("build"));
     s.board_finish(&first, &[item], std::slice::from_ref(&ask))?;
+    let ready = message("om_ready", 200);
+    s.board_observe(OWNER, CHAT, "test", &ready, false, 201)?;
+    let run = s.board_claim(OWNER, 501)?.unwrap();
     assert!(matches!(
         s.board_remove_todo(OWNER, CHAT, "app-capacity", "bundle", 1)?,
         super::super::discussion::Change::Ok(())
@@ -334,9 +337,6 @@ fn individual_tracking_survives_reassessment_and_releases_the_last_wake() -> Res
     assert_eq!(detail["items"][0]["todos"][0]["status"], "open");
     assert!(detail["items"][0]["todos"][0]["removed_at_ms"].is_number());
 
-    let ready = message("om_ready", 200);
-    s.board_observe(OWNER, CHAT, "test", &ready, false, 201)?;
-    let run = s.board_claim(OWNER, 501)?.unwrap();
     let mut updated = change(&ready, 1);
     let mut review = wait("build");
     review.assignee = "me".into();
@@ -345,7 +345,7 @@ fn individual_tracking_survives_reassessment_and_releases_the_last_wake() -> Res
     updated.todos.push(review);
     updated.todos.push(wait("recycled-old-assignment"));
     updated.evidence_ids.push(ask.id.clone());
-    updated.todos[2].assignment_source = Some(ask.id.clone());
+    updated.todos[2].assignment_source = Some(ready.id.clone());
     s.board_finish(&run, &[updated], &[ready, ask.clone()])?;
     let detail = s.board_detail(true, OWNER, CHAT, None, 10)?.unwrap();
     assert_eq!(detail["mine_count"], 1);
@@ -378,14 +378,25 @@ fn individual_tracking_survives_reassessment_and_releases_the_last_wake() -> Res
     let fresh = message("om_new", now);
     s.board_observe(OWNER, CHAT, "test", &fresh, true, now)?;
     let new = s.board_claim(OWNER, now + 1)?.unwrap();
-    let mut new_item = change(&fresh, 0);
-    new_item.id = "new-assignment".into();
-    new_item.todos[0].assignment_source = Some(fresh.id.clone());
-    s.board_finish(&new, &[new_item], &[fresh])?;
-    assert_eq!(
-        s.board_detail(true, OWNER, CHAT, None, 10)?.unwrap()["mine_count"],
-        1
-    );
+    let mut again = change(&fresh, 2);
+    again.todos[0].assignment_source = Some(fresh.id.clone());
+    again.todos.push(wait("build"));
+    again.todos.push(wait("recycled-old-assignment"));
+    s.board_finish(&new, &[again], &[fresh])?;
+    let detail = s.board_detail(true, OWNER, CHAT, None, 10)?.unwrap();
+    assert_eq!(detail["mine_count"], 1);
+    assert_eq!(detail["waiting_count"], 0);
+    assert!(detail["items"][0]["todos"][0]["removed_at_ms"].is_null());
+    assert!(matches!(
+        s.board_remove_todo(OWNER, CHAT, "app-capacity", "bundle", 3)?,
+        super::super::discussion::Change::Ok(())
+    ));
+    let history = s
+        .board_item_history(OWNER, CHAT, "app-capacity", None, 10)?
+        .unwrap();
+    assert_eq!(history["history"][0]["removed_todos"], json!(["bundle"]));
+    assert_eq!(history["history"][2]["removed_todos"], json!(["bundle"]));
+    assert!(s.board_watches(OWNER)?.is_empty());
     Ok(())
 }
 
