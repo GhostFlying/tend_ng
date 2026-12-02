@@ -90,7 +90,9 @@ for line in sys.stdin:
                     gate(name)
                 if name != "original":
                     tool(thread, turn, "tend_close_issue", {"summary": "Fixture finished naturally."})
-            history = {"id": turn, "status": "completed", "items": [
+            # A draining turn can finish without reading a pending steer. Its full
+            # native history lets the successor safely take that queued message.
+            history = {"id": turn, "status": "completed", "itemsView": "full", "items": [
                 {"type": "userMessage", "clientId": run},
                 {"type": "agentMessage", "id": f"{turn}-answer", "phase": "final_answer",
                  "text": "Fixture turn completed."},
