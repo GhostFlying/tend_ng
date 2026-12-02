@@ -171,7 +171,7 @@ fn handle(
         let (job, audit) = tail
             .strip_suffix("/audit")
             .map_or((tail, false), |job| (job, true));
-        protocol::valid_id(job).then_some((job, audit))
+        protocol::valid_backfill_lookup(job).then_some((job, audit))
     }) else {
         return Ok(api_error(404, "endpoint not found"));
     };

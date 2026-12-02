@@ -119,7 +119,10 @@ pub fn run(args: &[String]) -> Result<()> {
                 [id, flag, after] if flag == "--after" => (id, Some(after)),
                 _ => bail!("{HELP}"),
             };
-            ensure!(protocol::valid_id(id), "invalid backfill job ID");
+            ensure!(
+                protocol::valid_backfill_lookup(id),
+                "invalid backfill job ID"
+            );
             let suffix = if command == "audit" { "/audit" } else { "" };
             let mut request = http
                 .get(&format!("{base}{TOKEN_BACKFILL_PATH}/{id}{suffix}"))

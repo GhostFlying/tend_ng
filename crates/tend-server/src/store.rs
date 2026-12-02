@@ -532,7 +532,9 @@ impl Store {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS artifacts_by_task_producer ON artifacts(task_id, runner_id);
+            "CREATE INDEX IF NOT EXISTS token_backfill_explicit_pending ON token_backfill_items(reader_id, id)
+               WHERE state='pending' AND job_id NOT GLOB 'stop:*';
+             CREATE INDEX IF NOT EXISTS artifacts_by_task_producer ON artifacts(task_id, runner_id);
              CREATE INDEX IF NOT EXISTS assignments_by_task ON runner_assignments(task_id, runner_id);
              CREATE INDEX IF NOT EXISTS handoff_proofs_by_assignment ON runner_handoff_proofs(predecessor, json_extract(proof, '$.assignment_id'));
              CREATE INDEX IF NOT EXISTS chat_artifacts_by_file ON chat_artifacts(artifact_id, message_id);

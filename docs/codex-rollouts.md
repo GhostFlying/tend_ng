@@ -27,6 +27,8 @@ Tend 托管的每个新会话都向 Codex App Server 请求持久化的原生 th
 
 ## 按原身份排障与计量
 
+Server 首次从 Stop 回执取得原生终态签章时，在同一事务内为这个已开始的 Run 登记定向 Token 对账。这包括重传时给旧回执补齐签章。读取发生在 App Server 实际退出之后，所以压缩后的累计游标即使无法与实时通知匹配，也可按原 thread、turn、response ID 补证。原生子请求只从其自身 rollout 的归属和模型证据结算。断线或重启继续原作业；相同回执重放不新建作业。缺失、歧义或冲突沿既有回填状态和审计解释，不改成预测值。[收尾验证与边界](plans/runner-terminal-usage.md)
+
 Server 运维从对应 attempt 定位 `thread` 和 `turn`。主 Router 和 Discussion 可用已登记的原路径。历史扫描先验证其原 home 布局，文件移动或归档后仍在同一个 home 查找，不改绑当前配置。飞书研判从 attempt 的 `codex_home` 在 `sessions` 或 `archived_sessions` 定位原 thread。Runner 按 Run 绑定查询。操作者可在原 home 启动**仅用于读取**的同配置 Codex App Server，初始化后调用 `thread/turns/list` 按原 thread 分页，核对原 turn 和终态。不需开新 turn、重新投递飞书或重跑模型。直接核对文件时比对 `session_meta.id` 和 `turn_context.turn_id`，不要只按时间或文件名判断。
 
 本机只读查证可按已知 attempt ID 查询这些字段，无需读取正文。

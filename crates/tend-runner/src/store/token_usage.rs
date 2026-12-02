@@ -28,6 +28,22 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
 }
 
 impl Store {
+    pub fn unclassified_request_cursors(
+        &self,
+        run: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT DISTINCT response_id FROM local_token_usage WHERE run_id=?1
+             AND coalesce(last->>'$.model.source','unresolved')='unresolved'
+             AND coalesce(last->>'total_tokens', last->>'input_tokens', last->>'output_tokens',
+                          last->>'cached_input_tokens', last->>'cache_write_input_tokens',
+                          last->>'reasoning_output_tokens', last->>'cache_miss_input_tokens') IS NOT NULL"
+        )?;
+        Ok(statement
+            .query_map([run], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn persist_token_usage(
         &self,
         run: &str,

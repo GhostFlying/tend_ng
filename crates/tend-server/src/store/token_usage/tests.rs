@@ -115,6 +115,55 @@ pub(super) fn view(store: &Store, id: &str) -> Result<Value> {
 }
 
 #[test]
+fn terminal_scan_waits_for_supported_reader_without_blocking_explicit_jobs() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut store = Store::initialize(&fixture.file())?;
+    base(&store.db)?;
+    issue(&store.db, "root", None)?;
+    assignment(&store.db, "work", "root", "runner")?;
+    sync(&mut store, "runner", &[native_run("run", "work")], &[])?;
+    for _ in 0..2 {
+        backfill::queue_stopped(&store.db, "run")?;
+    }
+    let idle_steps = || -> Result<i32> {
+        let mut select = store.db.prepare(&backfill::pending_query(false))?;
+        assert!(select.query(["runner"])?.next()?.is_none());
+        Ok(select.get_status(rusqlite::StatementStatus::VmStep))
+    };
+    let before = idle_steps()?;
+    store.db.execute_batch(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<10000)
+         INSERT INTO token_backfill_jobs(id,request) SELECT 'stop:noise-'||n,'{}' FROM seq;
+         INSERT INTO token_backfill_items(job_id,run_id,reader_id)
+         SELECT id,'run','runner' FROM token_backfill_jobs WHERE id GLOB 'stop:noise-*';",
+    )?;
+    assert_eq!(idle_steps()?, before);
+    backfill_job(
+        &mut store,
+        "manual",
+        protocol::TokenUsageScope::Run("run".into()),
+        protocol::TokenConflictPolicy::Quarantine,
+    )?;
+    assert_eq!(
+        backfill::pending(&store.db, "runner")?.unwrap().job_id,
+        "manual"
+    );
+    store.db.execute(
+        "UPDATE runners SET profile=json_set(profile,'$.terminal_usage',1) WHERE id='runner'",
+        [],
+    )?;
+    assert_eq!(
+        backfill::pending(&store.db, "runner")?.unwrap().job_id,
+        "stop:run"
+    );
+    assert_eq!(
+        store.token_backfill_status("stop:run", 0)?.unwrap()["selected_runs"],
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn model_evidence_enriches_and_retracts_without_quarantining_valid_counts() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut store = Store::initialize(&fixture.file())?;

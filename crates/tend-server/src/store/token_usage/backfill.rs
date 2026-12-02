@@ -207,6 +207,21 @@ impl Evidence {
     }
 }
 
+fn model_conflict(meter: Option<&RequestMeter>) -> Option<&TokenModel> {
+    meter?
+        .model
+        .as_ref()
+        .map(TokenModel::basis)
+        .filter(|model| {
+            matches!(
+                model,
+                TokenModel::TurnConflict
+                    | TokenModel::RequestSelectionConflict
+                    | TokenModel::ResponseConflict
+            )
+        })
+}
+
 fn binding(db: &Connection, key: Key<'_>) -> Result<Option<(String, String, Evidence)>> {
     db.prepare_cached(
         "SELECT run_id, job_id, evidence FROM token_backfill_keys
@@ -383,13 +398,17 @@ pub(super) fn live(
         return Ok(true);
     }
     let (decision, chosen) = evidence.decision();
-    if decision != "compatible" {
+    let chosen = chosen.map(|counts| evidence.meter(decision, counts));
+    let conflict = model_conflict(chosen.as_ref());
+    if decision != "compatible" || conflict.is_some() {
         let mut detail = evidence.audit(decision);
         detail["incoming"] = json!(usage.last);
         detail["incoming_occurrence"] = json!(meter.occurrence);
+        if let Some(conflict) = conflict {
+            detail["model_conflict"] = json!(conflict);
+        }
         audit(db, &job, &run, key, root, "live", detail)?;
     }
-    let chosen = chosen.map(|counts| evidence.meter(decision, counts));
     project(db, key, &run, request(db, key)?, chosen, &evidence, tally)?;
     save_binding(db, key, &run, &job, &evidence)?;
     Ok(true)
@@ -517,16 +536,21 @@ fn historical(
         evidence.native.variant = keep_miss(native.variant, old.native.variant);
     }
     let (decision, chosen) = evidence.decision();
+    let chosen = chosen.map(|counts| evidence.meter(decision, counts));
+    let conflict = model_conflict(chosen.as_ref());
     if decision != "compatible" && decision != "native_only"
         || old.is_some_and(|old| old.native != *native)
+        || conflict.is_some()
     {
         let mut detail = evidence.audit(decision);
+        if let Some(conflict) = conflict {
+            detail["model_conflict"] = json!(conflict);
+        }
         detail["reader_id"] = json!(reader);
         detail["previous_selected"] = json!(original.as_ref().map(|row| &row.1));
         detail["previous_native"] = json!(old.map(|old| &old.native));
         audit(db, &job.job_id, run_id, key, root, "rollout", detail)?;
     }
-    let chosen = chosen.map(|counts| evidence.meter(decision, counts));
     project(db, key, run_id, original, chosen, &evidence, tally)?;
     save_binding(db, key, run_id, &job.job_id, &evidence)?;
     if native.child.is_some() {
@@ -690,19 +714,36 @@ pub(in crate::store) fn migrate_occurrence_snapshot(
     Ok(())
 }
 
+pub(super) fn pending_query(terminal: bool) -> String {
+    let (index, eligible) = if terminal {
+        ("token_backfill_pending", "")
+    } else {
+        (
+            "token_backfill_explicit_pending",
+            "AND i.job_id NOT GLOB 'stop:*'",
+        )
+    };
+    format!(
+        "SELECT i.id, i.job_id, a.runner_id, r.run_id, r.thread_id, r.turn_id, i.offset,
+                    i.gap IS NOT 'child_reader_unsupported',
+                    i.offset = 0 OR i.occurrence_snapshot IS NOT NULL
+         FROM token_backfill_items i INDEXED BY {index} JOIN token_runs r ON r.run_id = i.run_id
+         JOIN runner_assignments a ON a.id = r.assignment_id
+         WHERE i.reader_id = ?1 AND i.state = 'pending' {eligible} ORDER BY i.id LIMIT 1"
+    )
+}
+
 pub(in crate::store) fn pending(
     db: &Connection,
     reader: &str,
 ) -> Result<Option<TokenBackfillWork>> {
-    Ok(db
+    let terminal = db
         .prepare_cached(
-            "SELECT i.id, i.job_id, a.runner_id, r.run_id, r.thread_id, r.turn_id, i.offset,
-                    i.gap IS NOT 'child_reader_unsupported',
-                    i.offset = 0 OR i.occurrence_snapshot IS NOT NULL
-         FROM token_backfill_items i JOIN token_runs r ON r.run_id = i.run_id
-         JOIN runner_assignments a ON a.id = r.assignment_id
-         WHERE i.reader_id = ?1 AND i.state = 'pending' ORDER BY i.id LIMIT 1",
+            "SELECT EXISTS(SELECT 1 FROM runners WHERE id=?1 AND profile->>'terminal_usage'=1)",
         )?
+        .query_row([reader], |row| row.get::<_, bool>(0))?;
+    Ok(db
+        .prepare_cached(&pending_query(terminal))?
         .query_row([reader], |row| {
             Ok(TokenBackfillWork {
                 item: row.get(0)?,
@@ -870,22 +911,40 @@ pub(super) const SCOPE_JOINS: &str =
     "FROM token_runs r JOIN runner_assignments a ON a.id = r.assignment_id
     JOIN runners o ON o.id = a.runner_id";
 
-impl Store {
-    pub fn start_token_backfill(&mut self, job: &StartTokenBackfill) -> Result<Option<Value>> {
-        let (tx, timing) = timing::begin(&mut self.db, "token_backfill_start")?;
-        let raw = serde_json::to_string(job)?;
-        let created = tx.execute(
-            "INSERT INTO token_backfill_jobs (id, request) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-            params![job.job_id, raw],
-        )? == 1;
-        if created {
-            if job.scope == TokenUsageScope::All {
-                super::system::enqueue(&tx, &job.job_id)?;
-            }
-            let (filter, argument) = scope_filter(&job.scope);
-            tx.execute(&format!(
-                "WITH RECURSIVE readers(origin, reader, host) AS (
-                    SELECT id, id, host_id FROM runners UNION
+pub(in crate::store) fn queue_stopped(db: &Connection, run: &str) -> Result<()> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM token_runs WHERE run_id=?1)",
+        [run],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let job = StartTokenBackfill {
+        job_id: protocol::terminal_backfill_id(run),
+        scope: TokenUsageScope::Run(run.to_owned()),
+        policy: TokenConflictPolicy::Quarantine,
+    };
+    anyhow::ensure!(register_job(db, &job)?, "duplicate generated backfill id");
+    Ok(())
+}
+
+fn register_job(db: &Connection, job: &StartTokenBackfill) -> Result<bool> {
+    let raw = serde_json::to_string(job)?;
+    let created = db.execute(
+        "INSERT INTO token_backfill_jobs (id, request) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+        params![job.job_id, raw],
+    )? == 1;
+    if created {
+        if job.scope == TokenUsageScope::All {
+            super::system::enqueue(db, &job.job_id)?;
+        }
+        let (filter, argument) = scope_filter(&job.scope);
+        db.execute(&format!(
+                "WITH RECURSIVE selected AS MATERIALIZED (
+                    SELECT r.run_id, r.thread_id, r.turn_id, a.runner_id, o.host_id
+                    {SCOPE_JOINS} WHERE {filter}
+                 ), readers(origin, reader, host) AS (
+                    SELECT DISTINCT runner_id, runner_id, host_id FROM selected UNION
                     SELECT d.origin, s.id, d.host FROM readers d JOIN runner_replacements p
                       ON p.predecessor = d.reader AND p.retired_at IS NOT NULL
                     JOIN runners s ON s.id = p.successor AND s.host_id = d.host
@@ -899,15 +958,23 @@ impl Store {
                     CASE WHEN am.thread_id IS NOT NULL OR rd.reader IS NULL THEN 'gap' ELSE 'pending' END,
                     CASE WHEN am.thread_id IS NOT NULL THEN 'ambiguous_turn'
                          WHEN rd.reader IS NULL THEN 'reader_missing' END
-                 {SCOPE_JOINS} LEFT JOIN current_reader rd ON rd.origin = a.runner_id
-                 LEFT JOIN token_backfill_ambiguous am ON am.thread_id = r.thread_id AND am.turn_id = r.turn_id
-                 WHERE {filter}"
+                 FROM selected r LEFT JOIN current_reader rd ON rd.origin = r.runner_id
+                 LEFT JOIN token_backfill_ambiguous am ON am.thread_id = r.thread_id AND am.turn_id = r.turn_id"
             ), params![argument, job.job_id])?;
-        } else if !tx.query_row(
-            "SELECT request = ?2 FROM token_backfill_jobs WHERE id = ?1",
-            params![job.job_id, raw],
-            |row| row.get::<_, bool>(0),
-        )? {
+    } else if !db.query_row(
+        "SELECT request = ?2 FROM token_backfill_jobs WHERE id = ?1",
+        params![job.job_id, raw],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+impl Store {
+    pub fn start_token_backfill(&mut self, job: &StartTokenBackfill) -> Result<Option<Value>> {
+        let (tx, timing) = timing::begin(&mut self.db, "token_backfill_start")?;
+        if !register_job(&tx, job)? {
             return Ok(None);
         }
         timing::commit(tx, timing)?;
@@ -931,7 +998,7 @@ impl Store {
             "SELECT state, count(*) FROM (
                SELECT CASE WHEN i.state != 'pending' THEN i.state
                  WHEN r.last_seen <= unixepoch() - ?2 THEN 'reader_offline'
-                 WHEN b.runner_id IS NULL THEN 'reader_unsupported'
+                 WHEN b.runner_id IS NULL OR (i.job_id GLOB 'stop:*' AND r.profile->>'terminal_usage' IS NOT 1) THEN 'reader_unsupported'
                  ELSE 'pending' END AS state
                FROM token_backfill_items i LEFT JOIN runners r ON r.id = i.reader_id
                LEFT JOIN token_backfill_readers b ON b.runner_id = i.reader_id WHERE i.job_id = ?1
@@ -947,7 +1014,7 @@ impl Store {
             "SELECT i.id, i.run_id, r.issue_id, a.task_id, a.runner_id, o.host_id, i.reader_id,
                 CASE WHEN i.state != 'pending' THEN i.state
                      WHEN rr.last_seen <= unixepoch() - ?3 THEN 'reader_offline'
-                     WHEN b.runner_id IS NULL THEN 'reader_unsupported'
+                     WHEN b.runner_id IS NULL OR (i.job_id GLOB 'stop:*' AND rr.profile->>'terminal_usage' IS NOT 1) THEN 'reader_unsupported'
                      ELSE 'pending' END,
                 i.gap, i.offset,
                 (SELECT count(*) FROM token_backfill_audit WHERE job_id = i.job_id AND run_id = i.run_id AND source = 'server')

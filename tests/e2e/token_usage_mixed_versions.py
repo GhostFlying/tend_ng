@@ -88,9 +88,12 @@ def run(args, root, mode):
         timeline = wait_for(lambda: cli("chat", "read", "main")["messages"],
                             lambda rows: any(r["id"] == msg and r.get("issue_ids") for r in rows))
         [issue] = next(r["issue_ids"] for r in timeline if r["id"] == msg)
-        summary = wait_for(lambda: usage(issue), lambda s: s["reported_requests"] == 1)
+        summary = wait_for(lambda: usage(issue), lambda s: s["reported_requests"] >= 1)
         wait_for(lambda: sql("SELECT id FROM task_runs WHERE json_extract(observation, '$.phase.state')='stopped'"), bool)
         [(run, task)] = sql("SELECT r.run_id,a.task_id FROM token_runs r JOIN runner_assignments a ON a.id=r.assignment_id")
+        if mode in ("current-restart", "conflicting-live-time"):
+            [(automatic,)] = sql("SELECT job_id FROM token_backfill_items WHERE run_id=?", run)
+            assert wait_done(automatic)["native_keys"] == 70
         return issue, run, task, summary
 
     first_date = "2026-01-02T03:04:05.000Z"
@@ -171,12 +174,12 @@ def run(args, root, mode):
 
     if mode == "current-restart":
         with server(args.server, root, env, listen=address):
+            with runner_process([args.runner, *flags, *launcher], env, root):
+                issue, run, _, _ = start()
             for change in (True, False):
                 job = "changed-time" if change else "same-time"
                 with first_page_only(address) as proxy:
                     with runner_process([args.runner, *flags, *launcher], {**env, "TEND_URL": proxy}, root):
-                        if change:
-                            issue, run, _, _ = start()
                         original = dated_rollout(first_date)
                         original_hash = hashlib.sha256(original.read_bytes()).hexdigest()
                         cli("token-usage", "backfill", "--run", run, "--job", job)

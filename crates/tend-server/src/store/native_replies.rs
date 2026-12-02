@@ -37,6 +37,7 @@ pub(super) fn reconcile_stop(
     db: &Connection,
     prior: &str,
     supplied: &RunObservation,
+    newly_stopped: &mut Vec<String>,
 ) -> Result<bool> {
     let mut old: RunObservation = serde_json::from_str(prior)?;
     if old.phase == RunPhase::Started
@@ -77,6 +78,7 @@ pub(super) fn reconcile_stop(
              WHERE id = ?1 AND json_extract(observation, '$.event_id') = ?3",
             params![old.run_id, serde_json::to_string(&old.stopped_execution)?, old.event_id],
         )?;
+        newly_stopped.push(old.run_id.clone());
     }
     if new_reply {
         record(db, &old)?;
@@ -338,8 +340,26 @@ mod tests {
         // Evidence can arrive after the original stop, but must not create a
         // second final answer or reopen an Issue that was already settled.
         db.execute("UPDATE issues SET state = 'closed' WHERE id = 'child'", [])?;
-        assert!(run::apply(db, "runner", &observation)?);
-        assert!(run::apply(db, "runner", &serde_json::from_str(&old)?)?);
+        let mut verified = Vec::new();
+        assert!(run::apply_receipt(
+            db,
+            "runner",
+            &observation,
+            &mut verified
+        )?);
+        assert!(run::apply_receipt(
+            db,
+            "runner",
+            &observation,
+            &mut verified
+        )?);
+        assert!(run::apply_receipt(
+            db,
+            "runner",
+            &serde_json::from_str(&old)?,
+            &mut verified
+        )?);
+        assert_eq!(verified, ["run"]);
         let saved: (String, String) = db.query_row(
             "SELECT i.state, r.observation FROM issues i JOIN tasks t ON t.issue_id = i.id
              JOIN task_runs r ON r.task_id = t.id WHERE r.id = 'run'",

@@ -1,5 +1,6 @@
 """Exercise all Tend meter producers, restart, historical overlap and the actual global screen."""
 import argparse
+from contextlib import ExitStack
 from decimal import Decimal
 import json
 import os
@@ -10,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from chat import server, wait_for
+from chat import lose_first_response, server, wait_for
 from issue_chat import TESTS, WEB, free_port, prepare
 from issue_token_usage import runner_process
 
@@ -97,7 +98,10 @@ def run(args, root):
         return wait_for(lambda: cli("token-usage", "status", job_id),
                         lambda result: result["state"].startswith("finished"))
 
-    with runner_process(command, runner_env, root):
+    with lose_first_response(addr, drop_when=lambda _: False,
+                             hold_response=lambda _, reply: bool(reply.get("token_backfill"))) as (proxy, posted), \
+            ExitStack() as runners:
+        runners.enter_context(runner_process(command, {**runner_env, "TEND_URL": f"http://{proxy}"}, root))
         with server(args.server, root, env, **options):
             wait_for(lambda: cli("feishu-suggestions", "list")["scan"]["phase"], lambda state: state == "idle")
             assert requests("feishu") == 0, "the mechanical scan did not run a model"
@@ -123,11 +127,51 @@ def run(args, root):
 
             [issue] = speak("main", "Dispatch from Chat.")["issue_ids"]
             wait_for(lambda: requests("runner"), lambda n: n == 4)
+            wait_for(lambda: any(reply.get("token_backfill") for _, _, reply in posted), bool)
+            assert [row["model"] for row in sources()["runner"]["usage"]["models"]] == [None]
+            [(run_id, job_id, state)] = sql("SELECT run_id, job_id, state FROM token_backfill_items")
+            assert job_id == f"stop:{run_id}" and state == "pending"
+            runners.close()
+            [(root_thread,)] = sql("SELECT thread_id FROM token_runs WHERE run_id=?", run_id)
+            [shared] = list(runner_home.rglob(f"rollout-*-{root_thread}.jsonl"))
+            with shared.open("a") as output:
+                output.write('{"type":"turn_context","payload":{"turn_id":"later","model":"other"}}\n{"type":"response_')
+            runners.enter_context(runner_process(command, runner_env, root))
+            finished = wait_for(lambda: cli("token-usage", "status", job_id),
+                                lambda row: row["state"].startswith("finished"))
+            [item] = finished["runs"]
+            assert (item["run_id"], item["state"], item["native_keys"]) == (run_id, "active_prefix", 4), item
+            with shared.open("a") as output:
+                output.write('item","payload":{}}\n')
+            [conflict] = [entry for entry in cli("token-usage", "audit", f"stop:{run_id}")["entries"]
+                          if entry["response_id"] == "conflicted-only"]
+            assert conflict["thread_id"] != root_thread and conflict["root_thread_id"] == root_thread, conflict
+            assert conflict["evidence"]["model_conflict"]["source"] == "response_conflict", conflict
             original = cli("issue", "token-usage", issue)
-            assert original["direct"]["total_tokens"] == {"tokens": "10000", "reported_requests": 3}, original
-            assert original["direct"]["reported_requests"] == 4
-            assert original["direct"]["cache_write_input_tokens"]["tokens"] is None
-            assert sql("SELECT count(DISTINCT thread_id), count(DISTINCT turn_id), count(DISTINCT response_id) FROM token_requests") == [(2, 3, 2)]
+            direct = original["direct"]
+            for field, count in (("total_tokens", 10042), ("input_tokens", 9972), ("cached_input_tokens", 304),
+                                 ("cache_write_input_tokens", 77), ("output_tokens", 70), ("reasoning_output_tokens", 26)):
+                assert direct[field] == {"tokens": str(count), "reported_requests": 4}, direct
+            assert direct["reported_requests"] == 5
+            models = {row["model"]: row for row in direct["models"]}
+            assert set(models) == {None, "gpt-6.2-sol", "gpt-6.2-astra"}, models
+            for model, count, tokens, usd in (("gpt-6.2-sol", 1, 8000, "0.0159825"),
+                                              ("gpt-6.2-astra", 2, 2000, "0.01586")):
+                row = models[model]
+                assert row["reported_requests"] == row["selected_model_requests"] == count, row
+                for field, units in (("total_tokens", tokens), ("input_tokens", tokens - 20 * count),
+                                     ("cached_input_tokens", 100 * count), ("cache_write_input_tokens", 25 * count),
+                                     ("output_tokens", 20 * count), ("reasoning_output_tokens", 7 * count)):
+                    assert row[field] == {"tokens": str(units), "reported_requests": count}, row
+                assert row["estimate"] == {"usd": usd, "partial": False, "unpriced_requests": 0}, row
+            assert models[None]["reported_requests"] == 2 and models[None]["estimate"]["usd"] is None
+            assert models[None]["total_tokens"] == {"tokens": "42", "reported_requests": 1}
+            assert direct["estimate"] == {"usd": "0.0318425", "partial": True, "unpriced_requests": 2}, direct
+            assert sql("SELECT count(DISTINCT thread_id), count(DISTINCT turn_id), count(DISTINCT response_id) FROM token_requests") == [(2, 3, 3)]
+            [(task,)] = sql("SELECT task_id FROM task_runs WHERE id=?", run_id)
+            subprocess.run([*command[:5], "--reconcile", task], env=runner_env, check=True, timeout=15)
+            assert sql("SELECT id FROM token_backfill_jobs") == [(job_id,)]
+            assert cli("issue", "token-usage", issue) == original
 
             discussion_id = cli("discussion", "create")["chat_id"]
             speak(discussion_id, "Compare two local export formats.")
@@ -217,7 +261,7 @@ def run(args, root):
             }, "a normalized zero must not override explicitly missing provider fields"
             assert cli("issue", "token-usage", issue) == original, "Runner native child overlap adds no extra usage"
             assert receipt["counts"].get("scanned") == 1, receipt
-            assert receipt["runs"][0]["native_keys"] == 3, receipt
+            assert receipt["runs"][0]["native_keys"] == 4, receipt
             merged = overview()
             assert merged["total"]["reported_requests"] == sum(row["usage"]["reported_requests"] for row in merged["sources"])
             assert int(merged["total"]["total_tokens"]["tokens"]) == sum(

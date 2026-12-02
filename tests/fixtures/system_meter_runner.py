@@ -11,6 +11,7 @@ child = str(uuid.uuid4())
 unrelated = str(uuid.uuid4())
 folder = home / "sessions/2026/01/02"
 folder.mkdir(parents=True, exist_ok=True)
+trailing = []
 
 
 def record(thread, kind, **payload):
@@ -53,24 +54,37 @@ for line in sys.stdin:
                 (unrelated, str(uuid.uuid4()), str(uuid.uuid4()), 999999),
             ]:
                 send("turn/started", threadId=thread, turn={"id": turn, "rootTurnId": causal})
+                last = {"totalTokens": count, "inputTokens": count - 20, "cachedInputTokens": 100,
+                        "cacheWriteInputTokens": 25, "outputTokens": 20, "reasoningOutputTokens": 7}
                 for _ in range(2):
                     send("rawResponse/completed", threadId=thread, turnId=turn, responseId="shared-id",
-                         responseModel="gpt-6.2-sol", usageMetadata={"metadata": {
+                         usageMetadata={"metadata": {
                              "total_tokens": count, "input_tokens": count - 20, "output_tokens": 20,
-                             "input_tokens_details": {"cached_tokens": 100},
-                             "output_tokens_details": {"reasoning_tokens": 0},
-                         }}, usage={"totalTokens": count, "inputTokens": count - 20,
-                         "cachedInputTokens": 100, "cacheWriteInputTokens": 0,
-                         "outputTokens": 20, "reasoningOutputTokens": 0})
+                             "input_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 25},
+                             "output_tokens_details": {"reasoning_tokens": 7},
+                         }}, usage=last)
                 data = {"thread_id": thread, "turn_id": turn, "root_turn_id": causal,
                         "session_id": root, "response_id": "shared-id",
                         "usage": {"total_tokens": count, "input_tokens": count - 20, "cached_input_tokens": 100,
-                                  "cache_write_input_tokens": 0, "output_tokens": 20, "reasoning_output_tokens": 0},
-                        "thread_token_usage": {"total_tokens": 800_000}, "response_model": "gpt-6.2-sol"}
-                record(thread, "token_usage_record", **data)
+                                  "cache_write_input_tokens": 25, "output_tokens": 20, "reasoning_output_tokens": 7},
+                        "thread_token_usage": {"total_tokens": 800_000}}
                 if thread == child:
-                    # Copied prefix in a child rollout is root evidence, not a new response.
-                    record(thread, "token_usage_record", **{**data, "thread_id": root, "turn_id": root_turn})
+                    trailing.extend([
+                        ("turn_context", {"turn_id": turn, "model": "gpt-6.2-astra"}),
+                        ("token_usage_record", data), ("token_usage_record", data),
+                        ("token_usage_record", {**data, "thread_id": root, "turn_id": root_turn}),
+                    ])
+                    if count == 650:
+                        for actual in ("gpt-6.2-sol", "gpt-6.2-astra"):
+                            trailing.append(("token_usage_record", {
+                                **data, "response_id": "conflicted-only", "response_model": actual,
+                                "usage": {"total_tokens": 42, "input_tokens": 32, "cached_input_tokens": 4,
+                                          "cache_write_input_tokens": 2, "output_tokens": 10, "reasoning_output_tokens": 5},
+                            }))
+                else:
+                    record(thread, "token_usage_record", **data)
+                send("thread/tokenUsage/updated", threadId=thread, turnId=turn,
+                     tokenUsage={"last": last, "total": {"totalTokens": 24_000}})
             # Completed upstream response with no usage/model metadata.
             send("rawResponse/completed", threadId=root, turnId=root_turn, responseId="unknown-usage")
             send("thread/tokenUsage/updated", threadId=root, turnId=root_turn,
@@ -78,3 +92,6 @@ for line in sys.stdin:
             send("turn/completed", threadId=root, turn={"id": root_turn, "status": "completed", "items": []})
         case _:
             raise AssertionError(request["method"])
+
+for kind, payload in trailing:
+    record(child, kind, **payload)

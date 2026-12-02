@@ -683,6 +683,7 @@ mod budget_tests {
             codebase_review_comments: false,
             direct_issue_owners: false,
             dynamic_categories: false,
+            terminal_usage: false,
         };
         store.db.execute(
             "INSERT INTO runners (id, host_id, profile, last_seen, protocol)

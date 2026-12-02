@@ -171,6 +171,7 @@ impl Config {
             codebase_review_comments: true,
             direct_issue_owners: true,
             dynamic_categories: true,
+            terminal_usage: true,
         }
     }
 

@@ -943,8 +943,9 @@ impl Store {
         }
         let mut confirmed_runs = Vec::new();
         let mut observations = Vec::new();
+        let mut newly_stopped = Vec::new();
         for observation in request.runs {
-            if !run::apply(&tx, &profile.runner_id, &observation)? {
+            if !run::apply_receipt(&tx, &profile.runner_id, &observation, &mut newly_stopped)? {
                 return Ok(None);
             }
             confirmed_runs.push(observation.event_id.clone());
@@ -955,7 +956,12 @@ impl Store {
         for record in request.records {
             match record {
                 RunnerRecord::Run(observation) => {
-                    if !run::apply(&tx, &profile.runner_id, &observation)? {
+                    if !run::apply_receipt(
+                        &tx,
+                        &profile.runner_id,
+                        &observation,
+                        &mut newly_stopped,
+                    )? {
                         return Ok(None);
                     }
                     confirmed_runs.push(observation.event_id.clone());
@@ -1000,6 +1006,9 @@ impl Store {
             &observations,
             &request.token_usage,
         )?;
+        for run in newly_stopped {
+            super::token_usage::backfill::queue_stopped(&tx, &run)?;
+        }
 
         let token_backfill = if let Some(feature) = backfill {
             if let Some(page) = &feature.page {
@@ -1276,6 +1285,7 @@ mod tests {
                 codebase_review_comments: false,
                 direct_issue_owners: false,
                 dynamic_categories: false,
+                terminal_usage: false,
             },
             drained: false,
             reclaim_receipts: vec![],

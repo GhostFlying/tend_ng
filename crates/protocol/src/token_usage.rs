@@ -855,6 +855,14 @@ impl std::str::FromStr for TokenRange {
 
 pub const TOKEN_OVERVIEW_PATH: &str = "/api/v1/token-usage";
 pub const TOKEN_BACKFILL_PATH: &str = "/api/v1/token-usage/backfills";
+
+pub fn terminal_backfill_id(run: &str) -> String {
+    format!("stop:{run}")
+}
+
+pub fn valid_backfill_lookup(job: &str) -> bool {
+    crate::valid_id(job.strip_prefix("stop:").unwrap_or(job))
+}
 pub const TOKEN_REBUILD_PATH: &str = "/api/v1/token-usage/rebuild";
 
 #[derive(Debug, Eq, PartialEq)]

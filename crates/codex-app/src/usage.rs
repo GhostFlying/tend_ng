@@ -194,33 +194,19 @@ impl<H: crate::TurnHandler> crate::TurnHandler for MeteredTurn<'_, H> {
 
 pub type Rollouts = std::collections::HashMap<String, Option<PathBuf>>;
 
+mod catalog;
+pub use catalog::RolloutCatalog;
+
 /// Index only Codex's two session directories in the frozen home. Do not
 /// descend through symlinked entries or trust any pathname supplied by Server.
 pub fn rollout_index(home: &Path) -> Result<Rollouts, TokenSourceGap> {
     let mut result = Rollouts::new();
     let mut dirs = crate::home::session_roots(home).map_err(|_| SourceUnreadable)?;
     while let Some(dir) = dirs.pop() {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
+        match catalog::Directory::read(&dir) {
+            Ok(entries) => entries.collect_into(&mut dirs, &mut result),
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => return Err(SourceUnreadable),
-        };
-        for entry in entries {
-            let entry = entry.map_err(|_| SourceUnreadable)?;
-            let kind = entry.file_type().map_err(|_| SourceUnreadable)?;
-            if kind.is_dir() {
-                dirs.push(entry.path());
-            } else if kind.is_file()
-                && let Some(name) = entry.file_name().to_str()
-                // Codex normally uses UUIDs, but its thread IDs are opaque
-                // here. Index by the suffix after its fixed ISO timestamp.
-                && let Some(thread) = rollout_thread(name)
-            {
-                result
-                    .entry(thread.to_owned())
-                    .and_modify(|slot| *slot = None)
-                    .or_insert_with(|| Some(entry.path()));
-            }
         }
     }
     Ok(result)
@@ -234,21 +220,30 @@ fn rollout_thread(name: &str) -> Option<&str> {
 /// Build a home-local index of native children only for an explicit job.
 pub struct ChildRollouts {
     sessions: BTreeMap<String, Vec<(String, PathBuf)>>,
-    unreadable: bool,
+    gap: Option<TokenSourceGap>,
+    incomplete_header: bool,
 }
 
 impl ChildRollouts {
     pub fn from_rollouts(rollouts: &Rollouts) -> Self {
+        Self::from_headers(rollouts, child_session)
+    }
+
+    fn from_headers(
+        rollouts: &Rollouts,
+        mut session_for: impl FnMut(&Path, &str) -> Option<String>,
+    ) -> Self {
         let mut index = Self {
             sessions: BTreeMap::new(),
-            unreadable: false,
+            gap: None,
+            incomplete_header: false,
         };
         for (thread, path) in rollouts {
             let Some(path) = path else {
-                index.unreadable = true;
+                index.gap = Some(TokenSourceGap::SourceAmbiguous);
                 continue;
             };
-            if let Some(session) = child_session(path, thread) {
+            if let Some(session) = session_for(path, thread) {
                 index
                     .sessions
                     .entry(session)
@@ -265,7 +260,29 @@ impl ChildRollouts {
         root_turn: &str,
         active: bool,
     ) -> (Vec<protocol::NativeTokenRecord>, Option<TokenSourceGap>) {
-        self.read_snapshot(session, root_turn, active, TimestampEvidence::Metered)
+        self.read_snapshot(
+            session,
+            root_turn,
+            active,
+            TimestampEvidence::Metered,
+            &mut false,
+        )
+    }
+
+    pub fn terminal_prefix(
+        &self,
+        session: &str,
+        root_turn: &str,
+        incomplete_tail: &mut bool,
+    ) -> (Vec<protocol::NativeTokenRecord>, Option<TokenSourceGap>) {
+        *incomplete_tail |= self.incomplete_header;
+        self.read_snapshot(
+            session,
+            root_turn,
+            true,
+            TimestampEvidence::Metered,
+            incomplete_tail,
+        )
     }
 
     /// Local history may retain time for a verified child key whose usage
@@ -276,7 +293,13 @@ impl ChildRollouts {
         root_turn: &str,
         active: bool,
     ) -> (Vec<protocol::NativeTokenRecord>, Option<TokenSourceGap>) {
-        self.read_snapshot(session, root_turn, active, TimestampEvidence::BoundRequest)
+        self.read_snapshot(
+            session,
+            root_turn,
+            active,
+            TimestampEvidence::BoundRequest,
+            &mut false,
+        )
     }
 
     fn read_snapshot(
@@ -285,20 +308,28 @@ impl ChildRollouts {
         root_turn: &str,
         active: bool,
         time_evidence: TimestampEvidence,
+        incomplete_tail: &mut bool,
     ) -> (Vec<protocol::NativeTokenRecord>, Option<TokenSourceGap>) {
         let mut found = Vec::new();
-        let mut gap = self.unreadable.then_some(TokenSourceGap::SourceAmbiguous);
+        let mut gap = self.gap;
         if let Some(children) = self.sessions.get(session) {
             for (thread, path) in children {
                 let result = File::open(path)
                     .map_err(|_| TokenSourceGap::SourceUnreadable)
-                    .and_then(|file| {
+                    .and_then(|mut file| {
+                        let current =
+                            read_child_header(&file, thread).map_err(|_| SourceUnreadable)?;
+                        if current.as_deref() != Some(session) {
+                            return Err(TokenSourceGap::SourceChanged);
+                        }
+                        file.rewind().map_err(|_| SourceUnreadable)?;
                         snapshot(
                             file,
                             thread,
                             Scope::Child { session, root_turn },
                             active,
                             time_evidence,
+                            incomplete_tail,
                         )
                     });
                 match result {
@@ -314,24 +345,37 @@ impl ChildRollouts {
 }
 
 fn child_session(path: &Path, thread: &str) -> Option<String> {
+    child_header(path, thread).ok().flatten()
+}
+
+fn child_header(path: &Path, thread: &str) -> io::Result<Option<String>> {
+    read_child_header(&File::open(path)?, thread)
+}
+
+fn read_child_header(file: &File, thread: &str) -> io::Result<Option<String>> {
     let mut line = Vec::new();
-    BufReader::new(File::open(path).ok()?)
+    BufReader::new(file)
         .take(MAX_LINE)
-        .read_until(b'\n', &mut line)
-        .ok()?;
-    let value: Value = serde_json::from_slice(&line).ok()?;
+        .read_until(b'\n', &mut line)?;
+    if line.last() != Some(&b'\n') {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let value: Value = serde_json::from_slice(&line)?;
     let payload = &value["payload"];
-    let session = payload["session_id"]
+    let Some(session) = payload["session_id"]
         .as_str()
-        .filter(|session| valid_native_id(session))?;
+        .filter(|session| valid_native_id(session))
+    else {
+        return Ok(None);
+    };
     if value["type"] != "session_meta"
         || payload["id"] != thread
         || session == thread
         || !payload["source"]["subagent"].is_object()
     {
-        return None;
+        return Ok(None);
     }
-    Some(session.to_owned())
+    Ok(Some(session.to_owned()))
 }
 
 const RECORD: &str = "token_usage_record";
@@ -505,6 +549,23 @@ pub fn native_snapshot(
         Scope::Turn(turn),
         active,
         TimestampEvidence::Metered,
+        &mut false,
+    )
+}
+
+pub fn native_terminal_prefix(
+    file: File,
+    thread: &str,
+    turn: &str,
+    incomplete_tail: &mut bool,
+) -> Result<Vec<protocol::NativeTokenRecord>, TokenSourceGap> {
+    snapshot(
+        file,
+        thread,
+        Scope::Turn(turn),
+        true,
+        TimestampEvidence::Metered,
+        incomplete_tail,
     )
 }
 
@@ -522,6 +583,7 @@ pub fn native_snapshot_with_rejected_times(
         Scope::Turn(turn),
         active,
         TimestampEvidence::BoundRequest,
+        &mut false,
     )
 }
 
@@ -539,6 +601,7 @@ pub fn native_snapshot_legacy(
         Scope::LegacyTurn(turn),
         active,
         TimestampEvidence::Metered,
+        &mut false,
     )
 }
 
@@ -563,6 +626,7 @@ fn snapshot(
     scope: Scope<'_>,
     active: bool,
     time_evidence: TimestampEvidence,
+    incomplete_tail: &mut bool,
 ) -> Result<Vec<protocol::NativeTokenRecord>, TokenSourceGap> {
     use protocol::{NativeTokenRecord, NativeTurnKey, TokenSourceGap::*};
 
@@ -590,6 +654,7 @@ fn snapshot(
         if line.last() != Some(&b'\n') {
             if (bytes as u64) < MAX_LINE {
                 if active {
+                    *incomplete_tail = true;
                     break;
                 }
                 return Err(SourceCorrupt);
@@ -608,6 +673,7 @@ fn snapshot(
             }
             if !tail.ended {
                 if active && tag.as_ref().err().is_none_or(|err| err.is_eof()) {
+                    *incomplete_tail = true;
                     break;
                 }
                 return Err(SourceCorrupt);
@@ -758,8 +824,11 @@ fn snapshot(
     }
     // A file truncated after metadata has an unscanned tail even if its
     // replacement ends at a line boundary.
-    if !active && input.get_ref().limit() != 0 {
-        return Err(SourceChanged);
+    if input.get_ref().limit() != 0 {
+        if !active {
+            return Err(SourceChanged);
+        }
+        *incomplete_tail = true;
     }
     Ok(records.into_values().collect())
 }
@@ -1058,6 +1127,49 @@ mod tests {
 
     fn notice(last: i64, cursor: i64) -> Value {
         json!({"total":{"totalTokens":cursor}, "last": {"totalTokens":last,"cachedInputTokens":0}})
+    }
+
+    #[test]
+    fn terminal_catalog_only_reads_new_or_changed_rollout_headers() -> io::Result<()> {
+        let fixture = Fixture::new()?;
+        let dir = fixture.0.join("sessions");
+        fs::create_dir(&dir)?;
+        let path = |thread: &str| dir.join(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl"));
+        for index in 0..24 {
+            fs::write(
+                path(&format!("unrelated-{index}")),
+                b"{\"type\":\"session_meta\"}\n",
+            )?;
+        }
+        let mut catalog = RolloutCatalog::default();
+        let mut refresh = || {
+            let mut reads = Vec::new();
+            let (_, children) = catalog.refresh_with(&fixture.0, |path, thread| {
+                reads.push(thread.to_owned());
+                child_header(path, thread)
+            })?;
+            Ok::<_, io::Error>((reads, children))
+        };
+        assert_eq!(refresh()?.0.len(), 24);
+        fs::write(path("new-child"), b"")?;
+        let (reads, children) = refresh()?;
+        assert_eq!(reads, ["new-child"]);
+        let mut incomplete = false;
+        children.terminal_prefix("root", "turn", &mut incomplete);
+        assert!(incomplete);
+        let header = |session| json!({"type":"session_meta","payload":{"id":"new-child","session_id":session,"source":{"subagent":{}}}});
+        fs::write(path("new-child"), format!("{}\n", header("root")))?;
+        let (reads, children) = refresh()?;
+        assert_eq!(reads, ["new-child"]);
+        assert_eq!(children.sessions["root"].len(), 1);
+        assert!(!children.incomplete_header);
+        assert!(refresh()?.0.is_empty());
+        fs::write(dir.join("replacement"), format!("{}\n", header("other")))?;
+        fs::rename(dir.join("replacement"), path("new-child"))?;
+        let (reads, children) = refresh()?;
+        assert_eq!(reads, ["new-child"]);
+        assert!(children.sessions.contains_key("other") && !children.sessions.contains_key("root"));
+        Ok(())
     }
 
     #[test]

@@ -6,7 +6,7 @@ use protocol::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io,
     path::PathBuf,
@@ -37,6 +37,7 @@ impl Worker {
                 job: String::new(),
                 homes: HashMap::new(),
                 children: HashMap::new(),
+                catalogs: HashMap::new(),
                 cached: None,
             };
             for work in input {
@@ -90,7 +91,10 @@ impl Worker {
     }
 }
 
-use crate::usage::{ChildRollouts, Rollouts, native_snapshot_legacy, rollout_index};
+use crate::usage::{
+    ChildRollouts, RolloutCatalog, Rollouts, native_snapshot_legacy, native_terminal_prefix,
+    rollout_index,
+};
 struct Snapshot {
     item: i64,
     digest: String,
@@ -100,7 +104,31 @@ struct Snapshot {
     child_gap: Option<TokenSourceGap>,
     child_checked: bool,
 }
-type NativeScan = (Vec<NativeTokenRecord>, bool, Option<TokenSourceGap>);
+struct NativeScan {
+    records: Vec<NativeTokenRecord>,
+    active: bool,
+    child_gap: Option<TokenSourceGap>,
+    incomplete_tail: bool,
+}
+
+impl NativeScan {
+    fn awaits_model(&self, expected: &HashSet<String>) -> bool {
+        if expected.is_empty() {
+            return false;
+        }
+        let observed =
+            self.records
+                .iter()
+                .filter(|record| {
+                    record.model.as_ref().is_some_and(|model| {
+                        !matches!(model.basis(), protocol::TokenModel::Unresolved)
+                    })
+                })
+                .map(NativeTokenRecord::cursor)
+                .collect();
+        !expected.is_subset(&observed)
+    }
+}
 
 struct Scanner {
     store: Store,
@@ -109,6 +137,7 @@ struct Scanner {
     job: String,
     homes: HashMap<PathBuf, Result<Rollouts, TokenSourceGap>>,
     children: HashMap<PathBuf, ChildRollouts>,
+    catalogs: HashMap<PathBuf, RolloutCatalog>,
     cached: Option<Snapshot>,
 }
 
@@ -124,8 +153,13 @@ impl Scanner {
             scan.item == work.item && scan.child_checked == work.include_children
         }) {
             self.cached = None;
-            match self.snapshot(work) {
-                Ok((mut records, active, child_gap)) => {
+            match self.settled_snapshot(work) {
+                Ok(NativeScan {
+                    mut records,
+                    active,
+                    child_gap,
+                    incomplete_tail,
+                }) => {
                     // The existing digest binds keys, order and usage. The
                     // second binds the corresponding times, including None.
                     let times: Vec<_> = records.iter_mut().map(|r| r.occurrence.take()).collect();
@@ -145,7 +179,7 @@ impl Scanner {
                         digest: format!("{:x}", Sha256::digest(bytes)),
                         occurrence_digest: format!("{:x}", Sha256::digest(occurrence_bytes)),
                         records,
-                        active,
+                        active: active || incomplete_tail,
                         child_gap,
                         child_checked: work.include_children,
                     });
@@ -183,7 +217,54 @@ impl Scanner {
         }
     }
 
-    fn snapshot(&mut self, work: &TokenBackfillWork) -> Result<NativeScan, TokenSourceGap> {
+    fn settled_snapshot(&mut self, work: &TokenBackfillWork) -> Result<NativeScan, TokenSourceGap> {
+        let terminal =
+            work.include_children && work.job_id == protocol::terminal_backfill_id(&work.run_id);
+        let mut result = self.snapshot(work, terminal);
+        if terminal && work.offset == 0 {
+            let expected = if self.runner == work.runner_id {
+                self.store
+                    .unclassified_request_cursors(&work.run_id)
+                    .map_err(|_| SourceUnreadable)?
+            } else {
+                Default::default()
+            };
+            for millis in [50, 200] {
+                if !match &result {
+                    Ok(scan) => {
+                        scan.incomplete_tail
+                            || scan.awaits_model(&expected)
+                            || matches!(
+                                scan.child_gap,
+                                Some(
+                                    SourceChanged
+                                        | SourceMissing
+                                        | SourceUnreadable
+                                        | NoNativeRecords
+                                )
+                            )
+                    }
+                    Err(reason) => matches!(
+                        reason,
+                        SourceChanged | SourceMissing | SourceUnreadable | NoNativeRecords
+                    ),
+                } {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(millis));
+                self.homes.clear();
+                self.children.clear();
+                result = self.snapshot(work, terminal);
+            }
+        }
+        result
+    }
+
+    fn snapshot(
+        &mut self,
+        work: &TokenBackfillWork,
+        terminal: bool,
+    ) -> Result<NativeScan, TokenSourceGap> {
         let index = self.history.join(format!("{}.sqlite", work.runner_id));
         let indexed = match index.try_exists() {
             Ok(true) => indexed_launch(&index, &work.thread_id).map_err(|_| SourceUnreadable)?,
@@ -211,6 +292,16 @@ impl Scanner {
             .and_then(|app| app.codex_home)
             .filter(|path| path.is_absolute())
             .ok_or(BindingMissing)?;
+        if terminal {
+            let (rollouts, children) = self
+                .catalogs
+                .entry(path.clone())
+                .or_default()
+                .refresh(&path)?;
+            self.homes.insert(path.clone(), Ok(rollouts));
+            self.children.insert(path.clone(), children);
+        }
+        let mut incomplete_tail = false;
         let index = self
             .homes
             .entry(path.clone())
@@ -223,6 +314,14 @@ impl Scanner {
                     _ => SourceUnreadable,
                 })
                 .and_then(|file| {
+                    if terminal {
+                        return native_terminal_prefix(
+                            file,
+                            &work.thread_id,
+                            &work.turn_id,
+                            &mut incomplete_tail,
+                        );
+                    }
                     let read = if work.include_children {
                         native_snapshot
                     } else {
@@ -234,13 +333,22 @@ impl Scanner {
             None => Err(SourceMissing),
         };
         if !work.include_children {
-            return root.map(|rows| (rows, active, None));
+            return root.map(|records| NativeScan {
+                records,
+                active,
+                child_gap: None,
+                incomplete_tail,
+            });
         }
         let children = self
             .children
             .entry(path)
             .or_insert_with(|| ChildRollouts::from_rollouts(index));
-        let (mut rows, child_gap) = children.snapshot(&work.thread_id, &work.turn_id, active);
+        let (mut rows, child_gap) = if terminal {
+            children.terminal_prefix(&work.thread_id, &work.turn_id, &mut incomplete_tail)
+        } else {
+            children.snapshot(&work.thread_id, &work.turn_id, active)
+        };
         let gap = match root {
             Ok(root) => {
                 rows.extend(root);
@@ -250,6 +358,11 @@ impl Scanner {
             Err(reason) => Some(reason),
         };
         rows.sort_by_cached_key(NativeTokenRecord::cursor);
-        Ok((rows, active, gap))
+        Ok(NativeScan {
+            records: rows,
+            active,
+            child_gap: gap,
+            incomplete_tail,
+        })
     }
 }

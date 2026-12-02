@@ -21,7 +21,17 @@ pub fn create_tables(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Result<bool> {
+    apply_receipt(db, runner, observation, &mut Vec::new())
+}
+
+pub(super) fn apply_receipt(
+    db: &Connection,
+    runner: &str,
+    observation: &RunObservation,
+    newly_stopped: &mut Vec<String>,
+) -> Result<bool> {
     if observation.stopped_execution.is_some()
         && (observation.phase == RunPhase::Started
             || observation.thread_id.is_none()
@@ -47,7 +57,7 @@ pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Res
         return if observation.phase == RunPhase::Started {
             compatible_start_receipt(&prior, &original)
         } else {
-            super::native_replies::reconcile_stop(db, &prior, observation)
+            super::native_replies::reconcile_stop(db, &prior, observation, newly_stopped)
         };
     }
 
@@ -202,6 +212,9 @@ pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Res
         super::discovery::queue_automatic(db, observation)?;
     }
     super::coordination::report_task_stop(db, effective)?;
+    if previous.is_some() && observation.stopped_execution.is_some() {
+        newly_stopped.push(observation.run_id.clone());
+    }
     Ok(true)
 }
 
