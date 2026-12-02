@@ -76,6 +76,8 @@ def run(binary, cli, baseline, root):
     (root / "app.configured-mcp").touch()
     failed_turn = root / "app.board-turn-failure"
     failed_turn.touch()
+    lost_history = root / "app.lose-board-history"
+    lost_history.touch()
     with server(binary, root, env, **options):
         before = board("input-status", message)
         assert (before["input_seq"], before["state"], before["generation"], before["attempts"],
@@ -89,6 +91,7 @@ def run(binary, cli, baseline, root):
         again = board("input-retry", message, seq, 1)
         assert again["generation"] == 2
         native = wait_for(lambda: board("input-status", message), lambda r: r["state"] == "failed")
+        assert not lost_history.exists()
         assert native["retryable"] and native["attempts"] == 1 and native["error"] == "fixture native failure"
     failed_turn.unlink()
     with server(binary, root, env, **options):
@@ -107,17 +110,23 @@ def run(binary, cli, baseline, root):
                    WHERE input LIKE 'Tend Discussion handoff summary%'""") == [(thread, 0)] * 2
         # A completion notification can hide a tool call present in full
         # history. That operation cannot be replayed from a failure receipt.
-        source["revision"] = 2
-        sql(db, "UPDATE feishu_board_items SET body=? WHERE id=?", json.dumps(source), item)
         failed_turn.touch()
         (root / "app.board-tool-history").touch()
-        board("handoff", group, item, 2)
-        second = wait_for(lambda: board("handoff-status", group, item, 2),
-                          lambda r: r and r["request"]["status"] == "sent")["request"]["message_id"]
-        unsafe = wait_for(lambda: board("input-status", second), lambda r: r["state"] == "failed")
-        assert unsafe["attempts"] == 1 and not unsafe["retryable"]
-        board("input-retry", second, unsafe["input_seq"], 1, fail=True)
-        assert board("input-status", second) == unsafe
+        for revision in (2, 3):
+            if revision == 3:
+                # The provider silently returns a prefix without confirming
+                # itemsView=full. The omitted tool call is still in the ledger.
+                (root / "app.partial-board-history").touch()
+            source["revision"] = revision
+            sql(db, "UPDATE feishu_board_items SET revision=?,body=? WHERE id=?",
+                revision, json.dumps(source), item)
+            board("handoff", group, item, revision)
+            other = wait_for(lambda: board("handoff-status", group, item, revision),
+                             lambda r: r and r["request"]["status"] == "sent")["request"]["message_id"]
+            unsafe = wait_for(lambda: board("input-status", other), lambda r: r["state"] == "failed")
+            assert unsafe["attempts"] == 1 and not unsafe["retryable"]
+            board("input-retry", other, unsafe["input_seq"], 1, fail=True)
+            assert board("input-status", other) == unsafe
 
         # A background report can refer to the exact same source message.
         # Its restricted process must still reject the fixture's MCP config.
