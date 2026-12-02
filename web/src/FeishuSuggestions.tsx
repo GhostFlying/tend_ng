@@ -644,9 +644,7 @@ const muteOptions = [
   ["forever", "永久"],
 ];
 function muteLabel(until: number) {
-  return until === -1
-    ? "已永久静音"
-    : "静音至 " + stamp(until / 1000);
+  return until === -1 ? "已永久静音" : "静音至 " + stamp(until / 1000);
 }
 function GroupDetail({
   allGroups,
@@ -1406,6 +1404,12 @@ function ItemHistory({
                   第 {v.revision} 版
                 </a>
                 <Snapshot body={v.body} />
+                {v.removed_todos?.map((id) => (
+                  <p key={id}>
+                    手动移出跟踪 ·{" "}
+                    {v.body.todos.find((t) => t.id === id)?.text || id}
+                  </p>
+                ))}
               </li>
             ))}
         </ol>

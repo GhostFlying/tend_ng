@@ -1,17 +1,12 @@
 CREATE TABLE IF NOT EXISTS feishu_todo_removals (
-    owner_identity TEXT NOT NULL, chat_id TEXT NOT NULL, item_id TEXT NOT NULL, todo_id TEXT NOT NULL,
-    revision INTEGER NOT NULL, removed_at_ms INTEGER NOT NULL,
-    PRIMARY KEY(owner_identity,chat_id,item_id,todo_id),
+    seq INTEGER PRIMARY KEY,owner_identity TEXT NOT NULL, chat_id TEXT NOT NULL, item_id TEXT NOT NULL, todo_id TEXT NOT NULL,
+    revision INTEGER NOT NULL, removed_at_ms INTEGER NOT NULL, last_run INTEGER NOT NULL,
+    UNIQUE(owner_identity,chat_id,item_id,todo_id,revision),
     FOREIGN KEY(owner_identity,chat_id,item_id) REFERENCES feishu_board_items
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS feishu_removed_sources (
-    owner_identity TEXT NOT NULL,chat_id TEXT NOT NULL,message_id TEXT NOT NULL,
-    PRIMARY KEY(owner_identity,chat_id,message_id)
-) WITHOUT ROWID;
-
+);
+CREATE INDEX IF NOT EXISTS feishu_removals_by_group ON feishu_todo_removals(owner_identity,chat_id,seq);
 CREATE VIEW IF NOT EXISTS feishu_open_responsibilities AS
-SELECT i.owner_identity,i.chat_id,i.id AS item_id,t.value->>'id' AS todo_id,i.ignored,
+SELECT i.owner_identity,i.chat_id,i.id AS item_id,t.value->>'id' AS todo_id,i.ignored,coalesce(t.value->>'tracking_after',0) AS tracking_after,
        CASE t.value->>'assignee' WHEN 'me' THEN 'mine' ELSE 'waiting' END AS kind
 FROM feishu_board_items i JOIN json_each(i.todos) t
 WHERE i.state<>'done' AND t.value->>'status'='open'
@@ -23,7 +18,7 @@ CREATE VIEW IF NOT EXISTS feishu_personal_todos AS
 SELECT t.* FROM feishu_open_responsibilities t
 WHERE NOT t.ignored AND NOT EXISTS (
     SELECT 1 FROM feishu_todo_removals r WHERE r.owner_identity=t.owner_identity
-      AND r.chat_id=t.chat_id AND r.item_id=t.item_id AND r.todo_id=t.todo_id);
+      AND r.chat_id=t.chat_id AND r.item_id=t.item_id AND r.todo_id=t.todo_id AND r.seq>t.tracking_after);
 
 CREATE TABLE IF NOT EXISTS feishu_tracking_settings (
     owner_identity TEXT PRIMARY KEY, member_threshold INTEGER NOT NULL CHECK(member_threshold>0)

@@ -37,7 +37,12 @@ fn item_body(
     v["ignored"] = json!(ignored);
     let id = v["id"].as_str().unwrap_or_default();
     let personal: String=db.query_row("SELECT json_group_object(todo_id,kind) FROM feishu_personal_todos WHERE owner_identity=?1 AND chat_id=?2 AND item_id=?3",params![owner,chat,id],|r|r.get(0))?;
-    let removed: String=db.query_row("SELECT json_group_object(todo_id,removed_at_ms) FROM feishu_todo_removals WHERE owner_identity=?1 AND chat_id=?2 AND item_id=?3",params![owner,chat,id],|r|r.get(0))?;
+    let removed: String=db.query_row("SELECT json_group_object(todo_id,removed_at_ms) FROM (
+        SELECT r.todo_id,r.removed_at_ms,max(r.seq) FROM feishu_todo_removals r
+        JOIN feishu_board_items i ON i.owner_identity=r.owner_identity AND i.chat_id=r.chat_id AND i.id=r.item_id
+        JOIN json_each(i.todos) t ON t.value->>'id'=r.todo_id
+        WHERE r.owner_identity=?1 AND r.chat_id=?2 AND r.item_id=?3 AND r.seq>coalesce(t.value->>'tracking_after',0)
+        GROUP BY r.todo_id)",params![owner,chat,id],|r|r.get(0))?;
     let kinds: Value = serde_json::from_str(&personal)?;
     let removed: Value = serde_json::from_str(&removed)?;
     for todo in v["todos"].as_array_mut().into_iter().flatten() {
@@ -212,7 +217,9 @@ impl Store {
         let mut rows = self
             .db
             .prepare_cached(
-                "SELECT revision,run_id,body FROM feishu_board_versions
+                "SELECT revision,run_id,body,(SELECT json_group_array(todo_id) FROM feishu_todo_removals r
+                WHERE r.owner_identity=v.owner_identity AND r.chat_id=v.chat_id AND r.item_id=v.item_id AND r.revision=v.revision)
+                FROM feishu_board_versions v
             WHERE owner_identity=?1 AND chat_id=?2 AND item_id=?3 AND revision<?4 ORDER BY revision DESC LIMIT ?5",
             )?
             .query_map(params![owner, chat, id,before_revision.unwrap_or(i64::MAX),limit as i64+1], |r| {
@@ -220,13 +227,14 @@ impl Store {
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_,String>(3)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let more = rows.len() > limit;
         rows.truncate(limit);
         item["history_next_before"] = json!(rows.last().filter(|_| more).map(|r| r.0));
-        item["history"]=json!(rows.into_iter().map(|(revision,run,body)|Ok(json!({"revision":revision,"run_id":run,"body":serde_json::from_str::<Value>(&body)?})))
+        item["history"]=json!(rows.into_iter().map(|(revision,run,body,removed)|Ok(json!({"removed_todos":serde_json::from_str::<Value>(&removed)?,"revision":revision,"run_id":run,"body":serde_json::from_str::<Value>(&body)?})))
             .collect::<Result<Vec<_>>>()?);
         feishu::board_action_links(&self.db, owner, chat, id, &mut item)?;
         snapshot.commit()?;

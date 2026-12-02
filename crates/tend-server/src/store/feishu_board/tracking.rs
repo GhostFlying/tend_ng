@@ -59,8 +59,13 @@ impl Store {
         revision: i64,
     ) -> Result<Change<()>> {
         let (tx, clock) = timing::begin(&mut self.db, "feishu_remove_todo")?;
-        let saved:Option<i64>=tx.query_row("SELECT revision FROM feishu_todo_removals WHERE owner_identity=?1 AND chat_id=?2 AND item_id=?3 AND todo_id=?4",params![owner,chat,item,todo],|r|r.get(0)).optional()?;
-        if saved == Some(revision) {
+        let saved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM feishu_todo_removals
+            WHERE owner_identity=?1 AND chat_id=?2 AND item_id=?3 AND todo_id=?4 AND revision=?5)",
+            params![owner, chat, item, todo, revision],
+            |r| r.get(0),
+        )?;
+        if saved {
             return Ok(Change::Ok(()));
         }
         let exists:Option<i64>=tx.query_row("SELECT revision FROM feishu_board_items WHERE owner_identity=?1 AND chat_id=?2 AND id=?3",params![owner,chat,item],|r|r.get(0)).optional()?;
@@ -70,18 +75,14 @@ impl Store {
         if exists != Some(revision) {
             return Ok(Change::Conflict);
         }
-        let n=tx.execute("INSERT INTO feishu_todo_removals SELECT owner_identity,chat_id,item_id,todo_id,?5,CAST(unixepoch('subsec')*1000 AS INTEGER) FROM feishu_personal_todos WHERE owner_identity=?1 AND chat_id=?2 AND item_id=?3 AND todo_id=?4",params![owner,chat,item,todo,revision])?;
+        let n=tx.execute("INSERT INTO feishu_todo_removals(owner_identity,chat_id,item_id,todo_id,revision,removed_at_ms,last_run)
+            SELECT owner_identity,chat_id,item_id,todo_id,?5,CAST(unixepoch('subsec')*1000 AS INTEGER),
+                (SELECT coalesce(max(rowid),0) FROM feishu_board_runs)
+            FROM feishu_personal_todos WHERE owner_identity=?1 AND chat_id=?2 AND item_id=?3 AND todo_id=?4",
+            params![owner,chat,item,todo,revision])?;
         if n == 0 {
             return Ok(Change::Conflict);
         }
-        // Older versions only have item-wide citations. Prefer the todo's
-        // own assignment citation when one was recorded.
-        tx.execute("INSERT OR IGNORE INTO feishu_removed_sources
-            SELECT v.owner_identity,v.chat_id,e.value FROM feishu_board_versions v
-            JOIN json_each(v.body,'$.todos') t JOIN json_each(v.body,'$.evidence_ids') e
-            WHERE v.owner_identity=?1 AND v.chat_id=?2 AND v.item_id=?3 AND v.revision<=?5
-            AND t.value->>'id'=?4 AND (t.value->>'assignment_source' IS NULL OR t.value->>'assignment_source'=e.value)",
-            params![owner,chat,item,todo,revision])?;
         retire_untracked(&tx, owner, chat)?;
         timing::commit(tx, clock)?;
         Ok(Change::Ok(()))
@@ -103,52 +104,69 @@ pub(super) fn assessed_todos(
     previous: Option<&Value>,
     sources: &[&FeishuEvidence],
 ) -> Result<Vec<Value>> {
-    let cited = serde_json::to_string(&change.evidence_ids)?;
-    let repeated = db
-        .prepare_cached(
-            "SELECT message_id FROM feishu_removed_sources
-        WHERE owner_identity=?1 AND chat_id=?2 AND message_id IN (SELECT value FROM json_each(?3))",
-        )?
-        .query_map(params![run.owner, run.chat_id, cited], |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let decisions=db.prepare_cached("SELECT seq,removed_at_ms,last_run,item_id,todo_id FROM feishu_todo_removals
+        WHERE owner_identity=?1 AND chat_id=?2 AND (item_id=?3 OR seq=(SELECT max(seq) FROM feishu_todo_removals WHERE owner_identity=?1 AND chat_id=?2))
+        ORDER BY seq DESC")?.query_map(params![run.owner,run.chat_id,change.id],|r|Ok((
+            r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let generation: i64 = db.query_row(
+        "SELECT rowid FROM feishu_board_runs WHERE id=?1",
+        [&run.id],
+        |r| r.get(0),
+    )?;
     let previous: std::collections::HashMap<_, _> = previous
         .and_then(|v| v["todos"].as_array())
         .into_iter()
         .flatten()
-        .filter_map(|todo| Some((todo["id"].as_str()?, todo)))
+        .filter_map(|t| Some((t["id"].as_str()?, t)))
         .collect();
     let mut result = Vec::new();
     for todo in &change.todos {
         let mut value = serde_json::to_value(todo)?;
         let old = previous.get(todo.id.as_str());
-        let was_withheld = old.is_some_and(|v| v["tracking_withheld"] == true);
-        let fresh = if let Some(id) = &todo.assignment_source {
-            let cited_now = sources.iter().any(|e| &e.id == id);
-            ensure!(
-                cited_now || old.is_some_and(|v| v["assignment_source"].as_str() == Some(id)),
-                "Assignment source must be cited"
-            );
-            cited_now && !repeated.contains(id)
-        } else {
-            false
-        };
-        if was_withheld && !fresh {
-            value["tracking_withheld"] = json!(true);
-        } else if !fresh
-            && !repeated.is_empty()
-            && todo.status == "open"
-            && (todo.assignee == "me" || todo.owner_next_step.is_some())
-        {
-            let existing: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM feishu_open_responsibilities WHERE
-                owner_identity=?1 AND chat_id=?2 AND item_id=?3 AND todo_id=?4)",
-                params![run.owner, run.chat_id, change.id, todo.id],
-                |r| r.get(0),
-            )?;
-            if !existing {
-                value["tracking_withheld"] = json!(true);
+        let assignment = todo
+            .assignment_source
+            .as_ref()
+            .and_then(|id| sources.iter().find(|m| &m.id == id));
+        ensure!(
+            todo.assignment_source.is_none()
+                || assignment.is_some()
+                || old.is_some_and(
+                    |t| t["assignment_source"].as_str() == todo.assignment_source.as_deref()
+                ),
+            "Assignment source must be cited"
+        );
+        let prior_decision = old.and_then(|t| t["tracking_after"].as_i64()).unwrap_or(0);
+        if prior_decision > 0 {
+            value["tracking_after"] = json!(prior_decision);
+        }
+        let specific = decisions
+            .iter()
+            .find(|d| d.3 == change.id && d.4 == todo.id && d.0 > prior_decision);
+        if let Some((seq, removed_at, last_run, _, _)) = specific.or(decisions.first()) {
+            let fresh = todo.status == "open"
+                && (todo.assignee == "me" || todo.owner_next_step.is_some())
+                && generation > *last_run
+                && assignment.is_some_and(|m| {
+                    m.source
+                        .created_millis
+                        .unwrap_or(m.created_at.saturating_mul(1000))
+                        > *removed_at
+                });
+            if fresh {
+                if specific.is_some() {
+                    value["tracking_after"] = json!(seq);
+                }
+            } else {
+                let existing: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM feishu_open_responsibilities WHERE
+                    owner_identity=?1 AND chat_id=?2 AND item_id=?3 AND todo_id=?4)",
+                    params![run.owner, run.chat_id, change.id, todo.id],
+                    |r| r.get(0),
+                )?;
+                if !existing {
+                    value["tracking_withheld"] = json!(true);
+                }
             }
         }
         result.push(value);
