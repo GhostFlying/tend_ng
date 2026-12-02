@@ -68,23 +68,30 @@ fn handle(
         .strip_prefix(FEISHU_SUGGESTIONS_PATH)
         .unwrap_or_default()
         .to_owned();
-    if rest.is_empty() && method == Method::Get {
-        let before = if let Some(before) = query.get("before") {
-            let Some((at, id)) = before
-                .strip_prefix("source:")
-                .and_then(|key| key.split_once(':'))
-                .and_then(|(at, id)| Some((at.parse::<i64>().ok()?, id)))
-                .filter(|(_, id)| valid_id(id))
-            else {
-                return Ok(api_error(400, "Invalid Feishu page cursor"));
+    let limit = match query.get("limit") {
+        None => 50,
+        Some(limit) => match limit.parse::<usize>() {
+            Ok(n @ 1..=100) => n,
+            _ => return Ok(api_error(400, "Invalid board page size")),
+        },
+    };
+    if (rest == "/boards" || rest.is_empty()) && method == Method::Get {
+        let before = if let Some(raw) = query.get("before") {
+            let mut values = raw.splitn(3, ':');
+            let (Some(priority @ 0..=2), Some(at), Some(chat)) = (
+                values.next().and_then(|s| s.parse::<i64>().ok()),
+                values.next().and_then(|s| s.parse::<i64>().ok()),
+                values.next().filter(|s| valid_feishu_chat_id(s)),
+            ) else {
+                return Ok(api_error(400, "Invalid board page cursor"));
             };
-            Some((at, id))
+            Some((priority, at, chat))
         } else {
             None
         };
         let mut body = match owner {
-            Some(owner) => store.feishu_list(owner, before)?,
-            None => json!({"suggestions":[],"next_before":null}),
+            Some(owner) => store.board_list(owner, before, limit)?,
+            None => json!({"boards":[],"next_before":null}),
         };
         body["scan"] = store.feishu_status(owner)?;
         body["ignored_chats"] = match owner {
@@ -109,6 +116,67 @@ fn handle(
     let Some(owner) = owner else {
         return Ok(api_error(404, "Feishu suggestions are not configured"));
     };
+    let parts: Vec<_> = rest.trim_start_matches('/').split('/').collect();
+    if let [
+        "boards",
+        group,
+        "items",
+        item,
+        action @ ("handoff" | "discussions"),
+    ] = parts.as_slice()
+    {
+        if !valid_feishu_chat_id(group) || !valid_id(item) {
+            return Ok(api_error(400, "Invalid group or board item identifier"));
+        }
+        return match (*action, method) {
+            ("discussions", Method::Post) => {
+                let req = match input::<FeishuDiscussionRequest>(request)? {
+                    Ok(req) => req,
+                    Err(reply) => return Ok(reply),
+                };
+                if req.revision <= 0 || req.chat_id.as_deref().is_some_and(|id| !valid_id(id)) {
+                    return Ok(invalid());
+                }
+                Ok(change(
+                    store.board_discuss(
+                        owner,
+                        group,
+                        item,
+                        req.revision,
+                        req.chat_id.as_deref(),
+                    )?,
+                    |chat| json!({"chat_id":chat}),
+                ))
+            }
+            ("handoff", Method::Post) => {
+                let req = match input::<FeishuHandoffRequest>(request)? {
+                    Ok(req) => req,
+                    Err(reply) => return Ok(reply),
+                };
+                if req.revision <= 0 || req.retry_generation.is_some_and(|n| n <= 0) {
+                    return Ok(invalid());
+                }
+                Ok(change(
+                    store.board_handoff(owner, group, item, req.revision, req.retry_generation)?,
+                    |receipt| json!(receipt),
+                ))
+            }
+            ("handoff", Method::Get) => {
+                let Some(revision) = query
+                    .get("revision")
+                    .and_then(|n| n.parse::<i64>().ok())
+                    .filter(|n| *n > 0)
+                else {
+                    return Ok(invalid());
+                };
+                Ok((
+                    200,
+                    json!(store.board_handoff_receipt(owner, group, item, revision)?),
+                ))
+            }
+            _ => Ok(api_error(405, "Method not allowed")),
+        };
+    }
     if rest == "/ignored-chats" {
         return match method {
             Method::Get => Ok((
@@ -135,72 +203,58 @@ fn handle(
             _ => Ok(api_error(405, "Method not allowed")),
         };
     }
-    let Some((id, action)) = rest
-        .strip_prefix('/')
-        .map(|rest| rest.split_once('/').unwrap_or((rest, "")))
-        .filter(|(id, _)| valid_id(id))
-    else {
-        return Ok(api_error(404, "Feishu suggestion not found"));
-    };
-    match (action, method) {
-        ("", Method::Get) => Ok(store.feishu_detail(owner, id)?.map_or_else(
-            || api_error(404, "Feishu suggestion not found"),
-            |item| (200, item),
-        )),
-        ("ignore", Method::Post) => {
-            let input = match input::<FeishuIgnoreRequest>(request)? {
-                Ok(input) => input,
+    let before = query.get("before").map(String::as_str);
+    if before.is_some_and(|id| Store::board_item_cursor(id).is_none()) {
+        return Ok(api_error(400, "Invalid item page cursor"));
+    }
+    match (method, parts.as_slice()) {
+        (Method::Get, ["boards", chat]) if valid_feishu_chat_id(chat) => {
+            Ok(store.board_detail(owner, chat, before, limit)?.map_or_else(
+                || api_error(404, "Feishu board not found"),
+                |board| (200, board),
+            ))
+        }
+        (Method::Get, ["boards", chat, "items", id])
+            if valid_feishu_chat_id(chat) && valid_id(id) =>
+        {
+            let before_revision = match query.get("before_revision") {
+                None => None,
+                Some(raw) => match raw.parse::<i64>() {
+                    Ok(n) if n > 0 => Some(n),
+                    _ => return Ok(api_error(400, "Invalid history cursor")),
+                },
+            };
+            Ok(store
+                .board_item_history(owner, chat, id, before_revision, limit)?
+                .map_or_else(
+                    || api_error(404, "Board item not found"),
+                    |item| (200, item),
+                ))
+        }
+        (Method::Post, ["boards", chat, "items", id, "ignore"])
+            if valid_feishu_chat_id(chat) && valid_id(id) =>
+        {
+            let req = match input::<FeishuIgnoreRequest>(request)? {
+                Ok(req) => req,
                 Err(reply) => return Ok(reply),
             };
-            if input.revision <= 0 {
+            if req.revision <= 0 {
                 return Ok(invalid());
             }
             Ok(change(
-                store.feishu_ignore(owner, id, input.revision, input.ignored)?,
-                |()| json!({"ignored":input.ignored}),
+                store.board_ignore_item(owner, chat, id, req.revision, req.ignored)?,
+                |()| json!({"ignored":req.ignored}),
             ))
         }
-        ("discussions", Method::Post) => {
-            let input = match input::<FeishuDiscussionRequest>(request)? {
-                Ok(input) => input,
-                Err(reply) => return Ok(reply),
-            };
-            if input.revision <= 0 || input.chat_id.as_deref().is_some_and(|id| !valid_id(id)) {
-                return Ok(invalid());
-            }
-            Ok(change(
-                store.feishu_discuss(owner, id, input.revision, input.chat_id.as_deref())?,
-                |chat| json!({"chat_id":chat}),
+        (_, [id] | [id, "ignore" | "discussions" | "handoff"])
+            if valid_id(id) && *id != "boards" =>
+        {
+            Ok(api_error(
+                410,
+                "This legacy Feishu suggestion has been cleared. Open the group boards.",
             ))
         }
-        ("handoff", Method::Post) => {
-            let input = match input::<FeishuHandoffRequest>(request)? {
-                Ok(input) => input,
-                Err(reply) => return Ok(reply),
-            };
-            if input.revision <= 0 || input.retry_generation.is_some_and(|n| n <= 0) {
-                return Ok(invalid());
-            }
-            Ok(change(
-                store.feishu_handoff(owner, id, input.revision, input.retry_generation)?,
-                |receipt| json!(receipt),
-            ))
-        }
-        ("handoff", Method::Get) => {
-            let Some(revision) = query
-                .get("revision")
-                .and_then(|n| n.parse::<i64>().ok())
-                .filter(|n| *n > 0)
-            else {
-                return Ok(invalid());
-            };
-            Ok((
-                200,
-                json!(store.feishu_handoff_receipt(owner, id, revision)?),
-            ))
-        }
-        ("" | "ignore" | "discussions" | "handoff", _) => Ok(api_error(405, "Method not allowed")),
-        _ => Ok(api_error(404, "Feishu suggestion endpoint not found")),
+        _ => Ok(api_error(404, "Feishu board endpoint not found")),
     }
 }
 

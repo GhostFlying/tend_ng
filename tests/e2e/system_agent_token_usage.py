@@ -54,8 +54,8 @@ def run(args, root):
     feishu = root / "feishu.json"
     feishu.write_text(json.dumps({
         "owner_open_id": "ou_fixture_owner", "profile": "fixture-user",
-        "cli": install("lark-fixture", "feishu_cli.py"),
-        "agent": {"id": "FeishuFixture", "program": install("assessor-app", "feishu_app_server.py"),
+        "cli": install("lark-fixture", "feishu_board_cli.py"),
+        "agent": {"id": "FeishuFixture", "program": install("assessor-app", "feishu_board_app.py"),
                   "home": str(assessor_home), "cwd": str(assessor_cwd)},
     }))
     date = int(time.time())
@@ -188,7 +188,11 @@ def run(args, root):
             cli("discussion", "handoff-now", discussion_id)
             wait_for(lambda: (requests("discussion_summary"), requests("handoff_receiver")), lambda pair: pair == (1, 1))
 
-            sql("UPDATE feishu_scan SET checkpoint_at=?, last_success_at=?", date - 7200, date - 7200)
+            # Only the isolated fixture clock is advanced. All four @ messages
+            # occur after the start of this inbox generation.
+            date = int(time.time())
+            sql("UPDATE feishu_board_epoch SET cutover=?", date - 120)
+            sql("UPDATE feishu_scan SET checkpoint_at=?, last_success_at=?", date - 120, date - 120)
             scenario = root / "next-feishu.json"
             scenario.write_text(json.dumps({"mode": "recover", "at": date}))
             scenario.replace(root / "feishu-scenario.json")

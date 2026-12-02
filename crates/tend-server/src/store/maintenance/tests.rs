@@ -15,7 +15,7 @@ fn store() -> Result<Store> {
 #[test]
 fn scan_age_is_not_checkpoint_age_and_recovery_requires_complete_window() -> Result<()> {
     let mut s = store()?;
-    s.record_feishu_window(OWNER, OLD, OLD, true, &mut [])?;
+    s.board_scan_finish(OWNER, "", OLD, OLD, true)?;
     s.feishu_scan_phase(OWNER, "running", None)?;
     s.maintenance_probe_scan(Some(OWNER), NOW)?;
     let failed = scan_case(&s)?;
@@ -26,7 +26,7 @@ fn scan_age_is_not_checkpoint_age_and_recovery_requires_complete_window() -> Res
     ));
 
     // A fresh successful commit at the same cursor is not actual progress.
-    s.record_feishu_window(OWNER, OLD, NOW + 1, true, &mut [])?;
+    s.board_scan_finish(OWNER, "", OLD, NOW + 1, true)?;
     s.maintenance_probe_scan(Some(OWNER), NOW + 1)?;
     let same = scan_case(&s)?;
     assert_eq!(same.id, failed.id);
@@ -36,7 +36,7 @@ fn scan_age_is_not_checkpoint_age_and_recovery_requires_complete_window() -> Res
     );
 
     // More than seven days behind but an atomically committed new window.
-    s.record_feishu_window(OWNER, OLD + 86400, NOW + 2, false, &mut [])?;
+    s.board_scan_finish(OWNER, "", OLD + 86400, NOW + 2, false)?;
     s.maintenance_probe_scan(Some(OWNER), NOW + 2)?;
     let catching_up = scan_case(&s)?;
     assert_eq!(
@@ -54,13 +54,13 @@ fn scan_age_is_not_checkpoint_age_and_recovery_requires_complete_window() -> Res
     ));
 
     // A full window at an old target can still leave substantial backlog.
-    s.record_feishu_window(OWNER, OLD + 2 * 86400, NOW + 3, true, &mut [])?;
+    s.board_scan_finish(OWNER, "", OLD + 2 * 86400, NOW + 3, true)?;
     s.maintenance_probe_scan(Some(OWNER), NOW + 3)?;
     assert_eq!(scan_case(&s)?.status, "not_observed");
-    s.record_feishu_window(OWNER, NOW + 4, NOW + 4, false, &mut [])?;
+    s.board_scan_finish(OWNER, "", NOW + 4, NOW + 4, false)?;
     s.maintenance_probe_scan(Some(OWNER), NOW + 4)?;
     assert_eq!(scan_case(&s)?.status, "not_observed");
-    s.record_feishu_window(OWNER, NOW + 4, NOW + 5, true, &mut [])?;
+    s.board_scan_finish(OWNER, "", NOW + 4, NOW + 5, true)?;
     s.maintenance_probe_scan(Some(OWNER), NOW + 5)?;
     let recovered = scan_case(&s)?;
     assert_eq!(
@@ -81,7 +81,7 @@ fn scan_age_is_not_checkpoint_age_and_recovery_requires_complete_window() -> Res
 #[test]
 fn scan_retry_phase_and_same_failure_do_not_reset_ignored_evidence() -> Result<()> {
     let mut s = store()?;
-    s.record_feishu_window(OWNER, OLD, OLD, true, &mut [])?;
+    s.board_scan_finish(OWNER, "", OLD, OLD, true)?;
     s.feishu_scan_phase(OWNER, "failed", Some("provider_unavailable"))?;
     s.maintenance_probe_scan(Some(OWNER), NOW)?;
     let first = scan_case(&s)?;
@@ -135,7 +135,7 @@ fn scan_restart_preserves_ignored_evidence_and_projects_resume_phase() -> Result
         Some("provider_unavailable"),
     ] {
         let mut s = store()?;
-        s.record_feishu_window(OWNER, OLD, OLD, true, &mut [])?;
+        s.board_scan_finish(OWNER, "", OLD, OLD, true)?;
         s.db.execute(
             "UPDATE feishu_scan SET phase='catching_up',gap=?1 WHERE owner=?2",
             params![gap, OWNER],
@@ -211,7 +211,7 @@ fn old_scan_baseline_survives_same_checkpoint_and_missing_coverage_is_not_recove
         "UPDATE feishu_scan SET checkpoint_at=?1,last_success_at=?1 WHERE owner=?2",
         params![OLD, OWNER],
     )?;
-    s.record_feishu_window(OWNER, OLD, NOW, true, &mut [])?;
+    s.board_scan_finish(OWNER, "", OLD, NOW, true)?;
     s.maintenance_probe_scan(Some(OWNER), NOW)?;
     let recorded = scan_case(&s)?;
     assert_eq!(recorded.status, "active");
@@ -234,8 +234,8 @@ fn old_scan_baseline_survives_same_checkpoint_and_missing_coverage_is_not_recove
 #[test]
 fn old_cursor_with_fresh_window_and_no_prior_case_does_not_alert() -> Result<()> {
     let mut s = store()?;
-    s.record_feishu_window(OWNER, OLD, OLD, true, &mut [])?;
-    s.record_feishu_window(OWNER, OLD + 86400, NOW, false, &mut [])?;
+    s.board_scan_finish(OWNER, "", OLD, OLD, true)?;
+    s.board_scan_finish(OWNER, "", OLD + 86400, NOW, false)?;
     s.maintenance_probe_scan(Some(OWNER), NOW + 5)?;
     assert!(by_subject(&s.db, SCAN, OWNER)?.is_none());
     let complete: i64 = s.db.query_row(

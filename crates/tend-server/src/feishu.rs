@@ -1,26 +1,23 @@
 mod agent;
 pub(crate) use agent::{ASSESSMENT_PROMPT, assessment_input_digest};
 mod api;
+mod board_scan;
 mod context;
 pub(crate) mod evidence;
 mod issue_group_provider;
 pub(crate) use issue_group_provider::{page_rows, request_key};
+mod board_reads;
 mod issue_groups;
 pub(crate) mod locator;
 pub(crate) mod provider_process;
-mod reads;
 
-use crate::store::{
-    Store,
-    feishu::{ContextJob, FeishuMessage, RETENTION},
-};
+use crate::store::{Store, feishu::FeishuMessage};
 use anyhow::{Context, Result, ensure};
 use protocol::{FeishuEvidence, FeishuMentionBinding, FeishuPerson, FeishuSource};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
     fs::File,
     path::{Path, PathBuf},
     process::Stdio,
@@ -155,25 +152,20 @@ fn spawn_scanner(db: &Path, reader: Reader) -> Result<SyncSender<()>> {
     let (tx, rx) = mpsc::sync_channel(1);
     store.interrupt_feishu_scan(&reader.owner_open_id)?;
     thread::spawn(move || {
+        let mut requested = false;
         loop {
-            match scan(&mut store, &reader, now()) {
-                Err(error) => {
-                    // Never log provider stdout, stderr, cursors, identities or message bodies.
-                    let _ = store.feishu_scan_phase(
-                        &reader.owner_open_id,
-                        "failed",
-                        Some(error.category()),
-                    );
-                }
-                Ok(person) if refresh_context(&mut store, &reader, &person).is_err() => {
-                    // Context is a separately best-effort read, not evidence that discovery failed.
-                    eprintln!("Feishu suggestion context could not be recorded");
-                }
-                Ok(_) => {}
+            if let Err(error) = board_scan::scan(&mut store, &reader, now(), requested) {
+                let _ = store.feishu_scan_phase(
+                    &reader.owner_open_id,
+                    "failed",
+                    Some(error.category()),
+                );
             }
-            if rx.recv_timeout(SCAN_INTERVAL) == Err(RecvTimeoutError::Disconnected) {
-                return;
-            }
+            requested = match rx.recv_timeout(SCAN_INTERVAL) {
+                Ok(()) => true,
+                Err(RecvTimeoutError::Timeout) => false,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
         }
     });
     Ok(tx)
@@ -230,21 +222,16 @@ impl Reader {
     fn access(&self) -> Access<'_> {
         Access {
             reader: self,
-            job: None,
-        }
-    }
-
-    fn scoped<'a>(&'a self, store: &'a Store, job: &'a ContextJob) -> Access<'a> {
-        Access {
-            reader: self,
-            job: Some((store, job)),
+            board: None,
+            scan_chats: None,
         }
     }
 }
 
 struct Access<'a> {
     reader: &'a Reader,
-    job: Option<(&'a Store, &'a ContextJob)>,
+    scan_chats: Option<(&'a Store, &'a [&'a str])>,
+    board: Option<(&'a Store, &'a crate::store::feishu_board::BoardRun)>,
 }
 
 impl Access<'_> {
@@ -253,10 +240,19 @@ impl Access<'_> {
     }
 
     fn current(&self) -> ScanResult<()> {
-        if let Some((store, job)) = self.job
-            && !store
-                .feishu_job_current(self.owner(), job)
-                .map_err(|_| ScanError::Storage)?
+        if let Some((store, chats)) = self.scan_chats {
+            for chat in chats {
+                if store
+                    .feishu_chat_rule(self.owner(), chat)
+                    .map_err(|_| ScanError::Storage)?
+                    .ignored
+                {
+                    return Err(ScanError::NotCurrent);
+                }
+            }
+        }
+        if let Some((store, run)) = self.board
+            && !store.board_current(run).map_err(|_| ScanError::Storage)?
         {
             return Err(ScanError::NotCurrent);
         }
@@ -288,7 +284,7 @@ impl Access<'_> {
         if let Some(profile) = &self.reader.profile {
             command.args(["--profile", profile]);
         }
-        let child = if self.job.is_some() {
+        let child = if self.board.is_some() || self.scan_chats.is_some() {
             // Keep the gate until the supervisor confirms the real CLI exec.
             // The provider output and process cleanup never hold this gate.
             let _guard = lock_rules(&self.reader.gate).map_err(|_| ScanError::Storage)?;
@@ -362,210 +358,6 @@ impl Access<'_> {
     }
 }
 
-fn scan(store: &mut Store, config: &Reader, end: i64) -> ScanResult<FeishuPerson> {
-    let config = &config.access();
-    let owner = config.owner();
-    store
-        .feishu_scan_phase(owner, "running", None)
-        .map_err(|_| ScanError::Storage)?;
-    let person = config.verify_identity()?;
-    let checkpoint = store
-        .feishu_checkpoint(owner)
-        .map_err(|_| ScanError::Storage)?;
-    // Start at the existing checkpoint even after a long outage, not at a
-    // freshly computed lookback. Replaying an overlap is safe by message ID.
-    let mut cursor = checkpoint.unwrap_or(end - 3 * DAY).min(end);
-    if checkpoint.is_some_and(|last| last < end - 3 * DAY) {
-        store
-            .feishu_scan_phase(owner, "catching_up", None)
-            .map_err(|_| ScanError::Storage)?;
-    }
-    loop {
-        let through = (cursor + DAY).min(end);
-        let from = cursor - OVERLAP;
-        let mut messages = search_window(store, config, from, through)?;
-        store
-            .record_feishu_window(owner, through, now(), through == end, &mut messages)
-            .map_err(|_| ScanError::Storage)?;
-        if through == end {
-            return Ok(person);
-        }
-        cursor = through;
-    }
-}
-
-fn search_window(
-    store: &Store,
-    config: &Access<'_>,
-    from: i64,
-    through: i64,
-) -> ScanResult<Vec<FeishuMessage>> {
-    let start = store.feishu_iso(from).map_err(|_| ScanError::Storage)?;
-    let end = store.feishu_iso(through).map_err(|_| ScanError::Storage)?;
-    let body = json!({"query":"","filter":{"is_at_me":true,"time_range":{"start_time":start,"end_time":end}}}).to_string();
-    let mut seen_pages = HashSet::new();
-    let mut token = None::<String>;
-    let mut matches = Vec::new();
-    loop {
-        // The search shortcut reports the number of *hydrated* rows, not the
-        // raw number of hits. Compare IDs ourselves so a partially successful
-        // mget cannot silently advance the scan cursor.
-        let mut params = json!({"page_size":"50"});
-        if let Some(token) = &token {
-            params["page_token"] = json!(token);
-        }
-        let page = config.messages(&[
-            "api",
-            "POST",
-            "/open-apis/im/v1/messages/search",
-            "--as",
-            "user",
-            "--params",
-            &params.to_string(),
-            "--data",
-            &body,
-        ])?;
-        let more = page["has_more"].as_bool().ok_or(ScanError::Coverage)?;
-        let hits = match page["items"].as_array() {
-            Some(items) => items.as_slice(),
-            None if !more
-                && page["items"].is_null()
-                && page.as_object().is_some_and(|m| m.contains_key("has_more")) =>
-            {
-                &[]
-            }
-            None => return Err(ScanError::Coverage),
-        };
-        let mut expected = HashMap::new();
-        for hit in hits {
-            let meta = &hit["meta_data"];
-            if let Some(chat) = meta["chat_id"]
-                .as_str()
-                .filter(|id| protocol::valid_feishu_chat_id(id))
-                && store
-                    .feishu_chat_rule(config.owner(), chat)
-                    .map_err(|_| ScanError::Storage)?
-                    .ignored
-            {
-                continue;
-            }
-            let id = meta["message_id"]
-                .as_str()
-                .filter(|id| provider_id(id, "om_"))
-                .ok_or(ScanError::Coverage)?;
-            expected.insert(id, meta);
-        }
-        if !expected.is_empty() {
-            let mut ids: Vec<_> = expected.keys().copied().collect();
-            ids.sort_unstable();
-            let details = config.mget(&ids)?;
-            let hydrated = if details.get("items").is_some_and(Value::is_null) {
-                &[]
-            } else {
-                rows(&details)?
-            };
-            for raw in hydrated {
-                let id = raw["message_id"].as_str().ok_or(ScanError::Coverage)?;
-                let meta = expected.remove(id).ok_or(ScanError::Coverage)?;
-                let chat = meta["chat_id"]
-                    .as_str()
-                    .filter(|id| protocol::valid_feishu_chat_id(id));
-                let actual_chat = raw["chat_id"]
-                    .as_str()
-                    .filter(|id| protocol::valid_feishu_chat_id(id));
-                if let (Some(actual), Some(expected)) = (actual_chat, chat)
-                    && actual != expected
-                {
-                    return Err(ScanError::Coverage);
-                }
-                let rule = actual_chat
-                    .or(chat)
-                    .map(|chat| store.feishu_chat_rule(config.owner(), chat))
-                    .transpose()
-                    .map_err(|_| ScanError::Storage)?
-                    .unwrap_or_default();
-                if rule.ignored {
-                    continue;
-                }
-                if let Some(resumed) = rule.resumed_at_ms
-                    && created_millis(store, &raw["create_time"])? < resumed
-                {
-                    continue;
-                }
-                let direct = people(raw).iter().any(|person| person.id == config.owner());
-                if direct && raw["deleted"] != true && sender_open_id(raw).is_none() {
-                    return Err(ScanError::Coverage);
-                }
-                let is_direct =
-                    direct && raw["deleted"] != true && sender_open_id(raw) != Some(config.owner());
-                if !is_direct
-                    && !store
-                        .feishu_known_mention(config.owner(), id)
-                        .map_err(|_| ScanError::Storage)?
-                {
-                    continue;
-                }
-                let mut message = parse_message(store, raw, chat)?;
-                // The native mget row identifies the body and its version.
-                // Search index timestamps can describe a different version.
-                message.direct_mention = is_direct;
-                if message.evidence.created_at >= from && message.evidence.created_at <= through {
-                    if message.evidence.source.edit_time_unknown && is_direct {
-                        // Discover this @ without admitting its current body as
-                        // evidence. A later exact reread can fill the gap.
-                        message.evidence.text = "（编辑时间不明，暂不能核实原文版本）".into();
-                        message.evidence.source.reply_to = None;
-                        message.evidence.source.root_id = None;
-                        message.evidence.source.quote_ids.clear();
-                        message.evidence.source.content_key = None;
-                        message.evidence.source.mention_bindings.clear();
-                        message.evidence.source.truncated = false;
-                        matches.push(message);
-                        continue;
-                    }
-                    if evidence::visible(&message.evidence, now()) {
-                        matches.push(message);
-                    }
-                }
-            }
-            for meta in expected.values() {
-                // A valid source chat can be excluded even if the mget
-                // miss happened while this scan overlapped the ignore.
-                if let Some(chat) = meta["chat_id"]
-                    .as_str()
-                    .filter(|id| protocol::valid_feishu_chat_id(id))
-                    && store
-                        .feishu_chat_rule(config.owner(), chat)
-                        .map_err(|_| ScanError::Storage)?
-                        .ignored
-                {
-                    continue;
-                }
-                return Err(ScanError::Coverage);
-            }
-        }
-        // A server-side coverage notice is not success just because the page
-        // was readable. Do not claim the missing range is complete.
-        if page["notice"]
-            .as_str()
-            .is_some_and(|notice| !notice.is_empty())
-        {
-            return Err(ScanError::Coverage);
-        }
-        if !more {
-            return Ok(matches);
-        }
-        let next = page["page_token"]
-            .as_str()
-            .filter(|token| !token.is_empty() && token.len() <= 4096)
-            .ok_or(ScanError::Coverage)?;
-        if !seen_pages.insert(next.to_owned()) || seen_pages.len() > 200 {
-            return Err(ScanError::Coverage);
-        }
-        token = Some(next.to_owned());
-    }
-}
-
 fn rows(page: &Value) -> ScanResult<&[Value]> {
     page["items"]
         .as_array()
@@ -628,13 +420,6 @@ fn time(store: &Store, value: &Value) -> ScanResult<i64> {
         .feishu_epoch(value.as_str().ok_or(ScanError::Coverage)?)
         .map_err(|_| ScanError::Storage)?
         .ok_or(ScanError::Coverage)
-}
-
-fn created_millis(store: &Store, value: &Value) -> ScanResult<i64> {
-    match timestamp_ms(value) {
-        Some(ms) => Ok(ms),
-        None => Ok(time(store, value)?.saturating_mul(1000)),
-    }
 }
 
 fn parse_message(
@@ -946,51 +731,6 @@ fn message_text(raw: &Value) -> Option<MessageText> {
         }
     }
     Some(output)
-}
-
-fn refresh_context(store: &mut Store, config: &Reader, person: &FeishuPerson) -> Result<()> {
-    let current = now();
-    let mut titles = HashMap::new();
-    for job in store.feishu_context_jobs(&config.owner_open_id, current)? {
-        if !store.feishu_job_current(&config.owner_open_id, &job)? {
-            continue;
-        }
-        let access = config.scoped(store, &job);
-        let name = if job.evidence.chat_name.is_empty() {
-            titles
-                .entry(job.chat_id.clone())
-                .or_insert_with(|| {
-                    let info = access
-                        .messages(&[
-                            "im",
-                            "chats",
-                            "get",
-                            "--as",
-                            "user",
-                            "--chat-id",
-                            &job.chat_id,
-                        ])
-                        .ok()?;
-                    info["name"]
-                        .as_str()
-                        .filter(|name| !name.is_empty())
-                        .map(|name| name.chars().take(120).collect::<String>())
-                })
-                .as_deref()
-        } else {
-            None
-        };
-        let material = context::fetch(store, &access, &job, now()).ok();
-        store.record_feishu_context(
-            &config.owner_open_id,
-            &job,
-            person,
-            name,
-            material,
-            self::now(),
-        )?;
-    }
-    Ok(())
 }
 
 fn minute_label(value: &Value) -> bool {

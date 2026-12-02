@@ -13,6 +13,12 @@ export type Source =
   | { kind: "worktree"; issue_id: string; task_id: string; repo_id: string };
 export type Reference = (
   | Source
+  | {
+      kind: "feishu_board_item";
+      chat_id: string;
+      item_id: string;
+      revision: number;
+    }
   | { kind: "feishu_suggestion"; suggestion_id: string; revision: number }
 ) & {
   id: string;

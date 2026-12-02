@@ -100,6 +100,7 @@ def run(args, root, *, restart_age=None):
         short_backlog = restart_age == 3600
         with server(args.server, root, env, **options):
             with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("UPDATE feishu_board_epoch SET cutover=?", (old,))
                 conn.execute("INSERT INTO feishu_scan(owner,phase,checkpoint_at,last_success_at) "
                              "VALUES(?,'idle',?,?)", (OWNER, old, old))
 
@@ -175,6 +176,7 @@ def run(args, root, *, restart_age=None):
                                      json.dumps({"placement": {"agent": {"id": "FixtureAgent"}}})))
                     conn.execute("UPDATE tasks SET current_assignment=? WHERE id=?",
                                  (key + "-claim", key + "-task"))
+            conn.execute("UPDATE feishu_board_epoch SET cutover=?", (old,))
             conn.execute("INSERT INTO feishu_scan(owner,checkpoint_at,last_success_at,phase) "
                          "VALUES(?,?,?,'running')", (OWNER, old, old))
         sync(

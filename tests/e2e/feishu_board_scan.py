@@ -1,0 +1,65 @@
+"""Run the group inbox discovery, partial page retry and overlap with a native CLI fixture."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import time
+
+from chat import server, wait_for
+from discussions import sql
+
+
+def run(binary, root):
+    env = {**os.environ, "TEND_TOKEN": "fixture-board", "CODEX_HOME": str(root / "codex")}
+    (root / "codex").mkdir()
+    db = root / "server.sqlite"
+    options = {}
+    owner = "ou_inbox_user"
+    with server(binary, root, env):
+        sql(db, "INSERT INTO feishu_chat_rules(owner,chat_id,ignored_at_ms,version) VALUES(?,?,?,1)",
+            owner, "oc_ignored", int(time.time() * 1000))
+    provider = root / "provider"
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "fixtures" / "feishu_board_scan_provider.py", provider)
+    provider.chmod(0o755)
+    config = root / "board.json"
+    config.write_text(json.dumps({"owner_open_id": owner, "cli": "./provider"}))
+    options["feishu_config"] = config
+    (root / "partial").touch()
+    with server(binary, root, env, **options):
+        wait_for(lambda: sql(db, "SELECT token,gap FROM feishu_board_scan_pages WHERE scope=''"),
+                 lambda rows: rows == [("next", "incomplete_search")])
+        assert sql(db, "SELECT checkpoint_at FROM feishu_scan") == [(None,)]
+        assert sql(db, "SELECT message_id FROM feishu_board_inputs") == [("om_ask",)]
+    (root / "partial").unlink()
+    sql(db, "UPDATE feishu_board_scan_pages SET retry_at=0")
+    with server(binary, root, env, **options):
+        wait_for(lambda: sql(db, "SELECT phase FROM feishu_scan"),lambda rows: rows == [("idle",)])
+        assert sql(db, "SELECT message_id FROM feishu_board_inputs ORDER BY message_id") == [("om_also",), ("om_ask",)]
+        assert sql(db, "SELECT chat_id FROM feishu_boards") == [("oc_service",)]
+    # Put an open item on the group board and settle its first batch. The subsequent
+    # discovery runs without an Agent or any new mention.
+    sql(db, "INSERT INTO feishu_board_items VALUES(?,?,?,?,?,0)", owner, "oc_service", "capacity", 1,
+        json.dumps({"state": "waiting", "todos": []}))
+    sql(db, "UPDATE feishu_board_inputs SET state='done'")
+    for _ in range(2):
+        with server(binary, root, env, **options):
+            wait_for(lambda: sql(db, "SELECT message_id FROM feishu_board_inputs WHERE state='queued' ORDER BY message_id"),
+                     lambda rows: rows == [("om_answer",), ("om_thread",)])
+            wait_for(lambda: sql(db, "SELECT COUNT(*) FROM feishu_board_scan_pages"), lambda rows: rows == [(0,)])
+    # The group history omits the thread reply and the search overlaps the ordinary
+    # reply. Both are enrolled once, with the same fixed five-minute deadline.
+    queued = sql(db, "SELECT due_at FROM feishu_board_inputs WHERE state='queued'")
+    assert len(queued) == 2 and queued[0] == queued[1]
+    assert queued[0][0] > time.time() + 280
+    assert sql(db, "SELECT COUNT(*) FROM feishu_suggestions") == [(0,)]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("server", type=lambda path: Path(path).resolve())
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="feishu-board-scan-") as directory:
+        run(args.server, Path(directory))
+    print("group discovery and retry replay passed")

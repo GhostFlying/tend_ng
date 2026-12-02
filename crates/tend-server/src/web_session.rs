@@ -345,6 +345,21 @@ fn web_route(method: &Method, url: &str) -> bool {
         (Method::Get, ["feishu-suggestions"]) | (Method::Post, ["feishu-suggestions", "sync"]) => {
             true
         }
+        (Method::Get, ["feishu-suggestions", "boards", chat]) => {
+            protocol::valid_feishu_chat_id(chat)
+        }
+        (Method::Get, ["feishu-suggestions", "boards", chat, "items", item])
+        | (
+            Method::Post,
+            [
+                "feishu-suggestions",
+                "boards",
+                chat,
+                "items",
+                item,
+                "ignore",
+            ],
+        ) => protocol::valid_feishu_chat_id(chat) && valid(item),
         (Method::Get | Method::Post, ["feishu-suggestions", "ignored-chats"]) => true,
         (Method::Get, ["feishu-suggestions", id] | ["feishu-suggestions", id, "handoff"])
         | (
@@ -355,6 +370,28 @@ fn web_route(method: &Method, url: &str) -> bool {
                 "ignore" | "discussions" | "handoff",
             ],
         ) => valid(id),
+        (
+            Method::Get,
+            [
+                "feishu-suggestions",
+                "boards",
+                group,
+                "items",
+                item,
+                "handoff",
+            ],
+        )
+        | (
+            Method::Post,
+            [
+                "feishu-suggestions",
+                "boards",
+                group,
+                "items",
+                item,
+                "discussions" | "handoff",
+            ],
+        ) => protocol::valid_feishu_chat_id(group) && valid(item),
         (Method::Get | Method::Post, ["discussions"]) => true,
         (Method::Get, ["discussions", "workspaces" | "candidates"]) => true,
         (Method::Get | Method::Patch, ["discussions", id])

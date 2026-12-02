@@ -20,24 +20,6 @@ export type FeishuMessage = {
   };
 };
 
-export type FeishuRelationship =
-  | "requested_of_you"
-  | "you_committed"
-  | "someone_else"
-  | "for_information"
-  | "answered"
-  | "completed"
-  | "withdrawn"
-  | "unclear";
-
-type FeishuObservation = {
-  through: number;
-  read_from?: number | null;
-  read_to?: number | null;
-  after_status: string;
-  gaps: string[];
-};
-
 type FeishuUsageCounts = {
   input: string | null;
   cached: string | null;
@@ -54,63 +36,54 @@ export type FeishuAssessmentUsage = FeishuUsageCounts & {
   })[];
 };
 
-export type FeishuCard = {
-  assessment_usage?: FeishuAssessmentUsage;
+export type BoardSummary = {
   chat_id: string;
-  chat_ignored: boolean;
-  evidence: {
-    id: string;
-    revision: number;
-    chat_name: string;
-    anchor: FeishuMessage;
-    mentions: FeishuMessage[];
-    replies: FeishuMessage[];
-    before?: FeishuMessage[];
-    direct?: FeishuMessage[];
-    cited?: FeishuMessage[];
-    changed?: string[];
-    coverage_changed?: boolean;
-    owner?: { id: string; name: string } | null;
-    references?: { id: string; relation: string; status: string }[];
-    context_status: "pending" | "ready" | "partial" | "unavailable";
-    observation?: FeishuObservation;
-    assessed_observation?: FeishuObservation | null;
-    assessed_references?:
-      { id: string; relation: string; status: string }[] | null;
-    assessment: {
-      headline: string;
-      overview: string;
-      open_questions: string[];
-      evidence_ids: string[];
-      disposition: "open" | "resolved" | "unclear";
-      card?: {
-        request: string;
-        current: string;
-        relationship: FeishuRelationship;
-        request_ids: string[];
-        current_ids: string[];
-        question: { text: string; basis: string } | null;
-      };
-    } | null;
-  };
-  updated_at: number;
+  chat_name: string;
+  headline: string | null;
+  mine_count: number;
+  open_count: number;
   source_at: number;
+  last_assessed_at: number | null;
+};
+
+export type ItemState = "mine" | "waiting" | "uncertain" | "done";
+export type BoardItem = {
+  id: string;
+  revision: number;
+  title: string;
+  background: string;
+  progress: string;
+  state: ItemState;
+  todos: {
+    id: string;
+    text: string;
+    assignee: "me" | "other" | "unknown";
+    status: "open" | "done" | "withdrawn";
+  }[];
+  evidence_ids: string[];
+  evidence: FeishuMessage[];
   ignored: boolean;
-  assessment_status: "pending" | "assessed" | "failed";
-  aliases: string[];
-  discussions: {
-    suggestion_id: string;
+  discussions?: {
     chat_id: string;
+    revision: number;
     title: string;
-    revision: number;
-    attached: boolean;
     archived: boolean;
+    attached: boolean;
   }[];
-  handoffs: {
-    suggestion_id: string;
-    revision: number;
-    handoff: QuickHandoff;
-  }[];
+  handoffs?: { revision: number; handoff: QuickHandoff }[];
+};
+
+export type BoardDetail = BoardSummary & {
+  items: BoardItem[];
+  assessment_usage?: FeishuAssessmentUsage;
+  status: "idle" | "queued" | "running" | "failed" | "ignored";
+  error?: string | null;
+  gaps: string[];
+  next_before: string | null;
+};
+export type ItemDetail = BoardItem & {
+  history_next_before: number | null;
+  history: { revision: number; run_id: string; body: BoardItem }[];
 };
 
 export type FeishuIgnoredChat = {
@@ -128,7 +101,7 @@ export type FeishuFeed = {
     gap?: string | null;
   };
   assessor: { id: string; category: "feishu-router" } | null;
-  suggestions: FeishuCard[];
+  boards: BoardSummary[];
   ignored_chats: FeishuIgnoredChat[];
   next_before: string | null;
 };
@@ -151,37 +124,68 @@ async function request<T>(
       error?: string;
     };
     if (response.status === 409)
-      throw new Error("建议或扫描状态已变化，请刷新后再试。");
+      throw new Error("事项或扫描状态已变化，请刷新后再试。");
     if (response.status === 404)
-      throw new Error("建议已过期，或对应讨论已不存在。");
+      throw new Error("未找到对应的群、事项或讨论。");
     throw new Error(result.error || "暂时无法读取飞书建议。");
   }
   return (await response.json()) as T;
 }
 
+const detailPath = (chat: string) => `/boards/${encodeURIComponent(chat)}`;
+const itemPath = (chat: string, id: string) =>
+  `${detailPath(chat)}/items/${encodeURIComponent(id)}`;
+const cursor = (before?: string) =>
+  before ? `?before=${encodeURIComponent(before)}` : "";
 export const feishuFeed = (signal?: AbortSignal, before?: string) =>
-  request<FeishuFeed>(before ? `?before=${encodeURIComponent(before)}` : "", {
-    signal,
-  });
-export const feishuCard = (id: string, signal: AbortSignal) =>
-  request<FeishuCard>(`/${encodeURIComponent(id)}`, { signal });
+  request<FeishuFeed>(`/boards${cursor(before)}`, { signal });
+export const feishuBoard = (
+  chat: string,
+  signal?: AbortSignal,
+  before?: string,
+) => request<BoardDetail>(detailPath(chat) + cursor(before), { signal });
+export const feishuItem = (
+  chat: string,
+  id: string,
+  signal?: AbortSignal,
+  beforeRevision?: string,
+  limit?: number,
+) => {
+  const query = new URLSearchParams();
+  if (beforeRevision) query.set("before_revision", beforeRevision);
+  if (limit) query.set("limit", String(limit));
+  return request<ItemDetail>(
+    itemPath(chat, id) + (query.size ? "?" + query : ""),
+    { signal },
+  );
+};
 export const feishuSync = () =>
   request<{ requested: true }>("/sync", { body: {} });
-export const feishuIgnore = (id: string, revision: number, ignored: boolean) =>
-  request(`/${id}/ignore`, { body: { revision, ignored } });
+export const feishuIgnore = (
+  chat: string,
+  id: string,
+  revision: number,
+  ignored: boolean,
+) => request(itemPath(chat, id) + "/ignore", { body: { revision, ignored } });
 export const feishuIgnoreChat = (chat_id: string, ignored: boolean) =>
   request<{ chat_id: string; ignored: boolean }>("/ignored-chats", {
     body: { chat_id, ignored },
   });
-export const feishuDiscuss = (id: string, revision: number, chat_id?: string) =>
-  request<{ chat_id: string }>(`/${id}/discussions`, {
+export const feishuDiscuss = (
+  chat: string,
+  id: string,
+  revision: number,
+  chat_id?: string,
+) =>
+  request<{ chat_id: string }>(itemPath(chat, id) + "/discussions", {
     body: { revision, chat_id },
   });
 export const feishuHandoff = (
+  chat: string,
   id: string,
   revision: number,
   retry_generation?: number,
 ) =>
-  request<QuickHandoff>(`/${id}/handoff`, {
+  request<QuickHandoff>(itemPath(chat, id) + "/handoff", {
     body: { revision, retry_generation },
   });

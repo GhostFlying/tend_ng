@@ -8,20 +8,21 @@ use std::{env, time::Duration};
 const USAGE: &str = "Usage:
   tend feishu-suggestions list [before]
   tend feishu-suggestions sync
-  tend feishu-suggestions read <suggestion>
-  tend feishu-suggestions ignore <suggestion> <revision>
-  tend feishu-suggestions restore <suggestion> <revision>
+  tend feishu-suggestions read <oc_chat_id> [before]
+  tend feishu-suggestions item <oc_chat_id> <item> [before-revision]
+  tend feishu-suggestions ignore <oc_chat_id> <item> <revision>
+  tend feishu-suggestions restore <oc_chat_id> <item> <revision>
   tend feishu-suggestions ignore-chat <oc_chat_id>
   tend feishu-suggestions ignored-chats
   tend feishu-suggestions restore-chat <oc_chat_id>
-  tend feishu-suggestions discuss <suggestion> <revision> [existing-chat]
-  tend feishu-suggestions handoff <suggestion> <revision>
-  tend feishu-suggestions handoff-status <suggestion> <revision>
-  tend feishu-suggestions handoff-retry <suggestion> <revision> <failed-generation>
+  tend feishu-suggestions discuss <oc_chat_id> <item> <revision> [existing-chat]
+  tend feishu-suggestions handoff <oc_chat_id> <item> <revision>
+  tend feishu-suggestions handoff-status <oc_chat_id> <item> <revision>
+  tend feishu-suggestions handoff-retry <oc_chat_id> <item> <revision> <failed-generation>
 
 Discuss attaches a reference without posting a message.
 Handoff shares context with Main Chat without adding implementation authorization.
-Keep the suggestion ID and revision to replay or check the original transfer.";
+Keep the Feishu chat ID, item ID and revision to replay or check the original transfer.";
 
 pub fn issue_group_change(args: &[String]) -> Result<protocol::ChangeIssueFeishuGroup> {
     use protocol::FeishuGroupAction::{Bind, Create, Stop};
@@ -61,7 +62,9 @@ pub fn run(args: &[String]) -> Result<()> {
     let root = format!("{}{FEISHU_SUGGESTIONS_PATH}", base.trim_end_matches('/'));
     let response = match args.as_slice() {
         ["list", rest @ ..] if rest.len() <= 1 => {
-            let request = http.get(&root).set("Authorization", &auth);
+            let request = http
+                .get(&format!("{root}/boards"))
+                .set("Authorization", &auth);
             let request = if let Some(before) = rest.first() {
                 request.query("before", before)
             } else {
@@ -87,14 +90,34 @@ pub fn run(args: &[String]) -> Result<()> {
                 &json!({"chat_id":chat,"ignored":*command=="ignore-chat"}),
             )?
         }
-        ["read", id] if valid_id(id) => super::checked(
-            http.get(&format!("{root}/{id}"))
-                .set("Authorization", &auth)
-                .call(),
-        )?,
-        [command, id, revision, rest @ ..] if valid_id(id) => {
+        ["read", chat, rest @ ..] if valid_feishu_chat_id(chat) && rest.len() <= 1 => {
+            let request = http
+                .get(&format!("{root}/boards/{chat}"))
+                .set("Authorization", &auth);
+            let request = if let Some(before) = rest.first() {
+                request.query("before", before)
+            } else {
+                request
+            };
+            super::checked(request.call())?
+        }
+        ["item", chat, id, rest @ ..]
+            if valid_feishu_chat_id(chat) && valid_id(id) && rest.len() <= 1 =>
+        {
+            let request = http
+                .get(&format!("{root}/boards/{chat}/items/{id}"))
+                .set("Authorization", &auth);
+            let request = if let Some(before) = rest.first() {
+                positive(before)?;
+                request.query("before_revision", before)
+            } else {
+                request
+            };
+            super::checked(request.call())?
+        }
+        [command, chat, id, revision, rest @ ..] if valid_feishu_chat_id(chat) && valid_id(id) => {
             let version = positive(revision)?;
-            let path = format!("{root}/{id}");
+            let path = format!("{root}/boards/{chat}/items/{id}");
             (match (*command, rest) {
                 ("ignore" | "restore", []) => super::send(
                     &http,
@@ -130,7 +153,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 ),
                 _ => bail!("{USAGE}"),
             })
-            .with_context(|| format!("Feishu suggestion {id}, revision {version}"))?
+            .with_context(|| format!("Feishu chat {chat}, item {id}, revision {version}"))?
         }
         _ => bail!("{USAGE}"),
     };

@@ -26,6 +26,7 @@ PROVIDER_USAGE = {"input_tokens": 31, "output_tokens": 9, "total_tokens": 40}
 @contextmanager
 def responses():
     calls = []
+    reads = {}
 
     class LocalResponses(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -34,31 +35,41 @@ def responses():
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             prompts = [part["text"] for item in request["input"] if item.get("role") == "user"
                        for part in item.get("content", []) if part.get("type") == "input_text"]
-            last = prompts[-1]
-            if last.startswith("研判这组材料"):
-                evidence = next(json.loads(part) for part in prompts if part.startswith("{"))
-                anchor = evidence["anchor"]["id"]
-                assert {tool.get("name") for tool in request.get("tools", [])} == {
-                    "feishu_read_material", "feishu_read_page"
-                }, "assessment has unexpected tools"
-                assert request["model"] == FEISHU_MODEL, "settings did not select the intended Feishu model"
-                text = json.dumps({"headline": ASSESSED, "card": {
-                    "request": "synthetic local provider request",
-                    "current": "synthetic local provider response",
-                    "request_ids": [anchor], "current_ids": [anchor],
-                    "relationship": "unclear", "question": None,
-                }})
+            last = prompts[-1] if prompts else ""
+            tool_outputs = [entry for entry in request["input"] if entry.get("type") == "function_call_output"
+                            and entry.get("call_id") in reads]
+            tool_call = None
+            if request["model"] == FEISHU_MODEL:
                 source = "feishu"
+                assert {tool.get("name") for tool in request.get("tools", [])} == {
+                    "feishu_read_messages", "feishu_history", "feishu_search", "feishu_board_items", "feishu_board_item"
+                }, "unexpected board tools"
+                if tool_outputs:
+                    read = tool_outputs[-1]
+                    anchor = reads[read["call_id"]]
+                    assert anchor in str(read["output"]), read
+                    text = json.dumps({"changes": [{"id": "local-check", "expected_revision": 0,
+                        "title": ASSESSED, "background": "Loopback provider", "progress": "Read the mention",
+                        "state": "uncertain", "todos": [], "evidence_ids": [anchor]}]})
+                else:
+                    assert last.startswith("读取本轮触发原文"), last
+                    packet = next(json.loads(part) for part in prompts if part.startswith("{") and "trigger_ids" in part)
+                    [anchor] = packet["trigger_ids"]
+                    call_id = f"read-{anchor}"
+                    reads[call_id] = anchor
+                    tool_call = {"type": "function_call", "name": "feishu_read_messages", "call_id": call_id,
+                                 "arguments": json.dumps({"ids": [anchor]})}
             else:
                 assert last in PROMPTS, last
                 if last == PROMPTS[1]:
                     assert PROMPTS[0] in prompts, "Router did not keep the original native thread history"
                 text = "isolated Router result"
                 source = "router"
-            key = f"{source}-response-{len(calls)}"
+            key = f"{source}-{anchor}-response-{len(calls)}" if source == "feishu" else f"router-response-{len(calls)}"
             calls.append((source, key))
-            item = {"id": f"msg-{key}", "type": "message", "role": "assistant", "status": "completed",
-                    "phase": "final_answer", "content": [{"type": "output_text", "text": text, "annotations": []}]}
+            item = tool_call or {"type": "message", "role": "assistant", "phase": "final_answer",
+                                 "content": [{"type": "output_text", "text": text, "annotations": []}]}
+            item.update(id=f"msg-{key}", status="completed")
             response = {"id": key, "model": request["model"], "output": [item], "usage": PROVIDER_USAGE}
             events = [
                 {"type": "response.created", "response": {"id": key}},
@@ -105,7 +116,7 @@ env_key = "ARK_API_KEY"
     configure(router_home)
     configure(assessor_home / ".codex-ark")
     lark = root / "lark-local"
-    lark.write_text(f"#!{sys.executable}\n" + (TESTS / "fixtures/feishu_cli.py").read_text())
+    lark.write_text(f"#!{sys.executable}\n" + (TESTS / "fixtures/feishu_board_cli.py").read_text())
     lark.chmod(0o700)
     feishu = root / "feishu.json"
     feishu.write_text(json.dumps({
@@ -173,19 +184,36 @@ env_key = "ARK_API_KEY"
                 process.wait(timeout=10)
                 app.worker.join(timeout=10)
 
+    # Initialize the isolated database before enabling scanning so the synthetic
+    # mentions unambiguously fall after cutover regardless of startup timing.
+    with server(args.server, root, env, listen=addr):
+        sql("UPDATE feishu_board_epoch SET cutover=?", now - 7200)
+
     options = dict(listen=addr, feishu_config=feishu, router_launcher=args.codex, router_model=MODEL)
     with server(args.server, root, env, **options):
         wait_for(lambda: cli("feishu-suggestions", "list")["scan"]["phase"], lambda state: state == "idle")
         assert not calls and sources()["feishu"]["usage"]["reported_requests"] == 0
         send(PROMPTS[0])
         assert_usage("router", 1)
+        # Simulate losing two live usage observations for one group. Reject the entire
+        # record transaction so both the ledger and its aggregates reflect the same loss.
+        sql("""CREATE TRIGGER fixture_lost_meter BEFORE INSERT ON token_agent_requests
+               WHEN EXISTS (SELECT 1 FROM feishu_board_runs r JOIN token_agent_attempts a ON a.id=r.id
+                WHERE r.chat_id='oc_meter_0' AND a.thread=NEW.thread AND a.turn=NEW.turn)
+               BEGIN SELECT RAISE(ABORT,'fixture dropped live meter'); END""")
         sql("UPDATE feishu_scan SET checkpoint_at=?, last_success_at=?", now - 7200, now - 7200)
         # Context-managed sqlite commits DML, even though the helper reads its result.
         scenario.write_text(json.dumps({"mode": "recover", "at": now}))
         cli("feishu-suggestions", "sync")
-        wait_for(lambda: cli("feishu-suggestions", "list")["suggestions"],
-                 lambda rows: len(rows) == 4 and all(r["evidence"].get("assessment") for r in rows), timeout=45)
-        assert_usage("feishu", 4)
+        wait_for(lambda: sql("SELECT count(*) FROM feishu_board_runs WHERE state='done'"),
+                 lambda done: done == [(4,)], timeout=90)
+        boards = cli("feishu-suggestions", "list")["boards"]
+        assert len(boards) == 4
+        for board in boards:
+            detail = cli("feishu-suggestions", "read", board["chat_id"])
+            [item] = detail["items"]
+            assert item["title"] == ASSESSED and len(item["evidence"]) == 1
+        assert_usage("feishu", 6)
         feishu_home = assessor_home / ".codex-ark"
         bindings = sql("""SELECT thread,turn,codex_home,selected_model FROM token_agent_attempts a
             JOIN token_feishu_attempt_launch f ON f.attempt=a.id WHERE source='feishu'""")
@@ -199,56 +227,24 @@ env_key = "ARK_API_KEY"
             assert not list(router_home.rglob(f"*-{thread}.jsonl"))
         meters = sql("""SELECT response,meter FROM token_agent_requests q JOIN token_agent_turns t
             USING(thread,turn) WHERE t.source='feishu'""")
-        assert {key for key, _ in meters} == {key for source, key in calls if source == "feishu"}
+        assert {key for key, _ in meters} == {key for source, key in calls if source == "feishu" and "om_meter_0" not in key}
         assert all(ASSESSED not in raw and json.loads(raw)["provider_counts"] for _, raw in meters)
 
-    offline = root / "native-offline.sqlite"
-    with sqlite3.connect(root / "server.sqlite") as source, sqlite3.connect(offline) as copy:
-        source.backup(copy)
-        relation_query = """SELECT attempt,owner,suggestion_id,revision
-            FROM feishu_assessment_attempts ORDER BY attempt"""
-        ledger_query = "SELECT * FROM token_agent_requests ORDER BY thread,turn,response"
-        original = copy.execute(relation_query).fetchall()
-        ledger = copy.execute(ledger_query).fetchall()
-        assert len(original) == 4
-        copy.execute("DELETE FROM feishu_assessment_attempts")
-        copy.commit()
-    reply = json.loads(subprocess.check_output(
-        [args.server, "reconcile-feishu-usage", "--db", offline, "--apply"], text=True, env=env))
-    assert reply == {"applied": True, "attempts": {"linked": 4}}, reply
-    with sqlite3.connect(offline) as copy:
-        assert copy.execute(relation_query).fetchall() == original
-        assert copy.execute(ledger_query).fetchall() == ledger
-    print("PASS four associations reconstituted from actual Codex local fixture rollouts without changing the ledger")
-    # Reuse an authentic fixture sequence, but place its input after the
-    # exact turn's terminal frame in a separate isolated home and DB copy.
-    thread, turn, *_ = bindings[0]
-    [original_rollout] = feishu_home.joinpath("sessions").rglob(f"rollout-*-{thread}.jsonl")
-    records = confirm_rollout(feishu_home, thread, turn)
-    packet = next(i for i, row in enumerate(records)
-                  if row["type"] == "response_item" and row["payload"].get("role") == "user"
-                  and any("研判这组材料" in part.get("text", "") for part in row["payload"]["content"]))
-    end = next(i for i, row in enumerate(records) if row["type"] == "event_msg"
-               and row["payload"]["type"] in ("task_complete", "turn_complete"))
-    assert packet < end
-    records.insert(packet, records.pop(end))
-    bad_home = root / "fixture-ended"
-    (bad_home / "archived_sessions").mkdir(parents=True)
-    (bad_home / "archived_sessions" / original_rollout.name).write_text(
-        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in records))
-    with sqlite3.connect(offline) as copy:
-        [attempt] = copy.execute("SELECT id FROM token_agent_attempts WHERE thread=? AND turn=?", (thread, turn)).fetchone()
-        copy.execute("DELETE FROM feishu_assessment_attempts WHERE attempt=?", (attempt,))
-        copy.execute("UPDATE token_feishu_attempt_launch SET codex_home=? WHERE attempt=?", (str(bad_home), attempt))
-    for apply in ([], ["--apply"]):
-        rejected = json.loads(subprocess.check_output(
-            [args.server, "reconcile-feishu-usage", "--db", offline, *apply], text=True, env=env))
-        assert rejected["attempts"] == {"input_unverified": 1}, rejected
-    with sqlite3.connect(offline) as copy:
-        assert not copy.execute("SELECT 1 FROM feishu_assessment_attempts WHERE attempt=?", (attempt,)).fetchone()
-        assert copy.execute(ledger_query).fetchall() == ledger
-    print("PASS public offline command rejects an input recorded after its exact native turn ended")
-
+    # Board Run IDs are the attempt IDs. Reconstruct missing per-request data
+    # from the isolated rollout, while keeping the original business association.
+    relation_query = """SELECT r.id,r.owner_identity,r.chat_id,a.thread,a.turn
+        FROM feishu_board_runs r JOIN token_agent_attempts a ON a.id=r.id
+        WHERE r.state='done' ORDER BY r.id"""
+    relation = sql(relation_query)
+    assert len(relation) == 4 and len({r[2] for r in relation}) == 4
+    ledger_query = """SELECT q.thread,q.turn,q.response FROM token_agent_requests q
+        JOIN token_agent_turns t USING(thread,turn) WHERE t.source='feishu' ORDER BY q.thread,q.turn,q.response"""
+    omitted_keys = {key for source, key in calls if source == "feishu" and "om_meter_0" in key}
+    assert len(omitted_keys) == 2
+    for flags in ([], ["--apply"]):
+        legacy = json.loads(subprocess.check_output(
+            [args.server, "reconcile-feishu-usage", "--db", root / "server.sqlite", *flags], text=True, env=env))
+        assert legacy["attempts"] == {}, legacy
     confirm_reopened(feishu_home, [(thread, turn) for thread, turn, *_ in bindings])
     config = json.loads(feishu.read_text())
     replacement = root / "new-assessor-home"
@@ -266,16 +262,31 @@ env_key = "ARK_API_KEY"
         router_attempts = sql("SELECT thread,turn FROM token_agent_turns WHERE source='router'")
         for thread, turn in router_attempts:
             confirm_rollout(router_home, thread, turn)
-        assert_usage("feishu", 4)
+        sql("DROP TRIGGER fixture_lost_meter")
+        assert len(sql(ledger_query)) == 6
         job = "native-optional-zeros"
         cli("token-usage", "backfill", "--all", "--job", job)
         receipt = wait_for(lambda: cli("token-usage", "status", job),
                            lambda status: status["state"].startswith("finished"))
         assert [r for r in receipt["server"] if r["source"] == "feishu"] == [{
-            "source": "feishu", "state": "scanned", "detail": None, "attempts": 4, "native_keys": 4}], receipt
+            "source": "feishu", "state": "scanned", "detail": None, "attempts": 4, "native_keys": 8}], receipt
+        assert sql(relation_query) == relation
+        ledger_keys = sql(ledger_query)
+        assert len(ledger_keys) == 8
+        assert {key for _, _, key in ledger_keys} == {key for source, key in calls if source == "feishu"}
+        for attempt, owner, chat, thread, turn in relation:
+            assert owner == "ou_fixture_owner"
+            [round_] = cli("feishu-suggestions", "read", chat)["assessment_usage"]["rounds"]
+            assert (round_["attempt"], round_["requests"], round_["input"], round_["output"]) == (
+                attempt, 2, "62", "18"), round_
+            keys = {key for source, key in calls if source == "feishu" and f"om_{chat.removeprefix('oc_')}-" in key}
+            assert {row[2] for row in ledger_keys if row[:2] == (thread, turn)} == keys
+        cli("token-usage", "backfill", "--all", "--job", job)
+        assert cli("token-usage", "status", job)["state"] == receipt["state"]
+        assert sql(ledger_query) == ledger_keys
         assert not list(replacement.rglob("rollout-*.jsonl"))
         assert_usage("router", 2)
-        assert_usage("feishu", 4)
+        assert_usage("feishu", 8)
     confirm_reopened(router_home, router_attempts)
     assert not (root / "os-home" / ".codex").exists()
     print("PASS real Router fresh/resumed and four Feishu threads in independent homes, original turn lookup, model, exact usage and backfill")

@@ -81,7 +81,8 @@ impl Link {
     }
 }
 
-pub(crate) fn topic_position(href: &str, topic: &str) -> Option<u64> {
+#[cfg(test)]
+fn topic_position(href: &str, topic: &str) -> Option<u64> {
     Link::parse(href)?.topic_position(topic)
 }
 

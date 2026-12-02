@@ -88,11 +88,12 @@ fn next(db: &Connection) -> Result<Option<Item>> {
     let mut query = db.prepare_cached(
         "SELECT j.request, a.id, a.source, a.thread, a.turn, a.rollout,
                 a.process_pid, a.process_start, i.outcome IS NOT NULL, f.codex_home,
-                COALESCE(f.turn_completed,0), fa.recovery_proof
+                COALESCE(f.turn_completed,0), COALESCE(br.recovery_proof,fa.recovery_proof)
          FROM token_agent_backfill b JOIN token_backfill_jobs j ON b.job=j.id
          JOIN token_agent_attempts a ON a.id=b.attempt
          LEFT JOIN token_feishu_attempt_launch f ON f.attempt=a.id
          LEFT JOIN feishu_assessment_attempts fa ON fa.attempt=a.id
+         LEFT JOIN feishu_board_runs br ON br.id=a.id
          LEFT JOIN router_attempts ra ON ra.id=a.id LEFT JOIN router_inputs i ON ra.seq=i.seq
          WHERE b.state='pending' ORDER BY b.job,b.attempt LIMIT 1",
     )?;

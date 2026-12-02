@@ -194,44 +194,6 @@
   flex-direction: column;
   border-right: 1px solid var(--fs-line);
 }
-.fs-tabs {
-  display: flex;
-  flex: none;
-  justify-content: space-between;
-  gap: 2px;
-  padding: 10px 18px 0;
-  border-bottom: 1px solid var(--fs-line);
-}
-.fs-tabs button {
-  position: relative;
-  padding: 12px 6px 12px;
-  border: 0;
-  background: none;
-  font-size: 13px;
-  white-space: nowrap;
-  color: var(--fs-muted);
-}
-.fs-tabs button:hover,
-.fs-tabs button[aria-pressed="true"] {
-  color: var(--fs-ink);
-}
-.fs-tabs button[aria-pressed="true"] {
-  font-weight: 650;
-}
-.fs-tabs button[aria-pressed="true"]::after {
-  content: "";
-  position: absolute;
-  inset: auto 4px -1px;
-  height: 2px;
-  border-radius: 2px;
-  background: var(--fs-ink);
-}
-.fs-tabs button span {
-  margin-left: 4px;
-  font-size: 11px;
-  color: var(--fs-muted);
-  font-variant-numeric: tabular-nums;
-}
 .fs-list,
 .fs-panel {
   min-height: 0;
@@ -328,27 +290,6 @@
   align-items: center;
   gap: 12px;
 }
-.fs-kind {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--fs-accent);
-}
-.fs-kind::before {
-  content: "";
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #4b947b;
-}
-.fs-kind.neutral {
-  color: var(--fs-muted);
-}
-.fs-kind.neutral::before {
-  background: var(--fs-muted);
-}
 .fs-detail h2 {
   margin: 10px 0 7px;
   font-size: clamp(24px, 2.05vw, 32px);
@@ -360,42 +301,6 @@
   font-size: 13px;
   color: var(--fs-muted);
   line-height: 1.7;
-}
-.fs-body {
-  margin-top: 28px;
-  max-width: 620px;
-  font-size: 15px;
-  line-height: 1.85;
-}
-.fs-overview {
-  white-space: pre-wrap;
-  margin: 0 0 13px;
-}
-.fs-source-ref {
-  min-width: 19px;
-  margin-inline: 2px;
-  padding: 0 4px;
-  border: 0;
-  border-radius: 4px;
-  background: var(--fs-hover);
-  color: var(--fs-accent);
-  font-size: 11px;
-}
-.fs-questions {
-  margin: 12px 0;
-  padding: 6px 10px;
-  border-left: 2px solid var(--fs-accent);
-}
-.fs-questions h4 {
-  margin: 0;
-  font-size: 13px;
-}
-.fs-questions ul {
-  padding-left: 19px;
-  margin: 4px 0 0;
-}
-.fs-questions small {
-  color: var(--fs-muted);
 }
 
 .fs-actions {
@@ -444,14 +349,6 @@
   font-size: 12px;
   text-underline-offset: 3px;
 }
-.fs-old-handoff {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  color: var(--fs-muted);
-}
 
 .fs-sources,
 .fs-usage {
@@ -486,14 +383,10 @@
   height: 16px;
   color: var(--fs-muted);
 }
-.fs-sources small,
-.fs-coverage {
+.fs-sources small {
   color: var(--fs-muted);
   font-size: 12px;
   font-weight: 400;
-}
-.fs-sources[open] .fs-chevron {
-  transform: rotate(90deg);
 }
 .fs-sources > ul,
 .fs-rounds ol {
@@ -679,9 +572,6 @@
   .fs-layout {
     grid-template-columns: minmax(270px, 36%) minmax(0, 1fr);
   }
-  .fs-tabs {
-    padding-inline: 9px;
-  }
   .fs-detail {
     padding-inline: 28px;
   }
@@ -737,17 +627,6 @@
     flex: 1;
     border: 0;
   }
-  .fs-tabs {
-    justify-content: start;
-    gap: clamp(8px, 4.8vw, 19px);
-    padding: 2px 14px 0;
-  }
-  .fs-tabs button {
-    padding: 11px 1px 8px;
-  }
-  .fs-tabs button[aria-pressed="true"]::after {
-    inset-inline: 1px;
-  }
   .fs-group {
     padding: 16px 18px 5px;
   }
@@ -772,9 +651,6 @@
   .fs-byline {
     font-size: 12px;
   }
-  .fs-body {
-    margin-top: 20px;
-  }
   .fs-actions {
     margin: 20px 0 24px;
   }
@@ -787,4 +663,158 @@
   .fs-notice {
     bottom: calc(62px + env(safe-area-inset-bottom));
   }
+}
+
+.fs-board {
+  padding-top: clamp(20px, 3vw, 42px);
+}
+.fs-board .fs-byline {
+  margin: 0 0 22px;
+}
+.fs-row-pending {
+  font-size: 12px;
+  color: var(--fs-accent);
+  font-weight: 600;
+}
+.fs-items {
+  border-top: 1px solid var(--fs-line);
+}
+.fs-items > summary,
+.fs-item-sources > summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+}
+.fs-items > summary {
+  padding: 16px 0;
+  font-weight: 650;
+}
+.fs-items > summary::before,
+.fs-item-sources > summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+.fs-items[open] > summary::before,
+.fs-item-sources[open] > summary::before {
+  transform: rotate(45deg);
+}
+.fs-items > summary span,
+.fs-item-sources > summary span {
+  color: var(--fs-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.fs-item {
+  padding: 2px 0 18px;
+  scroll-margin: 12px;
+}
+.fs-item + .fs-item {
+  padding-top: 16px;
+  border-top: 1px solid var(--fs-line);
+}
+.fs-item h3 {
+  font-size: 18px;
+  line-height: 1.45;
+  margin: 0;
+}
+.fs-item-background,
+.fs-item-progress {
+  white-space: pre-wrap;
+  font-size: 14px;
+  line-height: 1.65;
+  margin: 6px 0;
+}
+.fs-item-background {
+  color: var(--fs-muted);
+}
+.fs-todos {
+  list-style: none;
+  margin: 12px 0;
+  padding: 0;
+}
+.fs-todos li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 0;
+  font-size: 14px;
+}
+.fs-todos li::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border: 1px solid var(--fs-muted);
+  border-radius: 50%;
+}
+.fs-todos li[data-status="open"]::before {
+  border-color: var(--fs-accent);
+}
+.fs-todos li:not([data-status="open"]) {
+  color: var(--fs-muted);
+}
+.fs-todo-who {
+  margin-left: auto;
+  flex: none;
+  font-size: 12px;
+  color: var(--fs-muted);
+}
+.fs-item .fs-item-sources {
+  border: 0;
+}
+.fs-item-sources > summary {
+  padding: 6px 0;
+  justify-content: flex-start;
+  color: var(--fs-muted);
+  font-size: 12px;
+}
+.fs-item .fs-actions {
+  margin: 10px 0 0;
+}
+.fs-item .fs-actions .fs-button {
+  flex: none;
+  min-height: 30px;
+  padding: 4px 11px;
+  font-size: 12px;
+}
+.fs-item .fs-links:empty {
+  display: none;
+}
+.fs-history {
+  padding-left: 1.5em;
+}
+.fs-history li + li {
+  margin-top: 12px;
+}
+.fs-board-empty {
+  padding-inline: 0;
+}
+@media (max-width: 760px) {
+  .fs-board {
+    padding-top: 16px;
+  }
+  .fs-board .fs-byline {
+    margin-bottom: 14px;
+  }
+  .fs-item h3 {
+    font-size: 16px;
+  }
+}
+
+.fs-read-gaps {
+  margin: 12px 0;
+  font-size: 13px;
+  color: var(--fs-muted);
+}
+.fs-read-gaps summary {
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+.fs-read-gaps ul {
+  padding-left: 1.5em;
 }

@@ -1,0 +1,141 @@
+"""Isolated JSON-RPC fixture for the named Feishu assessor."""
+import json
+import os
+from pathlib import Path
+import sys
+import uuid
+
+root = Path(os.environ["HOME"])
+home = Path(os.environ["CODEX_HOME"])
+assert home == root / ".codex-ark"
+assert not os.environ.get("TEND_TOKEN")
+assert sys.argv[1:4] == ["app-server", "--listen", "stdio://"]
+flags = dict(a.split("=", 1) for a in sys.argv[4:] if "=" in a)
+assert flags["agents.enabled"] == "false" and flags["mcp_servers"] == "{}"
+assert flags["default_permissions"] == '"tend-router-routing"'
+assert flags["permissions.tend-router-routing.network.enabled"] == "false"
+
+
+def result(request, body):
+    print(json.dumps({"id": request["id"], "result": body}), flush=True)
+
+
+def path_for(thread):
+    return home / "sessions" / f"rollout-2026-01-01T00-00-00-{thread}.jsonl"
+
+
+def events():
+    return [json.loads(line) for line in rollout.read_text().splitlines()]
+
+
+def retain(kind, body):
+    with rollout.open("a") as file:
+        file.write(json.dumps({"type": kind, "payload": body}, ensure_ascii=False) + "\n")
+
+
+def thread_result(request):
+    result(request, {"thread": {"id": thread, "ephemeral": False, "path": str(rollout),
+                               "status": {"type": "idle"}},
+                     "model": "fixture-confirmed-model", "approvalPolicy": "never", "runtimeWorkspaceRoots": [],
+                     "activePermissionProfile": {"id": "tend-router-routing"},
+                     "sandbox": {"type": "readOnly", "networkAccess": False}})
+
+for line in sys.stdin:
+    request = json.loads(line)
+    params = request.get("params", {})
+    match request["method"]:
+        case "initialize":
+            result(request, {"codexHome": str(home)})
+        case "initialized":
+            pass
+        case "config/read":
+            result(request, {"config": {"approval_policy": "never", "web_search": "disabled",
+                                       "agents": {"enabled": False}, "mcp_servers": {}, "features": {
+                                           k.split(".", 1)[1]: False for k, v in flags.items()
+                                           if k.startswith("features.") and v == "false"
+                                       }}})
+        case "thread/start":
+            assert params["ephemeral"] is False and params["historyMode"] == "legacy"
+            assert {t["name"] for t in params["dynamicTools"]} == {
+                "feishu_read_messages", "feishu_history", "feishu_search", "feishu_board_item", "feishu_board_items"}
+            thread = str(uuid.uuid4())
+            rollout = path_for(thread)
+            rollout.parent.mkdir(exist_ok=True)
+            retain("session_meta", {"id": thread})
+            thread_result(request)
+        case "thread/resume":
+            thread = params["threadId"]
+            rollout = path_for(thread)
+            if not rollout.exists():
+                print(json.dumps({"id": request["id"], "error": {
+                    "code": -32600, "message": f"no rollout found for thread id {thread}"}}), flush=True)
+                continue
+            thread_result(request)
+        case "thread/turns/list":
+            result(request, {"data": [e["payload"] for e in reversed(events()) if e["type"] == "fixture_turn"],
+                             "nextCursor": None})
+        case "turn/start":
+            context = json.loads(params["input"][0]["text"])
+            assert "anchor" not in context and "before" not in context and "after" not in context
+            assert context["owner"]["id"] == "ou_fixture_owner"
+            trigger_ids = context["trigger_ids"]
+            assert trigger_ids
+            turn = str(uuid.uuid4())
+            user = {"id": turn + "-user", "type": "userMessage", "clientId": params["clientUserMessageId"],
+                    "content": params["input"]}
+            retain("fixture_input", context)
+            retain("fixture_turn", {"id": turn, "status": "completed", "items": [user]})
+            result(request, {"turn": {"id": turn, "status": "inProgress", "items": []}})
+
+            def read(name, arguments):
+                call = str(uuid.uuid4())
+                print(json.dumps({"id": call, "method": "item/tool/call", "params": {
+                    "threadId": thread, "turnId": turn, "callId": call, "tool": name, "arguments": arguments
+                }}), flush=True)
+                reply = json.loads(sys.stdin.readline())
+                assert reply["id"] == call and reply["result"]["success"], reply
+                body = json.loads(reply["result"]["contentItems"][0]["text"])
+                retain("fixture_tool", [name, arguments, body])
+                return body
+
+            messages = read("feishu_read_messages", {"ids": trigger_ids})
+            assert not messages["unavailable_ids"]
+            existing = context["open_items"]
+            revisions = {i["id"]: i["revision"] for i in existing}
+            state, status, who, text = "mine", "open", "me", "提供包名"
+            cited = list(trigger_ids)
+            if "om_reply" in trigger_ids:
+                state, status = "waiting", "done"
+            if "om_reopen" in trigger_ids or "om_ask" in trigger_ids:
+                history = read("feishu_history", {"order": "asc"})
+                assert any(m["id"] == "om_history" for m in history["messages"])
+                cited.append("om_history")
+                if "om_reopen" in trigger_ids:
+                    all_items = read("feishu_board_items", {})
+                    assert [i["id"] for i in all_items["items"]] == ["quota"]
+                    old_item = read("feishu_board_item", {"id": "quota"})
+                    thread_page = read("feishu_history", {"thread": "omt_quota"})
+                    assert any(m["id"] == "om_thread_old" for m in thread_page["messages"])
+                    cited.append("om_thread_old")
+                    assert old_item["todos"][0]["status"] == "done"
+                    revisions["quota"] = old_item["revision"]
+            todos = [{"id": "package", "text": text, "assignee": who, "status": status}]
+            if state == "waiting":
+                todos.append({"id": "approval", "text": "申请扩容", "assignee": "other", "status": "open"})
+            if "om_reopen" in trigger_ids:
+                todos.append({"id": "approval", "text": "申请扩容", "assignee": "other", "status": "done"})
+            response = {"changes": [{"id": "quota", "expected_revision": revisions.get("quota", 0),
+                                     "title": "测试应用扩容", "background": "核对测试容量", "progress": "等待申请" if state == "waiting" else "待确认",
+                                     "state": state, "todos": todos, "evidence_ids": cited}]}
+            for _ in range(2):
+                print(json.dumps({"method": "rawResponse/completed", "params": {
+                    "threadId": thread, "turnId": turn, "responseId": "fixture-feishu-response",
+                    "usage": {"totalTokens": 1220, "inputTokens": 1000, "outputTokens": 220}}}), flush=True)
+            item = {"type": "agentMessage", "id": turn + "-answer", "phase": "final_answer",
+                    "text": json.dumps(response, ensure_ascii=False)}
+            print(json.dumps({"method": "item/completed", "params": {
+                "threadId": thread, "turnId": turn, "item": item}}), flush=True)
+            print(json.dumps({"method": "turn/completed", "params": {
+                "threadId": thread, "turn": {"id": turn, "status": "completed", "items": [user, item]}}}), flush=True)
+        case _:
+            raise AssertionError(request)

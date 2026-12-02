@@ -121,7 +121,6 @@ fn feishu_request_start_needs_one_confirmed_request_and_loses_to_exact_evidence(
                 &process,
                 Path::new("/fixture/feishu"),
                 "fixture",
-                None,
             )?;
             if scenario != "modern-no-send" {
                 store.record_feishu_turn_sent(scenario, legacy_start + 1)?;
@@ -310,7 +309,6 @@ fn feishu_history_reconciles_identity_and_time_even_when_native_counts_are_rejec
             },
             &home,
             "gpt-6.2-sol",
-            None,
         )?;
         store.bind_feishu_metering(id, "turn")?;
         store.record_feishu_turn_sent(id, midnight - 1_000)?;

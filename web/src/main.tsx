@@ -449,7 +449,10 @@ function App() {
               fallback={<main className="resource-page" aria-busy="true" />}
             >
               <FeishuSuggestions
-                selected={query.get("id")}
+                selected={query.get("chat")}
+                selectedItem={query.get("item")}
+                selectedRevision={query.get("revision")}
+                legacy={query.has("id") && !query.has("chat")}
                 onReachable={setReachable}
                 ending={ending}
                 onDisconnect={() => void disconnect()}

@@ -1,0 +1,518 @@
+use super::{Store, feishu, timing};
+use anyhow::{Result, ensure};
+use protocol::FeishuEvidence;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+
+mod queries;
+
+pub(super) fn migrate(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("feishu_board/schema.sql"))?;
+    if db.execute(
+        "INSERT OR IGNORE INTO feishu_board_epoch VALUES(1,unixepoch())",
+        [],
+    )? == 1
+    {
+        // Frozen snapshots and bridge identities belong to their destination conversations.
+        // Historical metering attempts and operator ignore preferences keep their own lifetimes.
+        db.execute_batch(
+            "DELETE FROM feishu_discussion_links;
+                          DELETE FROM feishu_suggestions;
+                          DELETE FROM feishu_scan;",
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct BoardRun {
+    pub id: String,
+    pub owner: String,
+    pub chat_id: String,
+    pub task_id: String,
+    pub from: i64,
+    pub through: i64,
+    pub triggers: Vec<String>,
+    pub causes: Vec<String>,
+    pub previous_error: Option<String>,
+    pub previous_checkpoint: Option<String>,
+    pub session: Option<String>,
+    pub session_home: Option<String>,
+    pub resumed_at_ms: Option<i64>,
+}
+
+pub struct BoardWatch {
+    pub chat_id: String,
+    pub scanned_at: i64,
+    pub observe_from: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardItemChange {
+    pub id: String,
+    pub expected_revision: i64,
+    pub title: String,
+    pub background: String,
+    pub progress: String,
+    pub state: String,
+    pub todos: Vec<BoardTodo>,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardTodo {
+    pub id: String,
+    pub text: String,
+    pub assignee: String,
+    pub status: String,
+}
+
+fn version_key(message: &FeishuEvidence) -> String {
+    // Tool projections (chat history vs search) can differ in author/link/position.
+    let version = json!([
+        message
+            .source
+            .content_key
+            .as_deref()
+            .unwrap_or(&message.text),
+        message.source.withdrawn,
+        message
+            .source
+            .edited_millis
+            .unwrap_or(message.updated_at * 1000)
+    ]);
+    format!("{:x}", Sha256::digest(version.to_string().as_bytes()))
+}
+
+fn current(db: &Connection, run: &BoardRun) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM feishu_board_runs r LEFT JOIN feishu_chat_rules g
+         ON g.owner=r.owner_identity AND g.chat_id=r.chat_id WHERE r.id=?1 AND r.owner_identity=?2
+         AND r.chat_id=?3 AND r.state='running' AND g.ignored_at_ms IS NULL AND r.rule_version=COALESCE(g.version,0))",
+        params![run.id,run.owner,run.chat_id], |r| r.get(0))?)
+}
+
+impl Store {
+    pub fn board_cutover(&self) -> Result<i64> {
+        Ok(self.db.query_row(
+            "SELECT cutover FROM feishu_board_epoch WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn board_observe(
+        &mut self,
+        owner: &str,
+        chat: &str,
+        name: &str,
+        message: &FeishuEvidence,
+        mention: bool,
+        now: i64,
+    ) -> Result<()> {
+        ensure!(
+            protocol::valid_feishu_chat_id(chat) && !message.id.is_empty(),
+            "Invalid Feishu observation"
+        );
+        let (tx, clock) = timing::begin(&mut self.db, "feishu_board_observe")?;
+        let rule = feishu::chat_rule(&tx, owner, chat)?;
+        let cutover: i64 =
+            tx.query_row("SELECT cutover FROM feishu_board_epoch", [], |r| r.get(0))?;
+        let version = version_key(message);
+        let referenced: Option<String> = tx
+            .query_row(
+                "SELECT version_key FROM feishu_board_sources
+            WHERE owner_identity=?1 AND chat_id=?2 AND message_id=?3",
+                params![owner, chat, message.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let changed_source = referenced.as_ref().is_some_and(|old| old != &version);
+        if !rule.accepts(message) || (message.created_at < cutover && !changed_source) {
+            return Ok(());
+        }
+        let direct = mention && !message.source.withdrawn;
+        if direct {
+            tx.execute("INSERT INTO feishu_boards(owner_identity,chat_id,chat_name,task_id,observe_from,scanned_at,processed_at,source_at)
+                VALUES(?1,?2,?3,?4,?5,?5,?6,?5) ON CONFLICT(owner_identity,chat_id) DO UPDATE SET
+                chat_name=CASE WHEN excluded.chat_name NOT IN ('',excluded.chat_id) THEN excluded.chat_name ELSE chat_name END",
+                params![owner,chat,name,protocol::new_id(),message.created_at,cutover])?;
+            // Reopening a quiet group starts a fresh incremental watch at this mention.
+            // Duplicate overlapping search hits cannot move the watch boundary.
+            tx.execute("UPDATE feishu_boards SET observe_from=?3,scanned_at=?3 WHERE owner_identity=?1 AND chat_id=?2
+                AND NOT EXISTS(SELECT 1 FROM feishu_board_items WHERE owner_identity=?1 AND chat_id=?2 AND ignored=0 AND state<>'done')
+                AND NOT EXISTS(SELECT 1 FROM feishu_board_inputs WHERE owner_identity=?1 AND chat_id=?2
+                    AND (state IN ('running','queued') OR (message_id=?4 AND version_key=?5)))",
+                params![owner,chat,message.created_at,message.id,version])?;
+        } else {
+            let watching: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM feishu_board_items
+                WHERE owner_identity=?1 AND chat_id=?2 AND ignored=0 AND state<>'done')",
+                params![owner, chat],
+                |r| r.get(0),
+            )?;
+            if !changed_source && (!watching || referenced.is_some()) {
+                return Ok(());
+            }
+        }
+        if !direct && !name.is_empty() && name != chat {
+            tx.execute("UPDATE feishu_boards SET chat_name=?3 WHERE owner_identity=?1 AND chat_id=?2 AND chat_name<>?3",
+                params![owner,chat,name])?;
+        }
+        let cause = if direct {
+            "mention"
+        } else if changed_source {
+            "source_changed"
+        } else {
+            "ordinary"
+        };
+        let due_at = if direct {
+            now
+        } else {
+            tx.query_row(
+                "SELECT min(COALESCE(min(due_at),?3),?3) FROM feishu_board_inputs
+                WHERE owner_identity=?1 AND chat_id=?2 AND state='queued' AND run_id IS NULL",
+                params![owner, chat, now + 300],
+                |row| row.get::<_, i64>(0),
+            )?
+        };
+        let new_or_promoted=tx.execute("INSERT INTO feishu_board_inputs(owner_identity,chat_id,message_id,version_key,source_at,due_at,cause)
+            VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(owner_identity,chat_id,message_id,version_key)
+            DO UPDATE SET due_at=min(due_at,excluded.due_at),cause='mention' WHERE state='queued' AND cause<>'mention' AND excluded.cause='mention'",
+            params![owner,chat,message.id,version,message.updated_at.max(message.created_at),due_at,cause])?;
+        if direct && new_or_promoted != 0 {
+            tx.execute("UPDATE feishu_board_inputs SET due_at=min(due_at,?3) WHERE owner_identity=?1 AND chat_id=?2
+                AND state='queued' AND run_id IS NULL AND due_at>?3",params![owner,chat,now])?;
+        }
+        timing::commit(tx, clock)?;
+        Ok(())
+    }
+
+    pub fn board_watches(&self, owner: &str) -> Result<Vec<BoardWatch>> {
+        Ok(self.db.prepare_cached("SELECT b.chat_id,b.scanned_at,b.observe_from FROM feishu_boards b
+            LEFT JOIN feishu_chat_rules g ON g.owner=b.owner_identity AND g.chat_id=b.chat_id
+            WHERE b.owner_identity=?1 AND g.ignored_at_ms IS NULL AND EXISTS(SELECT 1 FROM feishu_board_items i
+            WHERE i.owner_identity=b.owner_identity AND i.chat_id=b.chat_id AND i.ignored=0 AND i.state<>'done')
+            ORDER BY b.scanned_at,b.chat_id")?.query_map([owner],|r|Ok(BoardWatch{chat_id:r.get(0)?,scanned_at:r.get(1)?,observe_from:r.get(2)?}))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn board_scanned(&self, owner: &str, chat: &str, through: i64) -> Result<()> {
+        self.db.execute("UPDATE feishu_boards SET scanned_at=max(scanned_at,?3) WHERE owner_identity=?1 AND chat_id=?2",params![owner,chat,through])?;
+        Ok(())
+    }
+
+    pub fn board_current(&self, run: &BoardRun) -> Result<bool> {
+        current(&self.db, run)
+    }
+
+    pub fn board_claim(&mut self, owner: &str, now: i64) -> Result<Option<BoardRun>> {
+        let (tx, clock) = timing::begin(&mut self.db, "feishu_board_claim")?;
+        let group=tx.query_row("SELECT b.chat_id,b.task_id,b.processed_at,b.session,b.session_home,g.resumed_at_ms,COALESCE(g.version,0),b.last_error,p.run_id
+            FROM feishu_board_inputs p JOIN feishu_boards b USING(owner_identity,chat_id)
+            LEFT JOIN feishu_chat_rules g ON g.owner=b.owner_identity AND g.chat_id=b.chat_id
+            WHERE p.owner_identity=?1 AND p.state='queued' AND p.due_at<=?2 AND p.source_at<?2 AND b.retry_at<=?2 AND g.ignored_at_ms IS NULL
+            AND NOT EXISTS(SELECT 1 FROM feishu_board_runs r WHERE r.owner_identity=b.owner_identity AND r.chat_id=b.chat_id AND r.state='running')
+            ORDER BY COALESCE(b.last_assessed_at,0),p.due_at,p.seq LIMIT 1",params![owner,now],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,
+                r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,i64>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,Option<String>>(8)?))).optional()?;
+        let Some((
+            chat_id,
+            task_id,
+            from,
+            session,
+            session_home,
+            resumed_at_ms,
+            rule,
+            previous_error,
+            previous,
+        )) = group
+        else {
+            return Ok(None);
+        };
+        let batch = tx
+            .prepare_cached(
+                "SELECT seq,message_id,cause FROM feishu_board_inputs
+            WHERE owner_identity=?1 AND chat_id=?2 AND state='queued' AND source_at<?3 AND run_id IS ?4 AND due_at<=?3 ORDER BY seq LIMIT 64",
+            )?
+            .query_map(params![owner, chat_id, now, previous], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let id = protocol::new_id();
+        let through = now;
+        let mut seen = HashSet::new();
+        let (triggers, causes): (Vec<_>, Vec<_>) = batch
+            .iter()
+            .filter(|entry| seen.insert(&entry.1))
+            .map(|entry| (entry.1.clone(), entry.2.clone()))
+            .unzip();
+        let previous_checkpoint = if let Some(previous) = &previous {
+            tx.query_row(
+                "SELECT read_checkpoint FROM feishu_board_runs WHERE id=?1 AND rule_version=?2",
+                params![previous, rule],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+        } else {
+            None
+        };
+        tx.execute("INSERT INTO feishu_board_runs(id,owner_identity,chat_id,task_id,started_at,from_at,through_at,triggers,rule_version,state,previous_run)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'running',?10)",params![id,owner,chat_id,task_id,now,from,through,serde_json::to_string(&triggers)?,rule,previous])?;
+        for entry in &batch {
+            tx.execute(
+                "UPDATE feishu_board_inputs SET state='running',run_id=?1 WHERE seq=?2",
+                params![id, entry.0],
+            )?;
+        }
+        timing::commit(tx, clock)?;
+        Ok(Some(BoardRun {
+            id,
+            owner: owner.to_owned(),
+            chat_id,
+            task_id,
+            from,
+            through,
+            triggers,
+            causes,
+            previous_error,
+            previous_checkpoint,
+            session,
+            session_home,
+            resumed_at_ms,
+        }))
+    }
+
+    pub fn board_session(
+        &self,
+        run: &BoardRun,
+        thread: &str,
+        turn: Option<&str>,
+        home: &str,
+    ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        ensure!(current(&tx, run)?, "Board run superseded");
+        tx.execute("UPDATE feishu_board_runs SET session=?2,turn=COALESCE(?3,turn),session_home=?4 WHERE id=?1",params![run.id,thread,turn,home])?;
+        tx.execute("UPDATE feishu_boards SET session=?3,session_home=?4 WHERE owner_identity=?1 AND chat_id=?2",params![run.owner,run.chat_id,thread,home])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn board_observed_version(&self, run: &BoardRun, source: &FeishuEvidence) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM feishu_board_inputs WHERE owner_identity=?1 AND chat_id=?2
+            AND run_id=?3 AND message_id=?4 AND version_key=?5 AND state='running')",
+            params![
+                run.owner,
+                run.chat_id,
+                run.id,
+                source.id,
+                version_key(source)
+            ],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn board_set_checkpoint(&self, run: &BoardRun, checkpoint: Option<&str>) -> Result<()> {
+        ensure!(self.db.execute("UPDATE feishu_board_runs SET read_checkpoint=?4 WHERE id=?1 AND owner_identity=?2 AND chat_id=?3 AND state='running'",
+            params![run.id,run.owner,run.chat_id,checkpoint])?==1,"Board run superseded");
+        Ok(())
+    }
+
+    pub fn board_read_receipt(
+        &self,
+        run: &BoardRun,
+        ids: &[String],
+        gaps: &[String],
+    ) -> Result<()> {
+        let n = self.db.execute(
+            "UPDATE feishu_board_runs SET read_ids=?4,read_gaps=?5
+            WHERE owner_identity=?1 AND chat_id=?2 AND id=?3 AND state='running'",
+            params![
+                run.owner,
+                run.chat_id,
+                run.id,
+                serde_json::to_string(ids)?,
+                serde_json::to_string(gaps)?
+            ],
+        )?;
+        ensure!(n == 1, "Board run superseded");
+        Ok(())
+    }
+
+    pub fn board_fail(&mut self, run: &BoardRun, reason: &str, now: i64) -> Result<()> {
+        let (tx, clock) = timing::begin(&mut self.db, "feishu_board_fail")?;
+        if current(&tx, run)? {
+            tx.execute(
+                "UPDATE feishu_board_runs SET state='failed',error=?2,finished_at=?3 WHERE id=?1",
+                params![run.id, reason, now],
+            )?;
+            tx.execute(
+                "UPDATE feishu_board_inputs SET state='queued' WHERE run_id=?1 AND state='running'",
+                [&run.id],
+            )?;
+            tx.execute("UPDATE feishu_boards SET retry_at=?3,last_error=?4 WHERE owner_identity=?1 AND chat_id=?2",params![run.owner,run.chat_id,now+300,reason])?;
+        }
+        timing::commit(tx, clock)?;
+        Ok(())
+    }
+
+    pub fn board_recover(&mut self, owner: &str, now: i64) -> Result<()> {
+        let (tx, clock) = timing::begin(&mut self.db, "feishu_board_recover")?;
+        tx.execute("UPDATE feishu_board_inputs SET state='queued' WHERE owner_identity=?1 AND state='running'",[owner])?;
+        tx.execute("UPDATE feishu_board_runs SET state='interrupted',error='Server restarted',finished_at=?2
+                    WHERE owner_identity=?1 AND state='running'",params![owner,now])?;
+        timing::commit(tx, clock)?;
+        Ok(())
+    }
+}
+
+impl Store {
+    pub fn board_finish(
+        &mut self,
+        run: &BoardRun,
+        changes: &[BoardItemChange],
+        evidence: &[FeishuEvidence],
+    ) -> Result<()> {
+        let result_key = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(changes, evidence))?)
+        );
+        let (tx, clock) = timing::begin(&mut self.db, "feishu_board_finish")?;
+        let committed: Option<String> = tx
+            .query_row(
+                "SELECT result_key FROM feishu_board_runs
+            WHERE id=?1 AND owner_identity=?2 AND chat_id=?3 AND state='done'",
+                params![run.id, run.owner, run.chat_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(key) = committed {
+            ensure!(
+                key == result_key,
+                "Run already committed a different result"
+            );
+            return Ok(());
+        }
+        ensure!(current(&tx, run)?, "Board run superseded");
+        let rule = feishu::chat_rule(&tx, &run.owner, &run.chat_id)?;
+        let mut changed = HashSet::new();
+        let mut relevant_at = 0;
+        for change in changes {
+            ensure!(
+                protocol::valid_id(&change.id)
+                    && changed.insert(&change.id)
+                    && !change.title.trim().is_empty()
+                    && matches!(
+                        change.state.as_str(),
+                        "mine" | "waiting" | "uncertain" | "done"
+                    ),
+                "Invalid board item"
+            );
+            let mut todo_ids = HashSet::new();
+            for todo in &change.todos {
+                ensure!(
+                    protocol::valid_id(&todo.id)
+                        && todo_ids.insert(&todo.id)
+                        && !todo.text.trim().is_empty()
+                        && matches!(todo.status.as_str(), "open" | "done" | "withdrawn")
+                        && matches!(todo.assignee.as_str(), "me" | "other" | "unknown"),
+                    "Invalid board todo"
+                );
+            }
+            let mine = change
+                .todos
+                .iter()
+                .any(|t| t.assignee == "me" && t.status == "open");
+            ensure!(
+                (change.state == "mine") == mine
+                    && (change.state != "done" || change.todos.iter().all(|t| t.status != "open")),
+                "Item state disagrees with its open todos"
+            );
+            let previous: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT revision,body FROM feishu_board_items
+                WHERE owner_identity=?1 AND chat_id=?2 AND id=?3",
+                    params![run.owner, run.chat_id, change.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            ensure!(
+                previous.as_ref().map_or(0, |p| p.0) == change.expected_revision,
+                "Board item revision changed"
+            );
+            // Completed and withdrawn actions remain queryable by their original identity.
+            if let Some((_, body)) = &previous {
+                let old: Value = serde_json::from_str(body)?;
+                for id in old["todos"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t["id"].as_str())
+                {
+                    ensure!(
+                        todo_ids.iter().any(|next| next.as_str() == id),
+                        "Settle the existing todo instead of deleting it"
+                    );
+                }
+            }
+            let mut sources = Vec::new();
+            let mut ids = HashSet::new();
+            for id in &change.evidence_ids {
+                ensure!(ids.insert(id), "Repeated source");
+                let source = evidence.iter().find(|e| &e.id == id).ok_or_else(|| {
+                    anyhow::anyhow!("Item cites evidence that was not read in this group run")
+                })?;
+                ensure!(
+                    rule.accepts(source) && source.created_at <= run.through,
+                    "Evidence outside group read boundary"
+                );
+                relevant_at =
+                    relevant_at.max(source.created_at.max(source.updated_at).min(run.through));
+                tx.execute("INSERT INTO feishu_board_sources VALUES(?1,?2,?3,?4,?5)
+                    ON CONFLICT(owner_identity,chat_id,message_id) DO UPDATE SET version_key=excluded.version_key,body=excluded.body",
+                    params![run.owner,run.chat_id,id,version_key(source),serde_json::to_string(source)?])?;
+                sources.push(source);
+            }
+            ensure!(
+                !sources.is_empty(),
+                "Provide source evidence for the change"
+            );
+            let revision = change.expected_revision + 1;
+            let body=json!({"id":change.id,"revision":revision,"title":change.title,"background":change.background,
+                "progress":change.progress,"state":change.state,"todos":change.todos,"evidence_ids":change.evidence_ids,"evidence":sources}).to_string();
+            tx.execute("INSERT INTO feishu_board_items(owner_identity,chat_id,id,revision,body) VALUES(?1,?2,?3,?4,?5)
+                ON CONFLICT(owner_identity,chat_id,id) DO UPDATE SET revision=excluded.revision,body=excluded.body",
+                params![run.owner,run.chat_id,change.id,revision,body])?;
+            tx.execute(
+                "INSERT INTO feishu_board_versions VALUES(?1,?2,?3,?4,?5,?6)",
+                params![run.owner, run.chat_id, change.id, revision, body, run.id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE feishu_board_inputs SET state='done' WHERE run_id=?1 AND state='running'",
+            [&run.id],
+        )?;
+        tx.execute("UPDATE feishu_board_runs SET state='done',result_key=?2,finished_at=unixepoch() WHERE id=?1",params![run.id,result_key])?;
+        tx.execute("UPDATE feishu_boards SET last_assessed_at=unixepoch(),processed_at=max(processed_at,min(?3,scanned_at,
+            COALESCE((SELECT min(source_at)-1 FROM feishu_board_inputs WHERE owner_identity=?1 AND chat_id=?2 AND state='queued'),?3))),source_at=max(source_at,?4),
+            last_error=NULL,retry_at=0 WHERE owner_identity=?1 AND chat_id=?2",params![run.owner,run.chat_id,run.through,relevant_at])?;
+        timing::commit(tx, clock)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

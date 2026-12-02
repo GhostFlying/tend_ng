@@ -16,7 +16,7 @@ if args == ["whoami"]:
 else:
     assert args[:3] == ["api", "POST", "/open-apis/im/v1/messages/search"], args
     time_range = json.loads(args[args.index("--data") + 1])["filter"]["time_range"]
-    through = int(datetime.fromisoformat(time_range["end_time"]).timestamp())
+    through = int(datetime.fromisoformat(time_range["end_time"]).timestamp()) - 1
     if scenario["mode"].startswith("held-"):
         gate = f"maintenance-{scenario['mode'].removeprefix('held-')}"
         (root / f"{gate}-started").touch()

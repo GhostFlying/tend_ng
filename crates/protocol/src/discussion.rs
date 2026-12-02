@@ -57,6 +57,11 @@ pub enum DiscussionSource {
     Pull {
         url: String,
     },
+    FeishuBoardItem {
+        chat_id: String,
+        item_id: String,
+        revision: i64,
+    },
     FeishuSuggestion {
         suggestion_id: String,
         revision: i64,

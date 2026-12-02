@@ -1,0 +1,259 @@
+use super::*;
+use std::path::Path;
+
+const OWNER: &str = "ou_test";
+const CHAT: &str = "oc_test";
+fn db() -> Result<Store> {
+    let db = Store::initialize(Path::new(":memory:"))?;
+    db.db
+        .execute("UPDATE feishu_board_epoch SET cutover=100", [])?;
+    Ok(db)
+}
+fn message(id: &str, at: i64) -> FeishuEvidence {
+    FeishuEvidence {
+        id: id.to_string(),
+        sender: "Test".to_string(),
+        text: format!("message {id}"),
+        created_at: at,
+        updated_at: at,
+        href: "https://example.invalid".into(),
+        source: Default::default(),
+    }
+}
+fn change(source: &FeishuEvidence, revision: i64) -> BoardItemChange {
+    BoardItemChange {
+        id: "app-capacity".into(),
+        expected_revision: revision,
+        title: "Increase capacity".into(),
+        background: "Device pool".into(),
+        progress: "Need bundle ID".into(),
+        state: "mine".into(),
+        todos: vec![BoardTodo {
+            id: "bundle".into(),
+            text: "Give package name".into(),
+            assignee: "me".into(),
+            status: "open".into(),
+        }],
+        evidence_ids: vec![source.id.clone()],
+    }
+}
+
+#[test]
+fn board_wake_lifecycle_and_evidence_replay() -> Result<()> {
+    let mut s = db()?;
+    let observe = |s: &mut Store, m: &FeishuEvidence, mention, at| {
+        s.board_observe(OWNER, CHAT, "test", m, mention, at)
+    };
+    let m0 = message("om_history", 80);
+    let m1 = message("om_caps", 110);
+    observe(&mut s, &m0, true, 130)?;
+    assert!(s.board_claim(OWNER, 131)?.is_none());
+    observe(&mut s, &m1, true, 130)?;
+    observe(&mut s, &m1, true, 131)?;
+    let run = s.board_claim(OWNER, 131)?.unwrap();
+    assert_eq!(run.triggers, vec!["om_caps"]);
+    assert_eq!(run.causes, vec!["mention"]);
+    assert!(s.board_claim(OWNER, 132)?.is_none());
+    s.board_session(&run, "thread1", Some("turn1"), "home")?;
+    let m2 = message("om_more", 135);
+    observe(&mut s, &m2, true, 136)?;
+    assert!(s.board_claim(OWNER, 137)?.is_none());
+    s.board_finish(&run, &[change(&m0, 0)], std::slice::from_ref(&m0))?;
+    s.board_finish(&run, &[change(&m0, 0)], std::slice::from_ref(&m0))?;
+    assert!(s.board_finish(&run, &[], &[]).is_err());
+    let next = s.board_claim(OWNER, 139)?.unwrap();
+    assert_eq!(next.task_id, run.task_id);
+    assert_eq!(next.session.as_deref(), Some("thread1"));
+    assert_ne!(next.id, run.id);
+    assert!(
+        s.board_finish(&next, &[change(&m2, 0)], std::slice::from_ref(&m2))
+            .is_err()
+    );
+    s.board_read_receipt(
+        &next,
+        std::slice::from_ref(&m2.id),
+        &["history page unavailable".into()],
+    )?;
+    s.board_fail(&next, "history page unavailable", 140)?;
+    assert!(s.board_claim(OWNER, 439)?.is_none());
+    let retry = s.board_claim(OWNER, 440)?.unwrap();
+    assert_eq!(
+        retry.previous_error.as_deref(),
+        Some("history page unavailable")
+    );
+    assert_eq!(retry.triggers, next.triggers);
+    assert_eq!(retry.from, next.from);
+    s.board_finish(&retry, &[change(&m2, 1)], std::slice::from_ref(&m2))?;
+    let item = s
+        .board_item_history(OWNER, CHAT, "app-capacity", None, 10)?
+        .unwrap();
+    assert_eq!(item["history"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        item["history"][1]["body"]["evidence"][0]["id"],
+        "om_history"
+    );
+    assert!(
+        s.board_item_history(OWNER, "oc_other", "app-capacity", None, 10)?
+            .is_none()
+    );
+    assert!(
+        s.board_item_history("ou_other", CHAT, "app-capacity", None, 10)?
+            .is_none()
+    );
+    let detail = s.board_detail(OWNER, CHAT, None, 10)?.unwrap();
+    assert_eq!(detail["mine_count"], 1);
+    assert_eq!(detail["status"], "idle");
+    assert_eq!(s.board_list(OWNER, None, 5)?["boards"][0]["chat_id"], CHAT);
+    assert!(s.board_claim(OWNER, 450)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn ordinary_fixed_window_acceleration_and_ignore_fence() -> Result<()> {
+    let mut s = db()?;
+    let m = message("om_first", 120);
+    s.board_observe(OWNER, CHAT, "name", &m, true, 130)?;
+    let first = s.board_claim(OWNER, 130)?.unwrap();
+    s.board_finish(&first, &[change(&m, 0)], std::slice::from_ref(&m))?;
+    assert_eq!(s.board_watches(OWNER)?[0].observe_from, 120);
+    s.board_observe(OWNER, CHAT, "name", &message("om_a", 132), false, 135)?;
+    s.board_observe(OWNER, CHAT, "name", &message("om_b", 200), false, 400)?;
+    assert!(s.board_claim(OWNER, 434)?.is_none());
+    let delayed = s.board_claim(OWNER, 435)?.unwrap();
+    assert_eq!(delayed.triggers, vec!["om_a", "om_b"]);
+    s.board_finish(&delayed, &[], &[])?;
+    s.board_observe(OWNER, CHAT, "name", &message("om_c", 441), false, 445)?;
+    s.board_observe(OWNER, CHAT, "renamed", &message("om_d", 450), true, 455)?;
+    let expedited = s.board_claim(OWNER, 455)?.unwrap();
+    assert_eq!(expedited.triggers, vec!["om_c", "om_d"]);
+    s.board_recover(OWNER, 458)?;
+    assert!(!s.board_current(&expedited)?);
+    let recovered = s.board_claim(OWNER, 460)?.unwrap();
+    assert_eq!(recovered.triggers, expedited.triggers);
+    s.set_feishu_chat_ignored(OWNER, CHAT, true)?;
+    assert!(!s.board_current(&recovered)?);
+    assert!(s.board_finish(&recovered, &[], &[]).is_err());
+    assert!(s.board_watches(OWNER)?.is_empty());
+    s.set_feishu_chat_ignored(OWNER, CHAT, false)?;
+    assert!(s.board_claim(OWNER, 600)?.is_none());
+    assert_eq!(
+        s.board_detail(OWNER, CHAT, None, 5)?.unwrap()["chat_name"],
+        "renamed"
+    );
+    Ok(())
+}
+
+#[test]
+fn cutover_preserves_rules_and_destination_owned_and_metering_tables() -> Result<()> {
+    let dir = crate::store::feishu_usage::tests::TempDir::new()?;
+    let path = dir.0.join("upgrade.db");
+    let mut s = Store::initialize(&path)?;
+    s.db.execute_batch("PRAGMA user_version=88; DROP TABLE feishu_board_epoch;")?;
+    s.set_feishu_chat_ignored(OWNER, "oc_muted", true)?;
+    s.db.execute(
+        "INSERT INTO feishu_scan VALUES(?1,10,10,'idle',NULL)",
+        [OWNER],
+    )?;
+    s.db.execute(
+        "INSERT INTO feishu_suggestions(id,owner,chat_id,first_at,last_at,updated_at,evidence)
+        VALUES('legacy',?1,?2,10,10,10,'{}')",
+        params![OWNER, CHAT],
+    )?;
+    s.db.execute("INSERT INTO discussions(chat_id,operation_id,creation,title,title_source) VALUES('kept','author','{}','Kept','manual')",[])?;
+    s.db.execute(
+        "INSERT INTO feishu_discussion_snapshots VALUES('kept','legacy',1,'{}')",
+        [],
+    )?;
+    s.db.execute_batch("INSERT INTO token_agent_attempts(id,source,thread,turn) VALUES('legacy-run','feishu','thread','turn');
+        INSERT INTO feishu_assessment_attempts(attempt,owner,suggestion_id,revision,started_at)
+        VALUES('legacy-run','ou_test','legacy',1,10);")?;
+    drop(s);
+    let mut s = Store::initialize(&path)?;
+    let cutoff = s.board_cutover()?;
+    s.board_observe(
+        OWNER,
+        CHAT,
+        "new",
+        &message("om_new", cutoff),
+        true,
+        cutoff + 5,
+    )?;
+    drop(s);
+    let mut s = Store::initialize(&path)?;
+    assert_eq!(
+        s.db.query_row(
+            "SELECT COUNT(*) FROM feishu_assessment_attempts f JOIN token_agent_attempts a
+        ON a.id=f.attempt WHERE a.id='legacy-run' AND a.turn='turn'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(cutoff, s.board_cutover()?);
+    assert_eq!(s.feishu_checkpoint(OWNER)?, None);
+    assert!(s.feishu_chat_rule(OWNER, "oc_muted")?.ignored);
+    assert_eq!(
+        s.db.query_row("SELECT count(*) FROM feishu_suggestions", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        s.db.query_row(
+            "SELECT count(*) FROM feishu_discussion_snapshots",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert!(s.board_claim(OWNER, cutoff + 5)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn busy_group_drains_fixed_window_in_bounded_runs_and_pages_by_owner_priority() -> Result<()> {
+    let mut s = db()?;
+    let src = message("om_first", 111);
+    s.board_observe(OWNER, CHAT, "initial", &src, true, 120)?;
+    let first = s.board_claim(OWNER, 120)?.unwrap();
+    let mut closed = change(&src, 0);
+    closed.state = "done".into();
+    closed.todos[0].status = "done".into();
+    let mut active = change(&src, 0);
+    active.id = "z_active".into();
+    s.board_finish(&first, &[closed, active], std::slice::from_ref(&src))?;
+    let page = s.board_detail(OWNER, CHAT, None, 1)?.unwrap();
+    assert_eq!(page["items"][0]["id"], "z_active");
+    let next = s
+        .board_detail(OWNER, CHAT, page["next_before"].as_str(), 1)?
+        .unwrap();
+    assert_eq!(next["items"][0]["id"], "app-capacity");
+    assert!(next["next_before"].is_null());
+
+    for i in 0..70 {
+        let ordinary = message(&format!("om_{i}"), 140 + i);
+        s.board_observe(OWNER, CHAT, "group", &ordinary, false, 150 + i)?;
+    }
+    s.board_scanned(OWNER, CHAT, 300)?;
+    assert!(s.board_claim(OWNER, 449)?.is_none());
+    let a = s.board_claim(OWNER, 450)?.unwrap();
+    assert_eq!(a.triggers.len(), 64);
+    s.board_finish(&a, &[], &[])?;
+    let b = s.board_claim(OWNER, 450)?.unwrap();
+    assert_eq!(b.triggers.len(), 6);
+    assert!(b.from < 204);
+    s.board_set_checkpoint(&b, Some("provider-cursor"))?;
+    s.board_fail(&b, "read budget", 450)?;
+    s.board_observe(OWNER, CHAT, "group", &message("om_later", 500), true, 550)?;
+    let retry = s.board_claim(OWNER, 750)?.unwrap();
+    assert_eq!(
+        retry.previous_checkpoint.as_deref(),
+        Some("provider-cursor")
+    );
+    assert_eq!(retry.triggers, b.triggers);
+    s.board_finish(&retry, &[], &[])?;
+    assert_eq!(
+        s.board_claim(OWNER, 750)?.unwrap().triggers,
+        vec!["om_later"]
+    );
+    Ok(())
+}

@@ -98,23 +98,37 @@ pub(super) struct Usage {
     rounds: Vec<Round>,
 }
 
+#[cfg(test)]
 pub(super) fn detail(db: &Connection, owner: &str, suggestion: &str) -> Result<Usage> {
+    scoped_detail(
+        db,
+        owner,
+        suggestion,
+        "SELECT f.attempt,f.revision,f.started_at FROM feishu_assessment_attempts f
+         WHERE f.owner=?1 AND f.suggestion_id IN (SELECT ?2 UNION ALL SELECT former_id
+             FROM feishu_suggestion_aliases WHERE owner=?1 AND suggestion_id=?2)",
+    )
+}
+
+pub(super) fn scoped_detail(
+    db: &Connection,
+    owner: &str,
+    scope: &str,
+    attempts_sql: &'static str,
+) -> Result<Usage> {
     // Each request belongs to one canonical turn, including attributable
     // children. Attempts that merely reference a shared root are not rounds.
     // A global Issue shadow doesn't duplicate the key in this card projection.
     // A rejected native observation without a metered counterpart is identity
     // evidence only. Do not silently turn that round's known subtotal into a total.
-    let mut stmt = db.prepare_cached(
-        "WITH rounds AS MATERIALIZED (
+    let mut stmt = db.prepare_cached(&format!(
+        "WITH scoped AS ({attempts_sql}), rounds AS MATERIALIZED (
             SELECT f.attempt,f.revision,coalesce(l.turn_sent_ms/1000,f.started_at) at,
                    a.turn IS NOT NULL confirmed,a.rowid seq
-            FROM feishu_assessment_attempts f
+            FROM scoped f
             JOIN token_agent_attempts a ON a.id=f.attempt AND a.source='feishu'
             LEFT JOIN token_feishu_attempt_launch l ON l.attempt=f.attempt
-            WHERE f.owner=?1 AND f.suggestion_id IN (
-                 SELECT ?2 UNION ALL
-                 SELECT former_id FROM feishu_suggestion_aliases WHERE owner=?1 AND suggestion_id=?2
-             ) AND NOT EXISTS (
+            WHERE NOT EXISTS (
                  SELECT 1 FROM token_agent_turns root
                     WHERE (root.thread,root.turn)=(a.thread,a.turn) AND root.attempt<>a.id
              )
@@ -131,8 +145,8 @@ pub(super) fn detail(db: &Connection, owner: &str, suggestion: &str) -> Result<U
              WHERE (q.thread,q.turn,q.response)=(g.thread,g.turn,g.response)
          )
          ORDER BY at DESC,seq DESC",
-    )?;
-    let mut rows = stmt.query(params![owner, suggestion])?;
+    ))?;
+    let mut rows = stmt.query(params![owner, scope])?;
     let mut rounds = Vec::<Round>::new();
     while let Some(row) = rows.next()? {
         let attempt: String = row.get(0)?;

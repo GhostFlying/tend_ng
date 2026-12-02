@@ -14,6 +14,8 @@ mod execution_hosts;
 mod external;
 pub(crate) mod external_routing;
 pub mod feishu;
+pub(crate) mod feishu_board;
+mod feishu_board_usage;
 pub(crate) mod feishu_groups;
 pub(crate) mod feishu_usage;
 mod followup;
@@ -147,7 +149,8 @@ const MAIN_PROCESSING_SCHEMA: i64 = 85;
 const GROUP_REPORT_COPIES_SCHEMA: i64 = 86;
 const ISSUE_INPUT_STEER_SCHEMA: i64 = 87;
 const CQ_WATCH_SCHEMA: i64 = 88;
-pub(crate) const SCHEMA_VERSION: i64 = CQ_WATCH_SCHEMA;
+const FEISHU_BOARD_SCHEMA: i64 = 89;
+pub(crate) const SCHEMA_VERSION: i64 = FEISHU_BOARD_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -477,7 +480,7 @@ impl Store {
             feishu_usage::migrate(&tx)?;
         }
         if version < FEISHU_SOURCE_ORDER_SCHEMA {
-            feishu::migrate_source_order(&tx, crate::feishu::now())?;
+            feishu::migrate_source_order(&tx)?;
         }
         if version < FEISHU_ASSESSMENT_SESSIONS_SCHEMA {
             feishu::migrate_assessment_sessions(&tx)?;
@@ -548,6 +551,10 @@ impl Store {
         }
         if version < CQ_WATCH_SCHEMA {
             cq::migrate(&tx)?;
+        }
+        if version < FEISHU_BOARD_SCHEMA {
+            feishu_board::migrate(&tx)?;
+            feishu::migrate_board_scan(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

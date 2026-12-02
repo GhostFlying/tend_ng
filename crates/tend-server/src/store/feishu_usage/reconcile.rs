@@ -60,7 +60,9 @@ fn reconcile(db: &Connection, apply: bool) -> Result<Value> {
          LEFT JOIN token_feishu_attempt_launch l ON l.attempt=a.id
          LEFT JOIN feishu_assessment_attempts f ON f.attempt=a.id
          LEFT JOIN token_agent_turns t ON (t.thread,t.turn)=(a.thread,a.turn)
-         WHERE a.source='feishu' AND f.attempt IS NULL AND (t.attempt IS NULL OR t.attempt=a.id)
+         WHERE a.source='feishu' AND f.attempt IS NULL
+           AND NOT EXISTS(SELECT 1 FROM feishu_board_runs b WHERE b.id=a.id)
+           AND (t.attempt IS NULL OR t.attempt=a.id)
          ORDER BY l.codex_home,a.id",
     )?;
     let candidates = query

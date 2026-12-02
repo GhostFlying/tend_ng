@@ -1,10 +1,7 @@
 //! The non-Issue side of the global cache. Issue data still has one owner
 //! and one tally path, regardless of how many ancestors display its subtotal.
 use super::{Breakdown, Summary, Tally};
-use crate::store::{
-    Store,
-    feishu::{AssessmentLaunch, current_material, register_assessment},
-};
+use crate::store::Store;
 use anyhow::{Context, Result, ensure};
 use codex_app::usage::{Response, valid_native_id};
 use protocol::{RequestMeter, TokenCounts, TokenModel};
@@ -160,17 +157,8 @@ impl Store {
         process: &codex_app::ProcessIdentity,
         home: &Path,
         selected_model: &str,
-        assessment: Option<AssessmentLaunch<'_>>,
     ) -> Result<()> {
-        // Skip registration for already-stale candidates. This is preflight,
-        // not admission for the later turn/start frame.
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        if let Some(launch) = &assessment {
-            ensure!(
-                current_material(&tx, launch.owner, launch.job)?,
-                "Feishu assessment no longer current"
-            );
-        }
         launch(&tx, id, Source::Feishu, thread, None, process)?;
         tx.execute(
             "INSERT INTO token_feishu_attempt_launch(attempt, codex_home, selected_model) VALUES (?1, ?2, ?3)",
@@ -180,9 +168,6 @@ impl Store {
                 selected_model
             ],
         )?;
-        if let Some(assessment) = assessment {
-            register_assessment(&tx, id, thread, assessment)?;
-        }
         tx.commit()?;
         Ok(())
     }
@@ -1081,7 +1066,6 @@ mod tests {
             &process,
             Path::new("/fixture/feishu"),
             "confirmed",
-            None,
         )?;
         store.bind_feishu_metering("new", "new-turn")?;
         let mut native = response("new-response", Some(17));
@@ -1130,7 +1114,6 @@ mod tests {
             },
             &home,
             "gpt-6.2-sol",
-            None,
         )?;
         store.bind_feishu_metering("assessment", "turn")?;
         let ingest = |s: &Store, hit: i64| {
@@ -1214,7 +1197,6 @@ mod tests {
                 },
                 &home,
                 "launch-model",
-                None,
             )?;
             store.bind_feishu_metering("assessment", turn)?;
             let live = |store: &Store| {
