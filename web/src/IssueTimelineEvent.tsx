@@ -1,7 +1,8 @@
 import { AgentName } from "./AgentName";
 import { issueLink, issueTitle } from "./api";
-import type { IssueMessage } from "./api";
+import type { IssueMessage, IssueTitleChange } from "./api";
 import { ChatLineTime, useTimeRow } from "./chatTime";
+import { titleChangeId, titleChangeKey } from "./titleTimeline";
 
 export function DispatchAuthor({
   provenance,
@@ -78,6 +79,46 @@ export function IssueTakeoverEvent({
         timestamp={message.created_at}
         row={`takeover:${message.id}`}
       />
+    </li>
+  );
+}
+
+export function IssueTitleChangeEvent({
+  change,
+}: {
+  change: IssueTitleChange;
+}) {
+  const timeRowId = `title-change:${titleChangeKey(change)}`;
+  const timeRow = useTimeRow(timeRowId);
+  return (
+    <li
+      className="title-change-row message-heading"
+      data-title-change={titleChangeKey(change)}
+      data-title-operation={change.operation_id}
+      data-title-change-actor={
+        change.actor.kind === "owner" ? change.actor.agent_id : "user"
+      }
+      id={`message-${titleChangeId(change)}`}
+      {...timeRow}
+    >
+      <span>
+        <strong>
+          {change.actor.kind === "owner" ? (
+            <AgentName
+              name={change.actor.agent_id}
+              link={change.agent_link}
+              preview={change.agent_preview}
+            />
+          ) : (
+            "用户"
+          )}
+        </strong>{" "}
+        把标题从
+        <span className="title-change-old">「{change.old_title}」</span>
+        改成
+        <span className="title-change-new">「{change.new_title}」</span>
+      </span>
+      <ChatLineTime timestamp={change.changed_at} row={timeRowId} />
     </li>
   );
 }

@@ -23,6 +23,7 @@ import {
   mainReceipt,
   operationId,
   readAttentionStatus,
+  readIssueTitleHistory,
   readMessages,
   readMainChatPage,
   readIssueDeliveryAnchor,
@@ -34,6 +35,8 @@ import type {
   Artifact,
   AttentionStatus,
   IssueMessage,
+  IssueTitleChange,
+  IssueTitleHistory,
   Message,
   Page,
   PendingMessage,
@@ -47,7 +50,17 @@ import { discussionLink } from "./discussionApi";
 import { DiscussionProgress } from "./DiscussionProgress";
 import { groupImageMessages } from "./imageMessageGroups";
 import type { ImageMessageGroup } from "./imageMessageGroups";
-import { DispatchAuthor, IssueTakeoverEvent } from "./IssueTimelineEvent";
+import {
+  DispatchAuthor,
+  IssueTakeoverEvent,
+  IssueTitleChangeEvent,
+} from "./IssueTimelineEvent";
+import {
+  applyTitleHistoryPage,
+  messageTimelineTime,
+  titleTimelineMessages,
+} from "./titleTimeline";
+import type { TitleHistoryGap, TitleHistoryPageKind } from "./titleTimeline";
 import { Markdown } from "./Markdown";
 import { IssueAgentReply } from "./IssueAgentReply";
 import { ReceiptLines, reconcileReceipts } from "./IssueInputReceipt";
@@ -1294,6 +1307,12 @@ export function Chat({
   };
 }) {
   const [messages, setMessages] = useState<Message[]>([]);
+  const [titleChanges, setTitleChanges] = useState<IssueTitleChange[]>([]);
+  const [titleError, setTitleError] = useState("");
+  const titleChangesRef = useRef<IssueTitleChange[]>([]);
+  const titleOlderCursor = useRef<number | null | undefined>(undefined);
+  const titleGaps = useRef<TitleHistoryGap[]>([]);
+  const titleFetch = useRef<AbortController | null>(null);
   const [receiptSnapshot, setReceiptSnapshot] = useState<ReceiptSnapshot>();
   const [mainQueue, setMainQueue] = useState<Page["main_queue"]>();
   const [latestIds, setLatestIds] = useState(() => new Set<string>());
@@ -1385,6 +1404,40 @@ export function Chat({
     };
   }, []);
 
+  const applyTitlePage = useEffectEvent(
+    (
+      page: IssueTitleHistory,
+      kind: TitleHistoryPageKind,
+      gapTarget?: number,
+    ) => {
+      const result = applyTitleHistoryPage(
+        titleChangesRef.current,
+        { older: titleOlderCursor.current, gaps: titleGaps.current },
+        page,
+        kind,
+        gapTarget,
+      );
+      titleChangesRef.current = result.changes;
+      titleOlderCursor.current = result.state.older;
+      titleGaps.current = result.state.gaps;
+      setTitleChanges(result.changes);
+    },
+  );
+
+  useEffect(() => {
+    titleFetch.current?.abort();
+    titleFetch.current = null;
+    titleChangesRef.current = [];
+    titleOlderCursor.current = undefined;
+    titleGaps.current = [];
+    setTitleChanges([]);
+    setTitleError("");
+    return () => {
+      titleFetch.current?.abort();
+      titleFetch.current = null;
+    };
+  }, [issue]);
+
   useEffect(() => {
     return pollChat(
       async (signal) => {
@@ -1405,6 +1458,8 @@ export function Chat({
             page = await readMessages(undefined, signal, issue, chatId);
           }
           if (signal.aborted) return;
+          if (issue && page.title_history)
+            applyTitlePage(page.title_history, "latest");
           setMessages((current) =>
             mainChat
               ? mergeMainChatMessages(current, page.messages)
@@ -1470,6 +1525,56 @@ export function Chat({
     detailRefresh,
     onReachable,
   ]);
+
+  // Title history has its own bounded cursor. Fill a gap left by a latest page
+  // that jumped past the known range first; otherwise extend older history
+  // only when the loaded conversation reaches older than the oldest rename.
+  // This keeps normal page polling at one request and never copies a rename
+  // into the message ledger.
+  useEffect(() => {
+    if (!issue || titleFetch.current) return;
+    let kind: TitleHistoryPageKind;
+    let cursor: number | null | undefined;
+    const gap = titleGaps.current[0];
+    if (gap) {
+      kind = "gap";
+      cursor = gap.cursor;
+    } else {
+      const older = titleOlderCursor.current;
+      if (older == null) return;
+      let oldestMessage: number | null = null;
+      for (const message of messages) {
+        if (message.title_change) continue;
+        const time = messageTimelineTime(message);
+        if (time === null) continue;
+        oldestMessage =
+          oldestMessage === null ? time : Math.min(oldestMessage, time);
+      }
+      if (oldestMessage === null) return;
+      const oldestChange = titleChanges.reduce(
+        (oldest, change) => Math.min(oldest, change.changed_at),
+        Number.POSITIVE_INFINITY,
+      );
+      if (oldestChange < oldestMessage) return;
+      kind = "older";
+      cursor = older;
+    }
+    if (cursor == null) return;
+    const controller = new AbortController();
+    titleFetch.current = controller;
+    void readIssueTitleHistory(issue, cursor, controller.signal)
+      .then((history) => {
+        if (controller.signal.aborted) return;
+        applyTitlePage(history, kind, gap?.target);
+        setTitleError("");
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setTitleError("暂时无法读取更早的改名");
+      })
+      .finally(() => {
+        if (titleFetch.current === controller) titleFetch.current = null;
+      });
+  }, [issue, messages, titleChanges]);
 
   useLayoutEffect(() => {
     const element = timeline.current;
@@ -1643,7 +1748,8 @@ export function Chat({
       linkedReplies.set(message.reply_to, linked);
     }
   }
-  const imageGrouping = groupImageMessages(messages, byId);
+  const timelineMessages = titleTimelineMessages(messages, titleChanges);
+  const imageGrouping = groupImageMessages(timelineMessages, byId);
   const groupsByFirst = new Map(
     imageGrouping.groups.map((group) => [group.messages[0]?.id, group]),
   );
@@ -1673,7 +1779,12 @@ export function Chat({
     );
   }
   let lastUser: string | null = null;
-  const rows = messages.map((message) => {
+  const rows = timelineMessages.map((message) => {
+    if (message.title_change) {
+      return (
+        <IssueTitleChangeEvent key={message.id} change={message.title_change} />
+      );
+    }
     const reply =
       canCompose && message.delivery?.message_in_scope !== false
         ? replyToMessage
@@ -1832,6 +1943,11 @@ export function Chat({
       {(error || historyError || anchorError) && (
         <p className="error" role="alert">
           {error || historyError || anchorError}
+        </p>
+      )}
+      {titleError && (
+        <p className="detail-muted" role="status">
+          {titleError}
         </p>
       )}
       {standalone && before !== undefined && !messages.length && (

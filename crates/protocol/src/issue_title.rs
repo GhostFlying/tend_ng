@@ -20,6 +20,10 @@ pub enum IssueTitleActor {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct IssueTitleChange {
+    /// The durable Issue title ledger identity, unique across user and Owner
+    /// renames. It also gives same-second records a stable order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<i64>,
     pub operation_id: String,
     pub issue_id: String,
     pub old_title: String,

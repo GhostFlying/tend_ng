@@ -231,7 +231,8 @@ type IssueApprovalEvent = {
   before_message_id: string | null;
 };
 
-type IssueTitleChange = {
+export type IssueTitleChange = {
+  sequence?: number;
   operation_id: string;
   old_title: string;
   new_title: string;
@@ -243,7 +244,7 @@ type IssueTitleChange = {
 
 export type IssueTitleHistory = {
   changes: IssueTitleChange[];
-  next_before?: number;
+  next_before?: number | null;
 };
 
 export type IssueOverviewData = {
@@ -303,6 +304,7 @@ export type Message = {
   issue?: IssueMessage;
   approval?: IssueApprovalEvent;
   delivery?: IssueDeliveryEntry;
+  title_change?: IssueTitleChange;
   attention?: AttentionStatus;
   discussion_id?: string;
   discussion_progress?: DiscussionProgressItem[];
@@ -509,6 +511,7 @@ export type Page = {
   awaiting_start?: boolean;
   chat_kind?: "main" | "discussion" | "archived";
   receipts?: IssueInputReceipts;
+  title_history?: IssueTitleHistory;
 };
 
 export function chatLink(chat: string, message?: string) {
@@ -663,6 +666,7 @@ export async function readMessages(
     approvals?: IssueApprovalEvent[];
     delivery_entries?: IssueDeliveryEntry[];
     receipts?: IssueInputReceipts;
+    title_history?: IssueTitleHistory;
   } = await response.json();
   if (page.delivery_entries) {
     const originals = new Map(
@@ -724,6 +728,7 @@ export async function readMessages(
     awaiting_start: page.awaiting_start,
     receipts: page.receipts,
     next_before: page.next_before,
+    title_history: page.title_history,
     messages: [
       ...page.messages.flatMap((message): Message[] => [
         ...(eventsBefore.get(message.id) ?? []),

@@ -617,6 +617,8 @@ impl Store {
         } else {
             super::issue_receipts::outstanding(&tx, issue)?
         };
+        let title_history = super::issue_title::history(&tx, issue, i64::MAX)?;
+        let title_history = (!title_history.changes.is_empty()).then_some(title_history);
         tx.commit()?;
         Ok(Some(IssueMessagePage {
             issue_id: Some(issue.to_owned()),
@@ -629,6 +631,7 @@ impl Store {
             approvals,
             receipts,
             delivery_entries,
+            title_history,
         }))
     }
 

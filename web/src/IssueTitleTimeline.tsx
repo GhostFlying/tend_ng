@@ -28,7 +28,12 @@ export function IssueTitleTimeline({
   }
 
   async function loadEarlier() {
-    if (page.next_before === undefined || pending.current) return;
+    if (
+      page.next_before === undefined ||
+      page.next_before === null ||
+      pending.current
+    )
+      return;
     const controller = new AbortController();
     pending.current = controller;
     setHistory(page);

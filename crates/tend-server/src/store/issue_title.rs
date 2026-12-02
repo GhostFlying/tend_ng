@@ -4,7 +4,8 @@ use protocol::{IssueTitleActor, IssueTitleChange, IssueTitleHistory, RenameIssue
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 const HISTORY_PAGE_SIZE: usize = 12;
-const CHANGE_COLUMNS: &str = "operation_id, issue_id, old_title, new_title, agent_id, changed_at";
+const CHANGE_COLUMNS: &str =
+    "seq, operation_id, issue_id, old_title, new_title, agent_id, changed_at";
 
 pub(super) fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -30,15 +31,16 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
 
 fn read_change(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<IssueTitleChange> {
     Ok(IssueTitleChange {
-        operation_id: row.get(offset)?,
-        issue_id: row.get(offset + 1)?,
-        old_title: row.get(offset + 2)?,
-        new_title: row.get(offset + 3)?,
-        actor: match row.get(offset + 4)? {
+        sequence: Some(row.get(offset)?),
+        operation_id: row.get(offset + 1)?,
+        issue_id: row.get(offset + 2)?,
+        old_title: row.get(offset + 3)?,
+        new_title: row.get(offset + 4)?,
+        actor: match row.get(offset + 5)? {
             Some(agent_id) => IssueTitleActor::Owner { agent_id },
             None => IssueTitleActor::User,
         },
-        changed_at: row.get(offset + 5)?,
+        changed_at: row.get(offset + 6)?,
         agent_link: None,
         agent_preview: None,
     })
@@ -146,14 +148,14 @@ impl Store {
 
 pub(super) fn history(db: &Connection, issue: &str, before: i64) -> Result<IssueTitleHistory> {
     let mut statement = db.prepare(&format!(
-        "SELECT seq, {CHANGE_COLUMNS}, runner_operation_id FROM issue_title_changes
+        "SELECT {CHANGE_COLUMNS}, runner_operation_id FROM issue_title_changes
          WHERE issue_id = ?1 AND old_title <> new_title AND seq < ?2 ORDER BY seq DESC LIMIT ?3"
     ))?;
     let mut rows = statement
         .query_map(params![issue, before, HISTORY_PAGE_SIZE + 1], |row| {
             Ok((
                 row.get(0)?,
-                read_change(row, 1)?,
+                read_change(row, 0)?,
                 row.get::<_, Option<String>>(7)?,
             ))
         })?
@@ -193,7 +195,7 @@ pub(super) fn history(db: &Connection, issue: &str, before: i64) -> Result<Issue
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::{RunnerProfile, WorkAction, WorkOperation};
+    use protocol::{IssueTitleActor, RenameIssue, RunnerProfile, WorkAction, WorkOperation};
     use serde_json::json;
     use std::path::Path;
 
@@ -279,6 +281,73 @@ mod tests {
             [],
             |row| row.get::<_, bool>(0),
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn message_pages_carry_the_same_bounded_visible_title_facts() -> Result<()> {
+        let mut store = Store::initialize(Path::new(":memory:"))?;
+        store.db.execute_batch(
+            "INSERT INTO chat_messages (seq, id, chat_id, text, created_at)
+                VALUES (1, 'source', 'main', 'Fixture', 1000);
+             INSERT INTO issues (id, source_seq, title, objective)
+                VALUES ('issue', 1, 'Start', 'Keep this objective');
+             INSERT INTO issue_messages (seq, id, issue_id, kind, author, text, created_at)
+                VALUES (1, 'dispatch', 'issue', 'dispatch', 'router', 'Fixture', 1000),
+                       (2, 'later', 'issue', 'agent', 'Iris', '', 2000);",
+        )?;
+        for index in 0..14 {
+            store.rename_issue(
+                "issue",
+                &RenameIssue {
+                    operation_id: format!("rename-{index}"),
+                    title: format!("Title {index}"),
+                },
+            )?;
+        }
+        // The original request is accepted but this no-op must not become a
+        // visible timeline fact.
+        store.rename_issue(
+            "issue",
+            &RenameIssue {
+                operation_id: "same-title".into(),
+                title: "Title 13".into(),
+            },
+        )?;
+
+        for page in [
+            store.issue_messages("issue", i64::MAX)?.unwrap(),
+            store.issue_delivery_page("issue", i64::MAX)?.unwrap(),
+        ] {
+            let history = page.title_history.unwrap();
+            assert_eq!(history.changes.len(), 12);
+            assert_eq!(history.changes[0].new_title, "Title 13");
+            assert_eq!(history.changes[11].new_title, "Title 2");
+            assert!(
+                history
+                    .changes
+                    .windows(2)
+                    .all(|pair| pair[0].sequence.unwrap() > pair[1].sequence.unwrap())
+            );
+            assert!(
+                history
+                    .changes
+                    .iter()
+                    .all(|change| change.old_title != change.new_title)
+            );
+            assert!(
+                history
+                    .changes
+                    .iter()
+                    .all(|change| matches!(&change.actor, IssueTitleActor::User))
+            );
+            let earlier = store
+                .issue_title_history("issue", history.next_before.unwrap())?
+                .unwrap();
+            assert_eq!(earlier.changes.len(), 2);
+            assert_eq!(earlier.changes[0].new_title, "Title 1");
+            assert_eq!(earlier.changes[1].new_title, "Title 0");
+        }
         Ok(())
     }
 }

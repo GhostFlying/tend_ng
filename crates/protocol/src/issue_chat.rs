@@ -208,6 +208,11 @@ pub struct IssueMessagePage {
     pub receipts: Option<IssueInputReceipts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_entries: Option<Vec<IssueDeliveryEntry>>,
+    /// The same bounded title history exposed by the Issue overview. The
+    /// timeline merges these existing facts in locally; it never turns a
+    /// rename into a chat message or another Agent input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_history: Option<crate::IssueTitleHistory>,
 }
 
 /// Outstanding delayed Issue messages in the selected timeline, independent of

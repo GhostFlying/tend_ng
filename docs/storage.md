@@ -69,7 +69,7 @@ Server 的 Runner 同步由独立的有界队列处理，文件传输和 rollout
 
 ## Issue 改名
 
-Server 迁移 55 新增 Issue 标题日志和按 Issue 分页索引。当前标题、改名和原操作回执在同一短事务内提交。Agent 名字从原领取合同冻结，原 Run/Assignment 可沿 Runner 操作关联核对。用户重复请求包括无变更的请求沿原收件读取，未实际改名的收件不进入展示历史。现有 Issue 不回填虚构事件。 [标题契约](task-lifecycle.md#issue-标题与改名历史)
+Server 迁移 55 新增 Issue 标题日志和按 Issue 分页索引。当前标题、改名和原操作回执在同一短事务内提交。Agent 名字从原领取合同冻结，原 Run/Assignment 可沿 Runner 操作关联核对。用户重复请求包括无变更的请求沿原收件读取，未实际改名的收件不进入展示历史。现有 Issue 不回填虚构事件。Web 消息页只读取同一标题日志的最近一页，并用其持久序号作为展示记录身份，供时间线按发生时间投影；不为展示新增消息、投递或改名存储。 [标题契约](task-lifecycle.md#issue-标题与改名历史)
 
 ## 独立讨论
 

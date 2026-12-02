@@ -274,6 +274,7 @@ def exercise(fixture):
                 assert overview["id"] == child and overview["objective"] == sample.CHILD_OBJECTIVE
                 page = f.cli("issue", "messages", child_number)
                 assert page["title"] == sample.CHILD_USER
+                assert page["title_history"]["changes"] == new_history
                 assert page["messages"][0]["text"] == sample.CHILD_OBJECTIVE
                 assert page["messages"][0]["issue_title"] == sample.CHILD_USER
                 assert contract["work"]["title"] == sample.CHILD_ORIGINAL
@@ -284,6 +285,7 @@ def exercise(fixture):
                     f.cli("issue", "rename", backlog, f"准备发布说明与验证记录 {i:02d}", f"backlog-{i}")
                 first_page = f.history(backlog)
                 assert len(first_page["changes"]) == 12
+                assert f.cli("issue", "messages", backlog[1:])["title_history"] == first_page
                 remaining = f.history(backlog, str(first_page["next_before"]))
                 assert "next_before" not in remaining and len(remaining["changes"]) == 3
                 assert remaining["changes"][-1] == preclaim
