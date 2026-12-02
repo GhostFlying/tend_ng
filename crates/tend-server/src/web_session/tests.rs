@@ -103,6 +103,15 @@ fn cookie_routes_are_explicit_and_method_specific() {
             "/api/v1/feishu-suggestions/fixture/handoff?revision=1",
         ),
         (Method::Post, "/api/v1/feishu-suggestions/sync"),
+        (Method::Post, "/api/v1/feishu-suggestions/settings"),
+        (
+            Method::Post,
+            "/api/v1/feishu-suggestions/boards/oc_test/mute",
+        ),
+        (
+            Method::Post,
+            "/api/v1/feishu-suggestions/boards/oc_test/items/a/todos/b/remove",
+        ),
         (Method::Post, "/api/v1/feishu-suggestions/fixture/ignore"),
         (
             Method::Post,

@@ -155,7 +155,8 @@ const FEISHU_BOARD_SCHEMA: i64 = 89;
 const MR_LIFECYCLE_SCHEMA: i64 = 90;
 const TIMER_WAIT_SCHEMA: i64 = 91;
 const BOARD_ROUTER_RECOVERY_SCHEMA: i64 = 92;
-pub(crate) const SCHEMA_VERSION: i64 = BOARD_ROUTER_RECOVERY_SCHEMA;
+const PERSONAL_FEISHU_SCHEMA: i64 = 93;
+pub(crate) const SCHEMA_VERSION: i64 = PERSONAL_FEISHU_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -572,6 +573,12 @@ impl Store {
         }
         if version < BOARD_ROUTER_RECOVERY_SCHEMA {
             feishu::board_recovery::migrate(&tx)?;
+        }
+        if version < PERSONAL_FEISHU_SCHEMA {
+            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('feishu_chat_rules') WHERE name='mute_until_ms')", [], |r| r.get::<_,bool>(0))? {
+                tx.execute("ALTER TABLE feishu_chat_rules ADD COLUMN mute_until_ms INTEGER", [])?;
+            }
+            tx.execute_batch(include_str!("store/feishu_board/tracking.sql"))?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

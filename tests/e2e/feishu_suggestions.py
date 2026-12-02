@@ -45,12 +45,14 @@ def run(binary, cli, root, screenshots):
         {"id": "om_thread_old", "at": start - 400, "text": "原先按对照应用申请",
          "thread": "omt_quota", "root": "om_history", "thread_only": True},
         {"id": "om_private", "chat": "oc_unrelated", "at": start - 86000, "text": "其他群历史"},
-        {"id": "om_ask", "at": start, "text": "@_user_1 请提供扩容应用的包名", "mention": True},
+        {"id": "om_ask", "at": start, "text": "@_user_1 请提供扩容应用的包名。额度调好后请你验收，收到验收包后也请核对签名。", "mention": True},
     ]
+
+    members = 30
 
     def publish():
         path = root / "scenario-next"
-        path.write_text(json.dumps({"rows": [{"chat": group, **s} for s in source]}))
+        path.write_text(json.dumps({"members":members,"rows": [{"chat": group, **s} for s in source]}))
         path.replace(root / "feishu-scenario.json")
 
     def use(*words):
@@ -83,9 +85,11 @@ def run(binary, cli, root, screenshots):
         assert {"om_ask", "om_history"} == set(item["evidence_ids"])
         # Restart while the exact same @ is still visible to the global discovery reader.
     source.append({"id": "om_reply", "at": start + 86400, "sender": owner, "text": "包名是 com.example.fixture"})
+    source.append({"id":"om_ack","at":start+86401,"text":"包名收到了，我来申请额度，生效后请你验收。"})
     publish()
     with server(binary, root, env, **options):
         wait_for(lambda: sql(db, "SELECT due_at FROM feishu_board_inputs WHERE message_id='om_reply'"), bool)
+        wait_for(lambda: sql(db, "SELECT due_at FROM feishu_board_inputs WHERE message_id='om_ack'"), bool)
         due, = sql(db, "SELECT due_at FROM feishu_board_inputs WHERE message_id='om_reply'")[0]
         assert due > time.time() + 260
         # Fast-forward just this fixture's five-minute batching timer.
@@ -95,24 +99,28 @@ def run(binary, cli, root, screenshots):
         detail = use("read", group)
         item, = detail["items"]
         assert item["state"] == "waiting" and item["todos"][0]["status"] == "done"
-        assert detail["mine_count"] == 0 and detail["open_count"] == 1
+        assert detail["mine_count"] == 0 and detail["waiting_count"] == 1
+        assert set(item["evidence_ids"]) == {"om_reply","om_ack"}
         runs = events(rollout(first[2]), "fixture_input")
-        assert [r["trigger_ids"] for r in runs] == [["om_ask"], ["om_reply"]]
+        assert [r["trigger_ids"] for r in runs] == [["om_ask"], ["om_reply", "om_ack"]]
     # No ordinary message body cache is needed. Move the original native rollout out
     # of the fixture provider. The new session must read the old thread and item from scratch.
     old = rollout(first[2])
     old.rename(root / "previous-rollout.jsonl")
-    source.append({"id": "om_reopen", "at": int(time.time()) - 1, "text": "@_user_1 复核包名",
-                   "thread": "omt_quota", "root": "om_history", "mention": True})
+    source.append({"id": "om_reopen", "at": int(time.time()) - 1, "text": "额度已生效，可以验收了；验收包稍后发。",
+                   "thread": "omt_quota", "root": "om_history", "thread_only": True})
     publish()
     with server(binary, root, env, **options):
+        wait_for(lambda: sql(db,"SELECT state FROM feishu_board_inputs WHERE message_id='om_reopen'"),bool)
+        sql(db,"UPDATE feishu_board_inputs SET due_at=0 WHERE state='queued'")
         one, two, three = completed(3)
         assert one == first and two == second
         assert three[0] == first[0] and three[2] != first[2]
         assert len({one[1], two[1], three[1]}) == 3
         item = use("item", group, "quota")
         assert [v["revision"] for v in item["history"]] == [3, 2, 1]
-        assert item["state"] == "mine" and item["todos"][0]["status"] == "open"
+        assert item["state"] == "mine" and item["todos"][0]["status"] == "done"
+        assert next(t for t in item["todos"] if t["id"]=="approval")["tracking"]=="mine"
         assert set(item["evidence_ids"]) == {"om_reopen", "om_thread_old", "om_history"}
         calls = events(rollout(three[2]), "fixture_tool")
         assert {c[0] for c in calls} >= {"feishu_read_messages", "feishu_history", "feishu_board_item", "feishu_board_items"}
@@ -122,12 +130,102 @@ def run(binary, cli, root, screenshots):
         assert use("read", group)["mine_count"] == 0
         assert not use("restore", group, "quota", 3)["ignored"]
         assert use("ignore-chat", group)["ignored"] and not use("restore-chat", group)["ignored"]
+        assert use("list")["member_threshold"] == 30
+        assert use("threshold",29)["member_threshold"]==29
+        assert use("list")["member_threshold"]==29
+        use("threshold",30)
+        def browser_stage(stage):
+            screenshots.mkdir(parents=True,exist_ok=True)
+            subprocess.run(["node",WEB / "tests" / "feishu-suggestions.mjs"],check=True,timeout=90,
+                           env={**env,"TEND_SCREENSHOTS":str(screenshots),"TEND_FEISHU_BOARD":group,
+                                "TEND_FEISHU_ITEM":item["id"],"TEND_FEISHU_STAGE":stage})
+        def append_message(id,text,mention=False):
+            # The native API uses seconds. Ensure a new message falls after all rule boundaries.
+            time.sleep(1.1)
+            source.append({"id":id,"at":int(time.time()),"text":text,"mention":mention,
+                           "thread":"omt_quota","root":"om_history","thread_only":True})
+            publish()
+            use("sync")
+        def queued(id):
+            wait_for(lambda:sql(db,"SELECT state FROM feishu_board_inputs WHERE message_id=?",id),lambda rows:rows==[("queued",)])
         if screenshots:
-            screenshots.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["node", WEB / "tests" / "feishu-suggestions.mjs"], check=True,
-                           env={**env, "TEND_SCREENSHOTS": str(screenshots), "TEND_FEISHU_BOARD": group,
-                                "TEND_FEISHU_ITEM": item["id"]})
-    print("PASS same group and task, three distinct runs, session reuse and replacement, readback of old sources and todo")
+            browser_stage("desktop")
+        else:
+            use("remove-todo",group,"quota",3,"delivery")
+        assert use("read",group)["mine_count"]==1 and use("read",group)["waiting_count"]==0
+        append_message("om_observed","普通话题更新，额度仍待本人验收")
+        queued("om_observed")
+        sql(db,"UPDATE feishu_board_inputs SET due_at=0 WHERE state='queued'")
+        completed(4)
+        assert use("item",group,"quota")["revision"]==4
+        append_message("om_pending","另一条普通消息")
+        queued("om_pending")
+        if screenshots:
+            browser_stage("mobile")
+        else:
+            use("remove-todo",group,"quota",4,"approval")
+        assert use("list")["boards"]==[]
+        assert sql(db,"SELECT state FROM feishu_board_inputs WHERE message_id='om_pending'")==[("untracked",)]
+        assert next(t for t in use("item",group,"quota")["todos"] if t["id"]=="approval")["status"]=="open"
+        members=31
+        append_message("om_large_complete","额度验收通过")
+        append_message("om_after_large","@_user_1 请确认新版本",True)
+        completed(5)
+        assert use("read",group)["mine_count"]==1
+        assert sql(db,"SELECT count(*) FROM feishu_board_inputs WHERE message_id='om_large_complete'")==[(0,)]
+        assert "om_large_complete" in use("item",group,"quota")["evidence_ids"]
+        append_message("om_large_noise","大群普通话题")
+        def scanned(id):
+            target=next(m["at"] for m in source if m["id"]==id)
+            wait_for(lambda:use("list")["scan"],lambda scan:scan["phase"]=="idle" and scan["checkpoint_at"]>=target)
+        scanned("om_large_noise")
+        assert sql(db,"SELECT count(*) FROM feishu_board_inputs WHERE message_id='om_large_noise'")==[(0,)]
+        members=None
+        append_message("om_unknown","人数尚未核实")
+        scanned("om_unknown")
+        wait_for(lambda:sql(db,"SELECT member_count FROM feishu_board_members WHERE chat_id=?",group),lambda rows:rows==[(None,)])
+        assert sql(db,"SELECT count(*) FROM feishu_board_inputs WHERE message_id='om_unknown'")==[(0,)]
+        members=30
+        publish()
+        use("sync")
+        wait_for(lambda:sql(db,"SELECT member_count FROM feishu_board_members WHERE chat_id=?",group),lambda rows:rows==[(30,)])
+        append_message("om_threshold","等于阈值，入队")
+        queued("om_threshold")
+        # Membership grows after observation, before the ordinary assessment is claimed.
+        members=31
+        publish()
+        sql(db,"UPDATE feishu_board_inputs SET due_at=0 WHERE state='queued'")
+        wait_for(lambda:sql(db,"SELECT state FROM feishu_board_inputs WHERE message_id='om_threshold'"),lambda rows:rows==[("untracked",)])
+        assert len(completed(5))==5
+        append_message("om_slow","@_user_1 请确认当前进展",True)
+        pidfile=root/"assessor-home"/"slow-pid"
+        wait_for(pidfile.exists,bool)
+        assert use("mute",group,"forever")["mute_until_ms"]==-1
+        pid=int(pidfile.read_text())
+        wait_for(lambda:Path(f"/proc/{pid}").exists(),lambda alive:not alive,timeout=8)
+        assert sql(db,"SELECT state FROM feishu_board_runs ORDER BY rowid DESC LIMIT 1")==[("muted",)]
+        assert use("list")["boards"][0]["mine_count"]==1 and not use("ignored-chats")["ignored_chats"]
+        append_message("om_muted_at","@_user_1 静音期间的提及",True)
+        scanned("om_muted_at")
+        for duration,hours in [("1h",1),("2h",2),("4h",4),("8h",8),("1d",24),("3d",72),("7d",168)]:
+            before=int(time.time()*1000)
+            until=use("mute",group,duration)["mute_until_ms"]
+            assert before<=until-hours*3600000<=int(time.time()*1000)
+        # Fast-forward expiry while preserving the interval that was muted.
+        sql(db,"UPDATE feishu_chat_rules SET mute_until_ms=? WHERE owner=? AND chat_id=?",int(time.time()*1000),owner,group)
+        use("sync")
+        assert use("list")["boards"][0]["mute_until_ms"] is None
+        assert sql(db,"SELECT count(*) FROM feishu_board_inputs WHERE message_id='om_muted_at'")==[(0,)]
+        assert len(sql(db,"SELECT id FROM feishu_board_runs"))==6
+        append_message("om_verified","本人已确认新版本可用")
+        scanned("om_verified")
+        append_message("om_final_at","@_user_1 收到验收结果，供知悉",True)
+        wait_for(lambda:sql(db,"SELECT count(*) FROM feishu_board_runs WHERE state='done'"),lambda rows:rows==[(6,)])
+        assert use("list")["boards"]==[] and use("list-all")["boards"][0]["chat_id"]==group
+        final=use("item",group,"quota")
+        assert final["state"]=="done" and "om_verified" in final["evidence_ids"]
+        assert sql(db,"SELECT count(*) FROM feishu_board_inputs WHERE message_id='om_verified'")==[(0,)]
+    print("PASS personal tracking, manual removal, six completed assessments, one interrupted by mute, membership boundary and independent source history")
 
 
 def verify_provider_shutdown(binary, root, stop):

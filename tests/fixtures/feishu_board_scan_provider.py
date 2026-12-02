@@ -45,7 +45,9 @@ def result(items, token=None):
     return {"items": items, "has_more": token is not None, "page_token": token}
 
 
-if args[:2] == ["api", "POST"]:
+if args[:3] == ["im","chats","get"]:
+    data = {"name":"Capacity","user_count":"30"}
+elif args[:2] == ["api", "POST"]:
     params, filters = option("--params"), option("--data")["filter"]
     if filters.get("is_at_me"):
         if params.get("page_token"):

@@ -17,6 +17,22 @@ use std::{
 };
 use tiny_http::{Method, Request};
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveTodo {
+    revision: i64,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mute {
+    duration: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    member_threshold: i64,
+}
+
 type Reply = (u16, Value);
 
 pub fn serve(
@@ -90,9 +106,15 @@ fn handle(
             None
         };
         let mut body = match owner {
-            Some(owner) => store.board_list(owner, before, limit)?,
+            Some(owner) => store.board_list(
+                query.get("view").is_none_or(|v| v != "all"),
+                owner,
+                before,
+                limit,
+            )?,
             None => json!({"boards":[],"next_before":null}),
         };
+        body["member_threshold"] = json!(owner.map(|o| store.member_threshold(o)).transpose()?);
         body["scan"] = store.feishu_status(owner)?;
         body["ignored_chats"] = match owner {
             Some(owner) => json!(store.feishu_ignored_chats(owner)?),
@@ -239,12 +261,18 @@ fn handle(
         return Ok(api_error(400, "Invalid item page cursor"));
     }
     match (method, parts.as_slice()) {
-        (Method::Get, ["boards", chat]) if valid_feishu_chat_id(chat) => {
-            Ok(store.board_detail(owner, chat, before, limit)?.map_or_else(
+        (Method::Get, ["boards", chat]) if valid_feishu_chat_id(chat) => Ok(store
+            .board_detail(
+                query.get("view").is_some_and(|v| v == "personal"),
+                owner,
+                chat,
+                before,
+                limit,
+            )?
+            .map_or_else(
                 || api_error(404, "Feishu board not found"),
                 |board| (200, board),
-            ))
-        }
+            )),
         (Method::Get, ["boards", chat, "items", id])
             if valid_feishu_chat_id(chat) && valid_id(id) =>
         {
@@ -262,6 +290,68 @@ fn handle(
                     |item| (200, item),
                 ))
         }
+        (Method::Post, ["settings"]) => {
+            let req = match input::<Settings>(request)? {
+                Ok(req) => req,
+                Err(reply) => return Ok(reply),
+            };
+            if !(1..=i32::MAX as i64).contains(&req.member_threshold) {
+                return Ok(api_error(400, "Expected a positive member threshold"));
+            }
+            let _guard = lock_rules(gate)?;
+            store.set_member_threshold(owner, req.member_threshold)?;
+            Ok((200, json!({"member_threshold":req.member_threshold})))
+        }
+        (Method::Post, ["boards", chat, "mute"]) if valid_feishu_chat_id(chat) => {
+            let req = match input::<Mute>(request)? {
+                Ok(req) => req,
+                Err(reply) => return Ok(reply),
+            };
+            let duration = match req.duration.as_str() {
+                "1h" => 1,
+                "2h" => 2,
+                "4h" => 4,
+                "8h" => 8,
+                "1d" => 24,
+                "3d" => 72,
+                "7d" => 168,
+                "forever" => -1,
+                "off" => 0,
+                _ => return Ok(invalid()),
+            };
+            let until = match duration {
+                0 => None,
+                -1 => Some(-1),
+                hours => Some(
+                    i64::try_from(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_millis(),
+                    )? + hours * 3600000,
+                ),
+            };
+            let _guard = lock_rules(gate)?;
+            Ok(change(
+                store.board_mute(owner, chat, until)?,
+                |()| json!({"mute_until_ms":until}),
+            ))
+        }
+        (Method::Post, ["boards", chat, "items", item, "todos", todo, "remove"])
+            if valid_feishu_chat_id(chat) && valid_id(item) && valid_id(todo) =>
+        {
+            let req = match input::<RemoveTodo>(request)? {
+                Ok(req) => req,
+                Err(reply) => return Ok(reply),
+            };
+            if req.revision <= 0 {
+                return Ok(invalid());
+            }
+            let _guard = lock_rules(gate)?;
+            Ok(change(
+                store.board_remove_todo(owner, chat, item, todo, req.revision)?,
+                |()| json!({"removed":true}),
+            ))
+        }
         (Method::Post, ["boards", chat, "items", id, "ignore"])
             if valid_feishu_chat_id(chat) && valid_id(id) =>
         {
@@ -272,6 +362,7 @@ fn handle(
             if req.revision <= 0 {
                 return Ok(invalid());
             }
+            let _guard = lock_rules(gate)?;
             Ok(change(
                 store.board_ignore_item(owner, chat, id, req.revision, req.ignored)?,
                 |()| json!({"ignored":req.ignored}),

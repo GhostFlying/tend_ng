@@ -41,7 +41,7 @@ def run(binary, root):
     # Put an open item on the group board and settle its first batch. The subsequent
     # discovery runs without an Agent or any new mention.
     sql(db, "INSERT INTO feishu_board_items VALUES(?,?,?,?,?,0)", owner, "oc_service", "capacity", 1,
-        json.dumps({"state": "waiting", "todos": []}))
+        json.dumps({"state": "waiting", "todos": [{"id":"approval","status":"open","assignee":"other","owner_next_step":"验收设备配额"}]}))
     sql(db, "UPDATE feishu_board_inputs SET state='done'")
     for _ in range(2):
         with server(binary, root, env, **options):

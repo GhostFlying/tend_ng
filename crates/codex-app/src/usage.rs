@@ -139,6 +139,19 @@ impl<H: crate::TurnHandler> crate::TurnHandler for MeteredTurn<'_, H> {
         self.inner.send_turn_frame(send)
     }
 
+    fn checks_controls(&self) -> bool {
+        self.inner.checks_controls()
+    }
+
+    fn controls(
+        &mut self,
+        client: &mut crate::Client,
+        thread: &str,
+        turn: &str,
+    ) -> anyhow::Result<()> {
+        self.inner.controls(client, thread, turn)
+    }
+
     fn turn_start_sent(&mut self, millis: i64) {
         self.inner.turn_start_sent(millis);
     }

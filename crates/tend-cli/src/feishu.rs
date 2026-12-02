@@ -7,6 +7,10 @@ use std::{env, time::Duration};
 
 const USAGE: &str = "Usage:
   tend feishu-suggestions list [before]
+  tend feishu-suggestions list-all [before]
+  tend feishu-suggestions threshold <positive-count>
+  tend feishu-suggestions mute <oc_chat_id> <1h|2h|4h|8h|1d|3d|7d|forever|off>
+  tend feishu-suggestions remove-todo <oc_chat_id> <item> <revision> <todo>
   tend feishu-suggestions sync
   tend feishu-suggestions read <oc_chat_id> [before]
   tend feishu-suggestions item <oc_chat_id> <item> [before-revision]
@@ -63,10 +67,15 @@ pub fn run(args: &[String]) -> Result<()> {
     let auth = format!("Bearer {token}");
     let root = format!("{}{FEISHU_SUGGESTIONS_PATH}", base.trim_end_matches('/'));
     let response = match args.as_slice() {
-        ["list", rest @ ..] if rest.len() <= 1 => {
+        [cmd @ ("list" | "list-all"), rest @ ..] if rest.len() <= 1 => {
             let request = http
                 .get(&format!("{root}/boards"))
                 .set("Authorization", &auth);
+            let request = if *cmd == "list-all" {
+                request.query("view", "all")
+            } else {
+                request
+            };
             let request = if let Some(before) = rest.first() {
                 request.query("before", before)
             } else {
@@ -85,6 +94,28 @@ pub fn run(args: &[String]) -> Result<()> {
             &auth,
             &json!({"input_seq":positive(seq)?, "generation":positive(generation)?}),
         )?,
+        ["threshold", value] => super::send(
+            &http,
+            &format!("{root}/settings"),
+            &auth,
+            &json!({"member_threshold":positive(value)?}),
+        )?,
+        ["mute", chat, duration] if valid_feishu_chat_id(chat) => super::send(
+            &http,
+            &format!("{root}/boards/{chat}/mute"),
+            &auth,
+            &json!({"duration":duration}),
+        )?,
+        ["remove-todo", chat, item, rev, todo]
+            if valid_feishu_chat_id(chat) && valid_id(item) && valid_id(todo) =>
+        {
+            super::send(
+                &http,
+                &format!("{root}/boards/{chat}/items/{item}/todos/{todo}/remove"),
+                &auth,
+                &json!({"revision":positive(rev)?}),
+            )?
+        }
         ["sync"] => super::send(&http, &format!("{root}/sync"), &auth, &json!({}))?,
         ["ignored-chats"] => super::checked(
             http.get(&format!("{root}/ignored-chats"))
