@@ -2,6 +2,7 @@ mod artifacts;
 mod chat_uploads;
 mod codebase;
 mod codebase_comments;
+mod cq;
 mod discussion;
 mod feishu;
 mod github;
@@ -35,7 +36,7 @@ use std::{
 use store::{Accepted, Store};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--router-cwd <dir>] [--router-name <name>] [--router-model <model>] [--router-effort <effort>] [--web-dir <dist-dir>] [--web-origin <https-origin>] [--github-cli <program>] [--codebase-cli <program>] [--agent-categories <json-file>] [--main-channels-config <json-file>] [--discussion-config <json-file>] [--feishu-suggestions-config <json-file>] [--feishu-issue-groups-config <json-file>] [--app-server <program> <args>...]\n       tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]\n\nTEND_TOKEN authenticates users of the API.";
+const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--router-cwd <dir>] [--router-name <name>] [--router-model <model>] [--router-effort <effort>] [--web-dir <dist-dir>] [--web-origin <https-origin>] [--github-cli <program>] [--codebase-cli <program>] [--cq-cli <program>] [--agent-categories <json-file>] [--main-channels-config <json-file>] [--discussion-config <json-file>] [--feishu-suggestions-config <json-file>] [--feishu-issue-groups-config <json-file>] [--app-server <program> <args>...]\n       tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]\n\nTEND_TOKEN authenticates users of the API.";
 const MAX_REQUEST_BYTES: u64 = protocol::MAX_REQUEST_BYTES as u64;
 
 fn main() -> Result<()> {
@@ -70,6 +71,7 @@ fn main() -> Result<()> {
     let mut program = OsString::from("codex");
     let mut github_cli = OsString::from("gh");
     let mut codebase_cli = OsString::from("bytedcli");
+    let mut cq_cli = OsString::from("cq");
     let mut app_args = ["app-server", "--listen", "stdio://"]
         .map(OsString::from)
         .to_vec();
@@ -162,6 +164,7 @@ fn main() -> Result<()> {
             Some("--codebase-cli") => {
                 codebase_cli = args.next().context("--codebase-cli needs a program")?
             }
+            Some("--cq-cli") => cq_cli = args.next().context("--cq-cli needs a program")?,
             Some("--github-cli") => {
                 github_cli = args.next().context("--github-cli needs a program")?
             }
@@ -251,6 +254,7 @@ fn main() -> Result<()> {
         codebase_cli.clone(),
     );
     pull_worker::spawn_comments(Store::open(&db)?, codebase_cli.clone());
+    pull_worker::spawn_cq(Store::open(&db)?, cq_cli);
     pull_worker::spawn_discovery(
         Store::open(&db)?,
         protocol::PullProvider::GitHub,

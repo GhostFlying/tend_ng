@@ -22,7 +22,7 @@ SELECT p.id, t.issue_id AS target_issue, coalesce(sender.issue_id,source.id) AS 
     CASE WHEN m.entry_seq IS NOT NULL THEN e.kind ELSE 'input' END AS entry_kind,
     CASE WHEN m.entry_seq IS NOT NULL THEN e.source_key
          WHEN p.payload->>'kind'='external_fact' AND p.payload->>'fact_id' IS NOT NULL
-             THEN json_array('github',p.payload->>'fact_id')
+             THEN json_array(CASE p.payload->'fact'->>'event' WHEN 'cq' THEN 'cq' ELSE 'github' END,p.payload->>'fact_id')
          WHEN p.payload->>'kind'='codebase_review_comment'
              THEN json_array('codebase',p.payload->'comment'->>'url',
                  p.payload->'comment'->>'source',p.payload->'comment'->>'id')
@@ -65,7 +65,7 @@ WHERE c.action->>'kind'='steer' AND c.run_id IS NOT NULL;
 -- A shared wake connects separately named batches only when the scheduler
 -- stored the exact same Task and wake timestamp on their inputs.
 CREATE TEMP VIEW issue_delivery_cohorts AS
-SELECT seq,CASE WHEN batch_key GLOB 'github:*' OR batch_key GLOB 'mr:codebase:*'
+SELECT seq,CASE WHEN batch_key GLOB 'github:*' OR batch_key GLOB 'external:*' OR batch_key GLOB 'mr:codebase:*'
                 THEN json_array('batch',batch_key)
                 ELSE json_array('batch',batch_task,batch_key) END AS cohort
 FROM issue_delivery_inputs WHERE batch_key IS NOT NULL

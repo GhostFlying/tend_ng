@@ -124,8 +124,10 @@ Issue Chat 默认显示该 Issue 具名 Agent 正常回合的最终答复。Agen
 Codebase MR 关联和分支补查由 Server 通过本机部署的 `bytedcli` 只读查询。
 默认从 PATH 解析，测试或部署可使用 `--codebase-cli <program>` 指定。分支补查要求实际源仓库和
 分支唯一匹配。结果不能确认时不建立关联。保留链接及上次成功观测，另行保存当前错误。缺少可信的 CI
-汇总时显示未知。外部订阅、等待和可显式登记的必送条件仍只支持 GitHub。
-Codebase 唯一新增的 required 事实是 MR 评审评论，按每个直接关联的 Issue 分别基线、去重和投递。
+汇总时显示未知。Owner 可用 `event=cq, state=terminal, run_id=<CQ build ID>` 和 Codebase MR URL 登记一次本轮等待或订阅。
+Server 只检查明确登记的构建，核对所属 MR 后默认每 600 秒只读采集。新失败的节点尝试及独立的整轮终态使该 Task 的外部批次立即就绪。
+节点进度和用户补充不解除等待；重启或同机接替后仍由原 Task 接收。新构建须分别登记，不会误用上一轮的结果。Router 的显式条件仍只支持 GitHub。
+Codebase MR 评审评论按每个直接关联的 Issue 分别基线、去重和投递。
 评论结束与否不取决于 MR 是否已合并或关闭。正文及定位是外部证据，不扩大收件 Agent 的授权。
 `tend pr watches` 可查询基线、待投数和重试原因。 [Codebase MR 评审评论必送](plans/codebase-review-comments.md)
 

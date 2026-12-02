@@ -170,6 +170,7 @@ impl Config {
             handoff_slots: true,
             codebase_review_comments: true,
             direct_issue_owners: true,
+            cq_watches: true,
             dynamic_categories: true,
             terminal_usage: true,
         }

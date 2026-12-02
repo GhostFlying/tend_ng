@@ -205,6 +205,7 @@ fn reentry_moves_the_card_but_messages_attention_and_pr_ci_do_not() -> Result<()
                 head_sha: Some(sha),
                 check: Some("test".into()),
                 run_id: Some("1".into()),
+                cq_node: None,
             }],
         )),
     )?;

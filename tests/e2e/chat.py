@@ -23,12 +23,14 @@ def server(binary, root, env, listen="127.0.0.1:0", web_dir=None, github_cli=Non
            discussion_config=None, router_name=None, router_fixture=FIXTURE, codebase_cli=None,
            router_launcher=None, router_model=None, router_effort=None, feishu_config=None,
            category_config=None, pid_file=None, main_channels_config=None, feishu_groups_config=None,
-           pass_fds=()):
+           pass_fds=(), cq_cli=None):
     origin = ["--web-origin", web_origin] if web_origin is not None else []
     web = ["--web-dir", web_dir] if web_dir is not None else []
     provider = ["--github-cli", github_cli] if github_cli is not None else []
     if codebase_cli is not None:
         provider.extend(["--codebase-cli", codebase_cli])
+    if cq_cli is not None:
+        provider.extend(["--cq-cli", cq_cli])
     discussion = ["--discussion-config", discussion_config] if discussion_config else []
     feishu = ["--feishu-suggestions-config", feishu_config] if feishu_config else []
     if feishu_groups_config:

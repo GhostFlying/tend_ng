@@ -36,6 +36,7 @@ pub fn catalogue(
     additional_work_delegation: bool,
     review_group_replies: bool,
     independent_group_posts: bool,
+    cq_watches: bool,
 ) -> (&'static str, Vec<Value>) {
     let role = assignment.role();
     let mut post = json!({
@@ -64,14 +65,20 @@ pub fn catalogue(
         "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}},
                         "additionalProperties": false}
     });
-    let condition_schema = json!({
+    let mut condition_schema = json!({
         "url": {"type":"string"}, "event":{"type":"string","enum":["pull","ci"]},
         "state":{"type":"string"}, "head_sha":{"type":"string"}, "check":{"type":"string"},
         "run_id":{"type":"string"}
     });
+    if cq_watches {
+        condition_schema["event"]["enum"] = json!(["pull", "ci", "cq"]);
+        condition_schema["run_id"]["description"] = json!(
+            "For cq, supply the exact CQ build ID on the Codebase MR, state terminal; omit check and head_sha. Delivers failed node attempts before the build result."
+        );
+    }
     let waitfor = json!({
         "type":"function", "name":"tend_waitfor",
-        "description":"Persist a GitHub condition and yield this Task after the turn stops. A match resumes the same Task. Set state to terminal for any terminal CI conclusion.",
+        "description":"Persist an external condition and end this turn. New facts resume this Task. Set state to terminal for any terminal CI conclusion.",
         "inputSchema":{"type":"object","properties":condition_schema,
                        "required":["url","event","state"],"additionalProperties":false}
     });
@@ -79,13 +86,13 @@ pub fn catalogue(
     subscribe_properties["required"] = json!({"type":"boolean"});
     let subscribe = json!({
         "type":"function", "name":"tend_subscribe",
-        "description":"Subscribe to a GitHub condition while continuing this turn. Use required for facts that must be durably delivered to this Owner.",
+        "description":"Subscribe to an external condition while continuing this turn. Use required for facts that must be durably delivered to this Owner.",
         "inputSchema":{"type":"object","properties":subscribe_properties,
                        "required":["url","event","state"],"additionalProperties":false}
     });
     let clear_waits = json!({
         "type":"function", "name":"tend_clear_waits",
-        "description":"Withdraw this Task's outstanding GitHub waits when the objective has changed.",
+        "description":"Withdraw this Task's outstanding external waits when the objective has changed.",
         "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
     });
     let stop_task = json!({
@@ -597,8 +604,8 @@ pub fn action(
             let mut condition: protocol::ExternalCondition =
                 serde_json::from_value(call.arguments.clone())?;
             ensure!(
-                condition.normalize(),
-                "Use a specific GitHub PR or CI condition"
+                condition.normalize_owner(),
+                "Use a GitHub PR/CI condition or a Codebase CQ build ID with state terminal"
             );
             let mode = match call.tool.as_str() {
                 "tend_waitfor" => protocol::WatchMode::Wait,

@@ -540,7 +540,7 @@ fn attach_ci_waits(db: &Connection, page: &mut [IssueCard]) -> Result<()> {
          JOIN task_runs r ON r.rowid = (
              SELECT rowid FROM task_runs WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1
          )
-         WHERE json_extract(w.condition, '$.event') = 'ci'
+         WHERE json_extract(w.condition, '$.event') IN ('ci','cq')
            AND json_extract(r.observation, '$.phase.waiting_for_external') = 1
            AND NOT EXISTS (SELECT 1 FROM issue_parks p WHERE p.issue_id = i.id)
          ORDER BY tree.root, w.url"

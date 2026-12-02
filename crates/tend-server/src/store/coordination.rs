@@ -475,6 +475,11 @@ pub fn apply(
                 return Ok(true);
             }
             flush_pending(db, &source_task)?;
+            db.execute(
+                "UPDATE external_watches SET state='withdrawn' WHERE task_id=?1
+                 AND mode='wait' AND state='active' AND condition->>'event'='cq'",
+                [&source_task],
+            )?;
             let changed = db.execute(
                 "UPDATE issues SET state = 'closed' WHERE id = ?1 AND state = 'open'",
                 [&source_issue],
@@ -1271,6 +1276,7 @@ pub(super) fn confirm_issue_steer(
     Ok(changed != 0)
 }
 
+#[cfg(test)]
 pub fn pending_inputs(
     db: &Connection,
     runner: &str,
@@ -1320,6 +1326,7 @@ pub(super) fn needs_serialized_wake(
     )?)
 }
 
+#[cfg(test)]
 pub(super) fn pending_inputs_at(
     db: &Connection,
     runner: &str,
@@ -1327,6 +1334,28 @@ pub(super) fn pending_inputs_at(
     protocol: u32,
     shared_reviews: bool,
     codebase_review_comments: bool,
+    now: i64,
+) -> Result<Vec<IssueDelivery>> {
+    pending_inputs_for(
+        db,
+        runner,
+        task,
+        protocol,
+        shared_reviews,
+        codebase_review_comments,
+        false,
+        now,
+    )
+}
+
+pub(super) fn pending_inputs_for(
+    db: &Connection,
+    runner: &str,
+    task: Option<&str>,
+    protocol: u32,
+    shared_reviews: bool,
+    codebase_review_comments: bool,
+    cq_watches: bool,
     now: i64,
 ) -> Result<Vec<IssueDelivery>> {
     // An ordinary Codebase cohort can become partly staged when its Issue
@@ -1350,6 +1379,7 @@ pub(super) fn pending_inputs_at(
                  AND c.assignment_id = a.id AND c.state = 'pending' AND json_extract(c.action, '$.kind') = 'stop')
              AND (?4 >= 2 OR json_extract(i.payload, '$.kind') NOT IN ('review_finished','review_requested'))
              AND (?6 OR json_extract(i.payload, '$.kind') != 'review_requested')
+             AND (?8 OR i.payload->'fact'->>'event' IS NOT 'cq')
              AND (i.payload->>'kind' != 'codebase_review_comment'
                   OR (?7 AND ?4 >= 2 AND ({eligible})
                       AND NOT EXISTS (
@@ -1380,6 +1410,7 @@ pub(super) fn pending_inputs_at(
                 now,
                 shared_reviews,
                 codebase_review_comments,
+                cq_watches,
             ],
             |row| {
                 Ok((
@@ -1598,6 +1629,23 @@ mod tests {
         let ready = pending_inputs_at(&db, "runner", None, 2, true, true, due)?;
         assert_eq!(ready.len(), RUNNER_SYNC_BATCH + 3);
         assert_eq!(ready[0].input.input_id, "user");
+        let cq = serde_json::json!({"kind":"external_fact","input_id":"cq","child_issue_id":"issue","child_task_id":"owner",
+            "summary":"CQ","mode":"wait","watch_id":"watch","fact_id":"fact","fact":{"event":"cq","state":"failure",
+            "url":"https://code.byted.org/example/guide/merge_requests/1","run_id":"71"}});
+        db.execute(
+            "INSERT INTO issue_inputs(id,task_id,payload) VALUES ('cq','owner',?1)",
+            [cq.to_string()],
+        )?;
+        for (capable, expected) in [(false, 1), (true, 2)] {
+            let received =
+                pending_inputs_for(&db, "runner", Some("owner"), 2, true, false, capable, due)?;
+            assert_eq!(received.len(), expected);
+            assert!(
+                received
+                    .iter()
+                    .any(|delivery| delivery.input.input_id == "user")
+            );
+        }
         Ok(())
     }
 

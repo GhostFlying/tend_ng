@@ -37,6 +37,7 @@ REGISTERED_REVIEW = "review Lynx MR !75573"
 DIRECT_CASES = {
     **{prompt: (title, "implementation") for prompt, title in PRICING_CASES.items()},
     "Merge the example change and stop at remote main.": ("merge", "implementation"),
+    "Watch the two example CQ builds.": ("cq", "implementation"),
     "Merge the example change and wait for green CI on remote main.": ("ci", "implementation-economy"),
     "Coordinate two independent deliverables in example.": ("multi", "issue-router"),
     "Investigate example and get an independent review if necessary.": ("review", "investigation"),

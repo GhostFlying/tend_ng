@@ -185,6 +185,7 @@ impl Store {
                 ("issue_feishu_group", reply.issue_feishu_group),
                 ("review_group_replies", reply.review_group_replies),
                 ("independent_group_posts", reply.independent_group_posts),
+                ("cq_watches", reply.cq_watches),
                 (
                     "additional_work_delegation",
                     reply.additional_work_delegation,

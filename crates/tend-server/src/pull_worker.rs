@@ -60,6 +60,31 @@ pub fn spawn_comments(mut store: Store, program: OsString) {
     });
 }
 
+pub fn spawn_cq(mut store: Store, program: OsString) {
+    thread::spawn(move || {
+        loop {
+            match store.due_cq().and_then(|scope| {
+                let Some(scope) = scope else {
+                    return Ok(false);
+                };
+                let round = crate::cq::observe(
+                    &program,
+                    &scope,
+                    || store.cq_active(&scope),
+                    |facts| store.cq_progress(&scope, facts),
+                )?;
+                store.finish_cq(&scope, round)?;
+                Ok(true)
+            }) {
+                Ok(true) => continue,
+                Ok(false) => (),
+                Err(error) => eprintln!("CQ observation: {error:#}"),
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
 pub fn spawn_discovery(
     mut store: Store,
     worker: PullProvider,

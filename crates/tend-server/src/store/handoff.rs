@@ -484,6 +484,7 @@ impl Store {
             .as_deref()
             .or(predecessor_workspace_root);
         if new_protocol < old_protocol
+            || predecessor.cq_watches && !successor.cq_watches
             || predecessor.host_id != successor.host_id
             || !workspace.is_some_and(|path| Path::new(path).is_absolute())
             || workspace != successor.workspace_root.as_deref()
@@ -682,6 +683,7 @@ mod budget_tests {
             handoff_slots: true,
             codebase_review_comments: false,
             direct_issue_owners: false,
+            cq_watches: false,
             dynamic_categories: false,
             terminal_usage: false,
         };

@@ -48,6 +48,7 @@ fn runner(id: &str, limit: u32, available: u32) -> RunnerProfile {
         handoff_slots: false,
         codebase_review_comments: false,
         direct_issue_owners: true,
+        cq_watches: true,
         dynamic_categories: false,
         terminal_usage: false,
     }

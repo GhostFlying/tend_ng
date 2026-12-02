@@ -1,5 +1,7 @@
 # Agent 工具与本地受理
 
+Owner 的 `tend_waitfor` / `tend_subscribe` 也支持已协商的 Codebase `cq`：提供规范 MR URL、`run_id`（正整数 CQ build ID）及 `state: "terminal"`，不填 `head_sha` 或 `check`。无需为同一构建后来失败的节点或最终结果再登记。程序仅陈述事实，是否调查、重试、修复或请用户介入由 Owner 按当前授权决定。可登记等待时停止本轮，不循环读终端。
+
 一期采用 **Skill + 本机注入 Tend 工具**。Agent 以非沙箱模式运行。Router 的工具由本机 Server 处理，Issue Agent、Work Agent 和 Review Agent 的工具由运行它们的本机 Runner 处理。需要代码的工作使用上层派发所分配的目录。Skill 按角色说明工具、参数、回执和建议的工作方式。Agent 结合项目的实际要求决定步骤。用户 CLI 覆盖全部公开能力，与 Web 使用同一套 Server API。Agent 调用与用户 API 共用业务处理、权限校验和回执，各自携带实际调用身份。
 
 ## 调用接口

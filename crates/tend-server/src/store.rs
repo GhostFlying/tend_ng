@@ -7,6 +7,7 @@ pub(crate) mod categories;
 mod codebase_comments;
 pub(crate) mod control;
 mod coordination;
+mod cq;
 pub(crate) mod discovery;
 pub mod discussion;
 mod execution_hosts;
@@ -145,7 +146,8 @@ const TOKEN_MODEL_SAMPLE_SCHEMA: i64 = 84;
 const MAIN_PROCESSING_SCHEMA: i64 = 85;
 const GROUP_REPORT_COPIES_SCHEMA: i64 = 86;
 const ISSUE_INPUT_STEER_SCHEMA: i64 = 87;
-pub(crate) const SCHEMA_VERSION: i64 = ISSUE_INPUT_STEER_SCHEMA;
+const CQ_WATCH_SCHEMA: i64 = 88;
+pub(crate) const SCHEMA_VERSION: i64 = CQ_WATCH_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -543,6 +545,9 @@ impl Store {
         }
         if version < GROUP_REPORT_COPIES_SCHEMA {
             tx.execute_batch(include_str!("store/feishu_groups/report_copies.sql"))?;
+        }
+        if version < CQ_WATCH_SCHEMA {
+            cq::migrate(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

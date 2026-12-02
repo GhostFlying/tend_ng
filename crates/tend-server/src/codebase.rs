@@ -328,21 +328,27 @@ pub(super) fn request_until(program: &OsStr, args: &[&str], deadline: Instant) -
 }
 
 pub(super) fn read_json(program: &OsStr, args: &[&str], deadline: Instant) -> Query<Value> {
+    let mut command = Command::new(program);
+    command
+        .args(["--json", "codebase"])
+        .args(args)
+        .env("BYTEDCLI_NO_AUTO_UPGRADE", "1");
+    command_json(&mut command, deadline, MAX_OUTPUT)
+}
+
+pub(super) fn command_json(command: &mut Command, deadline: Instant, limit: u64) -> Query<Value> {
     if Instant::now() >= deadline {
         return Err("codebase_query_timeout");
     }
-    let mut child = Command::new(program)
-        .args(["--json", "codebase"])
-        .args(args)
+    let mut child = command
         .env_remove(protocol::TOKEN_ENV)
-        .env("BYTEDCLI_NO_AUTO_UPGRADE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| "codebase_cli_unavailable")?;
-    let stdout = read_pipe(child.stdout.take().expect("piped stdout"));
-    let stderr = read_pipe(child.stderr.take().expect("piped stderr"));
+    let stdout = read_pipe(child.stdout.take().expect("piped stdout"), limit);
+    let stderr = read_pipe(child.stderr.take().expect("piped stderr"), limit);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -363,7 +369,7 @@ pub(super) fn read_json(program: &OsStr, args: &[&str], deadline: Instant) -> Qu
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| "codebase_query_timeout")?
             .map_err(|_| "invalid_response")?;
-        if output.len() as u64 > MAX_OUTPUT {
+        if output.len() as u64 > limit {
             return Err("invalid_response");
         }
         Ok(output)
@@ -386,14 +392,11 @@ pub(super) fn read_json(program: &OsStr, args: &[&str], deadline: Instant) -> Qu
     payload.ok_or("invalid_response")
 }
 
-fn read_pipe(pipe: impl Read + Send + 'static) -> Receiver<io::Result<Vec<u8>>> {
+fn read_pipe(pipe: impl Read + Send + 'static, limit: u64) -> Receiver<io::Result<Vec<u8>>> {
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        let result = pipe
-            .take(MAX_OUTPUT + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
+        let result = pipe.take(limit + 1).read_to_end(&mut bytes).map(|_| bytes);
         let _ = send.send(result);
     });
     receive

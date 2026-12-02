@@ -29,6 +29,7 @@
 - Runner 常规升级默认使用 main-build 的 `bin/tend-runner-upgrade` 同机接替。两代共用 Server 持久记录的前驱原 slot 预算，前驱自然停妥并实际退出后再退役。用同一 Runner ID 和库重启只用于本机恢复。 [常规升级](README.md#runner-常规升级默认同机新旧代交接)
 
 - GitHub PR / CI 由 Server 使用自己的只读权限采集。Runner 管理本机仓库与 Git 访问。采集范围来自已关联或明确登记的对象。 [外部事实](docs/design.md#pr-和-ci-事实的采集与投递)
+- Lynx Codebase CQ 节点仅按 Owner 明确登记的 MR 和 build 只读采集。节点失败不结束整轮等待。能登记时结束回合，不循环读终端；查因、重试、修复和请用户处理由 Owner 按交付终点与授权决定。
 
 ## 开发与验证
 

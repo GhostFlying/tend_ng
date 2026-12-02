@@ -801,6 +801,7 @@ impl Store {
                 issue_feishu_group,
                 review_group_replies: true,
                 independent_group_posts: true,
+                cq_watches: profile.cq_watches,
                 additional_work_delegation: true,
                 agent_categories: profile
                     .dynamic_categories
@@ -823,13 +824,14 @@ impl Store {
                 } else {
                     None
                 },
-                inputs: coordination::pending_inputs_at(
+                inputs: coordination::pending_inputs_for(
                     &snapshot,
                     &profile.runner_id,
                     task,
                     request.protocol,
                     profile.shared_reviews,
                     profile.codebase_review_comments,
+                    profile.cq_watches,
                     cutoff,
                 )?,
                 controls,
@@ -1098,13 +1100,15 @@ impl Store {
                 )?;
             }
         }
-        let inputs = coordination::pending_inputs(
+        let inputs = coordination::pending_inputs_for(
             &tx,
             &profile.runner_id,
             task,
             request.protocol,
             profile.shared_reviews,
             profile.codebase_review_comments,
+            profile.cq_watches,
+            coordination::input_cutoff(&tx)?,
         )?;
         let uploads = super::artifacts::pending(
             &tx,
@@ -1145,6 +1149,7 @@ impl Store {
             issue_feishu_group,
             review_group_replies: true,
             independent_group_posts: true,
+            cq_watches: profile.cq_watches,
             additional_work_delegation: true,
             agent_categories: catalogue.filter(|_| profile.dynamic_categories),
             workspace_reclaims,
@@ -1293,6 +1298,7 @@ mod tests {
                 handoff_slots: false,
                 codebase_review_comments: false,
                 direct_issue_owners: false,
+                cq_watches: false,
                 dynamic_categories: false,
                 terminal_usage: false,
             },

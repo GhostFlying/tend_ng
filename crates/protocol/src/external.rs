@@ -18,6 +18,16 @@ pub struct ExternalCondition {
 pub enum ExternalKind {
     Pull,
     Ci,
+    Cq,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CqNode {
+    pub workflow: String,
+    pub workflow_run_id: i64,
+    pub run_number: i64,
+    pub node_run_id: i64,
+    pub tested_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +38,8 @@ pub struct ExternalFact {
     pub head_sha: Option<String>,
     pub check: Option<String>,
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cq_node: Option<CqNode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +125,7 @@ impl ExternalCondition {
             sha.make_ascii_lowercase();
         }
         match self.event {
+            ExternalKind::Cq => false,
             ExternalKind::Pull => {
                 matches!(self.state.as_str(), "open" | "merged" | "closed")
                     && self.check.is_none()
@@ -132,6 +145,24 @@ impl ExternalCondition {
                         .is_none_or(|id| self.check.is_some() && !id.trim().is_empty())
             }
         }
+    }
+
+    pub fn normalize_owner(&mut self) -> bool {
+        if self.event != ExternalKind::Cq {
+            return self.normalize();
+        }
+        let Some(pull) = crate::PullRef::parse(&self.url) else {
+            return false;
+        };
+        self.url = pull.url();
+        pull.provider == crate::PullProvider::Codebase
+            && self.state == "terminal"
+            && self.check.is_none()
+            && self.head_sha.is_none()
+            && self.run_id.as_ref().is_some_and(|id| {
+                id.parse::<i64>()
+                    .is_ok_and(|number| number > 0 && number.to_string() == *id)
+            })
     }
 
     pub fn matches(&self, fact: &ExternalFact) -> bool {

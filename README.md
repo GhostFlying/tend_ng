@@ -8,6 +8,8 @@ Tend runs a Server and one or more independent Runners. A Runner that has accept
 
 Open the repository in the devcontainer for Rust, Go, Node, and pnpm. For actual Agent runs, install Codex CLI and make its authenticated App Server available to the Server and Runner service users. The Server service user also needs GitHub CLI read access to the union of repositories whose PR and CI facts Tend should observe. Each Runner needs Git access to the repositories it registers.
 
+For Lynx Codebase CQ waits, install an authenticated `cq` for the **Server** service user (PATH or `--cq-cli <program>`). A service-managed wrapper can supply the CLI's renewable read credentials. An Owner registers the Codebase MR URL, `event: "cq"`, `state: "terminal"`, and the exact CQ build ID as the string `run_id`. No linked MR is scanned for CQ nodes by default. Tend checks each registered build every 600 seconds, delivers newly failed workflow node attempts without waiting for siblings, and keeps the same Task waiting for the build result. `tend pr watches <issue>` shows the next poll and any read error. There are no automatic retries of CQ jobs, submissions, or merges.
+
 ```sh
 cargo build --release --locked
 pnpm --dir web install --frozen-lockfile

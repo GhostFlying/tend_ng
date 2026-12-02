@@ -54,10 +54,13 @@ pub fn register(
     condition: &ExternalCondition,
     mode: WatchMode,
 ) -> Result<()> {
-    let Some(pull) = GitHubPull::parse(&condition.url) else {
-        return Ok(());
-    };
-    super::pull::ensure_observed(db, &(&pull).into())?;
+    let mut normalized = condition.clone();
+    anyhow::ensure!(
+        normalized.normalize_owner() && &normalized == condition,
+        "invalid external watch"
+    );
+    let pull = protocol::PullRef::parse(&condition.url).expect("normalized URL");
+    super::pull::ensure_observed(db, &pull)?;
     let mode_name = match mode {
         WatchMode::Optional => "optional",
         WatchMode::Required => "required",
@@ -67,6 +70,9 @@ pub fn register(
         "INSERT INTO external_watches (id, issue_id, task_id, url, condition, mode) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![id, issue, task, condition.url, serde_json::to_string(condition)?, mode_name],
     )?;
+    if condition.event == ExternalKind::Cq {
+        return super::cq::register(db, condition);
+    }
     let watch = Watch {
         id: id.to_owned(),
         task: task.to_owned(),
@@ -123,7 +129,7 @@ fn matches(watch: &Watch, fact: &ExternalFact, error: Option<&str>, pinned_only:
 }
 
 fn queue(db: &Connection, watch: &Watch, fact: &str) -> Result<()> {
-    queue_delivery(db, &watch.id, &watch.task, fact)?;
+    queue_delivery(db, &watch.id, &watch.task, fact, 300)?;
     if watch.mode == WatchMode::Wait {
         db.execute(
             "UPDATE external_watches SET state = 'matched' WHERE id = ?1",
@@ -133,7 +139,13 @@ fn queue(db: &Connection, watch: &Watch, fact: &str) -> Result<()> {
     Ok(())
 }
 
-fn queue_delivery(db: &Connection, watch: &str, task: &str, fact: &str) -> Result<()> {
+pub(super) fn queue_delivery(
+    db: &Connection,
+    watch: &str,
+    task: &str,
+    fact: &str,
+    delay: i64,
+) -> Result<()> {
     let delivery = protocol::new_id();
     if db.execute(
         "INSERT INTO external_deliveries(id, watch_id, fact_id) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
@@ -143,8 +155,9 @@ fn queue_delivery(db: &Connection, watch: &str, task: &str, fact: &str) -> Resul
     }
     coordination::record_intake(db, &delivery)?;
     db.execute(
-        "INSERT INTO external_batches(task_id, due_at) VALUES (?1, unixepoch() + 300) ON CONFLICT DO NOTHING",
-        [task],
+        "INSERT INTO external_batches(task_id, due_at) VALUES (?1, unixepoch() + ?2)
+         ON CONFLICT(task_id) DO UPDATE SET due_at=excluded.due_at WHERE excluded.due_at < due_at",
+        params![task, delay],
     )?;
     Ok(())
 }
@@ -169,7 +182,7 @@ pub(super) fn queue_required(
         params![route, task],
         |row| row.get(0),
     )?;
-    queue_delivery(db, &watch, task, fact)
+    queue_delivery(db, &watch, task, fact, 300)
 }
 
 pub fn observe(
@@ -189,6 +202,7 @@ pub fn observe(
                     url,
                     event: ExternalKind::Pull,
                     state: "unavailable".to_owned(),
+                    cq_node: None,
                     head_sha: None,
                     check: None,
                     run_id: None,
@@ -207,6 +221,7 @@ pub fn observe(
         url,
         event: ExternalKind::Pull,
         state: summary.state.clone(),
+        cq_node: None,
         head_sha: Some(summary.head_sha.clone()),
         check: None,
         run_id: None,
@@ -343,6 +358,7 @@ mod ordering_tests {
                     url: url.into(),
                     event: ExternalKind::Pull,
                     state: "open".into(),
+                    cq_node: None,
                     head_sha: Some(head.repeat(40)),
                     check: None,
                     run_id: None,
@@ -417,7 +433,7 @@ pub(super) fn release_task_deliveries(
     else {
         return Ok(());
     };
-    let cohort = format!("github:{task}:{}", protocol::new_id());
+    let cohort = format!("external:{task}:{}", protocol::new_id());
     let deliveries = {
         let mut statement = db.prepare(
             "SELECT d.id, coalesce(w.route_id, w.id), w.issue_id, w.mode, w.state, f.id, f.fact, f.error,
@@ -481,10 +497,23 @@ pub(super) fn release_task_deliveries(
         };
         if let Some(target) = target {
             let fact: ExternalFact = serde_json::from_str(&raw)?;
-            let summary = error.as_ref().map_or_else(
-                || format!("GitHub observed {} on {}", fact.state, fact.url),
-                |error| format!("GitHub observation unavailable for {} ({error})", fact.url),
-            );
+            let summary = if fact.event == ExternalKind::Cq {
+                format!(
+                    "CQ build {}: {}{} on {}",
+                    fact.run_id.as_deref().unwrap_or(""),
+                    fact.state,
+                    fact.check
+                        .as_ref()
+                        .map(|name| format!(" ({name})"))
+                        .unwrap_or_default(),
+                    fact.url
+                )
+            } else {
+                error.as_ref().map_or_else(
+                    || format!("GitHub observed {} on {}", fact.state, fact.url),
+                    |error| format!("GitHub observation unavailable for {} ({error})", fact.url),
+                )
+            };
             coordination::enqueue_released_external(
                 db,
                 &target,
@@ -616,7 +645,11 @@ impl Store {
 
     pub fn external_watches(&self, issue: &str) -> Result<Vec<Value>> {
         let mut statement = self.db.prepare(
-            "SELECT id, task_id, mode, state, condition FROM external_watches WHERE issue_id = ?1 ORDER BY rowid DESC LIMIT 50",
+            "SELECT w.id, task_id, mode, state, condition, CASE WHEN w.state='active' THEN p.due_at END,
+              p.last_error, f.fact, f.observed_at FROM external_watches w
+             LEFT JOIN cq_polls p ON p.url=w.url AND p.build=w.condition->>'run_id'
+             AND w.condition->>'event'='cq' LEFT JOIN external_facts f ON f.id=p.last_terminal
+             WHERE issue_id = ?1 ORDER BY w.rowid DESC LIMIT 50",
         )?;
         let mut watches = statement
             .query_map([issue], |row| {
@@ -626,12 +659,24 @@ impl Store {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
                 ))
             })?
             .map(|row| {
-                let (id, task, mode, state, condition) = row?;
-                Ok(json!({"id":id,"task_id":task,"mode":mode,"state":state,
-                "condition":serde_json::from_str::<Value>(&condition)?}))
+                let (id, task, mode, state, condition, due, error, terminal, observed_at) = row?;
+                let mut view = json!({"id":id,"task_id":task,"mode":mode,"state":state,
+                "condition":serde_json::from_str::<Value>(&condition)?});
+                if view["condition"]["event"] == "cq" {
+                    view["next_check_at"] = json!(due);
+                    view["observation_error"] = json!(error);
+                    if let Some(raw)=terminal {
+                        view["last_observed_build_result"] = json!({"fact":serde_json::from_str::<Value>(&raw)?,"observed_at":observed_at});
+                    }
+                }
+                Ok(view)
             })
             .collect::<Result<Vec<_>>>()?;
         watches.extend(super::codebase_comments::status(&self.db, issue)?);

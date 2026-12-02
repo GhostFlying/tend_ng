@@ -82,7 +82,26 @@ if owner["category"] != "review" and title != "legacy":
                  "one responsible Agent", "End the current turn"):
         assert rule in instructions, rule
 
-if title in {"merge", "ci"}:
+if title == "cq":
+    assert "cq" in tools["tend_waitfor"]["inputSchema"]["properties"]["event"]["enum"]
+    url = "https://code.byted.org/example/guide/merge_requests/82"
+    def watch(build):
+        tool("tend_waitfor", event="cq", state="terminal", url=url, run_id=build)
+    if not inputs:
+        watch("71")
+    else:
+        for item in inputs:
+            fact = item.get("fact", {})
+            if fact.get("state") == "failure" and fact["run_id"] == "71":
+                watch("72")
+            if fact.get("state") == "success" and fact["run_id"] == "72":
+                watch("73")
+            if item.get("message", {}).get("text") == "Stop observing this build.":
+                tool("tend_clear_waits")
+                publish("Stopped observing the last build.")
+    with (root / "cq-turns").open("a") as log:
+        print(json.dumps([task, inputs]), file=log)
+elif title in {"merge", "ci"}:
     assert direct and title in assignment["work"]["objective"].lower()
     marker = Path.cwd() / "delivery.txt"
     if not inputs:

@@ -750,6 +750,11 @@ impl Store {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let owner_feature = match &operation.action {
+            WorkAction::WatchExternal { condition, .. }
+                if condition.event == protocol::ExternalKind::Cq =>
+            {
+                Some(("cq_watches", &run.assignment.issue_id))
+            }
             WorkAction::RenameIssue { issue_id, .. } => Some(("issue_rename", issue_id)),
             WorkAction::ManageFeishuGroup { .. } => {
                 Some(("issue_feishu_group", &run.assignment.issue_id))
@@ -1135,7 +1140,8 @@ pub(super) fn waiting_for_external(db: &Connection, assignment: &str) -> Result<
             AND json_extract(o.operation, '$.action.mode') = 'wait'
             AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i WHERE i.assignment_id = ?1
                 AND i.run_id IS NOT NULL AND json_extract(i.payload, '$.kind') = 'external_fact'
-                AND json_extract(i.payload, '$.watch_id') = o.id))",
+                AND json_extract(i.payload, '$.watch_id') = o.id
+                AND coalesce(i.payload->'fact'->>'state','') != 'node_failure'))",
         [assignment], |row| row.get(0),
     )?)
 }
@@ -1260,6 +1266,7 @@ mod feishu_group_tests {
                 false,
                 false,
                 enabled,
+                false,
                 false,
                 false,
                 false,

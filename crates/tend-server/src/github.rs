@@ -180,6 +180,7 @@ fn candidate_checks(
             head_sha: Some(sha.to_owned()),
             check: None,
             run_id: None,
+            cq_node: None,
         });
     }
     Ok(facts)
@@ -218,6 +219,7 @@ fn checks(pull: &GitHubPull, head: &str, nodes: &Value) -> Vec<ExternalFact> {
                 head_sha: Some(head.to_owned()),
                 check: Some(check.to_owned()),
                 run_id,
+                cq_node: None,
             })
         })
         .collect()

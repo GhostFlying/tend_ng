@@ -375,33 +375,47 @@ export function IssueDeliveryRow({
   const event = delivery.event;
   if (!event) return null;
   const { fact, source_issue, kind } = event;
-  const github = record(fact.fact);
+  const observation = record(fact.fact);
   const comment = record(fact.comment);
   const artifact = record(fact.artifact);
   const answerSource = record(fact.user_source);
   const review = record(fact.review);
   const url =
-    text(comment.comment_url) || text(comment.url) || text(github.url);
+    text(comment.comment_url) || text(comment.url) || text(observation.url);
   const href =
     url.startsWith("https://") || url.startsWith("http://")
       ? markdownLink(url)
       : undefined;
   const mr = kind === "codebase_review_comment";
   const external = kind === "external_fact";
+  const cq = external && observation.event === "cq";
+  const state = text(observation.state);
+  const cqState: Record<string, string> = {
+    node_failure: "节点失败",
+    failure: "构建失败",
+    success: "构建成功",
+    cancelled: "构建取消",
+  };
   const title = mr
     ? `Codebase !${String(comment.number ?? "")} · 评审评论`
-    : external
-      ? `GitHub ${github.event === "ci" ? "CI" : "PR"} · ${fact.error ? "观察失败" : text(github.state)}`
-      : (titles[kind] ?? "业务投递");
+    : cq
+      ? `Codebase CQ #${text(observation.run_id)} · ${cqState[state] ?? state}`
+      : external
+        ? `GitHub ${observation.event === "ci" ? "CI" : "PR"} · ${fact.error ? "观察失败" : state}`
+        : (titles[kind] ?? "业务投递");
   const body = mr
     ? text(comment.body)
-    : external
-      ? text(fact.error) ||
-        [text(github.check), text(github.state)].filter(Boolean).join(" · ")
-      : text(fact.user_text) ||
-        text(fact.answer) ||
-        text(fact.text) ||
-        text(fact.summary);
+    : cq
+      ? [text(record(observation.cq_node).workflow), text(observation.check)]
+          .filter(Boolean)
+          .join(" · ")
+      : external
+        ? text(fact.error) ||
+          [text(observation.check), state].filter(Boolean).join(" · ")
+        : text(fact.user_text) ||
+          text(fact.answer) ||
+          text(fact.text) ||
+          text(fact.summary);
   return (
     <li id={`message-${id}`} className="issue-delivery-row">
       <div className="issue-delivery-heading">
@@ -456,7 +470,7 @@ export function IssueDeliveryRow({
         <>
           {href && (
             <a href={href} rel="noreferrer">
-              打开原 PR
+              {cq ? "打开原 MR" : "打开原 PR"}
             </a>
           )}
           {body && kind !== "artifact_available" && (
@@ -505,7 +519,7 @@ export function IssueDeliveryRow({
               <pre>
                 {JSON.stringify(
                   external
-                    ? { id: fact.fact_id, ...github, error: fact.error }
+                    ? { id: fact.fact_id, ...observation, error: fact.error }
                     : {
                         review,
                         result: fact.result,
