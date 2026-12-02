@@ -63,6 +63,8 @@ App Server 以 `item/tool/call` 交给执行端，回调携带 `threadId`、`tur
 
 Server 启用 Issue 飞书群后，Owner 可用 `tend_manage_feishu_group` 为本 Issue 创建群、绑定指定群或停止同步。Runner 只持久受理原操作，Server 同步后执行并记录群状态。用户通过 `tend issue feishu-group <issue>` 查看状态，在该命令后加 `create`、`bind <oc_chat_id>` 或 `stop` 发起对应操作。群成员的讨论可在既定目标内采纳，扩大范围或需要本人决定时交给用户。
 
+顶层 Owner 用 `tend_post_issue_message` 发进展、确认或独立答复时，可设置 `independent: true`，让工作群不等待本轮结束。复述正式交付时不要标成独立；工作群会关联本轮实际投往该群的报告，保留附件。两种留言都保留原 Issue 消息身份。
+
 `tend_propose_approval` 由支持该能力的 Server 开启。顶层 Issue Owner 可以引用具体的正式报告操作和 Markdown 原件登记待批准版本。修订以原 Attention ID 和下一个版本提交，不登记第二个等待义务。回执仍是 Runner 本地受理。 [结构化方案批准](plans/inline-proposal-approval.md#implemented-contract)
 
 `tend_rename_issue` 只接受新标题。原生回调关联到正在执行的已领取 Run 后，Runner 将当前 Issue 和原操作一起持久受理。已保存的同原生调用返回原回执，其他角色不能传入目标或操作者。回执不是 Server 已改名的证明。 [Issue 标题契约](task-lifecycle.md#issue-标题与改名历史)

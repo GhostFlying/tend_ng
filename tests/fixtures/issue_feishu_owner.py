@@ -111,6 +111,9 @@ assert start["method"] in {"thread/start", "thread/resume"}, start
 thread = start["params"].get("threadId") or str(uuid.uuid4())
 if start["method"] == "thread/start":
     assert "tend_manage_feishu_group" in {tool["name"] for tool in start["params"]["dynamicTools"]}
+    if (root / "report-mirror.txt").exists():
+        [post_tool] = [t for t in start["params"]["dynamicTools"] if t["name"] == "tend_post_issue_message"]
+        assert "independent" in post_tool["inputSchema"]["properties"]
 respond(start, {"thread": {"id": thread, "status": {"type": "idle"}}})
 request = read()
 if request["method"] == "thread/turns/list":
@@ -150,6 +153,21 @@ elif (root / "queue-mode").exists():
             wait_file("queue-finish-first")
         else:
             wait_file("queue-finish-blocker")
+elif messages and (root / "report-mirror.txt").exists():
+    [question] = [item["message"] for item in messages]
+    summary = (root / "report-mirror.txt").read_text()
+    if question["text"] == "Report on the fixture.":
+        path = Path("fixture-evidence.txt")
+        path.write_text("Synthetic evidence.\n")
+        artifact = call("tend_submit_artifact", {"path": str(path)})["operation_id"]
+        call("tend_post_issue_message", {"text": "Supplement: check B also passed.",
+                                         "reply_to": question["id"], "independent": True})
+        call("tend_report_result", {"summary": summary, "artifact_ids": [artifact]})
+    call("tend_post_issue_message", {"text": summary, "reply_to": question["id"]})
+    if question["text"] == "Report on the fixture.":
+        wait_file("finish-report-turn")
+    native_items = [{"id": "final", "type": "agentMessage", "phase": "final_answer",
+                     "text": "I replied to the fixture question."}]
 elif messages and (root / "review-members.json").exists():
     with (root / "review-inputs.jsonl").open("a") as output:
         output.write(json.dumps(inputs) + "\n")

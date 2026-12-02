@@ -666,7 +666,11 @@ pub fn apply(
             };
             super::pull::bind(db, &source_issue, &pull, comment_baselines.get(&pull.url()))?;
         }
-        WorkAction::PostIssueMessage { text, reply_to } => {
+        WorkAction::PostIssueMessage {
+            text,
+            reply_to,
+            independent,
+        } => {
             // A native-first comment can be referenced before Feishu has
             // confirmed its local Issue message. Keep the delivery origin on
             // the operation while the timeline waits for a real message ID.
@@ -683,6 +687,13 @@ pub fn apply(
                 text,
                 local_reply.as_deref(),
             )?;
+            if owns_root && !independent {
+                super::feishu_groups::report_copies::stage_post(
+                    db,
+                    &operation.operation_id,
+                    &operation.run_id,
+                )?;
+            }
         }
     }
     if matches!(

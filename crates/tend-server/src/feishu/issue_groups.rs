@@ -318,6 +318,7 @@ fn send_outgoing(
     out: Outgoing,
 ) -> Result<()> {
     let text = match out.body {
+        OutgoingBody::ReportCopy(report) => return store.group_report_copy(out.seq, report),
         OutgoingBody::Report(source) => {
             let (part, content) = match store.next_group_report_part(out.seq)? {
                 Some(pending) => pending,

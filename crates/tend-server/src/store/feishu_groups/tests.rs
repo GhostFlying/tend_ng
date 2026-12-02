@@ -57,6 +57,129 @@ fn count(db: &Connection, sql: &str) -> Result<i64> {
     Ok(db.query_row(sql, [], |r| r.get(0))?)
 }
 
+fn apply_group_operation(store: &Store, id: &str, action: Value) -> Result<()> {
+    let runner = serde_json::from_value(json!({"runner_id":"runner","host_id":"host","repos":[],
+        "agents":[],"slot_limit":1,"running_slots":1,"available_for_assignment":0}))?;
+    let op = serde_json::from_value(json!({"operation_id":id,"assignment_id":"assign",
+        "run_id":"run","action":action}))?;
+    for _ in 0..2 {
+        assert!(coordination::apply(
+            &store.db,
+            &runner,
+            &op,
+            &Default::default()
+        )?);
+    }
+    Ok(())
+}
+
+#[test]
+fn work_group_posts_wait_for_their_run_not_for_a_timer_or_a_report_receipt() -> Result<()> {
+    let (mut store, first) = setup()?;
+    let origin = "https://tend.example";
+    store.ingest_group_message(&first, "oc_test", input("older", true, "Other?", None))?;
+    store.ingest_group_message(&first, "oc_test", input("current", true, "Result?", None))?;
+    let question = |id| -> Result<String> {
+        Ok(store.db.query_row(
+            "SELECT local_id FROM issue_group_inbox WHERE provider_id=?",
+            [id],
+            |row| row.get(0),
+        )?)
+    };
+    let current = question("current")?;
+    let older = question("older")?;
+    store.db.execute(
+        "INSERT INTO task_runs(id,assignment_id,task_id,observation) VALUES('run','assign','task',?)",
+        [json!({"input_ids":[current],"turn_id":"turn","phase":{"state":"started"}}).to_string()],
+    )?;
+    store.db.execute(
+        "UPDATE issue_inputs SET run_id='run' WHERE id=?",
+        [&current],
+    )?;
+    let post = |reply: &str| json!({"kind":"post_issue_message","reply_to":reply,"text":"Result"});
+    apply_group_operation(&store, "copy", post(&current))?;
+    apply_group_operation(&store, "other-question", post(&older))?;
+    let other = store.group_outgoing(&first, origin)?.unwrap();
+    assert!(
+        matches!(other.body, OutgoingBody::Message {link, ..} if link.ends_with("other-question"))
+    );
+    store.group_outcome(other.seq, Some("om_other_question"))?;
+    assert!(store.group_outgoing(&first, origin)?.is_none());
+    apply_group_operation(
+        &store,
+        "report",
+        json!({"kind":"report_issue","summary":"Result","artifact_ids":[]}),
+    )?;
+    let report = store.group_outgoing(&first, origin)?.unwrap();
+    assert!(matches!(report.body, OutgoingBody::Report(_)));
+
+    store.db.execute(
+        "UPDATE task_runs SET observation=json_set(observation,'$.phase',json(?)) WHERE id='run'",
+        [r#"{"state":"stopped","outcome":"failed"}"#],
+    )?;
+    let copy = store.group_outgoing(&first, origin)?.unwrap();
+    assert!(matches!(copy.body, OutgoingBody::ReportCopy(seq) if seq == report.seq));
+    store.group_report_copy(copy.seq, report.seq)?;
+    assert_eq!(
+        store.group_outgoing(&first, origin)?.unwrap().key,
+        report.key
+    );
+    store.prepare_group_report(report.seq, &["Result".into()])?;
+    store.group_report_receipt(report.seq, 1, "om_report")?;
+    apply_group_operation(&store, "late-copy", post(&current))?;
+    let late = store.group_outgoing(&first, origin)?.unwrap();
+    assert!(matches!(late.body, OutgoingBody::ReportCopy(seq) if seq == report.seq));
+    store.group_report_copy(late.seq, report.seq)?;
+    assert!(store.group_outgoing(&first, origin)?.is_none());
+    store.change_group("issue", "stop", "stop", None)?;
+    let next = store.change_group("issue", "bind-next", "bind", Some("oc_next"))?;
+    store.activate_group(next["binding_id"].as_str().unwrap(), "oc_next")?;
+    let second = store.active_groups()?.pop().unwrap();
+    apply_group_operation(&store, "other-group", post(&current))?;
+    let independent = store.group_outgoing(&second, origin)?.unwrap();
+    assert!(matches!(independent.body, OutgoingBody::Message { .. }));
+    let retry = store.group_outgoing(&second, origin)?.unwrap();
+    assert_eq!((retry.seq, &retry.key), (independent.seq, &independent.key));
+    store.group_outcome(retry.seq, Some("om_other_group"))?;
+    Ok(())
+}
+
+#[test]
+fn identical_report_does_not_stand_in_for_a_multi_question_native_answer() -> Result<()> {
+    let (mut store, binding) = setup()?;
+    let mut inputs = Vec::<String>::new();
+    for (id, question) in [("om_one", "First?"), ("om_two", "Second?")] {
+        store.ingest_group_message(&binding, "oc_test", input(id, true, question, None))?;
+        inputs.push(store.db.query_row(
+            "SELECT local_id FROM issue_group_inbox WHERE provider_id=?",
+            [id],
+            |row| row.get(0),
+        )?);
+    }
+    let mut run: protocol::RunObservation = serde_json::from_value(json!({
+        "event_id":"start","assignment_id":"assign","task_id":"task","run_id":"run",
+        "thread_id":"thread","turn_id":"turn","input_ids":inputs,"phase":{"state":"started"}
+    }))?;
+    assert!(crate::store::run::apply(&store.db, "runner", &run)?);
+    apply_group_operation(
+        &store,
+        "report",
+        json!({"kind":"report_issue","summary":"Both answers","artifact_ids":[]}),
+    )?;
+    let report = store.group_outgoing(&binding, "origin")?.unwrap();
+    assert!(matches!(report.body, OutgoingBody::Report(_)));
+    store.prepare_group_report(report.seq, &["Both answers".into()])?;
+    store.group_report_receipt(report.seq, 1, "om_report")?;
+    run.event_id = "stop".into();
+    run.final_reply = Some("Both answers".into());
+    run.phase = serde_json::from_value(json!({"state":"stopped","outcome":"completed"}))?;
+    assert!(crate::store::run::apply(&store.db, "runner", &run)?);
+    let native = store.group_outgoing(&binding, "origin")?.unwrap();
+    assert!(matches!(native.body, OutgoingBody::Message {text,link,..}
+        if text == "Both answers" && link.ends_with("#message-stop")));
+    Ok(())
+}
+
 #[test]
 fn markdown_migration_keeps_queued_message_identity_and_payload() -> Result<()> {
     let (store, binding) = setup()?;

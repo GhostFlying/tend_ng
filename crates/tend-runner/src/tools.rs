@@ -35,15 +35,21 @@ pub fn catalogue(
     issue_feishu_group: bool,
     additional_work_delegation: bool,
     review_group_replies: bool,
+    independent_group_posts: bool,
 ) -> (&'static str, Vec<Value>) {
     let role = assignment.role();
-    let post = json!({
+    let mut post = json!({
         "type":"function", "name":POST,
         "description":"Post a note to the current Issue during a turn. A note on a child Issue also notifies its ancestors. Set reply_to to answer a specific message. Your final reply is shown automatically.",
         "inputSchema":{"type":"object","properties":{
             "text":{"type":"string"},"reply_to":{"type":"string"}
         },"required":["text"],"additionalProperties":false}
     });
+    if independent_group_posts && assignment.owns_root() {
+        post["inputSchema"]["properties"]["independent"] = json!({
+            "type":"boolean","description":"Set true for progress, acknowledgements or standalone replies that should reach the Issue work group during this turn. Omit when repeating a formal report: the group receives the report with its files instead."
+        });
+    }
     let link_pull = json!({
         "type": "function",
         "name": LINK_PULL,
@@ -466,6 +472,8 @@ struct ChildAnswer {
 struct Post {
     text: String,
     reply_to: Option<String>,
+    #[serde(default)]
+    independent: bool,
 }
 
 #[derive(Deserialize)]
@@ -632,6 +640,7 @@ pub fn action(
             Ok(WorkAction::PostIssueMessage {
                 text: post.text,
                 reply_to: post.reply_to,
+                independent: post.independent,
             })
         }
         FORWARD if run.assignment.owns_root() => {

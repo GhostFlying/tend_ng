@@ -799,6 +799,7 @@ impl Store {
                 applied_attention_withdrawals: Vec::new(),
                 issue_feishu_group,
                 review_group_replies: true,
+                independent_group_posts: true,
                 additional_work_delegation: true,
                 agent_categories: profile
                     .dynamic_categories
@@ -1136,6 +1137,7 @@ impl Store {
             applied_attention_withdrawals,
             issue_feishu_group,
             review_group_replies: true,
+            independent_group_posts: true,
             additional_work_delegation: true,
             agent_categories: catalogue.filter(|_| profile.dynamic_categories),
             workspace_reclaims,

@@ -567,6 +567,18 @@ impl Store {
                 "Forward a user message received by this Issue to one of its work children"
             );
         }
+        if matches!(
+            action,
+            WorkAction::PostIssueMessage {
+                independent: true,
+                ..
+            }
+        ) {
+            ensure!(
+                run.assignment.owns_root() && self.server_feature("independent_group_posts")?,
+                "Independent work-group posts require a top-level Owner and Server support"
+            );
+        }
         if let WorkAction::PostIssueMessage {
             reply_to: Some(reply),
             ..
@@ -1175,7 +1187,7 @@ mod feishu_group_tests {
     }
 
     #[test]
-    fn claimed_turn_accepts_one_offline_group_operation() -> Result<()> {
+    fn claimed_turn_gates_and_replays_offline_group_operations() -> Result<()> {
         let root = std::env::temp_dir().join(protocol::new_id());
         std::fs::create_dir(&root)?;
         let path = root.join("runner.json");
@@ -1235,6 +1247,7 @@ mod feishu_group_tests {
                 enabled,
                 false,
                 false,
+                false,
             )
             .1
             .iter()
@@ -1265,6 +1278,24 @@ mod feishu_group_tests {
                     r.get(0)
                 })?;
         assert_eq!(count, 1);
+        call.call_id = "progress".into();
+        call.turn_id = "turn".into();
+        call.tool = "tend_post_issue_message".into();
+        call.arguments = json!({"text":"Still checking.", "independent":true});
+        assert!(accept(&mut store, &call).is_err());
+        let enabled = serde_json::from_value(json!({
+            "assignments":[],"confirmed_receipts":[],"independent_group_posts":true
+        }))?;
+        store.apply_sync(&config, enabled, true)?;
+        let progress = accept(&mut store, &call)?.unwrap();
+        assert_eq!(progress, accept(&mut store, &call)?.unwrap());
+        assert!(matches!(
+            progress.action,
+            WorkAction::PostIssueMessage {
+                independent: true,
+                ..
+            }
+        ));
         std::fs::remove_dir_all(&root)?;
         Ok(())
     }

@@ -143,7 +143,8 @@ const ISSUE_GROUP_MARKDOWN_SCHEMA: i64 = 82;
 const REVIEW_GROUP_SCHEMA: i64 = 83;
 const TOKEN_MODEL_SAMPLE_SCHEMA: i64 = 84;
 const MAIN_PROCESSING_SCHEMA: i64 = 85;
-pub(crate) const SCHEMA_VERSION: i64 = MAIN_PROCESSING_SCHEMA;
+const GROUP_REPORT_COPIES_SCHEMA: i64 = 86;
+pub(crate) const SCHEMA_VERSION: i64 = GROUP_REPORT_COPIES_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -527,6 +528,9 @@ impl Store {
         }
         if version < MAIN_PROCESSING_SCHEMA && !tx.table_exists(None, "main_processing_inputs")? {
             tx.execute_batch(include_str!("store/main_processing.sql"))?;
+        }
+        if version < GROUP_REPORT_COPIES_SCHEMA {
+            tx.execute_batch(include_str!("store/feishu_groups/report_copies.sql"))?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

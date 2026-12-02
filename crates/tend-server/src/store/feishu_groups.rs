@@ -7,6 +7,7 @@ use protocol::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
+pub(crate) mod report_copies;
 pub(crate) mod review;
 
 pub(super) fn migrate(db: &Connection) -> Result<()> {
@@ -195,6 +196,7 @@ pub(crate) enum OutgoingBody {
         link: String,
     },
     Report(String),
+    ReportCopy(i64),
 }
 
 impl Store {
@@ -472,12 +474,14 @@ impl Store {
         let next = self
             .db
             .query_row(
-                "SELECT seq,send_key,kind,source,reply_id FROM issue_group_outbox o
+                "SELECT o.seq,send_key,kind,source,reply_id,d.run_id FROM issue_group_outbox o
+            LEFT JOIN issue_group_post_decisions d ON d.seq=o.seq
             WHERE binding=? AND provider_id IS NULL AND skipped=0 AND (retry_at IS NULL OR retry_at<=unixepoch())
+            AND (d.seq IS NULL OR (SELECT observation->>'$.phase.state' FROM task_runs WHERE id=d.run_id)='stopped')
             AND (reply_thread IS NULL OR NOT EXISTS(SELECT 1 FROM issue_group_outbox earlier
                 WHERE earlier.binding=o.binding AND earlier.reply_thread=o.reply_thread AND earlier.provider_id IS NULL
                   AND earlier.skipped=0 AND earlier.seq<o.seq))
-            ORDER BY retry_at IS NOT NULL,seq LIMIT 1",
+            ORDER BY retry_at IS NOT NULL,o.seq LIMIT 1",
                 [&binding.id],
                 |r| {
                     Ok((
@@ -486,13 +490,24 @@ impl Store {
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((seq, key, kind, source, reply_id)) = next else {
+        let Some((seq, key, kind, source, reply_id, candidate_run)) = next else {
             return Ok(None);
         };
+        if let Some(run) = candidate_run
+            && let Some(report) = report_copies::classify(&self.db, seq, &run)?
+        {
+            return Ok(Some(Outgoing {
+                seq,
+                key,
+                reply_id,
+                body: OutgoingBody::ReportCopy(report),
+            }));
+        }
         if kind == "report_parts" {
             return Ok(Some(Outgoing {
                 reply_id,
