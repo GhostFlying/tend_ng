@@ -50,6 +50,22 @@ impl Store {
         ORDER BY coalesce(b.last_assessed_at,0),p.due_at,p.seq LIMIT 1",params![owner,now],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
     }
 
+    pub fn board_recent_removals(&self, owner: &str, chat: &str) -> Result<Vec<Value>> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT item_id,todo_id,revision,removed_at_ms FROM feishu_todo_removals
+            WHERE owner_identity=?1 AND chat_id=?2 ORDER BY seq DESC LIMIT 20",
+            )?
+            .query_map(params![owner, chat], |r| {
+                Ok(
+                    json!({"item_id":r.get::<_,String>(0)?,"todo_id":r.get::<_,String>(1)?,
+            "revision":r.get::<_,i64>(2)?,"removed_at_ms":r.get::<_,i64>(3)?}),
+                )
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn board_remove_todo(
         &mut self,
         owner: &str,
@@ -83,7 +99,21 @@ impl Store {
         if n == 0 {
             return Ok(Change::Conflict);
         }
+        let decision = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT OR IGNORE INTO feishu_removal_sources
+            SELECT ?1,?2,e.value,?5 FROM feishu_board_versions v JOIN json_each(v.body,'$.todos') t
+            JOIN json_each(v.body,'$.evidence_ids') e
+            WHERE v.owner_identity=?1 AND v.chat_id=?2 AND v.item_id=?3 AND t.value->>'id'=?4
+              AND (t.value->>'assignment_source' IS NULL OR t.value->>'assignment_source'=e.value)",
+            params![owner, chat, item, todo, decision],
+        )?;
         retire_untracked(&tx, owner, chat)?;
+        // The old run cannot have seen this decision. Retain its still
+        // eligible inputs for a fresh assessment, including work on siblings.
+        // retire_untracked already retired ordinary inputs if this was the last todo.
+        tx.execute("UPDATE feishu_board_inputs SET state='queued',run_id=NULL WHERE owner_identity=?1 AND chat_id=?2 AND state='running'",params![owner,chat])?;
+        tx.execute("UPDATE feishu_board_runs SET state='superseded',finished_at=unixepoch() WHERE owner_identity=?1 AND chat_id=?2 AND state='running'",params![owner,chat])?;
         timing::commit(tx, clock)?;
         Ok(Change::Ok(()))
     }
@@ -104,10 +134,19 @@ pub(super) fn assessed_todos(
     previous: Option<&Value>,
     sources: &[&FeishuEvidence],
 ) -> Result<Vec<Value>> {
-    let decisions=db.prepare_cached("SELECT seq,removed_at_ms,last_run,item_id,todo_id FROM feishu_todo_removals
-        WHERE owner_identity=?1 AND chat_id=?2 AND (item_id=?3 OR seq=(SELECT max(seq) FROM feishu_todo_removals WHERE owner_identity=?1 AND chat_id=?2))
-        ORDER BY seq DESC")?.query_map(params![run.owner,run.chat_id,change.id],|r|Ok((
-            r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?
+    let decisions = db
+        .prepare_cached(
+            "SELECT seq,removed_at_ms,last_run,todo_id FROM feishu_todo_removals
+        WHERE owner_identity=?1 AND chat_id=?2 AND item_id=?3 ORDER BY seq DESC",
+        )?
+        .query_map(params![run.owner, run.chat_id, change.id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let generation: i64 = db.query_row(
         "SELECT rowid FROM feishu_board_runs WHERE id=?1",
@@ -142,31 +181,45 @@ pub(super) fn assessed_todos(
         }
         let specific = decisions
             .iter()
-            .find(|d| d.3 == change.id && d.4 == todo.id && d.0 > prior_decision);
-        if let Some((seq, removed_at, last_run, _, _)) = specific.or(decisions.first()) {
-            let fresh = todo.status == "open"
-                && (todo.assignee == "me" || todo.owner_next_step.is_some())
-                && generation > *last_run
+            .find(|d| d.3 == todo.id && d.0 > prior_decision);
+        // A previously known, independently identified sibling may acquire
+        // personal responsibility using evidence from before another removal.
+        // Only a new identity or one previously withheld needs alias checks.
+        let prior_block = old.and_then(|t| t["tracking_block"].as_i64());
+        let guard = if let Some(d) = specific {
+            Some((d.0, d.1, d.2))
+        } else if old.is_none() || prior_block.is_some() {
+            let anchors = if let Some(id) = &todo.assignment_source {
+                json!([id])
+            } else {
+                json!(change.evidence_ids)
+            };
+            db.query_row("SELECT seq,removed_at_ms,last_run FROM feishu_todo_removals WHERE owner_identity=?1 AND chat_id=?2
+                AND (seq=?3 OR item_id=?4 OR seq IN (SELECT decision FROM feishu_removal_sources
+                    WHERE owner_identity=?1 AND chat_id=?2 AND message_id IN (SELECT value FROM json_each(?5))))
+                ORDER BY seq DESC LIMIT 1",params![run.owner,run.chat_id,prior_block,change.id,anchors.to_string()],
+                |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?
+        } else {
+            None
+        };
+        if let Some((seq, removed_at, last_run)) = guard {
+            let fresh = generation > last_run
                 && assignment.is_some_and(|m| {
                     m.source
                         .created_millis
                         .unwrap_or(m.created_at.saturating_mul(1000))
-                        > *removed_at
+                        > removed_at
                 });
-            if fresh {
+            if fresh
+                && todo.status == "open"
+                && (todo.assignee == "me" || todo.owner_next_step.is_some())
+            {
                 if specific.is_some() {
                     value["tracking_after"] = json!(seq);
                 }
-            } else {
-                let existing: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM feishu_open_responsibilities WHERE
-                    owner_identity=?1 AND chat_id=?2 AND item_id=?3 AND todo_id=?4)",
-                    params![run.owner, run.chat_id, change.id, todo.id],
-                    |r| r.get(0),
-                )?;
-                if !existing {
-                    value["tracking_withheld"] = json!(true);
-                }
+            } else if specific.is_none() {
+                value["tracking_block"] = json!(seq);
+                value["tracking_withheld"] = json!(true);
             }
         }
         result.push(value);

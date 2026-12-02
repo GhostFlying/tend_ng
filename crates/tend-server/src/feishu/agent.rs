@@ -327,6 +327,7 @@ fn assess(store: &mut Store, reader: &Reader, config: &Config, run: &BoardRun) -
         "owner":owner,"chat_id":run.chat_id,"task_id":run.task_id,"run_id":run.id,
         "trigger_ids":run.triggers,"from":run.from,"through":run.through,
         "source_resume_boundary_ms":run.resumed_at_ms,"trigger_causes":run.causes,
+        "recent_manual_removals":store.board_recent_removals(&run.owner,&run.chat_id)?,
         "previous_error":run.previous_error,"resume_page":resume,"open_items":open_items,"more_open_items":open.len()>20
     })
     .to_string();
