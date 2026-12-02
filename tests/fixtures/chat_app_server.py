@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import sys
+import repo_ownership
 from provider_pricing import CASES as PRICING_CASES
 import time
 import uuid
@@ -68,6 +69,7 @@ cases[RECORD_FEISHU_QUEUE] = {"answer": "Recorded without a Task."}
 cases[START_ISSUE] = {"answer": "已经安排原 Issue 开工。"}
 cases[REGISTERED_REVIEW] = {"answer": "I’ve queued the read-only review."}
 cases["Is UnregisteredRepo in the list?"] = {"answer": "No, that repository is not registered."}
+cases.update({prompt: {} for prompt in repo_ownership.ANSWERS})
 cases[ISSUE_CHAT_REQUEST] = {"dispatch": True}
 cases[ISSUE_CHAT_RELAY] = {"answer": "我已把补充要求交给负责指南的 Agent。"}
 cases[WEB_REQUEST] = {"dispatch": True}
@@ -422,7 +424,7 @@ for line in sys.stdin:
                 assert "cannot admit or change work" in denied["error"]
             # Independent discussions may produce the same synthetic summary
             # text. A text match does not make the second delivery a replay.
-            if starts > 1 and not case.get("discussion_handoff"):
+            if starts > 1 and not case.get("discussion_handoff") and text != repo_ownership.DIRECTORY:
                 replay = json.loads(context.splitlines()[-1])
                 assert replay["kind"] == "replay" and replay["attempt_number"] == 2, replay
                 assert replay["source_message_id"]
@@ -658,6 +660,9 @@ for line in sys.stdin:
                                             params["clientUserMessageId"])
                     assert receipt["category"] == category and "parent_issue_id" not in receipt
                 answer = case["answer"]
+            elif text in repo_ownership.ANSWERS:
+                answer = repo_ownership.respond(text, lambda name, args: decision_tool(
+                    name, args, thread_id, turn_id, params["clientUserMessageId"]))
             elif text == REGISTERED_REVIEW:
                 decision_tool("tend_dispatch_issue", {
                     "title": "Review Lynx MR !75573",
