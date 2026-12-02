@@ -754,6 +754,10 @@ for line in sys.stdin:
                 notify("item/completed", threadId=thread_id, turnId=turn_id, item=item)
             notify("turn/completed", threadId=thread_id, turn={**turn, "items": []})
         case "thread/turns/list":
+            drop_history = release.with_suffix(".lose-board-history")
+            if drop_history.exists():
+                drop_history.unlink()
+                sys.exit(0)
             assert params["itemsView"] == "full"
             rows = database.execute(
                 "SELECT turn, held FROM turns WHERE thread_id = ? ORDER BY seq DESC",
@@ -765,6 +769,10 @@ for line in sys.stdin:
             turns = []
             for encoded, held in rows:
                 turn = json.loads(encoded)
+                if release.with_suffix(".partial-board-history").exists():
+                    turn["items"] = turn["items"][:1]
+                else:
+                    turn["itemsView"] = "full"
                 if held and not release.exists():
                     turn.update(status="inProgress", items=turn["items"][:1])
                 turns.append(turn)

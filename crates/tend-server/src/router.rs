@@ -407,14 +407,7 @@ fn consume_inputs(
         let process = client.process_identity()?;
         let number = if let Some(attempt) = attempt {
             if let Some(turn) = recover_attempt(client, &store, attempt, board.is_some())? {
-                finish_main_turn(
-                    client,
-                    &mut store,
-                    &input,
-                    &attempt.thread_id,
-                    &attempt.id,
-                    turn,
-                )?;
+                finish_main_turn(&mut store, &input, &attempt.id, turn, None)?;
                 continue;
             }
             if board.is_some() {
@@ -596,7 +589,13 @@ fn consume_inputs(
             }
             result => result?,
         };
-        finish_main_turn(client, &mut store, &input, &thread_id, &attempt_id, turn)?;
+        finish_main_turn(
+            &mut store,
+            &input,
+            &attempt_id,
+            turn,
+            Some((client, &thread_id)),
+        )?;
     }
     Ok(())
 }
@@ -1167,22 +1166,29 @@ fn recover_attempt(
 }
 
 fn finish_main_turn(
-    client: &mut Client,
     store: &mut Store,
     input: &Input,
-    thread: &str,
     attempt: &str,
     turn: Turn,
+    live: Option<(&mut Client, &str)>,
 ) -> Result<()> {
     if input.board_handoff.is_some()
         && matches!(turn.status, TurnStatus::Failed | TurnStatus::Interrupted)
     {
         // turn/completed can contain only the last reply. Ask for the full
         // original history before allowing a new execution of a failed input.
-        let history = client.find_turn(thread, Some(&turn.id), attempt);
-        let clean_failure = matches!(history, Ok(Some(ref original))
+        // A lost history response leaves the original attempt pending. Recovery
+        // reads it again before opening another turn and already has full history.
+        let history;
+        let original = if let Some((client, thread)) = live {
+            history = client.find_turn(thread, Some(&turn.id), attempt)?;
+            history.as_ref()
+        } else {
+            Some(&turn)
+        };
+        let clean_failure = matches!(original, Some(original)
             if original.status == turn.status
-            && original.items_view.as_deref().is_none_or(|view| view == "full")
+            && original.items_view.as_deref() == Some("full")
             && original.items.iter().any(|item| item["type"] == "userMessage" && item["clientId"] == attempt)
             && original.items.iter().all(|item| matches!(item["type"].as_str(),
                 Some("userMessage" | "agentMessage" | "reasoning"))));
