@@ -189,4 +189,4 @@ Server 兼容当前与上一代 Runner 通信协议。Server 升代前核对未�
 | **外部事实批次与等待** | 用 URL 或工作分支关联 PR，核对看板上的唯一关联、链接和 Server 已采集的状态。复用同一输入验证漏登记时只在工作 Task 终态且停妥后安排一次自动补查，重放沿原操作。再为不同层的 Agent 登记 `waitfor`，核对匹配事实直接到各原等待者。默认投递经 Runner 到 Issue Agent 或 Router。加入重复事件和旧候选结果，核对同一目标每批只唤醒一次、原事实均可查。等待期间 slot 可供其他工作使用，原 Task 保留目录占用并在原目录续跑。 |
 | **离线执行与同步恢复** | Runner 在断联时推进已领任务到约定终点，工具提交能取得本地回执。重连后仅用全量对账补齐完整留言、交付文件、结果和回执。重复同步产生一份可见结果。Runner 再次离线时，Server 仍可提供已同步的留言和文件，rollout 详情显示原 Runner 的读取状态。替换 session 后从原 Issue、输入和回执继续，资源释放依据实际停妥证据。 |
 
-先用一条 fixture 跑通 Router 从 Chat 接单、Issue Agent 委派、Work Agent 交付、Issue Agent 上报和 Router 在原话题回报，再补投递、等待和离线恢复。局部修改运行对应模块测试，共享接口变化验证受影响的边界。首期以少量端到端 fixture 和本地定向验证支撑迭代，CI 卡口在系统稳定后再定。
+先用一条 fixture 跑通 Router 从 Chat 接单、Issue Agent 委派、Work Agent 交付、Issue Agent 上报和 Router 在原话题回报，再补投递、等待和离线恢复。局部修改运行对应模块测试，共享接口变化验证受影响的边界。Tend NG 通过端到端 fixture、本地定向验证和必需的主干 PR 检查验收变更。 [主干 PR 与发布](engineering.md#主干-pr-与发布)

@@ -105,3 +105,9 @@ Runner 发起定期同步。外置 tsnet、LAN 和宿主机 `tailscaled` 共用�
 4. 在 devcontainer 验证真实 Codex 和独立进程，在部署环境核对实际配置的通道和预共享 token 鉴权。同机并行接替验证两代独立同步，以及后继在原 workspace 接续同一 Task 的下一次 Run。实际升代时，用前代 Runner 构建产物验证 Server 升级期间原 Task 可以继续并回传，定向验证越窗 Runner 使升级在切换前被拒绝。 [同机 Run 交接](server-runner.md#同机接替时的-run-交接) · [Server 升级兼容窗口](server-runner.md#server-升级兼容窗口)
 
 旧 Tend 的协议 7 离线执行、完整原件同步、精确 PR 等待和按 Issue 合并输入都可以作为实现候选。复用时按一期契约验证其行为。共享的故障 fixture 应验证原任务能继续、用户能看到结果、停妥能释放执行资源，以及原副作用有唯一可追踪的结算。 [离线执行](https://github.com/GhostFlying/tend/pull/391) · [原件同步](https://github.com/GhostFlying/tend/pull/390) · [精确 PR 条件](https://github.com/GhostFlying/tend/pull/406) · [主链故障测试](https://github.com/GhostFlying/tend/pull/307)
+
+## 主干 PR 与发布
+
+所有 Tend NG 主干变更通过面向 `main` 的 PR。GitHub 的 `Tend NG CI gate` 检查要求 Rust、Go、Web 作业全部成功。该规则对管理员和 Agent 同样生效，允许通过检查的分支在主干向前推进后合入；出现冲突时再更新分支并重新验证。工作分支只用 Rebase and merge 合入，主干保留线性历史。
+
+PR 验证使用只读仓库权限。合入后 Main CI 在实际主干 SHA 上重新运行检查、打包并发布对应 SHA 的 main-build 归档。部署控制器继续选取有成功主干 CI 和可用对应归档的版本。 [Main CI 工作流](../.github/workflows/main-ci.yml)

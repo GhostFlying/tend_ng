@@ -1,6 +1,8 @@
 name: Main CI
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
@@ -137,6 +139,7 @@ jobs:
           python3 -B tests/e2e/control.py target/release/tend-server target/release/tend target/release/tend-runner --backlog
           python3 -B tests/e2e/external_wait.py target/release/tend-server target/release/tend target/release/tend-runner --backlog
       - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main'
         with:
           name: ci-rust
           path: |
@@ -167,6 +170,7 @@ jobs:
       - run: go test ./...
       - run: go build -o tend-tsnet .
       - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main'
         with:
           name: ci-tsnet
           path: transport/tsnet/tend-tsnet
@@ -195,12 +199,29 @@ jobs:
       - run: pnpm --dir web test
       - run: pnpm --dir web build
       - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main'
         with:
           name: ci-web
           path: web/dist/
           if-no-files-found: error
           retention-days: 7
           overwrite: true
+
+  verify:
+    name: Tend NG CI gate
+    if: always()
+    needs: [rust, tsnet, web]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all validation jobs to succeed
+        env:
+          RUST_RESULT: ${{ needs.rust.result }}
+          TSNET_RESULT: ${{ needs.tsnet.result }}
+          WEB_RESULT: ${{ needs.web.result }}
+        run: |
+          test "$RUST_RESULT" = success
+          test "$TSNET_RESULT" = success
+          test "$WEB_RESULT" = success
 
   package:
     name: Package Linux deployment artifacts
