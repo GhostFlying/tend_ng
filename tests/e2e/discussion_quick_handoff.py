@@ -92,12 +92,22 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
             cli("chat", "send", fallback, "只同步手动编辑的结论。")
             failed_edit_job = cli("discussion", "handoff-now", fallback)["operation_id"]
             wait_state(fallback, "failed")
-            draft_id = cli("discussion", "draft-manual", fallback)["id"]
+            source_draft = cli("discussion", "draft-manual", fallback)["id"]
+            later = cli("chat", "send", fallback, "后到的独立请求。")["message_id"]
+            recovery = ("discussion", "draft-manual", fallback, "recovery-draft", "--from-draft", source_draft)
+            draft_id = cli(*recovery)["id"]
+            assert cli(*recovery)["id"] == draft_id
+            cli("discussion", "draft-manual", fallback, draft_id, error="HTTP 409")
+            cli("discussion", "draft-manual", unconfigured, "--from-draft", source_draft, error="HTTP 404")
             edited = json.dumps({"draft_id": draft_id, "goal": "手动结论", "decisions": "", "constraints": "",
                                  "authorization_end": "只同步"})
             edit_receipt = cli("discussion", "handoff", fallback, edited, "manual-recovery")
             assert edit_receipt["message_id"] and edit_receipt["handoff"]["operation_id"] == failed_edit_job
-            assert status(fallback)["request"]["generation"] == 2 and len(main_handoffs(fallback)) == 1
+            assert status(fallback, failed_edit_job)["request"]["generation"] == 2
+            assert status(fallback)["request"] is None
+            [delivered] = main_handoffs(fallback)
+            assert "只同步手动编辑的结论" in delivered["text"] and later not in delivered["text"]
+            assert "后到的独立请求" not in delivered["text"]
             assert cli("discussion", "handoff", fallback, edited, "manual-recovery") == edit_receipt
             draft_only = cli("discussion", "create")["chat_id"]
             draft = cli("discussion", "draft-manual", draft_only)["id"]
@@ -442,6 +452,24 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
                 assert sql(db, "SELECT count(*) FROM issue_admission_operations WHERE actor='router' AND issue_id=? AND action=?", issue, action) == [(1,)]
                 print(f"PASS lost native {action} receipt: alias and new native call read original receipt after user {reverse}; no extra Task or stop")
 
+            edit_chat = cli("discussion", "create")["chat_id"]
+            for name in ("sync-turn-started", "sync-tool-release"):
+                (home / name).unlink(missing_ok=True)
+            trigger_id = cli("chat", "send", edit_chat, "编辑先发送，稍后请求同步")["message_id"]
+            wait_for((home / "sync-turn-started").exists, bool)
+            draft = cli("discussion", "draft-manual", edit_chat)["id"]
+            confirmed = json.dumps({"draft_id":draft,"goal":"这份已确认的编辑应当送达","decisions":"",
+                                    "constraints":"","authorization_end":"只同步"})
+            join = cli("discussion", "handoff", edit_chat, confirmed, "edit-before-tool")
+            assert join["handoff"]["request"]["status"] == "queued" and not join["message_id"]
+            (home / "sync-tool-release").touch()
+            result = wait_state(edit_chat, "sent", join["handoff"]["operation_id"])
+            [sent_edit] = main_handoffs(edit_chat)
+            assert sent_edit["id"] == result["request"]["message_id"] and "这份已确认的编辑应当送达" in sent_edit["text"]
+            assert sql(db, "SELECT count(*) FROM chat_messages WHERE reply_to=?", trigger_id) == [(0,)]
+            assert cli("discussion", "handoff", edit_chat, confirmed, "edit-before-tool")["message_id"] == sent_edit["id"]
+            assert len(cli("discussion", "read", edit_chat)["handoffs"]) == 1
+            print("PASS elected manual body survives later same-turn language tool and an interrupted source")
             for click_first in (False, True):
                 sync_chat = cli("discussion", "create")["chat_id"]
                 for name in ("sync-turn-started", "sync-tool-release"):

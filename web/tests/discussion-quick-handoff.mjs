@@ -224,6 +224,62 @@ try {
       await sent.waitFor();
       assert.equal(mainCount(chat), 2);
       await page.getByText(/先前转交失败/).waitFor();
+      const retryChat = cli("discussion", "create", "保留原转交来源").chat_id;
+      const first = cli(
+        "chat",
+        "send",
+        retryChat,
+        "只同步第一次讨论的结论",
+      ).message_id;
+      const originalOp = cli(
+        "discussion",
+        "handoff-status",
+        retryChat,
+      ).operation_id;
+      writeFileSync(hold, "");
+      writeFileSync(fault, "");
+      cli("discussion", "handoff-now", retryChat, originalOp);
+      cli("discussion", "draft-manual", retryChat);
+      await page.goto(`${base}/discussions?chat=${retryChat}`);
+      await page
+        .getByRole("button", { name: "预览 / 编辑", exact: true })
+        .click();
+      const form = page.getByRole("dialog");
+      const goal = form.getByRole("textbox", { name: "目标", exact: true });
+      const send = form.getByRole("button", {
+        name: "发送到主 Chat",
+        exact: true,
+      });
+      await goal.fill("只同步第一次讨论的结论");
+      await send.click();
+      await form.getByText(/转交已排队/).waitFor();
+      cli("chat", "send", retryChat, "下一条输入另行处理");
+      rmSync(hold);
+      await form.getByText(/转交失败/).waitFor();
+      await form.getByRole("button", { name: "手动填写", exact: true }).click();
+      await goal.fill("恢复原讨论结论");
+      await send.click();
+      await form.getByText("已发送到主 Chat", { exact: true }).waitFor();
+      rmSync(fault);
+      const receipt = cli(
+        "discussion",
+        "handoff-status",
+        retryChat,
+        originalOp,
+      );
+      assert.equal(receipt.request.status, "sent");
+      assert.equal(
+        cli("discussion", "handoff-status", retryChat).request,
+        null,
+      );
+      const row = cli("chat", "read", "main").messages.find(
+        (m) => m.id === receipt.request.message_id,
+      );
+      assert.ok(
+        row.text.includes(first) && row.text.includes("恢复原讨论结论"),
+      );
+      assert.ok(!row.text.includes("下一条输入另行处理"));
+      assert.equal(mainCount(retryChat), 1);
       console.log(
         "PASS failed prior operation remains retryable while a fresh prompt can transfer after reload",
       );

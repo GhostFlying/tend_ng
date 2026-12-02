@@ -206,11 +206,17 @@ fn handle(service: &Service, store: &mut Store, request: &mut Request) -> Result
                 let Some(id) = input["operation_id"].as_str().filter(|id| valid_id(id)) else {
                     return Ok(api_error(400, "Valid operation ID required"));
                 };
+                let source = match input.get("source_draft_id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(id)) if valid_id(id) => Some(id.as_str()),
+                    _ => return Ok(api_error(400, "Valid source draft ID required")),
+                };
                 change(
                     store.request_discussion_draft(
                         chat,
                         id,
                         input["manual"].as_bool().unwrap_or(false),
+                        source,
                     )?,
                     |_| json!({"id":id}),
                 )

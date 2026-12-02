@@ -18,7 +18,7 @@ const USAGE: &str = "Usage:
   tend discussion attach <chat> worktree <issue-id> <task-id> <repo-id>
   tend discussion detach <chat> <reference-id>
   tend discussion draft <chat> [operation-id]
-  tend discussion draft-manual <chat> [operation-id]
+  tend discussion draft-manual <chat> [operation-id] [--from-draft <source-draft-id>]
   tend discussion draft-read <chat> [draft-id]
   tend discussion handoff-now <chat> [operation-id]
   tend discussion handoff-status <chat> [operation-id]
@@ -150,7 +150,18 @@ pub fn run(args: &[String]) -> Result<()> {
                         .map_or_else(|| req.clone(), |id| req.clone().query("id", id));
                     super::checked(req.call())?
                 }
-                ("draft" | "draft-manual", [] | [_]) => {
+                ("draft" | "draft-manual", args) => {
+                    let (rest, source) = match args {
+                        [prefix @ .., "--from-draft", source]
+                            if *command == "draft-manual"
+                                && valid_id(source)
+                                && prefix.len() <= 1 =>
+                        {
+                            (prefix, Some(*source))
+                        }
+                        [] | [_] => (args, None),
+                        _ => bail!("{USAGE}"),
+                    };
                     let id = rest
                         .first()
                         .map_or_else(protocol::new_id, |id| (*id).to_owned());
@@ -159,7 +170,7 @@ pub fn run(args: &[String]) -> Result<()> {
                         &http,
                         &format!("{path}/draft"),
                         &auth,
-                        &json!({"operation_id":id,"manual":*command == "draft-manual"}),
+                        &json!({"operation_id":id,"manual":*command == "draft-manual", "source_draft_id":source}),
                     )
                     .with_context(|| format!("discussion draft operation {id}"))?
                 }
