@@ -764,13 +764,7 @@ impl Store {
             && !request.drained
             && request.reclaim_receipts.is_empty()
             && backfill.is_none_or(|feature| feature.page.is_none())
-            && (!profile.codebase_review_comments
-                || !coordination::needs_serialized_wake(
-                    &self.db,
-                    &profile.runner_id,
-                    task,
-                    cutoff,
-                )?)
+            && !coordination::needs_serialized_wake(&self.db, &profile.runner_id, task, cutoff)?
         {
             // An issued contract and its pending Stop must be read from the
             // same snapshot. A retransmission can be the Runner's first copy.

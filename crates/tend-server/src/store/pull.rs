@@ -101,11 +101,17 @@ pub(super) fn bind(
     if pull.provider == PullProvider::Codebase {
         if pull.repository.starts_with("lynx/") {
             db.execute(
-                "INSERT OR IGNORE INTO review_group_watches(issue_id,url) VALUES(?,?)",
-                params![issue, url],
+                "INSERT OR IGNORE INTO review_group_watches(issue_id,url,follow_closed) VALUES(?,?,?)",
+                params![issue, url, inserted != 0],
             )?;
         }
         if inserted != 0 {
+            super::codebase_lifecycle::bind(
+                db,
+                issue,
+                &url,
+                prelink.and_then(|p| p.lifecycle_sample),
+            )?;
             super::codebase_comments::bind(db, issue, &url, prelink)?;
         } else if let Some(prelink) = prelink {
             // The link may have committed in another request while we were
@@ -220,17 +226,38 @@ impl Store {
             .optional()?)
     }
 
+    #[cfg(test)]
     pub fn observe_pull(
         &mut self,
         pull: &PullRef,
         observation: Result<(PullFacts, Vec<ExternalFact>), &'static str>,
     ) -> Result<()> {
+        self.finish_pull(pull, observation, None)
+    }
+
+    pub fn finish_pull(
+        &mut self,
+        pull: &PullRef,
+        observation: Result<(PullFacts, Vec<ExternalFact>), &'static str>,
+        sample: Option<i64>,
+    ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(sample) = sample
+            && tx.execute(
+                "UPDATE pulls SET due_at=unixepoch() WHERE url=?1
+                AND EXISTS(SELECT 1 FROM mr_latest_state WHERE url=?1 AND changed_sample>?2)",
+                params![pull.url(), sample],
+            )? != 0
+        {
+            tx.commit()?;
+            return Ok(());
+        }
         match &observation {
             Ok((facts, _)) => {
                 let refresh = facts.state == "open" || facts.ci.as_deref() == Some("pending")
+                    || (pull.provider == PullProvider::Codebase && tx.query_row("SELECT EXISTS(SELECT 1 FROM mr_state_links WHERE url=?)", [pull.url()], |row| row.get::<_,bool>(0))?)
                     || tx.query_row("SELECT EXISTS(SELECT 1 FROM external_watches WHERE url = ?1 AND state = 'active')
                                             OR EXISTS(SELECT 1 FROM external_routes WHERE url = ?1)",
                         [pull.url()], |row| row.get::<_, bool>(0))?;

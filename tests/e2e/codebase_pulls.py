@@ -108,7 +108,7 @@ def exercise(args, root, automatic):
                  "head_repository": source, "branch": branch},
             ]
             assert ongoing["run"].get("branches", []) == expected_branches, ongoing["run"]
-            known = wait_for(lambda: lookup(child, 73), lambda value: value and value["facts"])
+            known = wait_for(lambda: lookup(child, 73), lambda value: value and value["facts"] and value["facts"]["ci"] == "success")
             assert known["provider"] == "codebase" and known["number"] == 73
             assert known["repository"] == "example/guide" and known["observed_at"]
             assert known["observation_error"] is None
@@ -190,7 +190,7 @@ def exercise(args, root, automatic):
             unknown = wait_for(lambda: lookup(child, 74), lambda value: value["facts"])
             assert unknown["facts"]["ci"] is None and unknown["observation_error"] is None
             assert unknown["facts"]["state"] == "closed"
-            failed = wait_for(lambda: lookup(child, 76), lambda value: value["facts"])
+            failed = wait_for(lambda: lookup(child, 76), lambda value: value["facts"] and value["facts"]["ci"])
             assert failed["facts"]["ci"] == "failure"
             denied = wait_for(lambda: lookup(child, 99), lambda value: value["observation_error"])
             assert denied["observation_error"] == "not_accessible"

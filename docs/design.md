@@ -127,6 +127,7 @@ Codebase MR 关联和分支补查由 Server 通过本机部署的 `bytedcli` 只
 汇总时显示未知。Owner 可用 `event=cq, state=terminal, run_id=<CQ build ID>` 和 Codebase MR URL 登记一次本轮等待或订阅。
 Server 只检查明确登记的构建，核对所属 MR 后默认每 600 秒只读采集。新失败的节点尝试及独立的整轮终态使该 Task 的外部批次立即就绪。
 节点进度和用户补充不解除等待；重启或同机接替后仍由原 Task 接收。新构建须分别登记，不会误用上一轮的结果。Router 的显式条件仍只支持 GitHub。
+Codebase MR 的生命周期按直接关联分别建立基线。首次读到既有状态不投递；之后观察到关闭未合入、已合入或重新打开时，按 Issue 的固定窗口必送给责任 Owner。已结案 Issue 同样收件，沿现有 Run 生命周期决定重开，MR 事实本身不构成授权。[绑定基线与投递](plans/codebase-linked-lifecycle.md)
 Codebase MR 评审评论按每个直接关联的 Issue 分别基线、去重和投递。
 评论结束与否不取决于 MR 是否已合并或关闭。正文及定位是外部证据，不扩大收件 Agent 的授权。
 `tend pr watches` 可查询基线、待投数和重试原因。 [Codebase MR 评审评论必送](plans/codebase-review-comments.md)
@@ -137,7 +138,7 @@ Codebase MR 评审评论按每个直接关联的 Issue 分别基线、去重和�
 | --- | --- |
 | 命中有效的 `waitfor` | 经当前负责原 Task 接续的 Runner 直接交给登记等待的 Agent，每一层都适用。 |
 | 命中有明确收件人的订阅 | 沿原订阅投递给登记的 Agent。Router 由 Server 本地投递，其他角色经各自的 Runner 投递。 |
-| Codebase MR 新评审评论 | 经当前责任 Task 的 Runner 分别交给每个直接关联的 Issue，不转投顶层 Issue。 |
+| Codebase MR 状态变化或新评审评论 | 经当前责任 Task 的 Runner 分别交给每个直接关联的 Issue，不转投顶层 Issue。 |
 | 默认投递，已有 Issue 归属 | 经该 Issue 树所属 Runner 交给顶层 Issue Agent，保留关联的具体 Issue。 |
 | 默认投递，Issue 归属未定 | 进入 Server 本地的 Router 队列，由它判断如何关联和跟进。 |
 

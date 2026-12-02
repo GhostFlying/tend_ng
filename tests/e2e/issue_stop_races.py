@@ -228,13 +228,13 @@ def mixed_pages(server_bin, comments):
             db.execute("INSERT INTO codebase_comment_polls(url,due_at) VALUES(?,unixepoch()+600)", (CODEBASE,))
             db.execute("INSERT INTO codebase_comment_links(issue_id,url,baseline_at) VALUES('owner',?,unixepoch())", (CODEBASE,))
             due = time.time_ns() // 1_000_000 + 300_000
-            db.execute("INSERT INTO codebase_comment_batches(issue_id,due_at,retry_at) VALUES('owner',?,?)", (due, due))
+            db.execute("INSERT INTO codebase_comment_batches(issue_id,due_at,retry_at,receipt_batch_key) VALUES('owner',?,?,'batch')", (due, due))
             expected = [f"comment-{i:02}" for i in range(comments)]
             for label in expected:
                 fact = {"id": label, "source": "thread_comment", "repository": "fixture/project", "number": 1,
                         "url": CODEBASE, "created_at": "2026-11-26T00:00:00Z", "body": label}
                 db.execute("INSERT INTO codebase_comment_facts VALUES(?,?,?)", (CODEBASE, label, json.dumps(fact)))
-                db.execute("INSERT INTO codebase_comment_sightings(issue_id,url,comment_key,input_id) VALUES('owner',?,?,?)",
+                db.execute("INSERT INTO codebase_comment_sightings(issue_id,url,comment_key,input_id,window_key) VALUES('owner',?,?,?,'batch')",
                            (CODEBASE, label, label))
                 db.execute("INSERT INTO issue_input_order(input_id) VALUES(?)", (label,))
             add_child_fact(db, name, "child-2")

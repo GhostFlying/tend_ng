@@ -1381,8 +1381,10 @@ pub(super) fn pending_inputs_for(
              AND (?4 >= 2 OR json_extract(i.payload, '$.kind') NOT IN ('review_finished','review_requested'))
              AND (?6 OR json_extract(i.payload, '$.kind') != 'review_requested')
              AND (?8 OR i.payload->'fact'->>'event' IS NOT 'cq')
-             AND (i.payload->>'kind' != 'codebase_review_comment'
-                  OR (?7 AND ?4 >= 2 AND ({eligible})
+             AND (i.payload->>'kind' != 'codebase_review_comment' OR (?7 AND ?4 >= 2))
+             AND ((i.payload->>'kind' != 'codebase_review_comment'
+                   AND NOT EXISTS(SELECT 1 FROM mr_state_deliveries d WHERE d.input_id=i.id))
+                  OR (({eligible})
                       AND NOT EXISTS (
                           SELECT 1 FROM codebase_comment_batches b
                           WHERE b.issue_id=t.issue_id AND b.due_at=i.wake_at

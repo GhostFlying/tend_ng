@@ -26,6 +26,7 @@ pub(super) const CAN_RECEIVE: &str = "
 pub(super) struct PrelinkSnapshot {
     start: SnapshotStart,
     pub result: Snapshot,
+    pub(super) lifecycle_sample: Option<i64>,
 }
 
 pub(super) type Prelinks = std::collections::BTreeMap<String, PrelinkSnapshot>;
@@ -83,6 +84,30 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
          INSERT INTO codebase_comment_links(issue_id, url)
            SELECT l.issue_id, l.url FROM issue_pulls l JOIN codebase_comment_polls p ON p.url=l.url;",
     )?;
+    Ok(())
+}
+
+pub(super) fn migrate_windows(db: &Connection) -> Result<()> {
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('codebase_comment_sightings') WHERE name='window_key')", [], |r| r.get::<_,bool>(0))? {
+        return Ok(());
+    }
+    db.execute_batch("ALTER TABLE codebase_comment_sightings ADD COLUMN window_key TEXT;
+        ALTER TABLE codebase_comment_batches RENAME TO old_codebase_batches;
+        CREATE TABLE codebase_comment_batches (
+            issue_id TEXT NOT NULL REFERENCES issues(id), due_at INTEGER NOT NULL,
+            retry_at INTEGER NOT NULL, blocked TEXT, ordinary_task_id TEXT REFERENCES tasks(id),
+            github_task_id TEXT REFERENCES tasks(id), receipt_batch_key TEXT NOT NULL,
+            UNIQUE(issue_id,receipt_batch_key),
+            CHECK (ordinary_task_id IS NULL OR github_task_id IS NULL)
+        );
+        INSERT INTO codebase_comment_batches SELECT issue_id,due_at,retry_at,blocked,ordinary_task_id,
+            github_task_id,coalesce(receipt_batch_key,'window:'||due_at) FROM old_codebase_batches;
+        UPDATE codebase_comment_sightings AS s SET window_key=b.receipt_batch_key FROM codebase_comment_batches b
+            WHERE s.issue_id=b.issue_id AND s.queued_at IS NULL AND s.input_id IS NOT NULL;
+        DROP TABLE old_codebase_batches;
+        CREATE INDEX codebase_comment_batches_due ON codebase_comment_batches(retry_at,issue_id);
+        CREATE INDEX codebase_comment_batches_github ON codebase_comment_batches(github_task_id) WHERE github_task_id IS NOT NULL;
+        CREATE INDEX codebase_issue_windows ON codebase_comment_batches(issue_id,due_at);")?;
     Ok(())
 }
 
@@ -287,52 +312,56 @@ fn remember_for_issue(
     Ok(())
 }
 
-fn queue_window(db: &Connection, issue: &str) -> Result<()> {
+pub(super) fn queue_window(db: &Connection, issue: &str) -> Result<()> {
+    let now: i64 = db.query_row(&format!("SELECT {NOW}"), [], |r| r.get(0))?;
     // A staged ordinary window already became visible at its cutoff. New
     // observations must never add another input to that already released cohort.
     db.execute(
-        &format!(
-            "DELETE FROM codebase_comment_batches
-         WHERE issue_id=?1 AND ordinary_task_id IS NOT NULL AND due_at <= {NOW}"
-        ),
-        [issue],
+        "DELETE FROM codebase_comment_batches WHERE issue_id=?1 AND ordinary_task_id IS NOT NULL AND due_at <= ?2",
+        params![issue,now],
     )?;
     db.execute(&format!(
         "INSERT INTO codebase_comment_batches(issue_id, due_at, retry_at, ordinary_task_id, github_task_id, receipt_batch_key)
          WITH current_task(id) AS (
              SELECT t.id FROM tasks t WHERE t.issue_id=?1 AND ({CAN_RECEIVE})
                AND t.rowid=(SELECT max(latest.rowid) FROM tasks latest WHERE latest.issue_id=t.issue_id)
+               AND NOT EXISTS(SELECT 1 FROM codebase_comment_batches older
+                              WHERE older.issue_id=?1 AND older.due_at<=?4)
          ), windows(at, ordinary, github) AS (
-             SELECT {NOW} + ?2, NULL, NULL
+             SELECT ?4 + ?2, NULL, NULL
              UNION ALL SELECT due_at * 1000, NULL, task_id FROM external_batches
-               WHERE task_id IN current_task AND due_at * 1000 > {NOW}
+               WHERE task_id IN current_task AND due_at * 1000 > ?4
              UNION ALL SELECT wake_at, task_id, NULL FROM issue_inputs
-               WHERE task_id IN current_task AND run_id IS NULL AND wake_at > {NOW}
+               WHERE task_id IN current_task AND run_id IS NULL AND wake_at > ?4
          )
-         SELECT ?1, at, at, ordinary, github, ?3 FROM windows WHERE true
-         ORDER BY at, ordinary IS NULL, github IS NULL LIMIT 1
-         ON CONFLICT(issue_id) DO NOTHING"
-    ), params![issue, WINDOW, format!("codebase:{}", protocol::new_id())])?;
+         SELECT ?1, at, at, ordinary, github, ?3 FROM windows
+         WHERE NOT EXISTS(SELECT 1 FROM codebase_comment_batches WHERE issue_id=?1 AND due_at>?4)
+         ORDER BY at, ordinary IS NULL, github IS NULL LIMIT 1"
+    ), params![issue, WINDOW, format!("codebase:{}", protocol::new_id()),now])?;
+    let batch_key:String = db.query_row("SELECT receipt_batch_key FROM codebase_comment_batches WHERE issue_id=? AND due_at>? ORDER BY due_at LIMIT 1",
+        params![issue,now], |r|r.get(0))?;
+    db.execute("UPDATE codebase_comment_sightings SET window_key=?2 WHERE issue_id=?1 AND input_id IS NOT NULL AND queued_at IS NULL AND window_key IS NULL",params![issue,batch_key])?;
+    db.execute("UPDATE mr_state_deliveries SET window_key=?2 WHERE issue_id=?1 AND queued_at IS NULL AND window_key IS NULL",params![issue,batch_key])?;
     // An already staged ordinary window retains its deadline across a
     // legitimate successor. Don't stage later members back onto a Task that
     // was stopped after its earlier inputs moved on.
     db.execute(
         "UPDATE codebase_comment_batches AS b SET ordinary_task_id = t.id
          FROM tasks t JOIN tasks prior ON prior.issue_id=t.issue_id
-         WHERE b.issue_id=?1 AND t.issue_id=b.issue_id AND prior.id=b.ordinary_task_id
+         WHERE b.receipt_batch_key=?1 AND b.issue_id=?2 AND t.issue_id=b.issue_id AND prior.id=b.ordinary_task_id
            AND prior.status IN ('completed','failed','cancelled')
            AND t.status NOT IN ('completed','failed','cancelled')
            AND t.rowid > prior.rowid
            AND t.rowid=(SELECT max(latest.rowid) FROM tasks latest WHERE latest.issue_id=t.issue_id)",
-        [issue],
+        params![batch_key,issue],
     )?;
     let ordinary = db
         .query_row(
             &format!(
                 "SELECT ordinary_task_id, due_at, {RECEIPT_BATCH_KEY}
-              FROM codebase_comment_batches b WHERE issue_id=?1 AND ordinary_task_id IS NOT NULL"
+              FROM codebase_comment_batches b WHERE receipt_batch_key=?1 AND issue_id=?2 AND ordinary_task_id IS NOT NULL"
             ),
-            [issue],
+            params![batch_key,issue],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -349,8 +378,8 @@ fn queue_window(db: &Connection, issue: &str) -> Result<()> {
             // New members weren't staged. Keep them in the independent
             // durable queue instead of letting ordinary cleanup discard them.
             db.execute(
-                "UPDATE codebase_comment_batches SET ordinary_task_id=NULL WHERE issue_id=?1",
-                [issue],
+                "UPDATE codebase_comment_batches SET ordinary_task_id=NULL WHERE receipt_batch_key=?1 AND issue_id=?2",
+                params![batch_key,issue],
             )?;
         }
     }
@@ -424,9 +453,13 @@ impl Store {
         deadline: std::time::Instant,
     ) -> Result<PrelinkSnapshot> {
         let start = self.codebase_poll_started(pull)?;
+        let (lifecycle_sample, detail) = self.read_mr_detail(program, pull, deadline)?;
+        let result =
+            detail.and_then(|mr| crate::codebase_comments::snapshot(program, pull, deadline, &mr));
         Ok(PrelinkSnapshot {
             start,
-            result: crate::codebase_comments::snapshot(program, pull, deadline),
+            result,
+            lifecycle_sample,
         })
     }
 
@@ -434,19 +467,23 @@ impl Store {
         // A GitHub companion can only be published by the transaction releasing
         // that exact external batch, never by the independent scheduler.
         let sql = format!(
-            "SELECT issue_id FROM codebase_comment_batches c WHERE retry_at <= {NOW}
+            "SELECT issue_id,receipt_batch_key FROM codebase_comment_batches c WHERE retry_at <= {NOW}
              AND NOT EXISTS (SELECT 1 FROM external_batches b WHERE b.task_id=c.github_task_id)
+             AND NOT EXISTS (SELECT 1 FROM codebase_comment_batches prior
+                 WHERE prior.issue_id=c.issue_id AND prior.rowid<c.rowid)
              ORDER BY retry_at, issue_id LIMIT 1"
         );
-        if let Some(issue) = self
+        if let Some((issue, batch)) = self
             .db
-            .query_row(&sql, [], |row| row.get::<_, String>(0))
+            .query_row(&sql, [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .optional()?
         {
             let tx = self
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            release_issue(&tx, &issue)?;
+            release_batch(&tx, &issue, &batch)?;
             super::board::commit(tx)?;
         }
         Ok(())
@@ -462,16 +499,16 @@ pub(super) fn release_for_external_batch(
     db: &Connection,
     task: &str,
 ) -> Result<Option<SharedWake>> {
-    let issue = db
+    let batch = db
         .query_row(
-            "SELECT issue_id FROM codebase_comment_batches WHERE github_task_id=?1",
+            "SELECT issue_id,receipt_batch_key FROM codebase_comment_batches WHERE github_task_id=?1",
             [task],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)),
         )
         .optional()?;
-    match issue {
-        Some(issue) => {
-            let shared = release_issue(db, &issue)?;
+    match batch {
+        Some((issue, batch)) => {
+            let shared = release_batch(db, &issue, &batch)?;
             db.execute(
                 "UPDATE codebase_comment_batches SET github_task_id=NULL WHERE github_task_id=?1",
                 [task],
@@ -482,22 +519,16 @@ pub(super) fn release_for_external_batch(
     }
 }
 
-fn release_issue(db: &Connection, issue: &str) -> Result<Option<SharedWake>> {
-    let Some((due, staged, batch_key)) = db
+fn release_batch(db: &Connection, issue: &str, batch_key: &str) -> Result<Option<SharedWake>> {
+    let Some((due, staged)) = db
         .query_row(
             &format!(
-                "SELECT due_at, ordinary_task_id IS NOT NULL, {RECEIPT_BATCH_KEY}
+                "SELECT due_at, ordinary_task_id IS NOT NULL
                   FROM codebase_comment_batches b
-                  WHERE issue_id=?1 AND retry_at <= {NOW}"
+                  WHERE receipt_batch_key=?1 AND issue_id=?2 AND retry_at <= {NOW}"
             ),
-            [issue],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, bool>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
+            params![batch_key, issue],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
         )
         .optional()?
     else {
@@ -505,15 +536,19 @@ fn release_issue(db: &Connection, issue: &str) -> Result<Option<SharedWake>> {
     };
     if staged {
         db.execute(
-            "DELETE FROM codebase_comment_batches WHERE issue_id=?1",
-            [issue],
+            "DELETE FROM codebase_comment_batches WHERE receipt_batch_key=?1 AND issue_id=?2",
+            params![batch_key, issue],
         )?;
         return Ok(None);
     }
     if super::backlog::parked(db, issue)?
         && let Some(task) = coordination::latest_task(db, issue)?
     {
-        flush_for_task(db, &task)?;
+        stage_inputs(db, issue, &task, None, batch_key)?;
+        db.execute(
+            "DELETE FROM codebase_comment_batches WHERE receipt_batch_key=? AND issue_id=?",
+            params![batch_key, issue],
+        )?;
         return Ok(None);
     }
     let active = db
@@ -545,18 +580,18 @@ fn release_issue(db: &Connection, issue: &str) -> Result<Option<SharedWake>> {
         .unwrap_or(false);
     let Some(task) = target.filter(|_| usable) else {
         db.execute(
-            &format!("UPDATE codebase_comment_batches SET retry_at={NOW}+15000, blocked='awaiting_responsible_task' WHERE issue_id=?1"),
-            [issue],
+            &format!("UPDATE codebase_comment_batches SET retry_at={NOW}+15000, blocked='awaiting_responsible_task' WHERE receipt_batch_key=?1 AND issue_id=?2"),
+            params![batch_key,issue],
         )?;
         return Ok(None);
     };
     anyhow::ensure!(
-        stage(db, issue, &task, due, &batch_key)?,
+        stage(db, issue, &task, due, batch_key)?,
         "Codebase recipient changed inside release"
     );
     db.execute(
-        "DELETE FROM codebase_comment_batches WHERE issue_id=?1",
-        [issue],
+        "DELETE FROM codebase_comment_batches WHERE receipt_batch_key=?1 AND issue_id=?2",
+        params![batch_key, issue],
     )?;
     Ok(Some(SharedWake { task, at: due }))
 }
@@ -576,17 +611,16 @@ fn stage(db: &Connection, issue: &str, task: &str, due: i64, batch_key: &str) ->
 pub(super) fn flush_for_task(db: &Connection, task: &str) -> Result<()> {
     // Only the latest Task can act as the inbox for an Issue. This path
     // records readiness even while scheduling is fenced or unassigned.
-    let batch = db.query_row(
+    let batches = db.prepare(
         &format!("SELECT b.issue_id, {RECEIPT_BATCH_KEY}
          FROM codebase_comment_batches b JOIN tasks t ON t.issue_id=b.issue_id
-         WHERE t.id=?1 AND t.rowid=(SELECT max(latest.rowid) FROM tasks latest WHERE latest.issue_id=t.issue_id)"),
-        [task], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-    ).optional()?;
-    if let Some((issue, batch_key)) = batch {
+         WHERE t.id=?1 AND t.rowid=(SELECT max(latest.rowid) FROM tasks latest WHERE latest.issue_id=t.issue_id) ORDER BY b.due_at"),
+    )?.query_map([task], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (issue, batch_key) in batches {
         stage_inputs(db, &issue, task, None, &batch_key)?;
         db.execute(
-            "DELETE FROM codebase_comment_batches WHERE issue_id=?1",
-            [&issue],
+            "DELETE FROM codebase_comment_batches WHERE receipt_batch_key=?1 AND issue_id=?2",
+            params![batch_key, issue],
         )?;
     }
     Ok(())
@@ -602,10 +636,10 @@ fn stage_inputs(
     let mut rows = db.prepare(
         "SELECT s.input_id, f.fact FROM codebase_comment_sightings s JOIN codebase_comment_facts f
            ON f.url=s.url AND f.comment_key=s.comment_key
-         WHERE s.issue_id=?1 AND s.input_id IS NOT NULL AND s.queued_at IS NULL ORDER BY s.rowid",
+         WHERE s.issue_id=?1 AND s.window_key=?2 AND s.input_id IS NOT NULL AND s.queued_at IS NULL ORDER BY s.rowid",
     )?;
     let pending = rows
-        .query_map([issue], |row| {
+        .query_map([issue, batch_key], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -644,7 +678,7 @@ fn stage_inputs(
             [&input.input_id],
         )?;
     }
-    Ok(())
+    super::codebase_lifecycle::stage(db, issue, task, due, batch_key)
 }
 
 pub(super) fn reattach_stopped(db: &Connection, target: &str) -> Result<()> {
@@ -655,7 +689,10 @@ pub(super) fn reattach_stopped(db: &Connection, target: &str) -> Result<()> {
          WHERE run_id IS NULL AND id IN (
            SELECT s.input_id FROM tasks target
            JOIN issues i ON i.id=target.issue_id AND i.state != 'cancelled'
-           JOIN codebase_comment_sightings s ON s.issue_id=i.id AND s.queued_at IS NOT NULL
+           JOIN (
+               SELECT issue_id,input_id FROM codebase_comment_sightings WHERE queued_at IS NOT NULL
+               UNION ALL SELECT issue_id,input_id FROM mr_state_deliveries WHERE queued_at IS NOT NULL
+           ) s ON s.issue_id=i.id
            WHERE target.id=?1
              AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=target.issue_id)
              AND target.rowid=(SELECT max(t.rowid) FROM tasks t WHERE t.issue_id=i.id)
@@ -690,7 +727,12 @@ pub(super) fn status(db: &Connection, issue: &str) -> Result<Vec<Value>> {
                 b.due_at > {NOW},
                 (SELECT state='cancelled' FROM issues WHERE id=link.issue_id)
          FROM codebase_comment_links link JOIN codebase_comment_polls poll ON poll.url=link.url
-         LEFT JOIN codebase_comment_batches b ON b.issue_id=link.issue_id
+         LEFT JOIN codebase_comment_batches b ON b.rowid=(SELECT w.rowid FROM codebase_comment_batches w
+             WHERE w.issue_id=link.issue_id AND EXISTS(SELECT 1 FROM codebase_comment_sightings s
+                 LEFT JOIN issue_inputs received ON received.id=s.input_id
+                 WHERE s.issue_id=link.issue_id AND s.url=link.url AND s.input_id IS NOT NULL
+                   AND coalesce(s.window_key,received.review_comment_batch_key)=w.receipt_batch_key
+                   AND received.run_id IS NULL) ORDER BY w.rowid LIMIT 1)
          WHERE link.issue_id=?1 ORDER BY link.rowid",
     ))?;
     query.query_map(params![issue, super::runner::FRESH_SECONDS], |row| {
@@ -837,7 +879,11 @@ mod tests {
     }
 
     fn prelink(start: SnapshotStart, result: Snapshot) -> PrelinkSnapshot {
-        PrelinkSnapshot { start, result }
+        PrelinkSnapshot {
+            start,
+            result,
+            lifecycle_sample: None,
+        }
     }
 
     fn issues(db: &Connection) -> Result<()> {
@@ -853,6 +899,83 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn lifecycle_fences_inflight_reads_and_commits_each_binding_once() -> Result<()> {
+        use super::super::codebase_lifecycle as lifecycle;
+        let temp = Temp::new();
+        let store = Store::initialize(&temp.0)?;
+        issues(&store.db)?;
+        let mr = pull();
+        super::super::pull::bind(&store.db, "root", &mr, None)?;
+        let older = lifecycle::start(&store.db)?;
+        let baseline = lifecycle::start(&store.db)?;
+        lifecycle::observe(&store.db, &mr.url(), baseline, "closed")?;
+        let before_link = lifecycle::start(&store.db)?;
+        let mut snapshot = prelink(store.codebase_poll_started(&mr)?, Err("unavailable"));
+        snapshot.lifecycle_sample = Some(baseline);
+        super::super::pull::bind(&store.db, "child", &mr, Some(&snapshot))?;
+        lifecycle::observe(&store.db, &mr.url(), older, "open")?;
+        assert_eq!(
+            super::super::codebase_lifecycle::status(&store.db, "root")?[0]["baseline"],
+            "closed"
+        );
+        super::super::pull::bind(&store.db, "later", &mr, None)?;
+        for _ in 0..2 {
+            lifecycle::observe(&store.db, &mr.url(), before_link, "open")?;
+        }
+        drop(store);
+        let mut store = Store::initialize(&temp.0)?;
+        assert_eq!(
+            super::super::codebase_lifecycle::status(&store.db, "later")?[0]["state"],
+            "baseline_pending"
+        );
+        let merged = lifecycle::start(&store.db)?;
+        for _ in 0..2 {
+            lifecycle::observe(&store.db, &mr.url(), merged, "merged")?;
+        }
+        store.finish_pull(&mr, Err("late_ci_timeout"), Some(before_link))?;
+        assert_eq!(store.due_pull(PullProvider::Codebase)?, Some(mr));
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT observation_error FROM pulls", [], |row| row
+                    .get::<_, Option<String>>(0))?,
+            None
+        );
+        let deliveries: Vec<(String,String,i64)> = store.db.prepare(
+            "SELECT issue_id,group_concat(f.fact->>'state'),count(DISTINCT input_id)
+             FROM (SELECT * FROM mr_state_deliveries ORDER BY rowid) d JOIN external_facts f ON f.id=d.fact_id GROUP BY issue_id ORDER BY issue_id"
+        )?.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(
+            deliveries,
+            [
+                ("child".into(), "open,merged".into(), 2),
+                ("root".into(), "open,merged".into(), 2)
+            ]
+        );
+        assert_eq!(
+            super::super::codebase_lifecycle::status(&store.db, "later")?[0]["baseline"],
+            "merged"
+        );
+        store.db.execute_batch("UPDATE codebase_comment_batches SET due_at=1,retry_at=1;
+            CREATE TEMP TRIGGER fail_queue AFTER INSERT ON issue_inputs BEGIN SELECT raise(ABORT,'fixture failure'); END;")?;
+        assert!(store.release_codebase_comments().is_err());
+        assert_eq!(
+            store.db.query_row(
+                "SELECT count(*) FROM mr_state_deliveries WHERE queued_at IS NOT NULL",
+                [],
+                |row| row.get::<_, i64>(0)
+            )?,
+            0
+        );
+        store.db.execute_batch("DROP TRIGGER fail_queue")?;
+        for _ in 0..3 {
+            store.release_codebase_comments()?;
+        }
+        assert_eq!(store.db.query_row("SELECT count(*) FROM issue_inputs JOIN mr_state_deliveries ON id=input_id WHERE queued_at IS NOT NULL", [], |row|row.get::<_,i64>(0))?, 4);
+        Ok(())
+    }
+
     fn pending(db: &Connection) -> Result<Vec<(String, String)>> {
         let mut stmt = db.prepare(
             "SELECT issue_id, comment_key FROM codebase_comment_sightings
@@ -861,6 +984,170 @@ mod tests {
         Ok(stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[test]
+    fn overdue_window_after_restart_releases_only_its_original_members() -> Result<()> {
+        use super::super::codebase_lifecycle as lifecycle;
+        let temp = Temp::new();
+        let mr = pull();
+        let store = Store::initialize(&temp.0)?;
+        issues(&store.db)?;
+        super::super::pull::bind(&store.db, "root", &mr, None)?;
+        for state in ["open", "closed"] {
+            lifecycle::observe(&store.db, &mr.url(), lifecycle::start(&store.db)?, state)?;
+        }
+        store.db.execute(
+            "UPDATE codebase_comment_batches SET due_at=1,retry_at=1",
+            [],
+        )?;
+        drop(store);
+        let mut store = Store::initialize(&temp.0)?;
+        lifecycle::observe(&store.db, &mr.url(), lifecycle::start(&store.db)?, "open")?;
+        assert_eq!(
+            store.db.query_row(
+                "SELECT count(DISTINCT window_key) FROM mr_state_deliveries",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+        store.release_codebase_comments()?;
+        assert_eq!(
+            store.db.query_row(
+                "SELECT group_concat(payload->'fact'->>'state') FROM issue_inputs",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "closed"
+        );
+        assert_eq!(
+            store.db.query_row(
+                "SELECT count(*) FROM codebase_comment_batches WHERE due_at>unixepoch()*1000",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        flush_for_task(&store.db, "root-task")?;
+        assert_eq!(
+            store.db.query_row(
+                "SELECT count(DISTINCT review_comment_batch_key) FROM issue_inputs",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migration_keeps_unreleased_comment_windows_scoped_to_each_issue() -> Result<()> {
+        let mut store = Store::initialize(std::path::Path::new(":memory:"))?;
+        issues(&store.db)?;
+        let mr = pull();
+        for issue in ["root", "child"] {
+            super::super::pull::bind(
+                &store.db,
+                issue,
+                &mr,
+                Some(&prelink(store.codebase_poll_started(&mr)?, Ok(vec![]))),
+            )?;
+        }
+        observe(
+            &mut store,
+            &mr,
+            Ok(vec![comment("before-upgrade", "2026-11-26T09:00:00Z")]),
+        )?;
+        store.db.execute_batch("ALTER TABLE codebase_comment_sightings DROP COLUMN window_key;
+            DROP TABLE codebase_comment_batches;
+            CREATE TABLE codebase_comment_batches(issue_id TEXT PRIMARY KEY,due_at INTEGER,retry_at INTEGER,
+                blocked TEXT,ordinary_task_id TEXT,github_task_id TEXT,receipt_batch_key TEXT);
+            INSERT INTO codebase_comment_batches(issue_id,due_at,retry_at) VALUES('root',1,1),('child',1,1);")?;
+        migrate_windows(&store.db)?;
+        store.release_codebase_comments()?;
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM codebase_comment_batches", [], |row| {
+                    row.get::<_, i64>(0)
+                })?,
+            1
+        );
+        store.release_codebase_comments()?;
+        assert_eq!(store.db.query_row("SELECT count(DISTINCT task_id) FROM issue_inputs WHERE review_comment_batch_key='window:1'",[],|row|row.get::<_,i64>(0))?,2);
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_owner_receives_overdue_prefix_before_later_mr_windows() -> Result<()> {
+        use super::super::codebase_lifecycle as lifecycle;
+        let mut store = Store::initialize(std::path::Path::new(":memory:"))?;
+        issues(&store.db)?;
+        let mr = pull();
+        let newer = PullRef {
+            number: 74,
+            ..pull()
+        };
+        for pull in [&mr, &newer] {
+            super::super::pull::bind(
+                &store.db,
+                "later",
+                pull,
+                Some(&prelink(store.codebase_poll_started(pull)?, Ok(vec![]))),
+            )?;
+        }
+        for state in ["open", "closed"] {
+            lifecycle::observe(&store.db, &mr.url(), lifecycle::start(&store.db)?, state)?;
+        }
+        let comment = comment("first", "2026-11-26T09:00:00Z");
+        observe(&mut store, &mr, Ok(vec![comment.clone()]))?;
+        store.db.execute(
+            "UPDATE codebase_comment_batches SET due_at=1,retry_at=1",
+            [],
+        )?;
+        store.release_codebase_comments()?;
+        store.db.execute(
+            "INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+            VALUES('recovered','later','implementation','waiting','[]','[]')",
+            [],
+        )?;
+        lifecycle::observe(&store.db, &mr.url(), lifecycle::start(&store.db)?, "open")?;
+        observe(
+            &mut store,
+            &newer,
+            Ok(vec![CodebaseReviewComment {
+                url: newer.url(),
+                number: 74,
+                ..comment
+            }]),
+        )?;
+        let watches = status(&store.db, "later")?;
+        assert_eq!(watches[0]["batch_due_at_ms"], 1);
+        assert!(watches[1]["batch_due_at_ms"].as_i64().unwrap() > 1);
+        assert!(watches[1]["delivery_blocked"].is_null());
+        store.db.execute(
+            "UPDATE codebase_comment_batches SET due_at=2,retry_at=2 WHERE due_at!=1",
+            [],
+        )?;
+        store.release_codebase_comments()?;
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM issue_inputs", [], |r| r
+                    .get::<_, i64>(0))?,
+            0
+        );
+        store.db.execute(
+            "UPDATE codebase_comment_batches SET retry_at=1 WHERE due_at=1",
+            [],
+        )?;
+        store.release_codebase_comments()?;
+        store.release_codebase_comments()?;
+        let states = store.db.prepare("SELECT payload->'fact'->>'state' FROM issue_inputs WHERE payload->>'kind'='external_fact' ORDER BY rowid")?
+            .query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(states, ["closed", "open"]);
+        Ok(())
     }
 
     #[test]
@@ -1202,8 +1489,8 @@ mod tests {
         );
         store.db.execute(
             &format!(
-                "INSERT INTO codebase_comment_batches(issue_id,due_at,retry_at,ordinary_task_id)
-                       VALUES ('root',{NOW}+{WINDOW},{NOW}+{WINDOW},'root-task')"
+                "INSERT INTO codebase_comment_batches(issue_id,due_at,retry_at,ordinary_task_id,receipt_batch_key)
+                       VALUES ('root',{NOW}+{WINDOW},{NOW}+{WINDOW},'root-task','later-batch')"
             ),
             [],
         )?;
@@ -1292,6 +1579,13 @@ mod tests {
 
     #[test]
     fn codebase_runner_sync_cannot_overtake_an_in_flight_ordinary_companion() -> Result<()> {
+        for supports_comments in [true, false] {
+            in_flight_companion(supports_comments)?;
+        }
+        Ok(())
+    }
+
+    fn in_flight_companion(supports_comments: bool) -> Result<()> {
         let dir = Temp::new();
         let mut store = Store::initialize(&dir.0)?;
         let mr = pull();
@@ -1299,7 +1593,7 @@ mod tests {
         assigned(&store.db, "root-task", "accepted")?;
         let request: protocol::RunnerSync = serde_json::from_value(json!({
             "protocol":2, "profile":{"runner_id":"runner","host_id":"host","repos":[],"agents":[],
-                 "slot_limit":1,"running_slots":0,"available_for_assignment":0,"codebase_review_comments":true},
+                 "slot_limit":1,"running_slots":0,"available_for_assignment":0,"codebase_review_comments":supports_comments},
             "receipts":[],
         }))?;
         store.db.execute(
@@ -1319,6 +1613,10 @@ mod tests {
             &mr,
             Ok(vec![comment("new", "2026-11-26T09:00:00Z")]),
         )?;
+        for state in ["open", "closed"] {
+            let sample = super::super::codebase_lifecycle::start(&store.db)?;
+            super::super::codebase_lifecycle::observe(&store.db, &mr.url(), sample, state)?;
+        }
         coordination::enqueue(
             &store.db,
             "root-task",
@@ -1358,7 +1656,13 @@ mod tests {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ));
         let reply = receive.recv()??.expect("sync succeeded");
-        assert_eq!(reply.inputs.len(), 2);
+        assert_eq!(reply.inputs.len(), if supports_comments { 3 } else { 2 });
+        assert!(
+            reply
+                .inputs
+                .iter()
+                .any(|row| matches!(row.input.cause, IssueInputCause::ExternalFact { .. }))
+        );
         Ok(())
     }
 
@@ -1703,6 +2007,10 @@ mod tests {
             store
                 .db
                 .execute_batch("UPDATE pulls SET facts='{}', observed_at=123, due_at=NULL")?;
+            store.db.execute_batch(
+                "DROP TABLE mr_state_deliveries; DROP TABLE mr_state_links;
+                DROP TABLE mr_latest_state; DROP TABLE mr_read_clock;",
+            )?;
             drop_schema(&store.db)?;
             crate::store::discussion::remove_quick_handoff_and_title_schema(&store.db)?;
             crate::store::remove_token_usage_overview_schema(&store.db)?;
@@ -1718,7 +2026,8 @@ mod tests {
         );
         assert_eq!(
             store.db.query_row(
-                "SELECT count(*) FROM pulls WHERE observed_at=123 AND due_at IS NULL",
+                "SELECT count(*) FROM pulls WHERE observed_at=123 AND ((provider='github' AND due_at IS NULL)
+                     OR (provider='codebase' AND due_at<=unixepoch()))",
                 [],
                 |row| row.get::<_, i64>(0)
             )?,

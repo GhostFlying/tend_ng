@@ -389,7 +389,16 @@ export function IssueDeliveryRow({
   const mr = kind === "codebase_review_comment";
   const external = kind === "external_fact";
   const cq = external && observation.event === "cq";
+  const linkedMr =
+    external && observation.event === "pull"
+      ? /^https:\/\/code\.byted\.org\/.+\/merge_requests\/(\d+)$/.exec(url)
+      : null;
   const state = text(observation.state);
+  const mrState: Record<string, string> = {
+    open: "重新打开",
+    closed: "关闭未合入",
+    merged: "已合入",
+  };
   const cqState: Record<string, string> = {
     node_failure: "节点失败",
     failure: "构建失败",
@@ -398,11 +407,13 @@ export function IssueDeliveryRow({
   };
   const title = mr
     ? `Codebase !${String(comment.number ?? "")} · 评审评论`
-    : cq
-      ? `Codebase CQ #${text(observation.run_id)} · ${cqState[state] ?? state}`
-      : external
-        ? `GitHub ${observation.event === "ci" ? "CI" : "PR"} · ${fact.error ? "观察失败" : state}`
-        : (titles[kind] ?? "业务投递");
+    : linkedMr
+      ? `Codebase !${linkedMr[1]} · ${mrState[state] ?? state}`
+      : cq
+        ? `Codebase CQ #${text(observation.run_id)} · ${cqState[state] ?? state}`
+        : external
+          ? `GitHub ${observation.event === "ci" ? "CI" : "PR"} · ${fact.error ? "观察失败" : state}`
+          : (titles[kind] ?? "业务投递");
   const body = mr
     ? text(comment.body)
     : cq
@@ -470,7 +481,7 @@ export function IssueDeliveryRow({
         <>
           {href && (
             <a href={href} rel="noreferrer">
-              {cq ? "打开原 MR" : "打开原 PR"}
+              {cq || linkedMr ? "打开原 MR" : "打开原 PR"}
             </a>
           )}
           {body && kind !== "artifact_available" && (

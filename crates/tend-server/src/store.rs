@@ -5,6 +5,7 @@ mod backlog;
 mod board;
 pub(crate) mod categories;
 mod codebase_comments;
+mod codebase_lifecycle;
 pub(crate) mod control;
 mod coordination;
 mod cq;
@@ -150,7 +151,8 @@ const GROUP_REPORT_COPIES_SCHEMA: i64 = 86;
 const ISSUE_INPUT_STEER_SCHEMA: i64 = 87;
 const CQ_WATCH_SCHEMA: i64 = 88;
 const FEISHU_BOARD_SCHEMA: i64 = 89;
-pub(crate) const SCHEMA_VERSION: i64 = FEISHU_BOARD_SCHEMA;
+const MR_LIFECYCLE_SCHEMA: i64 = 90;
+pub(crate) const SCHEMA_VERSION: i64 = MR_LIFECYCLE_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -555,6 +557,11 @@ impl Store {
         if version < FEISHU_BOARD_SCHEMA {
             feishu_board::migrate(&tx)?;
             feishu::migrate_board_scan(&tx)?;
+        }
+        if version < MR_LIFECYCLE_SCHEMA {
+            codebase_lifecycle::migrate(&tx)?;
+            codebase_comments::migrate_windows(&tx)?;
+            feishu_groups::review::migrate_link_scope(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

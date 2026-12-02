@@ -22,7 +22,9 @@ SELECT p.id, t.issue_id AS target_issue, coalesce(sender.issue_id,source.id) AS 
     CASE WHEN m.entry_seq IS NOT NULL THEN e.kind ELSE 'input' END AS entry_kind,
     CASE WHEN m.entry_seq IS NOT NULL THEN e.source_key
          WHEN p.payload->>'kind'='external_fact' AND p.payload->>'fact_id' IS NOT NULL
-             THEN json_array(CASE p.payload->'fact'->>'event' WHEN 'cq' THEN 'cq' ELSE 'github' END,p.payload->>'fact_id')
+             THEN json_array(CASE WHEN p.payload->'fact'->>'event'='cq' THEN 'cq'
+                 WHEN p.payload->'fact'->>'url' LIKE 'https://code.byted.org/%' THEN 'codebase_pull'
+                 ELSE 'github' END,p.payload->>'fact_id')
          WHEN p.payload->>'kind'='codebase_review_comment'
              THEN json_array('codebase',p.payload->'comment'->>'url',
                  p.payload->'comment'->>'source',p.payload->'comment'->>'id')

@@ -17,20 +17,41 @@ const MAX_PAGES: usize = 10;
 
 pub(super) type Query<T> = Result<T, &'static str>;
 
-pub fn observe(program: &OsStr, pull: &PullRef) -> Query<PullFacts> {
-    let number = pull.number.to_string();
-    let response = request(program, &["mr", "get", &number, "-R", &pull.repository])?;
+pub(super) fn provider_id(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| value.as_u64().map(|number| number.to_string()))
+}
+
+pub(super) fn validate_detail(response: &Value, pull: &PullRef) -> Query<()> {
     let mr = &response["merge_request"];
-    if response["repository"]["path"] != pull.repository || mr["Number"] != pull.number {
+    if response["repository"]["path"] != pull.repository
+        || mr["Number"] != pull.number
+        || (!mr["TargetRepoId"].is_null()
+            && !provider_id(&mr["TargetRepoId"])
+                .is_some_and(|target| Some(target) == provider_id(&response["repository"]["id"])))
+    {
         return Err("invalid_response");
     }
-    let state = match mr["Status"].as_str() {
-        Some("open") => "open",
-        Some("merged") => "merged",
-        Some("closed") => "closed",
-        _ => return Err("invalid_response"),
-    };
-    let mut facts = PullFacts {
+    Ok(())
+}
+
+pub(super) fn lifecycle_state(response: &Value, pull: &PullRef) -> Query<&'static str> {
+    validate_detail(response, pull)?;
+    match response["merge_request"]["Status"].as_str() {
+        Some("open") => Ok("open"),
+        Some("merged") => Ok("merged"),
+        Some("closed") => Ok("closed"),
+        _ => Err("invalid_response"),
+    }
+}
+
+pub(super) fn detail_facts(response: &Value, pull: &PullRef) -> Query<PullFacts> {
+    let state = lifecycle_state(response, pull)?;
+    let mr = &response["merge_request"];
+    Ok(PullFacts {
         title: mr["Title"].as_str().ok_or("invalid_response")?.to_owned(),
         state: state.to_owned(),
         draft: mr["Draft"].as_bool().ok_or("invalid_response")?,
@@ -43,8 +64,12 @@ pub fn observe(program: &OsStr, pull: &PullRef) -> Query<PullFacts> {
             .filter(|_| state == "merged")
             .map(str::to_owned),
         ci: None,
-    };
+    })
+}
 
+pub fn observe(program: &OsStr, pull: &PullRef, response: &Value) -> Query<PullFacts> {
+    let number = pull.number.to_string();
+    let mut facts = detail_facts(response, pull)?;
     let checks = request(
         program,
         &[
@@ -58,7 +83,7 @@ pub fn observe(program: &OsStr, pull: &PullRef) -> Query<PullFacts> {
             "--no-step-logs",
         ],
     )?;
-    facts.ci = match ci_summary(&checks, pull, &response, &facts.head_sha) {
+    facts.ci = match ci_summary(&checks, pull, response, &facts.head_sha) {
         Some(CiSummary::Failure) => Some("failure"),
         Some(CiSummary::Pending) => Some("pending"),
         Some(CiSummary::NeedsSuccessEvidence(count)) => {
@@ -77,7 +102,7 @@ pub fn observe(program: &OsStr, pull: &PullRef) -> Query<PullFacts> {
                     &number,
                 ],
             )?;
-            confirms_ci_success(&list, pull, &response, &facts.head_sha, count).then_some("success")
+            confirms_ci_success(&list, pull, response, &facts.head_sha, count).then_some("success")
         }
         None => None,
     }

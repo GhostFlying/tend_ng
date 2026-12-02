@@ -28,6 +28,9 @@ def denied(code):
 
 def mr(number, branch, source="201"):
     state = {73: "merged", 74: "closed", 76: "closed"}.get(number, "open")
+    state_file = root / f"mr-state-{number}"
+    if state_file.exists():
+        state = state_file.read_text().strip()
     return {
         "Id": f"801{number}", "Number": number, "Title": f"Synthetic merge request {number}", "Status": state,
         "Draft": number == 204, "SourceBranchName": branch, "SourceRepoId": source,
@@ -122,12 +125,18 @@ else:
             denied("AuthRequired")
         branch = (root / "recorded-branch").read_text() if number in (204, 206) else "fixture/guide"
         merge_request = mr(number, branch)
+        if (root / f"deny-after-detail-{number}").exists():
+            (root / f"deny-mr-{number}").touch()
+        if (root / f"wrong-target-{number}").exists():
+            merge_request["TargetRepoId"] = "other-repository"
         if number == 206:
             merge_request.update(SourceRepoId="902", SourceRepository={"Path": "fork/guide"})
         data = {"repository": repo, "merge_request": merge_request,
                 "version": {"Number": 2, "SourceCommitId": "a" * 40}}
     else:
         assert args[5:] == ["--commit", "a" * 40, "--no-step-logs"]
+        if (root / f"denied-checks-{number}").exists():
+            denied("AuthRequired")
         if (root / f"timeout-checks-{number}").exists():
             time.sleep(30)
             raise AssertionError("observation deadline did not terminate the process")

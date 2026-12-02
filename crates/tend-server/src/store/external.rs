@@ -680,6 +680,7 @@ impl Store {
             })
             .collect::<Result<Vec<_>>>()?;
         watches.extend(super::codebase_comments::status(&self.db, issue)?);
+        watches.extend(super::codebase_lifecycle::status(&self.db, issue)?);
         Ok(watches)
     }
 }

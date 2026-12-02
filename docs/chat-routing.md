@@ -132,7 +132,7 @@ Web 的业务投递时间线在同一游标内展示实际持久入队的输入�
 
 Issue 详情页标题下可以直接创建或打开工作群。Web、CLI 与 Owner 共用 Server 的工作群绑定；创建请求不发 Issue 留言，也不放行 Owner 待办。页面按 Server 受理和群链接显示进度；停止同步不移除已有链接。在工作属性中，每个 MR 只展示该 Issue 在此 MR 下已发现的评审群。[详情页与隔离验证](plans/issue-feishu-group-entry.md)
 
-一个 Issue 最多由 Tend 创建一个工作群，停止后再次创建会接回该群。配置专属群 Bot 后，Server 用 `dev-lynx cq change show --repo <lynx 仓库> --change <iid>` 逐个核对开放 Issue 直接关联的 MR，定期重查空结果和已发现群。专属群配置的 `cq_cli` 可指定命令路径。Server 在本人身份下将专属应用加入评审群，检查机器人实际成员状态。审批中保留原邀请。群状态接口的 `review_groups` 列出 MR、群和失败原因。评审群从发现时刻起收件。
+一个 Issue 最多由 Tend 创建一个工作群，停止后再次创建会接回该群。配置专属群 Bot 后，Server 用 `dev-lynx cq change show --repo <lynx 仓库> --change <iid>` 核对直接关联的 Lynx MR，定期重查空结果和已发现群。新关联不区分 MR 创建者或关联入口，Issue 结案也能发现稍后出现的群；不因升级追扫此前已结案的旧绑定，取消期间不发现新群。专属群配置的 `cq_cli` 可指定命令路径。Server 在本人身份下将专属应用加入评审群，检查机器人实际成员状态。审批中保留原邀请。群状态接口的 `review_groups` 列出 MR、群和失败原因。评审群从发现时刻起收件。
 
 评审回复、报告和 Attention 通过来源 Issue 消息 ID 回到原飞书消息的话题。多个来源的 Run 可逐条指定 `reply_to`；无法唯一归属的输出保存在 Tend。共享评审群依赖 MR 链接、父消息或已识别的话题确定唯一归属。真人 @ 只改变排队速度。Owner 可调查、评价和回话，因意见产生的代码或 MR 修改需要本人已明确授权该意见或方案。本人可以在原 Chat、Issue 或相应群中引用原件作决定。[实施和隔离验收](plans/codebase-review-groups.md)
 

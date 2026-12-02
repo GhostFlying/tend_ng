@@ -1088,6 +1088,92 @@ fn review_binding(store: &mut Store, issue: &str, number: i64, chat: &str) -> Re
 }
 
 #[test]
+fn branch_discovery_and_later_direct_link_watch_the_same_existing_review_room() -> Result<()> {
+    let (mut store, _) = setup()?;
+    let raw = "https://code.byted.org/lynx/template-assembler/merge_requests/17";
+    let pull = protocol::PullRef::parse(raw).unwrap();
+    store
+        .db
+        .execute("UPDATE issues SET state='closed' WHERE id='issue'", [])?;
+    let branch = protocol::WorkBranch {
+        repo_id: "fixture".into(),
+        provider: pull.provider,
+        repository: pull.repository.clone(),
+        head_repository: "lynx/other-author".into(),
+        branch: "work".into(),
+    };
+    let request = crate::store::discovery::Pending {
+        id: "discovered".into(),
+        issue: "issue".into(),
+        branches: vec![branch.clone()],
+    };
+    store.db.execute(
+        "INSERT INTO pull_discoveries(operation_id,issue_id,task_id,automatic,state,branches)
+        VALUES('discovered','issue','task',1,'pending',?)",
+        [serde_json::to_string(&request.branches)?],
+    )?;
+    store.finish_discovery(
+        &request,
+        &[protocol::BranchResult {
+            branch,
+            state: "linked".into(),
+            url: Some(raw.into()),
+        }],
+        std::ffi::OsStr::new("/bin/false"),
+    )?;
+    assert_eq!(store.due_review_group_watch()?.as_deref(), Some(raw));
+    store.observe_review_groups(raw, Ok(&Default::default()))?;
+    assert!(store.due_review_group_watch()?.is_none());
+    let link = protocol::LinkPull {
+        operation_id: "later".into(),
+        url: raw.into(),
+    };
+    for _ in 0..2 {
+        store.link_pull("child", &link, &pull, None)?;
+    }
+    store
+        .db
+        .execute("UPDATE issues SET state='closed' WHERE id='child'", [])?;
+    assert_eq!(store.due_review_group_watch()?.as_deref(), Some(raw));
+    for _ in 0..2 {
+        store.observe_review_groups(raw, Ok(&["oc_existing".to_owned()].into()))?;
+    }
+    for issue in ["issue", "child"] {
+        let status = store.issue_group_view(issue)?;
+        let groups = status["review_groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["chat_id"], "oc_existing");
+        assert_eq!(groups[0]["mr_url"], raw);
+    }
+    store.db.execute_batch(
+        "ALTER TABLE review_group_watches DROP COLUMN follow_closed;
+        UPDATE issues SET state='open' WHERE id='child';",
+    )?;
+    review::migrate_link_scope(&store.db)?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM review_group_watches WHERE issue_id='child' AND follow_closed=1"
+        )?,
+        1
+    );
+    store.db.execute_batch(
+        "UPDATE review_group_watches SET due_at=0;
+        UPDATE issues SET state='cancelled' WHERE id='child';",
+    )?;
+    assert!(store.due_review_group_watch()?.is_none());
+    store.observe_review_groups(raw, Ok(&["oc_other".into()].into()))?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_group_bindings WHERE chat_id='oc_other'"
+        )?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
 fn shared_review_room_requires_consistent_mr_and_thread_and_retries_keep_one_recipient()
 -> Result<()> {
     let (mut store, _) = setup()?;

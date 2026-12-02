@@ -53,7 +53,7 @@ def comment(number, item_id, body, **fields):
     }
 
 
-def seed(root):
+def seed(root, *, owners_only=False):
     with closing(sqlite3.connect(root / "server.sqlite")) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         source = db.execute(
@@ -79,6 +79,8 @@ def seed(root):
                        "VALUES(?,?,'fixture',?,'accepted',0)", (claim, task, json.dumps(contract)))
             db.execute("UPDATE tasks SET current_assignment=? WHERE id=?", (claim, task))
 
+        if owners_only:
+            return
         first = comment(73, "same-original", FIRST, username="reviewer", created_at="2026-11-30T13:19:06Z")
         second = comment(73, "same-inline", SECOND, display_name="示例评审者",
                          created_at="2026-11-30T13:22:51Z", comment_url=f"{MR}#fixture-comment")

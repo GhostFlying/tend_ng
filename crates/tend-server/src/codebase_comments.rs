@@ -1,4 +1,4 @@
-use crate::codebase::{Query, read_json, request_until};
+use crate::codebase::{Query, provider_id as id, read_json, validate_detail};
 use protocol::{
     CodebaseCommentDiff, CodebaseCommentPosition, CodebaseCommentSource, CodebaseReviewComment,
     PullRef,
@@ -19,21 +19,10 @@ pub(crate) fn link_deadline() -> Instant {
 
 const INCOMPLETE: &str = "incomplete_comment_snapshot";
 
-pub(crate) fn snapshot(program: &OsStr, pull: &PullRef, deadline: Instant) -> Snapshot {
-    let number = pull.number.to_string();
-    let mr = request_until(
-        program,
-        &["mr", "get", &number, "-R", &pull.repository],
-        deadline,
-    )?;
+pub(crate) fn snapshot(program: &OsStr, pull: &PullRef, deadline: Instant, mr: &Value) -> Snapshot {
+    validate_detail(mr, pull)?;
     let repo = id(&mr["repository"]["id"]).ok_or("invalid_response")?;
     let mr_id = id(&mr["merge_request"]["Id"]).ok_or("invalid_response")?;
-    if mr["repository"]["path"] != pull.repository
-        || mr["merge_request"]["Number"] != pull.number
-        || id(&mr["merge_request"]["TargetRepoId"]).is_some_and(|target| target != repo)
-    {
-        return Err("invalid_response");
-    }
 
     // These are the only raw actions the observer can issue. Both are read-only,
     // even though Codebase dispatches its action-based API by HTTP POST.
@@ -75,16 +64,6 @@ pub(crate) fn snapshot(program: &OsStr, pull: &PullRef, deadline: Instant) -> Sn
         (threads.join().expect("comment CLI reader"), events)
     });
     parse(pull, &repo, &mr_id, &threads?, &events?)
-}
-
-fn id(value: &Value) -> Option<String> {
-    // Keep provider string IDs verbatim (including leading zeros). Never
-    // coerce large numeric IDs through floating point.
-    value
-        .as_str()
-        .filter(|text| !text.trim().is_empty())
-        .map(str::to_owned)
-        .or_else(|| value.as_u64().map(|number| number.to_string()))
 }
 
 fn optional_text(value: &Value) -> Option<String> {

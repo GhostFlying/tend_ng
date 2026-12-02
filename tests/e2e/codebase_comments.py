@@ -143,6 +143,8 @@ def exercise(args, root):
     post_restart = comment("post-restart", "Written while both processes were away")
     write(73, snapshot(old))
     write(74, EMPTY)
+    state_file = root / "mr-state-73"
+    state_file.write_text("open")
 
     with start_server():
         with start_runner():
@@ -160,6 +162,7 @@ def exercise(args, root):
             # Capture a new comment for both recipients while the child Run is
             # still open. It shares the provider timestamp of the old ID.
             started = int(time.time() * 1000)
+            state_file.write_text("closed")
             write(73, snapshot(old, inline))
             force_observe()
             wait_for(pending, lambda rows: len(rows) == 2)
@@ -178,8 +181,10 @@ def exercise(args, root):
                 for turn in turns for item in turn["inputs"]))
             [flushed] = comment_turns()
             assert flushed["issue"] == child
-            assert [item["kind"] for item in flushed["inputs"]] == [KIND, "issue_message"]
-            first_delivery = flushed["inputs"][0]
+            assert [item["kind"] for item in flushed["inputs"]] == ["external_fact", KIND, "issue_message"]
+            lifecycle, first_delivery, _ = flushed["inputs"]
+            assert lifecycle["mode"] == "required" and lifecycle["fact"]["state"] == "closed"
+            assert lifecycle["fact"]["url"] == MR + "73" and lifecycle["child_issue_id"] == child
             assert first_delivery["comment"]["id"] == "inline"
             assert batches() == {parent: due[parent]}
             wait_for(lambda: sql("SELECT run_id IS NOT NULL FROM issue_inputs WHERE id=?",
@@ -241,7 +246,7 @@ def exercise(args, root):
         assert observed()[1] is None
         for issue in (parent, child):
             links = cli("pr", "list", issue)
-            assert any(link["url"] == MR + "73" and link["facts"]["state"] == "merged" for link in links), links
+            assert any(link["url"] == MR + "73" and link["facts"]["state"] == "closed" for link in links), links
         assert comment_turns() == [flushed]
 
         # Advance only the isolated ledger, after verifying the real 300s
@@ -263,6 +268,13 @@ def exercise(args, root):
         seen = {first_delivery["input_id"]}
         for turn in turns:
             issue = turn["issue"]
+            transitions = [row for row in turn["inputs"] if row["kind"] == "external_fact"]
+            if issue == parent:
+                [other] = transitions
+                assert other["fact_id"] == lifecycle["fact_id"] and other["child_issue_id"] == parent
+                assert other["input_id"] != lifecycle["input_id"] and other["watch_id"] != lifecycle["watch_id"]
+            else:
+                assert not transitions
             inputs = [row for row in turn["inputs"] if row["kind"] == KIND]
             ids = {row["comment"]["id"] for row in inputs}
             expected = {"inline", "reply", "note-1", "post-restart"}
@@ -300,6 +312,9 @@ def exercise(args, root):
         wait_for(observed, lambda row: row[2] > 0)
         assert len(comment_turns()) == 3 and not batches()
         assert len(pending()) == 9
+        delivered = [row["input_id"] for turn in runner_turns() for row in turn["inputs"]
+                     if row["kind"] == "external_fact" and row["fact"]["url"] == MR + "73"]
+        assert sorted(delivered) == sorted([lifecycle["input_id"], other["input_id"]])
         assert not sql("SELECT * FROM pragma_foreign_key_check")
 
     log = [json.loads(line) for line in (root / "codebase-reads").read_text().splitlines()]

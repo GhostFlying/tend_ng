@@ -115,6 +115,16 @@ print("Updated Time: 2026-01-01")
             inputs = [i for line in (root / "review-inputs.jsonl").read_text().splitlines() for i in json.loads(line)]
             assert [i["message"]["owner_source"]["conversation_id"] for i in inputs] == ["oc_review_a","oc_review_b"]
             assert all(i["message"]["owner_source"]["origin"] == "feishu_participant" for i in inputs)
+        saved = json.loads((root / "review-members.json").read_text())
+        assert saved == {**members, "oc_review_a": "joined", "oc_review_b": "joined"}
+        (root / "review-members.json").write_text(json.dumps({**saved, "oc_denied": "outside"}))
+        with start():
+            rows = wait_for(status, lambda rows: any(r["chat_id"] == "oc_denied" and r["state"] == "active"
+                                                      and not r["last_error"] for r in rows), timeout=48)
+            assert len(rows) == 4
+            assert json.loads((root / "review-members.json").read_text())["oc_denied"] == "joined"
+            assert sql(provider, "SELECT count(*) FROM calls WHERE method='POST' "
+                       "AND path='/open-apis/im/v1/chats/oc_review_a/members'") == [(1,)]
 
 
 if __name__ == "__main__":

@@ -14,14 +14,25 @@ pub fn spawn(mut store: Store, provider: PullProvider, program: OsString) {
                 let Some(pull) = store.due_pull(provider)? else {
                     return Ok(false);
                 };
+                let mut sample = None;
                 let observation = match pull.github() {
                     Some(github_pull) => {
                         let watched = store.watched_ci_heads(&github_pull)?;
                         github::observe(&program, &github_pull, &watched)
                     }
-                    None => codebase::observe(&program, &pull).map(|facts| (facts, Vec::new())),
+                    None => {
+                        let (read, detail) = store.read_mr_detail(
+                            &program,
+                            &pull,
+                            Instant::now() + codebase::TIMEOUT,
+                        )?;
+                        sample = read;
+                        detail
+                            .and_then(|detail| codebase::observe(&program, &pull, &detail))
+                            .map(|facts| (facts, Vec::new()))
+                    }
                 };
-                store.observe_pull(&pull, observation)?;
+                store.finish_pull(&pull, observation, sample)?;
                 Ok::<_, anyhow::Error>(true)
             })();
             match result {
@@ -42,11 +53,10 @@ pub fn spawn_comments(mut store: Store, program: OsString) {
                     return Ok(false);
                 };
                 let started = store.codebase_poll_started(&pull)?;
-                let observation = codebase_comments::snapshot(
-                    &program,
-                    &pull,
-                    Instant::now() + codebase::TIMEOUT,
-                );
+                let deadline = Instant::now() + codebase::TIMEOUT;
+                let (_, detail) = store.read_mr_detail(&program, &pull, deadline)?;
+                let observation = detail
+                    .and_then(|mr| codebase_comments::snapshot(&program, &pull, deadline, &mr));
                 store.observe_codebase_comments(&pull, &observation, started)?;
                 Ok::<_, anyhow::Error>(true)
             })();

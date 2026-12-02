@@ -31,6 +31,17 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(in crate::store) fn migrate_link_scope(db: &Connection) -> Result<()> {
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_group_watches') WHERE name='follow_closed')", [], |r|r.get::<_,bool>(0))? {
+        db.execute_batch("ALTER TABLE review_group_watches ADD COLUMN follow_closed INTEGER NOT NULL DEFAULT 0;
+            INSERT INTO review_group_watches(issue_id,url,follow_closed)
+            SELECT l.issue_id,l.url,1 FROM issue_pulls l JOIN issues i ON i.id=l.issue_id
+            JOIN pulls p ON p.url=l.url WHERE i.state='open' AND p.provider='codebase' AND p.repository GLOB 'lynx/*'
+            ON CONFLICT(issue_id,url) DO UPDATE SET follow_closed=1;")?;
+    }
+    Ok(())
+}
+
 pub(super) fn status(db: &Connection, issue: &str) -> Result<Value> {
     let mut stmt = db.prepare("SELECT w.url,b.chat_id,b.state,coalesce(b.last_error,w.error),b.id
         FROM review_group_watches w LEFT JOIN issue_group_bindings b
@@ -141,7 +152,8 @@ impl Store {
             .query_row(
                 "SELECT l.url FROM pulls p JOIN issue_pulls l ON l.url=p.url JOIN issues i ON i.id=l.issue_id
                  LEFT JOIN review_group_watches w ON w.issue_id=l.issue_id AND w.url=l.url
-                 WHERE p.provider='codebase' AND p.repository GLOB 'lynx/*' AND i.state='open'
+                 WHERE p.provider='codebase' AND p.repository GLOB 'lynx/*'
+                   AND (i.state='open' OR (i.state='closed' AND w.follow_closed=1))
                    AND coalesce(w.due_at,0)<=unixepoch() ORDER BY coalesce(w.due_at,0),l.url LIMIT 1",
                 [],
                 |r| r.get(0),
@@ -158,8 +170,8 @@ impl Store {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT OR IGNORE INTO review_group_watches(issue_id,url)
-            SELECT l.issue_id,l.url FROM issue_pulls l JOIN issues i ON i.id=l.issue_id
+            "INSERT OR IGNORE INTO review_group_watches(issue_id,url,follow_closed)
+            SELECT l.issue_id,l.url,1 FROM issue_pulls l JOIN issues i ON i.id=l.issue_id
             WHERE l.url=? AND i.state='open'",
             [url],
         )?;
@@ -168,7 +180,7 @@ impl Store {
                 tx.execute("INSERT OR IGNORE INTO issue_group_bindings(id,issue_id,review_url,chat_id,state)
                     SELECT lower(hex(randomblob(16))),w.issue_id,w.url,?2,'pending'
                     FROM review_group_watches w JOIN issues i ON i.id=w.issue_id
-                    WHERE w.url=?1 AND i.state='open'",params![url,chat])?;
+                    WHERE w.url=?1 AND (i.state='open' OR (i.state='closed' AND w.follow_closed=1))",params![url,chat])?;
             }
         }
         tx.execute(
