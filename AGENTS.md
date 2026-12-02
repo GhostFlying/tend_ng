@@ -35,14 +35,14 @@
 ## 开发与验证
 
 - Server、Runner 和 CLI 用独立 Rust 构建入口，tsnet 用独立 Go 进程。Server 和每个 Runner 各用自己的 SQLite WAL 库。开发和验证在 devcontainer 中完成，Web 工具链沿用旧 Tend 的基线。 [基础选型](docs/engineering.md#基础技术栈)
-- 测试用固定输入和 App Server 输出 fixture。局部修改跑定向模块测试，共享接口变化验证受影响的边界。少量端到端测试用真实 Server、Runner 和临时 workspace，核对用户可读的结果、原身份、实际副作用和资源释放。首期以本地定向验证支撑迭代，CI 卡口在稳定后确定。 [实现顺序与验证范围](docs/engineering.md#实现顺序与验证范围)
+- 测试用固定输入和 App Server 输出 fixture。局部修改跑定向模块测试，共享接口变化验证受影响的边界。少量端到端测试用真实 Server、Runner 和临时 workspace，核对用户可读的结果、原身份、实际副作用和资源释放。Tend NG 的主干 PR 还须通过 Rust、Go 和 Web 三组 CI 验证。 [实现顺序与验证范围](docs/engineering.md#实现顺序与验证范围)
 - 所有 Tend 管理的 Codex 会话，包括隔离研判与转交，都在各自显式配置的独立 `CODEX_HOME` 保留原生 rollout，不启用 ephemeral，不回退个人 `~/.codex`。原件保留在所属实例和 home，不复制进仓库、业务库或 UI。 [原件及排障契约](docs/codex-rollouts.md)
 - 真实 Codex 验收须显式指定独立、已认证的 Codex home，验收会话与个人会话分别存放。使用 `tests/e2e/live_codex.py --codex-home` 运行真实验收，日常 fixture 使用模拟 App Server。凭据保存在独立 home 的本机配置中。
 
 ## 提交与交付
 
-- 保留用户约定的交付终点。要求合入时，满足仓库现有合入门禁、做定向验证并核对远端 main SHA 即可交付。仅当用户明确要求 CI 绿、出包或部署时延伸到该终点。观察由一位责任人负责，沿责任链共享精确 SHA 与结果，等待已有子项输入时结束回合。
-- 当前阶段直接提交到 `main`，并直接推送到 `origin/main`。此约定适用于 Tend NG 仓库。Work Agent 按所操作仓库自己的约定提交。
+- 保留用户约定的交付终点。要求合入时，满足仓库现有合入门禁、做定向验证并核对 GitHub 记录的合入提交已在远端主干历史中即可交付。仅当用户明确要求合入后的 Main CI、出包或部署时延伸到该终点。观察由一位责任人负责，沿责任链共享精确 SHA 与结果，等待已有子项输入时结束回合。
+- Tend NG 在工作分支提交，向 `main` 创建 PR。已获合入授权的 Owner 完成约定的复审、确认 PR 门禁通过后自行 Rebase and merge。回执记录 PR 链接、已验证的 PR head 和合入后的主干 SHA。其他仓库使用各自交付约定。
 - 提交使用仓库现有的用户 Git 身份，未设置仓库身份时沿用用户的全局配置。
 - 提交标题和正文均使用英文。标题以 `feat: `、`fix: ` 或 `opt: ` 开头，整行小写。正文仅详细说明变更范围、背景、原因及影响。测试执行情况单独记录在交付说明。
 - UI 变更交付时附上实际页面的最终渲染图，有设计图时一并提供。用户要求先出设计图再改动时，完成设计图后再实施，并将该设计图纳入提交。
