@@ -16,7 +16,16 @@ pub fn serve(store: Store, auth: String) -> SyncSender<(Request, String)> {
             .redirects(0)
             .build();
         for (request, run) in receiver {
-            let (status, body) = read(&store, &http, &auth, &run).unwrap_or_else(|error| {
+            let (status, body) = read(
+                &store,
+                &http,
+                &auth,
+                &run,
+                request.headers().iter().any(|h| {
+                    h.field.equiv("Accept") && h.value.as_str() == protocol::RUN_TRACE_MEDIA_TYPE
+                }),
+            )
+            .unwrap_or_else(|error| {
                 eprintln!("Read rollout for {run}: {error:#}");
                 api_error(503, "Original Runner history is unavailable")
             });
@@ -28,7 +37,13 @@ pub fn serve(store: Store, auth: String) -> SyncSender<(Request, String)> {
     sender
 }
 
-fn read(store: &Store, http: &ureq::Agent, auth: &str, run: &str) -> Result<(u16, Value)> {
+fn read(
+    store: &Store,
+    http: &ureq::Agent,
+    auth: &str,
+    run: &str,
+    trace: bool,
+) -> Result<(u16, Value)> {
     let Some(source) = store.run_origin(run)? else {
         return Ok(api_error(404, "Run has no recorded native turn"));
     };
@@ -37,15 +52,22 @@ fn read(store: &Store, http: &ureq::Agent, auth: &str, run: &str) -> Result<(u16
     };
     let base = base.trim_end_matches('/');
     let historical = source.reader != source.origin;
+    let accept = if trace {
+        protocol::RUN_TRACE_MEDIA_TYPE
+    } else {
+        "application/json"
+    };
     let response = if historical {
         let path = protocol::retired_rollout_path(&source.origin, run);
         http.post(&format!("{base}{path}"))
             .set("Authorization", auth)
+            .set("Accept", accept)
             .send_json(&source.native)
     } else {
         let path = protocol::rollout_path(run);
         http.get(&format!("{base}{path}"))
             .set("Authorization", auth)
+            .set("Accept", accept)
             .call()
     };
     match response {

@@ -1,3 +1,6 @@
+import { RunProgress } from "./RunProgress";
+import { markdownPreview } from "./markdownPreview";
+import type { RunTurn } from "./api";
 import {
   memo,
   useCallback,
@@ -265,6 +268,7 @@ function RunRow({
   agentPreview,
   issue,
   createdAt,
+  summary,
   children,
 }: {
   id: string;
@@ -274,33 +278,37 @@ function RunRow({
   agentPreview?: IssueMessage["agent_preview"];
   issue?: string;
   createdAt?: number | null;
+  summary?: string;
   children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  const [text, setText] = useState<string | null>(null);
+  const [turn, setTurn] = useState<RunTurn | null>(null);
   const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
   const timeRow = useTimeRow(`run:${id}`);
-  const request = useRef<AbortController | null>(null);
-  useEffect(() => () => request.current?.abort(), []);
-  function toggle() {
-    setOpen(!open);
-    if (open) {
-      request.current?.abort();
-      return;
-    }
-    request.current = new AbortController();
-    const { signal } = request.current;
-    setText(null);
-    setError("");
-    void readRollout(run, signal).then(
-      (value) => {
-        if (!signal.aborted) setText(value);
+  useEffect(() => {
+    if (!open) return;
+    return pollChat(
+      async (signal) => {
+        try {
+          const value = await readRollout(run, signal);
+          if (signal.aborted) return false;
+          setTurn(value);
+          setError("");
+          if (value.status !== "inProgress") return false;
+        } catch (reason) {
+          if (!signal.aborted) setError(errorText(reason));
+          return false;
+        }
       },
-      (reason) => {
-        if (!signal.aborted) setError(errorText(reason));
-      },
+      15000,
+      true,
     );
-  }
+  }, [open, run, retry]);
+  const latest = turn?.items.findLast(
+    (item) => item.type === "agentMessage" && typeof item.text === "string",
+  )?.text;
+  const preview = typeof latest === "string" ? latest : summary;
   return (
     <li className="run-row" id={`message-${id}`} {...timeRow}>
       {children}
@@ -310,7 +318,10 @@ function RunRow({
           className="text-button run-toggle"
           aria-expanded={open}
           aria-controls={`run-${run}`}
-          onClick={toggle}
+          onClick={() => {
+            setError("");
+            setOpen(!open);
+          }}
         >
           <span aria-hidden="true">{open ? "▾" : "▸"}</span>
           <span>{open ? "收起执行过程" : "查看执行过程"}</span>
@@ -319,20 +330,32 @@ function RunRow({
           <AgentName name={author} link={agentLink} preview={agentPreview} />
           {issue ? ` · ${issue}` : ""}
         </span>
+        {!open && preview && (
+          <span className="trace-preview"> · {markdownPreview(preview)}</span>
+        )}
         <ChatLineTime timestamp={createdAt} row={`run:${id}`} />
       </div>
       {open && (
         <div id={`run-${run}`} className="run-detail">
-          {error ? (
-            <span className="error" role="alert">
-              {error}
-            </span>
-          ) : text === null ? (
-            <span role="status">正在读取…</span>
-          ) : text ? (
-            <pre>{text}</pre>
+          {error && (
+            <div role="alert" className="error">
+              {error}{" "}
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => {
+                  setError("");
+                  setRetry((n) => n + 1);
+                }}
+              >
+                重试
+              </button>
+            </div>
+          )}
+          {turn ? (
+            <RunProgress turn={turn} />
           ) : (
-            <span>这次执行暂无过程记录</span>
+            !error && <span role="status">正在读取…</span>
           )}
         </div>
       )}
@@ -1595,9 +1618,16 @@ export function Chat({
     issue,
   ]);
 
+  const runSummaries = new Map<string, string>();
   const byId = new Map<string, Message>();
   const linkedReplies = new Map<string, Set<string>>();
   for (const message of messages) {
+    if (
+      message.issue?.kind === "agent" &&
+      message.issue.run_id &&
+      message.text.trim()
+    )
+      runSummaries.set(message.issue.run_id, message.text);
     byId.set(message.id, message);
     for (const alias of message.delivery?.aliases ?? [])
       byId.set(alias, { ...message, id: alias });
@@ -1722,6 +1752,7 @@ export function Chat({
           key={message.id}
           id={message.id}
           run={detail.run_id}
+          summary={runSummaries.get(detail.run_id)}
           author={detail.author}
           agentLink={detail.agent_link}
           agentPreview={detail.agent_preview}

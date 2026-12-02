@@ -24,6 +24,9 @@ pub fn serve(
         let history = crate::host_data_root(&runtime.root, &config.host_id).join("history");
         let own_index = history.join(format!("{runner}.sqlite"));
         for mut request in server.incoming_requests() {
+            let trace = request.headers().iter().any(|h| {
+                h.field.equiv("Accept") && h.value.as_str() == protocol::RUN_TRACE_MEDIA_TYPE
+            });
             let (status, body) = if !authenticated(&request, &auth) {
                 (401, json!({"error": "valid Tend token required"}))
             } else if let Some((issue, task, assignment)) =
@@ -83,15 +86,35 @@ pub fn serve(
                     ) {
                         Ok(native) => {
                             let index = history.join(format!("{origin}.sqlite"));
-                            let result =
-                                indexed_launch(&index, &native.thread_id).and_then(|launch| {
-                                    match launch {
-                                        Some(launch) => {
-                                            find_native(&runtime, &native, &run, Some(&launch))
-                                        }
-                                        None => Ok(None),
-                                    }
-                                });
+                            let result = (|| {
+                                if (index.try_exists()? || !trace)
+                                    && let Some(launch) = indexed_launch(&index, &native.thread_id)?
+                                {
+                                    return find_native(
+                                        &runtime,
+                                        &native,
+                                        &run,
+                                        Some(&launch),
+                                        trace,
+                                    );
+                                }
+                                if trace
+                                    && let Some(home) = store.retained_turn_home(
+                                        &config.runner_id,
+                                        &config.host_id,
+                                        &origin,
+                                        &run,
+                                        &native,
+                                    )?
+                                {
+                                    return Ok(codex_app::trace::read(
+                                        Path::new(&home),
+                                        &native.thread_id,
+                                        &native.turn_id,
+                                    ));
+                                }
+                                Ok(None)
+                            })();
                             turn_response(&run, &origin, Some(runner), result)
                         }
                         Err(_) => (400, json!({"error":"Invalid native turn reference"})),
@@ -105,7 +128,7 @@ pub fn serve(
                         run,
                         runner,
                         None,
-                        read_turn(&store, &runtime, &own_index, run),
+                        read_turn(&store, &runtime, &own_index, run, trace),
                     )
                 }
             } else {
@@ -157,6 +180,7 @@ fn read_turn(
     runtime: &execution::Runtime,
     own_index: &Path,
     run: &str,
+    trace: bool,
 ) -> Result<Option<Turn>> {
     let Some((thread, turn, app_server)) = store.native_turn(run)? else {
         return Ok(None);
@@ -174,6 +198,7 @@ fn read_turn(
         },
         run,
         app_server.as_ref(),
+        trace,
     )
 }
 
@@ -194,7 +219,16 @@ fn find_native(
     native: &protocol::NativeTurnRef,
     run: &str,
     app_server: Option<&AppServer>,
+    trace: bool,
 ) -> Result<Option<Turn>> {
+    if trace
+        && let Some(home) = app_server
+            .and_then(|app| app.codex_home.as_deref())
+            .or(runtime.codex_home.as_deref())
+        && let Some(turn) = codex_app::trace::read(home, &native.thread_id, &native.turn_id)
+    {
+        return Ok(Some(turn));
+    }
     let mut app = execution::client(runtime, &env::current_dir()?, app_server)?;
     let found = app.find_turn(&native.thread_id, Some(&native.turn_id), run)?;
     app.stop()?;

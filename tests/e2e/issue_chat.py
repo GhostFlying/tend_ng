@@ -189,6 +189,32 @@ def main():
                                native["id"]) == [(0,)]
                     assert cli("issue", "read", child)["issue_state"] == "open"
                     assert len((root / "inspection.jsonl").read_text().splitlines()) == 1
+                    # Ask for the structured view on the same Run after a legacy history
+                    # read. The frozen child home contains two turns of one thread.
+                    [(thread_id, turn_id)] = sql("runner", "SELECT thread_id,turn_id FROM local_runs WHERE id=?",
+                                                 first["run_id"])
+                    session_dir = alternate_home / "sessions"
+                    session_dir.mkdir(exist_ok=True)
+                    trace_file = session_dir / f"rollout-2026-01-01T00-00-00-{thread_id}.jsonl"
+                    trace_file.write_text("".join(json.dumps({"type": kind, "payload": payload}) + "\n"
+                        for kind, payload in [
+                            ("session_meta", {"id": thread_id}),
+                            ("turn_context", {"turn_id": turn_id}),
+                            ("event_msg", {"type": "agent_message", "message": DETAIL}),
+                            ("response_item", {"type": "custom_tool_call", "call_id": "c", "name": "exec", "input": "cmd"}),
+                            ("response_item", {"type": "custom_tool_call_output", "call_id": "c", "output": "done"}),
+                            ("event_msg", {"type": "task_complete", "turn_id": turn_id}),
+                            ("turn_context", {"turn_id": "another"}),
+                            ("event_msg", {"type": "agent_message", "message": "other turn"}),
+                        ]))
+                    request = Request(f"http://{address}/api/v1/runs/{first['run_id']}/rollout", headers={
+                        "Authorization": f"Bearer {env['TEND_TOKEN']}", "Accept": "application/vnd.tend.run-trace+json"})
+                    with urlopen(request, timeout=6) as response:
+                        trace = json.load(response)["turn"]
+                    assert trace["id"] == turn_id and trace["status"] == "completed"
+                    progress, call = trace["items"]
+                    assert progress["text"] == DETAIL and call["output"] == "done"
+                    trace_file.unlink()
                     assert not any(row["text"] == DETAIL for row in rows(parent))
                     wait_for(lambda: cli("issue", "read", child),
                              lambda issue: issue["status"] == "completed")

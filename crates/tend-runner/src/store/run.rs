@@ -240,6 +240,43 @@ fn ready_assignment(db: &Connection) -> Result<Option<String>> {
 }
 
 impl Store {
+    /// Older Runner generations can retain their database without a thread
+    /// index. Only use a sibling ledger from the per-generation layout.
+    pub fn retained_turn_home(
+        &self,
+        reader: &str,
+        host: &str,
+        origin: &str,
+        run: &str,
+        native: &protocol::NativeTurnRef,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(path) = self.0.path().map(std::path::Path::new) else {
+            return Ok(None);
+        };
+        if !protocol::valid_id(origin)
+            || path.file_name() != Some(std::ffi::OsStr::new(&format!("{reader}.sqlite")))
+        {
+            return Ok(None);
+        }
+        let source = path.with_file_name(format!("{origin}.sqlite"));
+        match source.symlink_metadata() {
+            Ok(meta) if meta.is_file() => (),
+            Ok(_) => return Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+        let db = rusqlite::Connection::open_with_flags(
+            source,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(db.query_row(
+            "SELECT r.app_server->>'codex_home' FROM runner_instance i JOIN local_runs r ON r.id=?3
+             WHERE i.singleton=1 AND i.runner_id=?1 AND i.host_id=?2 AND r.thread_id=?4 AND r.turn_id=?5",
+            rusqlite::params![origin,host,run,native.thread_id,native.turn_id],
+            |row| row.get::<_,Option<String>>(0),
+        ).optional()?.flatten())
+    }
+
     pub(crate) fn owner_original_stopped(&self, runner: &str, run: &str) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM local_runs r JOIN received_assignments a ON a.id=r.assignment_id
@@ -948,5 +985,55 @@ impl Store {
                 .transpose()?
                 .unwrap_or_default(),
         )))
+    }
+}
+
+#[cfg(test)]
+mod retained_history_tests {
+    use super::*;
+
+    #[test]
+    fn retired_turn_requires_matching_ledger_and_recorded_identity() -> Result<()> {
+        let dir = std::env::temp_dir().join(protocol::new_id());
+        std::fs::create_dir(&dir)?;
+        let store = Store(Connection::open(dir.join("successor.sqlite"))?);
+        let source = Connection::open(dir.join("old.sqlite"))?;
+        source.execute_batch(r#"
+            CREATE TABLE runner_instance(singleton, runner_id, host_id);
+            CREATE TABLE local_runs(id, thread_id, turn_id, app_server);
+            INSERT INTO runner_instance VALUES(1, 'old', 'host');
+            INSERT INTO local_runs VALUES('run', 'thread', 'turn', '{"codex_home":"/original/home"}');
+        "#)?;
+        let native = protocol::NativeTurnRef {
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+        };
+        let read = |host, origin, run, native: &protocol::NativeTurnRef| {
+            store.retained_turn_home("successor", host, origin, run, native)
+        };
+        assert_eq!(
+            read("host", "old", "run", &native)?.as_deref(),
+            Some("/original/home")
+        );
+        assert!(read("another", "old", "run", &native)?.is_none());
+        assert!(read("host", "old", "other", &native)?.is_none());
+        assert!(read("host", "missing", "run", &native)?.is_none());
+        assert!(!dir.join("missing.sqlite").exists());
+        assert!(
+            read(
+                "host",
+                "old",
+                "run",
+                &protocol::NativeTurnRef {
+                    turn_id: "other".into(),
+                    ..native
+                }
+            )?
+            .is_none()
+        );
+        drop(source);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

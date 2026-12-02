@@ -1,5 +1,6 @@
 mod home;
 mod process;
+pub mod trace;
 pub mod usage;
 
 use anyhow::{Context, Result, ensure};

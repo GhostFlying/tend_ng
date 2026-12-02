@@ -1163,22 +1163,19 @@ export async function sendMessage(
   await response.json();
 }
 
-type RolloutItem = { type: string; text?: string; [field: string]: unknown };
+export type RolloutItem = { type: string; [field: string]: unknown };
+export type RunTurn = { status?: string; items: RolloutItem[] };
 
-export async function readRollout(run: string, signal: AbortSignal) {
+export async function readRollout(
+  run: string,
+  signal: AbortSignal,
+): Promise<RunTurn> {
   const response = await request(
     `/api/v1/runs/${encodeURIComponent(run)}/rollout`,
-    { signal },
+    { signal, headers: { Accept: "application/vnd.tend.run-trace+json" } },
   );
-  const data: { turn: { items: RolloutItem[] } } = await response.json();
-  return data.turn.items
-    .filter((item) => item.type !== "userMessage")
-    .map((item) =>
-      item.type === "agentMessage" && item.text
-        ? item.text
-        : JSON.stringify(item, null, 2),
-    )
-    .join("\n\n");
+  const data = await response.json();
+  return data.turn;
 }
 
 function readArtifact(id: string, signal?: AbortSignal) {

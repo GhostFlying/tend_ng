@@ -249,6 +249,8 @@ pub fn issue_messages_path(id: &str) -> String {
     format!("/api/v1/issues/{id}/messages")
 }
 
+pub const RUN_TRACE_MEDIA_TYPE: &str = "application/vnd.tend.run-trace+json";
+
 pub fn rollout_path(id: &str) -> String {
     format!("/api/v1/runs/{id}/rollout")
 }
