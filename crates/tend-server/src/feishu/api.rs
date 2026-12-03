@@ -139,6 +139,46 @@ fn handle(
         return Ok(api_error(404, "Feishu suggestions are not configured"));
     };
     let parts: Vec<_> = rest.trim_start_matches('/').split('/').collect();
+    if let ["boards", group, "items", item, "todos", todo, "handoff"] = parts.as_slice() {
+        if !valid_feishu_chat_id(group) || !valid_id(item) || !valid_id(todo) {
+            return Ok(invalid());
+        }
+        return Ok(match method {
+            Method::Get => {
+                let Some(revision) = query
+                    .get("revision")
+                    .and_then(|n| n.parse::<i64>().ok())
+                    .filter(|n| *n > 0)
+                else {
+                    return Ok(invalid());
+                };
+                change(
+                    store.board_todo_preview(owner, group, item, revision, todo)?,
+                    |row| row,
+                )
+            }
+            Method::Post => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Delivery {
+                    revision: i64,
+                    mode: String,
+                }
+                let req = match input::<Delivery>(request)? {
+                    Ok(req) if req.revision > 0 && matches!(req.mode.as_str(), "work" | "sync") => {
+                        req
+                    }
+                    Ok(_) => return Ok(invalid()),
+                    Err(reply) => return Ok(reply),
+                };
+                change(
+                    store.deliver_board_todo(owner, group, item, req.revision, todo, &req.mode)?,
+                    |row| json!(row),
+                )
+            }
+            _ => api_error(405, "Use GET or POST"),
+        });
+    }
     if let ["handoff-inputs", message] = parts.as_slice() {
         if !valid_id(message) {
             return Ok(invalid());

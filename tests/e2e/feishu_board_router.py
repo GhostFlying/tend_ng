@@ -13,7 +13,7 @@ from discussions import sql
 from issue_chat import TESTS, free_port
 
 
-def run(binary, cli, baseline, root):
+def run(binary, cli, baseline, root, web_dir=None):
     address = free_port()
     db = root / "server.sqlite"
     home = root / "discussion-home"
@@ -31,7 +31,7 @@ def run(binary, cli, baseline, root):
     owner, group, item = "ou_fixture_owner", "oc_board", "frame"
     feishu.write_text(json.dumps({"owner_open_id": owner, "cli": "/bin/false"}))
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "CODEX_HOME": str(root / "router-home"), "TEND_TOKEN": "board-fixture"}
-    options = dict(listen=address, feishu_config=feishu, discussion_config=discussion)
+    options = dict(listen=address, web_dir=web_dir, feishu_config=feishu, discussion_config=discussion)
 
     def call(*words, at=address, fail=False):
         res = subprocess.run([cli, *map(str, words)], capture_output=True, text=True, timeout=20,
@@ -132,6 +132,50 @@ def run(binary, cli, baseline, root):
             board("input-retry", other, unsafe["input_seq"], 1, fail=True)
             assert board("input-status", other) == unsafe
 
+        # The new product path uses only the selected row. Exercise the public
+        # board entry, durable Router input and real dispatch tool in this store.
+        source.update(revision=4, title="合成验收记录", state="mine", background="隔离样例",
+                      progress="草稿、校对、交付",
+                      evidence=[{"id":"om_synthetic","text":"群成员另外建议发一条通知","sender":"示例同事",
+                                 "created_at":1,"updated_at":1,"href":"https://example.test/source"}],
+                      todos=[{"id":tid,"text":text,"status":"open","assignee":"me"} for tid,text in
+                             [("investigate","核对样例数据的来源"),("implement","为样例工具加入导出按钮"),
+                              ("format","把三个阶段整理为 Markdown 列表"),("unused","sibling-only")]])
+        sql(db, "UPDATE feishu_board_items SET revision=4,body=? WHERE id=?", json.dumps(source), item)
+        failed_turn.unlink()
+        args = (group, item, 4)
+        for other_args in [(group,item,3,"format"),(group,item,4,"missing"),("oc_other",item,4,"format")]:
+            board("todo-work", *other_args, fail=True)
+        preview = board("todo-preview", *args, "investigate")
+        assert preview["todo"]["text"] == source["todos"][0]["text"]
+        assert "sibling-only" not in str(preview)
+        assert sql(db, "SELECT count(*) FROM feishu_todo_deliveries") == [(0,)]
+        if web_dir:
+            subprocess.run(["node", "tests/board-todo-delivery.mjs"], cwd=TESTS.parent/"web",
+                           env={**env,"TEND_URL":f"http://{address}"}, check=True, timeout=90)
+        sync = board("todo-sync", *args, "format")["message_id"]
+        wait_for(lambda: board("input-status", sync), lambda r:r["state"]=="completed")
+        assert board("input-status", sync)["attempts"] == 0
+        with lose_first_response(address) as (proxy, posts):
+            selected = board("todo-work", *args, "investigate", at=proxy)
+            assert len(posts) == 2 and posts[0][0] == posts[1][0]
+        for tid in ("investigate", "implement", "format"):
+            mid = board("todo-work", *args, tid)["message_id"]
+            status = wait_for(lambda: board("input-status",mid), lambda r:r["state"]=="completed")
+            assert status["attempts"] == 1 and status["issues"] == int(tid!="format")
+        deliveries = board("item",group,item)["todo_deliveries"]
+        assert len(deliveries) == 4
+        for d in deliveries:
+            if d["issue_id"]:
+                [(cat,objective)] = sql(db, "SELECT t.category,w.objective FROM tasks t JOIN issues w ON t.issue_id=w.id WHERE w.id=?",d["issue_id"])
+                assert cat == {"investigate":"investigation","implement":"implementation"}[d["todo_id"]]
+                assert d["text"] in objective and "om_synthetic" in objective
+                assert "MODEL EXTRA SCOPE" not in objective and "sibling-only" not in objective
+            elif d["mode"]=="work":
+                assert sql(db,"SELECT text FROM chat_messages WHERE id=?",d["reply_id"]) == [("- 草稿\n- 校对\n- 交付",)]
+        sql(db,"UPDATE feishu_board_items SET revision=5,body='{}' WHERE id=?",item)
+        assert board("todo-work", *args, "investigate") == selected
+        assert sql(db, "SELECT count(*) FROM router_dispatches") == [(2,)]
         # A background report can refer to the exact same source message.
         # Its restricted process must still reject the fixture's MCP config.
         with sqlite3.connect(db) as ledger:
@@ -146,13 +190,13 @@ def run(binary, cli, baseline, root):
             WHERE report_id='report' AND outcome='failed'"""), bool)
         assert "restricted Router" in error
         assert board("input-status", message)["state"] == "completed"
-    print("PASS original frozen board input survives pre-attempt and native failures, lost retry response and restarts")
+    print("PASS frozen board recovery and selected todo preview, sync, two dispatch categories, direct result and idempotent retry")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("server", "cli", "--baseline-server"):
+    for arg in ("server", "cli", "--baseline-server", "--web-dir"):
         parser.add_argument(arg, type=lambda s: Path(s).resolve())
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tend-board-router-") as folder:
-        run(args.server, args.cli, args.baseline_server, Path(folder))
+        run(args.server, args.cli, args.baseline_server, Path(folder), args.web_dir)

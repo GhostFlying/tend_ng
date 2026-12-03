@@ -144,6 +144,20 @@ impl Store {
         if quick && background {
             return Ok(None);
         }
+        // The caller may lose a tool receipt and try a different call ID in
+        // the same turn. One confirmed todo has one durable admission.
+        if let Some(mode) = tx.query_row(
+            "SELECT d.mode FROM feishu_todo_deliveries d JOIN chat_messages m ON m.id=d.message_id WHERE m.seq=?1",
+            [source], |r| r.get::<_,String>(0)).optional()? {
+            if background || record_only || mode != "work" {
+                return Ok(None);
+            }
+            if let Some(operation) = tx.query_row(
+                "SELECT d.operation_id FROM issues w JOIN router_dispatches d ON d.issue_id=w.id WHERE w.source_seq=?1",
+                [source], |r| r.get::<_,String>(0)).optional()? {
+                return Ok(Some(receipt(&tx, &operation)?));
+            }
+        }
         // Do not use wording to guess whether a new call after native history
         // loss represents the same work. The previous receipts remain readable.
         if quick && attempt_number > 1 && tx.query_row(

@@ -292,7 +292,10 @@ try {
         .getAttribute("href"),
       evidence[0].href,
     );
-    await detail.getByRole("button", { name: "转交主 Chat" }).first().click();
+    await detail
+      .getByRole("button", { name: "仅同步整项到主 Chat" })
+      .first()
+      .click();
     await detail.getByRole("link", { name: "查看转交 ↗" }).waitFor();
     async function changeItem(ignore) {
       await detail

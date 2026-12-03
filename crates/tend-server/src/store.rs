@@ -158,7 +158,8 @@ const BOARD_ROUTER_RECOVERY_SCHEMA: i64 = 92;
 const PERSONAL_FEISHU_SCHEMA: i64 = 93;
 const DISCUSSION_ACTIONS_SCHEMA: i64 = 94;
 const FEISHU_NAME_RULES_SCHEMA: i64 = 95;
-pub(crate) const SCHEMA_VERSION: i64 = FEISHU_NAME_RULES_SCHEMA;
+const BOARD_TODO_DELIVERY_SCHEMA: i64 = 96;
+pub(crate) const SCHEMA_VERSION: i64 = BOARD_TODO_DELIVERY_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -588,6 +589,9 @@ impl Store {
         if version < FEISHU_NAME_RULES_SCHEMA {
             feishu::name_rules::migrate(&tx)?;
         }
+        if version < BOARD_TODO_DELIVERY_SCHEMA {
+            tx.execute_batch(include_str!("store/feishu/todo_deliveries.sql"))?;
+        }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -1014,6 +1018,11 @@ impl Store {
             input.text = format!("Tend Attention for the user's original topic.\n{payload}");
         } else if let Some(batch) = &input.external_batch {
             (input.text, input.handoff_background) = self.external_batch_context(batch)?;
+        } else if chat_id == "main" && self.is_board_todo_message(&input.message_id)? {
+            input.board_handoff = Some(
+                self.board_router_input(&input.message_id, None)?
+                    .context("Missing original board todo input")?,
+            );
         } else if let Some(mode) = self.discussion_handoff_source(&input.message_id)? {
             use discussion::HandoffMode::*;
             match mode {

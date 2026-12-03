@@ -452,6 +452,12 @@ impl Store {
         &self,
         message: &str,
     ) -> Result<Option<serde_json::Value>> {
+        if let Some((id,mode)) = self.db.query_row(
+            "SELECT d.message_id,d.mode FROM chat_messages m JOIN feishu_todo_deliveries d
+               ON d.message_id=CASE WHEN m.operation_id IS NULL THEN m.reply_to ELSE m.id END WHERE m.id=?1",
+            [message], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))).optional()? {
+            return Ok(Some(json!({"kind":"feishu_todo_handoff","handoff_message_id":id,"mode":mode,"authorizes_work":false})));
+        }
         Ok(self
             .db
             .query_row(

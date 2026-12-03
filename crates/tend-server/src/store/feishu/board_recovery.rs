@@ -23,7 +23,8 @@ pub fn migrate(db: &Connection) -> Result<()> {
 pub struct BoardInput {
     pub input_seq: i64,
     pub message_id: String,
-    pub bridge_chat_id: String,
+    pub bridge_chat_id: Option<String>,
+    pub mode: Option<String>,
     pub operation_id: String,
     pub revision: i64,
     pub snapshot: Value,
@@ -41,22 +42,28 @@ pub struct BoardInput {
 // Match the original authenticated board action and frozen version, even if
 // the live board advanced. A report may share m.seq with the direct input.
 fn lookup(db: &Connection, message: &str, owner: Option<&str>) -> Result<Option<BoardInput>> {
-    const QUERY: &str = "SELECT i.seq,h.chat_id,h.operation_id,b.revision,s.evidence,coalesce(i.outcome,'pending'),i.error,
+    const QUERY: &str = "WITH source(bridge,revision,snapshot,mode) AS (
+             SELECT NULL,revision,snapshot,mode FROM feishu_todo_deliveries
+              WHERE message_id=?1 AND (?2 IS NULL OR owner=?2)
+             UNION ALL
+             SELECT b.chat_id,b.revision,s.evidence,NULL FROM discussion_handoffs h
+             JOIN chat_messages m ON m.id=h.message_id AND m.operation_id=h.operation_id
+             JOIN discussion_quick_handoffs q ON q.draft_id=h.draft_id AND q.operation_id=h.operation_id
+             JOIN feishu_handoff_bridges b ON b.chat_id=h.chat_id AND h.operation_id='discussion-handoff-'||b.chat_id
+             JOIN feishu_discussion_snapshots s ON s.chat_id=b.chat_id AND s.suggestion_id=b.suggestion_id AND s.revision=b.revision
+             WHERE h.message_id=?1 AND (?2 IS NULL OR b.owner=?2)
+               AND json_extract(h.intent,'$.route_with_source') IS 1 AND b.suggestion_id GLOB 'board:*'
+         )
+         SELECT i.seq,s.bridge,m.operation_id,s.revision,s.snapshot,coalesce(i.outcome,'pending'),i.error,
             coalesce((SELECT max(generation) FROM feishu_board_router_failures WHERE input=i.seq AND retried),0)+1,
             coalesce((SELECT max(number) FROM router_attempts WHERE seq=i.seq),0),
             coalesce((SELECT max(after_attempt) FROM feishu_board_router_failures WHERE input=i.seq AND retried),0),
             (SELECT count(*) FROM chat_messages WHERE reply_to=m.id AND operation_id IS NULL),
             (SELECT count(*) FROM issues WHERE source_seq=m.seq),
             (SELECT after_attempt FROM feishu_board_router_failures WHERE input=i.seq AND NOT retried),
-            (SELECT id FROM router_attempts WHERE seq=i.seq ORDER BY number DESC LIMIT 1)
-         FROM chat_messages m JOIN router_inputs i ON i.message_seq=m.seq AND i.chat_id='main'
-         JOIN discussion_handoffs h ON h.message_id=m.id AND h.operation_id=m.operation_id
-         JOIN discussion_quick_handoffs q ON q.draft_id=h.draft_id AND q.operation_id=h.operation_id
-         JOIN feishu_handoff_bridges b ON b.chat_id=h.chat_id AND h.operation_id='discussion-handoff-'||b.chat_id
-         JOIN feishu_discussion_snapshots s ON s.chat_id=b.chat_id AND s.suggestion_id=b.suggestion_id AND s.revision=b.revision
-         WHERE m.id=?1 AND m.chat_id='main' AND (?2 IS NULL OR b.owner=?2)
-           AND i.report_id IS NULL AND i.attention_id IS NULL AND i.external_batch IS NULL
-           AND json_extract(h.intent,'$.route_with_source') IS 1 AND b.suggestion_id GLOB 'board:*'";
+            (SELECT id FROM router_attempts WHERE seq=i.seq ORDER BY number DESC LIMIT 1),s.mode
+         FROM source s, chat_messages m JOIN router_inputs i ON i.message_seq=m.seq AND i.chat_id='main'
+         WHERE m.id=?1 AND m.chat_id='main' AND i.report_id IS NULL AND i.attention_id IS NULL AND i.external_batch IS NULL";
     let row = db
         .query_row(QUERY, params![message, owner], |r| {
             let snapshot: String = r.get(4)?;
@@ -74,6 +81,7 @@ fn lookup(db: &Connection, message: &str, owner: Option<&str>) -> Result<Option<
                     input_seq: r.get(0)?,
                     message_id: message.into(),
                     bridge_chat_id: r.get(1)?,
+                    mode: r.get(14)?,
                     operation_id: r.get(2)?,
                     revision: r.get(3)?,
                     snapshot: Value::Null,
