@@ -4,20 +4,40 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{ffi::OsStrExt, process::CommandExt},
+        unix::{
+            ffi::OsStrExt,
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
+mod diagnostics;
+use diagnostics::Stderr;
+
 pub(crate) const MODE: &str = "--internal-feishu-provider";
 const STARTED: u8 = 1;
+const DIAGNOSE: &str = "--tend-feishu-failure-diagnostics";
+// Uploads/downloads use files or stdin. This is ample for one paged API
+// response and prevents a runaway writer from exhausting memory before timeout.
+const STDOUT_LIMIT: usize = 32 * 1024 * 1024;
 pub(crate) const MEMBERSHIP_ERROR_CODE: &str = "--tend-membership-error-code";
 pub(crate) const EDIT_ERROR_CODE: &str = "--tend-feishu-edit-error-code";
 
 pub(crate) fn command(cli: &Path, limit: Duration, grace: Duration) -> io::Result<Command> {
+    let mut command = supervisor_command(cli, limit, grace)?;
+    command.arg(DIAGNOSE).stderr(Stdio::piped());
+    Ok(command)
+}
+
+pub(super) fn supervisor_command(
+    cli: &Path,
+    limit: Duration,
+    grace: Duration,
+) -> io::Result<Command> {
     // On Linux, use the running image even if its installed path was replaced.
     let current = if cfg!(target_os = "linux") {
         PathBuf::from("/proc/self/exe")
@@ -106,6 +126,7 @@ impl Supervised {
                 .write_all(bytes)
         });
         let output = self.child.wait_with_output()?;
+        diagnostics::log(&output.stderr);
         self.started?;
         written.transpose()?;
         if !output.status.success() {
@@ -128,34 +149,67 @@ pub(crate) fn supervise(mut args: impl Iterator<Item = OsString>) -> io::Result<
         .filter(|arg| Path::new(arg).is_absolute())
         .ok_or(ErrorKind::InvalidInput)?;
     let mut args = args.peekable();
+    let diagnose = args.next_if(|arg| arg == DIAGNOSE).is_some();
     let edit_error_code = args.next_if(|arg| arg == EDIT_ERROR_CODE).is_some();
     let membership = args.next_if(|arg| arg == MEMBERSHIP_ERROR_CODE).is_some();
+    let structured = edit_error_code || membership;
+    let args: Vec<_> = args.collect();
+    let operation = diagnose.then(|| diagnostics::operation(&args));
     let mut command = Command::new(program);
-    command.args(args).process_group(0).stdout(Stdio::piped());
-    if edit_error_code || membership {
-        // The CLI puts structured API failures on stderr. Merge it into the
-        // supervised pipe only for navigation edits; forward only a recognized
-        // numeric error, never provider diagnostics or user content.
-        // SAFETY: dup2 is async-signal-safe and both descriptors are standard I/O.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::dup2(libc::STDOUT_FILENO, libc::STDERR_FILENO) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
+    command
+        .args(args)
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(if diagnose || structured {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
     let child = command.spawn()?;
+    let deadline = Instant::now() + limit;
     let mut stdout = io::stdout().lock();
     // spawn has confirmed exec. A lost Server pipe must not cancel cleanup.
     let started = stdout.write_all(&[STARTED]).and_then(|()| stdout.flush());
-    let (status, output) = wait(child, limit, grace)?;
+    let mut stderr = Stderr::new(structured);
+    let (status, output) = match wait(
+        child,
+        deadline,
+        grace,
+        &mut stderr,
+        diagnose.then_some(STDOUT_LIMIT),
+    ) {
+        Ok(result) => result,
+        Err((phase, error)) => {
+            if let Some(operation) = &operation
+                && error.kind() == ErrorKind::TimedOut
+            {
+                diagnostics::send(
+                    operation,
+                    phase,
+                    &format!("timeout_ms={}", limit.as_millis()),
+                    &stderr,
+                );
+            }
+            return Err(error);
+        }
+    };
+    if !status.success()
+        && let Some(operation) = &operation
+    {
+        let outcome = status.code().map_or_else(
+            || format!("signal={}", status.signal().unwrap_or_default()),
+            |code| format!("exit_code={code}"),
+        );
+        diagnostics::send(operation, "exit", &outcome, &stderr);
+    }
     started?;
+    let output = output.ok_or(ErrorKind::InvalidData)?;
     if status.success() {
         stdout.write_all(&output)?;
     } else if membership {
-        let failure: serde_json::Value = serde_json::from_slice(&output)?;
+        let failure: serde_json::Value =
+            serde_json::from_slice(stderr.structured_response(&output))
+                .map_err(|_| ErrorKind::InvalidData)?;
         let code = failure["error"]["code"]
             .as_i64()
             .filter(|_| failure["identity"] == "user" && failure["ok"] == false)
@@ -164,7 +218,10 @@ pub(crate) fn supervise(mut args: impl Iterator<Item = OsString>) -> io::Result<
             &mut stdout,
             &serde_json::json!({"ok":false,"identity":"user","error":{"code":code}}),
         )?;
-    } else if let Some(code) = edit_error_code.then(|| edit_limit_code(&output)).flatten() {
+    } else if let Some(code) = edit_error_code
+        .then(|| edit_limit_code(stderr.structured_response(&output)))
+        .flatten()
+    {
         serde_json::to_writer(
             &mut stdout,
             &serde_json::json!({"ok":false,"identity":"bot","error":{"code":code}}),
@@ -184,14 +241,31 @@ fn edit_limit_code(output: &[u8]) -> Option<i64> {
 
 /// Wait with one deadline for both pipe output and the actual CLI exit. The
 /// child owns a new process group and this function is its sole reaper.
-fn wait(mut child: Child, limit: Duration, grace: Duration) -> io::Result<(ExitStatus, Vec<u8>)> {
-    let deadline = Instant::now() + limit;
+fn wait(
+    mut child: Child,
+    deadline: Instant,
+    grace: Duration,
+    stderr: &mut Stderr,
+    stdout_limit: Option<usize>,
+) -> Result<(ExitStatus, Option<Vec<u8>>), (&'static str, io::Error)> {
     let mut stdout = child.stdout.take().expect("provider stdout must be piped");
-    let result = read_until_eof(&mut stdout, deadline)
-        .and_then(|bytes| wait_for_exit(&mut child, deadline).map(|status| (status, bytes)));
-    if let Err(error) = &result {
+    let mut stderr_pipe = child.stderr.take();
+    let result = read_pipes(
+        &mut stdout,
+        stderr_pipe.as_mut(),
+        stderr,
+        stdout_limit,
+        deadline,
+    )
+    .map_err(|error| ("read_output", error))
+    .and_then(|bytes| {
+        wait_for_exit(&mut child, deadline)
+            .map(|status| (status, bytes))
+            .map_err(|error| ("wait_exit", error))
+    });
+    if let Err((_, error)) = &result {
         // Do not reap the leader before signaling its group, even if it has
-        // already exited and a descendant is still holding stdout open.
+        // already exited and a descendant is still holding a pipe open.
         let pid = child.id() as libc::pid_t;
         if error.kind() == ErrorKind::TimedOut {
             // SAFETY: the unreaped child PID is the dedicated process-group ID.
@@ -213,39 +287,82 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     Ok(wait)
 }
 
-fn read_until_eof(stdout: &mut ChildStdout, deadline: Instant) -> io::Result<Vec<u8>> {
-    let fd = stdout.as_raw_fd();
-    // SAFETY: We own the live reader. No other reader can drain this pipe.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut output = Vec::new();
-    let mut buffer = [0; 8192];
-    loop {
-        remaining(deadline)?;
-        match stdout.read(&mut buffer) {
-            Ok(0) => return Ok(output),
-            Ok(n) => output.extend_from_slice(&buffer[..n]),
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                let millis = remaining(deadline)?.as_millis().clamp(1, i32::MAX as u128) as i32;
-                let mut pipe = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: pipe describes one live descriptor and poll cannot outlive it.
-                if unsafe { libc::poll(&mut pipe, 1, millis) } == -1 {
-                    let error = io::Error::last_os_error();
-                    if error.kind() != ErrorKind::Interrupted {
-                        return Err(error);
-                    }
-                }
-            }
-            Err(error) => return Err(error),
+fn read_pipes(
+    stdout: &mut (impl Read + AsRawFd),
+    stderr_pipe: Option<&mut (impl Read + AsRawFd)>,
+    stderr: &mut Stderr,
+    stdout_limit: Option<usize>,
+    deadline: Instant,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut pipes = [
+        libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: stderr_pipe.as_ref().map_or(-1, |r| r.as_raw_fd()),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let mut readers: [Option<&mut dyn Read>; 2] =
+        [Some(stdout), stderr_pipe.map(|r| r as &mut dyn Read)];
+    for fd in pipes.iter().map(|pipe| pipe.fd).filter(|&fd| fd >= 0) {
+        // SAFETY: Each descriptor is owned by the caller and remains live.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
+        {
+            return Err(io::Error::last_os_error());
         }
     }
+    let mut output = Some(Vec::new());
+    let mut buffer = [0; 8192];
+    while pipes.iter().any(|pipe| pipe.fd >= 0) {
+        let millis = remaining(deadline)?.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: the array describes the live readers and outlives poll.
+        if unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as libc::nfds_t, millis) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        for (index, (pipe, reader)) in pipes.iter_mut().zip(&mut readers).enumerate() {
+            if pipe.revents == 0 {
+                continue;
+            }
+            // One bounded read per ready pipe. A continuous writer on one
+            // stream cannot starve the other or bypass the same deadline.
+            remaining(deadline)?;
+            match reader
+                .as_mut()
+                .expect("polled pipe has a reader")
+                .read(&mut buffer)
+            {
+                Ok(0) => pipe.fd = -1,
+                Ok(n) if index == 0 => {
+                    if let Some(bytes) = &mut output {
+                        if stdout_limit.is_some_and(|limit| n > limit - bytes.len()) {
+                            // Continue draining both streams, but never treat
+                            // a partial response as success or as an API error.
+                            output = None;
+                        } else {
+                            bytes.extend_from_slice(&buffer[..n]);
+                        }
+                    }
+                }
+                Ok(n) => stderr.push(&buffer[..n]),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) =>
+                {
+                    ()
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(output)
 }
 
 fn wait_for_exit(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
@@ -271,6 +388,7 @@ mod tests {
             .args(["-c", script])
             .process_group(0)
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap()
     }
@@ -292,27 +410,57 @@ mod tests {
     }
 
     #[test]
-    fn collects_large_stdout_and_returns_cli_exit_status() {
+    fn drains_both_streams_and_returns_cli_exit_status() {
+        let mut stderr = Stderr::new(false);
         let (status, bytes) = wait(
-            cli("head -c 131072 /dev/zero; exit 42"),
-            Duration::from_secs(5),
+            cli("head -c 131072 /dev/zero; head -c 1048576 /dev/zero >&2; exit 42"),
+            Instant::now() + Duration::from_secs(5),
             Duration::ZERO,
+            &mut stderr,
+            Some(STDOUT_LIMIT),
         )
         .unwrap();
         assert_eq!(status.code(), Some(42));
-        assert_eq!(bytes, vec![0; 131072]);
+        assert_eq!(bytes.unwrap(), vec![0; 131072]);
     }
 
     #[test]
-    fn times_out_after_stdout_closes_or_a_descendant_keeps_it_open() {
-        for script in ["exec 1>&-; exec sleep 30", "sleep 30 & exit 0"] {
+    fn oversized_stdout_is_drained_but_not_returned() {
+        let (status, bytes) = wait(
+            cli("head -c 131072 /dev/zero"),
+            Instant::now() + Duration::from_secs(5),
+            Duration::ZERO,
+            &mut Stderr::new(false),
+            Some(8192),
+        )
+        .unwrap();
+        assert!(status.success());
+        assert!(bytes.is_none());
+    }
+
+    #[test]
+    fn deadline_covers_exit_and_both_pipes_even_when_busy() {
+        for (script, phase) in [
+            ("exec 1>&- 2>&-; exec sleep 30", "wait_exit"),
+            ("sleep 30 & exit 0", "read_output"),
+            ("exec 1>&-; sleep 30 & exit 0", "read_output"),
+            ("exec cat /dev/zero >&2", "read_output"),
+            ("exec cat /dev/zero", "read_output"),
+        ] {
             let child = cli(script);
             let pid = child.id() as libc::pid_t;
             let started = Instant::now();
-            let error =
-                wait(child, Duration::from_millis(200), Duration::from_millis(10)).unwrap_err();
+            let (actual_phase, error) = wait(
+                child,
+                started + Duration::from_millis(200),
+                Duration::from_millis(10),
+                &mut Stderr::new(false),
+                Some(8192),
+            )
+            .unwrap_err();
+            assert_eq!(actual_phase, phase);
             assert_eq!(error.kind(), ErrorKind::TimedOut);
-            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(started.elapsed() < Duration::from_secs(2));
             // SAFETY: signal 0 only probes the original child PID, it does not signal it.
             assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
             assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));

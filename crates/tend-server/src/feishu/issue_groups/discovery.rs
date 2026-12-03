@@ -29,8 +29,11 @@ fn poll(store: &mut Store, cli: &Path) -> Result<()> {
     };
     let mr = PullRef::parse(&url).context("invalid linked MR")?;
     let groups = (|| {
-        let mut command =
-            provider_process::command(cli, Duration::from_secs(25), Duration::from_millis(250))?;
+        let mut command = provider_process::supervisor_command(
+            cli,
+            Duration::from_secs(25),
+            Duration::from_millis(250),
+        )?;
         command.args([
             "cq",
             "change",
