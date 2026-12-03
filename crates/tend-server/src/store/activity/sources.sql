@@ -168,7 +168,9 @@ WHERE $row AND s.baseline IS NOT NULL;
 -- source issue_reports report
 SELECT 'activity',json_array('report',s.id),s.issue_id,'issue_reports',
     $now,1,
-    json_object('type','report','report',s.id,'summary',s.summary,'run',op.operation->>'run_id')
+    CASE WHEN op.operation->'action'->>'kind'='publish_investigation' THEN
+        json_object('type','report','report',s.id,'original_anchor',s.id,'run',op.operation->>'run_id')
+    ELSE json_object('type','report','report',s.id,'summary',s.summary,'run',op.operation->>'run_id') END
 FROM issue_reports s
 LEFT JOIN runner_operations op ON op.id=s.id
 WHERE $row;

@@ -4,7 +4,7 @@ use rusqlite::Transaction;
 const BASELINE: i64 = 97;
 // Each entry upgrades the preceding version by one in the startup transaction.
 type Migration = fn(&Transaction<'_>) -> Result<()>;
-const MIGRATIONS: &[Migration] = &[];
+const MIGRATIONS: &[Migration] = &[super::reports::migrate_investigations];
 pub(crate) const SCHEMA_VERSION: i64 = BASELINE + MIGRATIONS.len() as i64;
 
 pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {

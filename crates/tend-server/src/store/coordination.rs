@@ -95,6 +95,7 @@ pub fn apply(
         && matches!(
             operation.action,
             WorkAction::ReportIssue { .. }
+                | WorkAction::PublishInvestigation { .. }
                 | WorkAction::ForwardIssueMessage { .. }
                 | WorkAction::EscalateAttention { .. }
                 | WorkAction::AnswerChildAttention { .. }
@@ -106,13 +107,22 @@ pub fn apply(
     {
         return Ok(false);
     }
+    if let WorkAction::PublishInvestigation { text, corrects, .. } = &operation.action
+        && (!has_turn || text.trim().is_empty() || !db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM investigation_conclusions WHERE issue_id=?1 AND corrects IS ?2)
+             AND (?2 IS NULL OR EXISTS(SELECT 1 FROM investigation_conclusions WHERE issue_id=?1 AND message_id=?2))",
+            params![source_issue, corrects], |r| r.get::<_,bool>(0))?)
+    {
+        return Ok(false);
+    }
     if let WorkAction::AskStageAttention { report_id, .. } = &operation.action
         && (!owns_root
             || !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM issue_reports report
                  JOIN runner_operations op ON op.id = report.id
                  JOIN task_runs run ON run.id = json_extract(op.operation, '$.run_id')
-                 WHERE report.id = ?1 AND report.issue_id = ?2 AND run.task_id = ?3)",
+                 WHERE report.id = ?1 AND report.issue_id = ?2 AND (run.task_id = ?3 OR EXISTS(
+                    SELECT 1 FROM investigation_conclusions c WHERE c.message_id=report.id)))",
                 params![report_id, source_issue, source_task],
                 |row| row.get::<_, bool>(0),
             )?)
@@ -258,8 +268,11 @@ pub fn apply(
     )?;
     use super::feishu_groups::review;
     let route = match &operation.action {
+        WorkAction::PublishInvestigation { corrects, .. } => Some((corrects.as_deref(), false)),
         WorkAction::ReportIssue { reply_to, .. } => Some((reply_to.as_deref(), reply_to.is_some())),
-        WorkAction::AskStageAttention { request, report_id } => Some((
+        WorkAction::AskStageAttention {
+            request, report_id, ..
+        } => Some((
             request.reply_to.as_deref().or(Some(report_id)),
             request.reply_to.is_some(),
         )),
@@ -463,6 +476,43 @@ pub fn apply(
                 ],
             )?;
         }
+        WorkAction::PublishInvestigation {
+            text,
+            corrects,
+            artifact_ids,
+        } => {
+            let id = &operation.operation_id;
+            super::issue_chat::agent_message(
+                db,
+                id,
+                &source_task,
+                &operation.run_id,
+                text,
+                corrects.as_deref(),
+            )?;
+            db.execute(
+                "INSERT INTO investigation_conclusions(message_id,issue_id,corrects) VALUES(?,?,?)",
+                params![id, source_issue, corrects],
+            )?;
+            // The ordinary message and report triggers run in this transaction.
+            // Only multipart report delivery owns the body, even for a deferred review thread.
+            db.execute(
+                "DELETE FROM issue_group_outbox WHERE kind='message_post' AND source=?",
+                [id],
+            )?;
+            db.execute(
+                "DELETE FROM issue_review_deferred WHERE kind='message_post' AND source=?",
+                [id],
+            )?;
+            super::reports::enqueue(
+                db,
+                operation,
+                &source_issue,
+                source_message,
+                text,
+                artifact_ids,
+            )?;
+        }
         WorkAction::ReportIssue {
             summary,
             artifact_ids,
@@ -512,6 +562,22 @@ pub fn apply(
                     "INSERT INTO attention_report_dependencies (attention_id, report_id) VALUES (?1, ?2)",
                     params![operation.operation_id, report_id],
                 )?;
+                if matches!(
+                    operation.action,
+                    WorkAction::AskStageAttention {
+                        investigation_review: true,
+                        ..
+                    }
+                ) {
+                    anyhow::ensure!(
+                        db.execute(
+                            "UPDATE investigation_conclusions SET review_attention_id=?
+                        WHERE message_id=? AND review_attention_id IS NULL",
+                            params![operation.operation_id, report_id]
+                        )? == 1,
+                        "The saved investigation already has its review"
+                    );
+                }
                 // The report and Attention can land in two sync batches.
                 // A report already settled without a reply now has a dependent.
                 if let Some(input) = db.query_row(
@@ -658,6 +724,17 @@ pub fn apply(
                 text,
                 local_reply.as_deref(),
             )?;
+            if owns_root && local_reply.is_some() {
+                // A question relayed from Chat keeps that original destination. Issue-only
+                // questions and work-group posts have no such Chat message to answer.
+                db.execute("INSERT INTO chat_messages(id,chat_id,text,reply_to)
+                    SELECT answer.id,source.chat_id,answer.text,source.id FROM issue_messages answer
+                    JOIN issue_messages question ON question.id=answer.reply_to AND question.kind='relay'
+                    JOIN chat_messages source ON source.id=question.source_message_id
+                    WHERE answer.id=? AND question.issue_id=answer.issue_id
+                    AND EXISTS(SELECT 1 FROM investigation_conclusions c WHERE c.issue_id=answer.issue_id)",
+                    [&operation.operation_id])?;
+            }
             if owns_root && !independent {
                 super::feishu_groups::report_copies::stage_post(
                     db,
@@ -671,6 +748,7 @@ pub fn apply(
         operation.action,
         WorkAction::PostIssueMessage { .. }
             | WorkAction::ReportIssue { .. }
+            | WorkAction::PublishInvestigation { .. }
             | WorkAction::DeliverReview { .. }
     ) {
         super::native_replies::refresh_primary(db, &operation.run_id)?;

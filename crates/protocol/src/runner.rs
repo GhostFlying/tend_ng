@@ -143,12 +143,21 @@ pub struct TaskAssignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub followup: Option<CoordinationFollowup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub investigation: Option<InvestigationReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<crate::TendReview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_history: Vec<IssueInput>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_message_history: Vec<crate::OwnerMessageHistory>,
     pub work: DispatchIssue,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct InvestigationReceipt {
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_attention_id: Option<String>,
 }
 
 impl TaskAssignment {
@@ -267,6 +276,8 @@ pub struct RunnerSyncReply {
     pub review_group_replies: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub independent_group_posts: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline_investigations: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cq_watches: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -388,6 +399,11 @@ pub enum WorkAction {
         name: String,
         bytes: u64,
     },
+    PublishInvestigation {
+        text: String,
+        corrects: Option<String>,
+        artifact_ids: Vec<String>,
+    },
     ReportIssue {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<String>,
@@ -402,6 +418,8 @@ pub enum WorkAction {
     // A distinct tag makes an unnegotiated transfer fail, not silently
     // become a question without a delivery dependency on an older Server.
     AskStageAttention {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        investigation_review: bool,
         request: AttentionRequest,
         report_id: String,
     },

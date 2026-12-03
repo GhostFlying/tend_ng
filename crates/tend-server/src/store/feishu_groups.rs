@@ -588,13 +588,16 @@ impl Store {
             )?)
             .map(|text| format!("已答复待决定问题\n{text}\n{link}")),
             "attention" | "proposal_revision" => {
-                let (question,version): (String,Option<u32>)=self.db.query_row(
-                   "SELECT coalesce(v.question,question.text),o.proposal_version FROM issue_group_outbox o
+                let (question,version,conclusion): (String,Option<u32>,Option<String>)=self.db.query_row(
+                   "SELECT coalesce(v.question,question.text),o.proposal_version,
+                       (SELECT c.message_id FROM investigation_conclusions c JOIN attention_report_dependencies d
+                        ON c.message_id=d.report_id WHERE d.attention_id=a.id) FROM issue_group_outbox o
                     JOIN attentions a ON a.id=CASE WHEN o.kind='attention' THEN o.source ELSE
                        (SELECT attention_id FROM proposal_versions WHERE operation_id=o.source) END
                     JOIN chat_messages question ON question.seq=a.question_seq
                     LEFT JOIN proposal_versions v ON v.attention_id=a.id AND v.version=o.proposal_version WHERE o.seq=?",
-                    [seq],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                    [seq],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+                let link = conclusion.map_or(link.clone(), |id| format!("{link}#message-{id}"));
                 Some(if let Some(version) = version {
                     format!(
                         "待你决定 · 方案 v{version}\n{question}\n同意此版本请引用本消息回复「同意」。\n{link}"
@@ -635,11 +638,11 @@ impl Store {
         self.db.execute("UPDATE issue_group_outbox SET retry_at=unixepoch()+10 WHERE seq=? AND provider_id IS NULL",[seq])?;
         Ok(())
     }
-    pub fn group_report(&self, source: &str) -> Result<(String, Vec<Artifact>)> {
-        let summary = self.db.query_row(
-            "SELECT summary FROM issue_reports WHERE id=?",
+    pub fn group_report(&self, source: &str) -> Result<(String, Vec<Artifact>, bool)> {
+        let (summary, inline) = self.db.query_row(
+            "SELECT summary, EXISTS(SELECT 1 FROM investigation_conclusions WHERE message_id=?1) FROM issue_reports WHERE id=?1",
             [source],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut stmt = self.db.prepare_cached(
             "SELECT a.id,a.name,a.bytes,a.available FROM report_artifacts f
@@ -648,7 +651,7 @@ impl Store {
         let files = stmt
             .query_map([source], super::artifacts::artifact)?
             .collect::<rusqlite::Result<_>>()?;
-        Ok((summary, files))
+        Ok((summary, files, inline))
     }
     pub fn prepare_group_report(&self, seq: i64, parts: &[String]) -> Result<()> {
         anyhow::ensure!(!parts.is_empty(), "report must contain at least one part");

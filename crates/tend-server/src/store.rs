@@ -424,6 +424,9 @@ impl Store {
         SELECT 1 FROM report_artifacts link JOIN artifacts a ON a.id = link.artifact_id
         WHERE link.report_id = i.report_id AND a.published = 0
     ) AND NOT EXISTS (
+        SELECT 1 FROM investigation_conclusions c WHERE c.message_id=i.report_id AND c.corrects IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM issue_report_publications p WHERE p.report_id=c.corrects)
+    ) AND NOT EXISTS (
         SELECT 1 FROM proposal_versions v
         JOIN report_artifacts link ON link.report_id = v.report_id
         JOIN artifacts a ON a.id = link.artifact_id

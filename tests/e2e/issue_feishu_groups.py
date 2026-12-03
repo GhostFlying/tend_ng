@@ -58,7 +58,7 @@ def running_runner(binary, root, env, *, pass_fds=()):
 
 def setup_provider(root, address):
     home = root / "codex"
-    home.mkdir()
+    home.mkdir(exist_ok=True)
     env = {**os.environ, "TEND_TOKEN": "fixture-group-only", "TEND_URL": f"http://{address}",
            "CODEX_HOME": str(home)}
     provider = root / "provider.sqlite"

@@ -3,9 +3,69 @@ use protocol::{
     Artifact, DeliverySource, IssueDeliveryReport, IssueDeliveryReportVersion,
     IssueOverviewArtifact, IssueOverviewChild, WorkOperation,
 };
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+
+pub(super) fn migrate_investigations(db: &rusqlite::Transaction<'_>) -> Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS investigation_conclusions (
+        message_id TEXT PRIMARY KEY REFERENCES issue_messages(id),
+        issue_id TEXT NOT NULL REFERENCES issues(id),
+        review_attention_id TEXT UNIQUE REFERENCES attentions(id),
+        corrects TEXT UNIQUE REFERENCES investigation_conclusions(message_id)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS investigation_first ON investigation_conclusions(issue_id) WHERE corrects IS NULL;
+    CREATE INDEX IF NOT EXISTS investigation_history ON investigation_conclusions(issue_id);")?;
+    Ok(())
+}
+
+pub(super) fn latest_investigation(
+    db: &Connection,
+    issue: &str,
+) -> Result<Option<protocol::InvestigationReceipt>> {
+    Ok(db
+        .query_row(
+            "SELECT message_id,review_attention_id FROM investigation_conclusions
+        WHERE issue_id=? ORDER BY rowid DESC LIMIT 1",
+            [issue],
+            |r| {
+                Ok(protocol::InvestigationReceipt {
+                    message_id: r.get(0)?,
+                    review_attention_id: r.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+impl super::Store {
+    // The same saved ID is the authored message, its registered report and
+    // its projection in the original Chat. The ordinary Router queue handles
+    // readiness, including late originals, without a second authoring turn.
+    pub(crate) fn publish_investigation(&mut self, input: i64, report: &str) -> Result<bool> {
+        if !self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM investigation_conclusions WHERE message_id=?)",
+            [report],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+        let tx = self.db.transaction()?;
+        if tx.execute("UPDATE router_inputs SET outcome='completed' WHERE seq=? AND report_id=? AND outcome IS NULL",
+                      params![input, report])? == 1 {
+            tx.execute("INSERT INTO chat_messages(id,chat_id,text,reply_to)
+                SELECT m.id,i.chat_id,m.text,source.id FROM router_inputs i
+                JOIN chat_messages source ON source.seq=i.message_seq
+                JOIN issue_messages m ON m.id=i.report_id WHERE i.seq=?", [input])?;
+            attach(&tx, report, input)?;
+            tx.execute("INSERT INTO report_revisions(previous_report_id,report_id,previous_message_id,message_id)
+                SELECT corrects,message_id,corrects,message_id FROM investigation_conclusions
+                WHERE message_id=? AND corrects IS NOT NULL", [report])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+}
 
 pub fn enqueue(
     db: &Connection,

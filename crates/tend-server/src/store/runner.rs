@@ -423,6 +423,7 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
                 .is_none()
                 .then_some(category.role),
             task_id: dispatch.task_id,
+            investigation: super::reports::latest_investigation(db, &dispatch.issue_id)?,
             issue_id: dispatch.issue_id,
             source_message_id: dispatch.source_message_id,
             chat_id: dispatch.chat_id,
@@ -762,6 +763,7 @@ impl Store {
                 issue_feishu_group,
                 review_group_replies: true,
                 independent_group_posts: true,
+                inline_investigations: true,
                 cq_watches: profile.cq_watches,
                 timer_waits: profile.timer_waits,
                 additional_work_delegation: true,
@@ -1113,6 +1115,7 @@ impl Store {
             issue_feishu_group,
             review_group_replies: true,
             independent_group_posts: true,
+            inline_investigations: true,
             cq_watches: profile.cq_watches,
             timer_waits: profile.timer_waits,
             additional_work_delegation: true,
