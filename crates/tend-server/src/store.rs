@@ -57,6 +57,7 @@ mod timing;
 mod token_usage;
 pub(crate) use token_usage::range::Window as TokenUsageWindow;
 pub(crate) use token_usage::system as agent_metering;
+pub(crate) mod group_discussion;
 pub(crate) mod web_sessions;
 mod work;
 pub(crate) use work::DispatchRequest;
@@ -115,6 +116,7 @@ pub enum Accepted {
     InvalidAttachment,
     UnknownChat,
     ArchivedChat,
+    FeishuGroupChat,
 }
 
 impl Store {
@@ -232,6 +234,12 @@ impl Store {
         let Some(kind) = Self::chat_kind(tx, chat_id)? else {
             return Ok(Accepted::UnknownChat);
         };
+        if tx
+            .prepare_cached("SELECT 1 FROM feishu_group_discussions WHERE discussion=?")?
+            .exists([chat_id])?
+        {
+            return Ok(Accepted::FeishuGroupChat);
+        }
         let existing: Option<(String, String, String, Option<String>)> = tx
             .query_row(
                 "SELECT id, chat_id, text, reply_to FROM chat_messages WHERE operation_id = ?1",
@@ -440,7 +448,9 @@ impl Store {
 
     pub fn pending_chats(&self) -> Result<Vec<String>> {
         let mut statement = self.db.prepare(&format!(
-            "SELECT DISTINCT i.chat_id FROM router_inputs i LEFT JOIN attentions a ON a.id = i.attention_id WHERE i.outcome IS NULL AND {} AND {}",
+            "SELECT DISTINCT i.chat_id FROM router_inputs i LEFT JOIN attentions a ON a.id = i.attention_id WHERE i.outcome IS NULL AND {} AND {}
+             UNION SELECT DISTINCT r.discussion FROM feishu_discussion_replies r JOIN feishu_group_discussions g USING(discussion)
+             WHERE r.receipt IS NULL AND (r.first_attempt IS NULL OR r.first_attempt>unixepoch()-3500) AND NOT EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.chat_id=g.chat)",
             Self::READY_ROUTER_INPUT, attention::REPORT_DELIVERED,
         ))?;
         Ok(statement
@@ -930,6 +940,14 @@ impl Store {
             }
             if !answer.text.trim().is_empty() {
                 final_replies.push(id);
+            }
+        }
+        if tx.prepare_cached("SELECT 1 FROM router_inputs i JOIN feishu_group_discussions g ON g.discussion=i.chat_id WHERE i.seq=?")?.exists([seq])? {
+            for answer in answers {
+                group_discussion::queue_reply(&tx,seq,answer.text)?;
+            }
+            if error.is_some() {
+                group_discussion::queue_reply(&tx,seq,"本次讨论未能完成，请稍后在本话题重新 @Tend。")?;
             }
         }
         attention::publish_board_review_fallback(&tx, seq)?;

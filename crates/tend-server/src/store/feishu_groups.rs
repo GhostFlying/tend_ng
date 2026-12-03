@@ -161,6 +161,7 @@ pub(crate) struct Binding {
     pub number: i64,
     pub since: i64,
     pub cursor: i64,
+    pub handoff_ms: Option<i64>,
     pub nav_id: Option<String>,
     pub nav_text: Option<String>,
     pub pinned: bool,
@@ -283,8 +284,8 @@ impl Store {
         Ok(result)
     }
     pub fn active_groups(&self) -> Result<Vec<Binding>> {
-        let mut stmt=self.db.prepare_cached("SELECT b.id,b.issue_id,b.chat_id,b.state,i.title,n.number,b.since_time,b.cursor,b.nav_id,b.nav_text,b.pinned,b.review_url,b.creation_key
-            FROM issue_group_bindings b JOIN issues i ON i.id=b.issue_id JOIN issue_short_numbers n ON n.issue_id=i.id
+        let mut stmt=self.db.prepare_cached("SELECT b.id,b.issue_id,b.chat_id,b.state,i.title,n.number,b.since_time,b.cursor,b.nav_id,b.nav_text,b.pinned,b.review_url,b.creation_key,g.handoff_ms
+            FROM issue_group_bindings b JOIN issues i ON i.id=b.issue_id JOIN issue_short_numbers n ON n.issue_id=i.id LEFT JOIN feishu_group_discussions g ON g.binding=b.id
             WHERE b.state!='stopped' ORDER BY b.rowid")?;
         Ok(stmt
             .query_map([], |r| {
@@ -302,6 +303,7 @@ impl Store {
                     pinned: r.get(10)?,
                     review_url: r.get(11)?,
                     creation_key: r.get(12)?,
+                    handoff_ms: r.get(13)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -351,47 +353,59 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::ingest_group_in_tx(&tx, &binding.id, binding.review_url.is_some(), chat, m)?;
+        Ok(tx.commit()?)
+    }
+
+    pub(super) fn ingest_group_in_tx(
+        tx: &rusqlite::Transaction,
+        binding_id: &str,
+        review_binding: bool,
+        chat: &str,
+        m: Incoming<'_>,
+    ) -> Result<()> {
         let echo_or_seen:bool=tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM issue_group_bindings WHERE id=?1 AND state='active' AND chat_id=?2)
-             OR EXISTS(SELECT 1 FROM issue_group_inbox WHERE chat=?2 AND provider_id=?3)
-             OR EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.chat_id=?2 AND (
-                 EXISTS(SELECT 1 FROM issue_group_navigation n WHERE n.binding=b.id AND n.provider_id=?3)
-                 OR EXISTS(SELECT 1 FROM issue_group_outbox o WHERE o.binding=b.id AND o.provider_id=?3)))
-             OR EXISTS(SELECT 1 FROM issue_group_report_parts p JOIN issue_group_outbox o ON o.seq=p.seq
-                JOIN issue_group_bindings b ON b.id=o.binding WHERE p.provider_id=?3 AND b.chat_id=?2)",
-            params![binding.id,chat,m.id],|r|r.get(0))?;
+                "SELECT NOT EXISTS(SELECT 1 FROM issue_group_bindings WHERE id=?1 AND state='active' AND chat_id=?2)
+                 OR EXISTS(SELECT 1 FROM feishu_discussion_mentions m JOIN chat_messages c ON c.id=m.message
+                    JOIN router_inputs i ON i.message_seq=c.seq WHERE m.chat=?2 AND m.provider_id=?3 AND i.outcome IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM issue_group_inbox WHERE chat=?2 AND provider_id=?3)
+                 OR EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.chat_id=?2 AND (
+                     EXISTS(SELECT 1 FROM issue_group_navigation n WHERE n.binding=b.id AND n.provider_id=?3)
+                     OR EXISTS(SELECT 1 FROM issue_group_outbox o WHERE o.binding=b.id AND o.provider_id=?3)))
+                 OR EXISTS(SELECT 1 FROM issue_group_report_parts p JOIN issue_group_outbox o ON o.seq=p.seq
+                    JOIN issue_group_bindings b ON b.id=o.binding WHERE p.provider_id=?3 AND b.chat_id=?2)",
+                params![binding_id,chat,m.id],|r|r.get(0))?;
         if echo_or_seen {
             return Ok(());
         }
-        let recipient = review::recipient(&tx, chat, &m)?;
+        let recipient = review::recipient(tx, chat, &m)?;
         let thread = m.thread.or(m.root).or(m.parent);
         // Ordinary overlap scans and native lookups can race recovery of older
         // replies. Only a thread with a known anchor can have routable predecessors.
-        let waiting = if binding.review_url.is_some() && recipient.is_some() && thread.is_some() {
+        let waiting = if review_binding && recipient.is_some() && thread.is_some() {
             tx.query_row("SELECT EXISTS(SELECT 1 FROM issue_review_unresolved u WHERE u.chat=?1 AND u.holds_order AND
-                coalesce(u.thread_id,u.root_id,u.parent_id)=?2 AND (u.created_ms,u.provider_id)<(?3,?4)
-                AND u.provider_id!=?4 AND EXISTS(SELECT 1 FROM issue_group_inbox f WHERE f.chat=u.chat AND
-                (f.provider_id IN (u.parent_id,u.root_id) OR f.thread_id=u.thread_id)))",
-                params![chat,thread,m.created_ms,m.id], |r|r.get::<_,bool>(0))?
+                    coalesce(u.thread_id,u.root_id,u.parent_id)=?2 AND (u.created_ms,u.provider_id)<(?3,?4)
+                    AND u.provider_id!=?4 AND EXISTS(SELECT 1 FROM issue_group_inbox f WHERE f.chat=u.chat AND
+                    (f.provider_id IN (u.parent_id,u.root_id) OR f.thread_id=u.thread_id)))",
+                    params![chat,thread,m.created_ms,m.id], |r|r.get::<_,bool>(0))?
         } else {
             false
         };
         let Some(recipient) = recipient.filter(|_| !waiting) else {
-            if binding.review_url.is_some() && thread.is_some() {
+            if review_binding && thread.is_some() {
                 tx.execute("INSERT OR IGNORE INTO issue_review_unresolved(chat,provider_id,parent_id,thread_id,root_id,created_ms) VALUES(?,?,?,?,?,?)",
-                    params![chat,m.id,m.parent,m.thread,m.root,m.created_ms])?;
+                        params![chat,m.id,m.parent,m.thread,m.root,m.created_ms])?;
                 if !waiting {
                     // A known thread that still conflicts with explicit MR evidence
                     // cannot authorize delivery and must not hold unrelated replies.
                     tx.execute("UPDATE issue_review_unresolved SET holds_order=0 WHERE chat=?1 AND provider_id=?2 AND EXISTS (
-                        SELECT 1 FROM issue_group_inbox f WHERE f.chat=?1 AND (f.provider_id IN (?3,?4) OR f.thread_id=?5))",
-                        params![chat,m.id,m.parent,m.root,m.thread])?;
+                            SELECT 1 FROM issue_group_inbox f WHERE f.chat=?1 AND (f.provider_id IN (?3,?4) OR f.thread_id=?5))",
+                            params![chat,m.id,m.parent,m.root,m.thread])?;
                 }
-                tx.commit()?;
             }
             return Ok(());
         };
-        if binding.review_url.is_none() && recipient.review_url.is_some() {
+        if !review_binding && recipient.review_url.is_some() {
             return Ok(());
         }
         let binding = recipient;
@@ -409,8 +423,8 @@ impl Store {
             )?;
         }
         let parent=tx.query_row("SELECT f.local_id FROM issue_group_inbox f JOIN issue_group_bindings b ON b.id=f.binding WHERE f.chat=?1 AND f.provider_id=?2 AND b.issue_id=?3
-             UNION ALL SELECT o.source FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
-                WHERE b.issue_id=?3 AND b.chat_id=?1 AND o.provider_id=?2 AND o.kind IN ('message','message_post') LIMIT 1",params![chat,m.parent,binding.issue],|r|r.get::<_,String>(0)).optional()?;
+                 UNION ALL SELECT o.source FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
+                    WHERE b.issue_id=?3 AND b.chat_id=?1 AND o.provider_id=?2 AND o.kind IN ('message','message_post') LIMIT 1",params![chat,m.parent,binding.issue],|r|r.get::<_,String>(0)).optional()?;
         let author = if m.owner {
             "飞书 · 你".into()
         } else {
@@ -424,12 +438,12 @@ impl Store {
             )
         };
         tx.execute("INSERT INTO issue_messages(id,issue_id,kind,author,text,reply_to,created_at) VALUES(?,?,'user',?,?,?,?)",
-            params![local,binding.issue,author,m.text,parent,m.time])?;
+                params![local,binding.issue,author,m.text,parent,m.time])?;
         // A provider quote is durable even when its target is a report or
         // Attention, which have no Issue timeline message ID of their own.
-        let quote = quoted_delivery(&tx, &binding.issue, chat, m.parent)?;
+        let quote = quoted_delivery(tx, &binding.issue, chat, m.parent)?;
         let answered =
-            m.owner && apply_quoted_answer(&tx, &binding.issue, &local, m.text, quote.as_ref())?;
+            m.owner && apply_quoted_answer(tx, &binding.issue, &local, m.text, quote.as_ref())?;
         let native = if let Some(mr) = &binding.review_url {
             tx.query_row("SELECT input_id FROM issue_review_native WHERE issue_id=?1 AND url=?2 AND chat=?3 AND provider_id=?4", params![binding.issue,mr,chat,m.id], |r|r.get::<_,String>(0)).optional()?
         } else {
@@ -442,7 +456,7 @@ impl Store {
             if m.owner {
                 late_owner_identity = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM issue_inputs WHERE id=? AND
-                    (run_id IS NOT NULL OR wake_at IS NULL OR wake_at<=unixepoch('subsec')*1000))",
+                        (run_id IS NOT NULL OR wake_at IS NULL OR wake_at<=unixepoch('subsec')*1000))",
                     [input],
                     |r| r.get(0),
                 )?;
@@ -452,16 +466,16 @@ impl Store {
                 params![input, local],
             )?;
             if m.immediate
-                && let Some(task) = coordination::target_task(&tx, &binding.issue)?
+                && let Some(task) = coordination::target_task(tx, &binding.issue)?
             {
-                coordination::flush_pending(&tx, &task)?;
+                coordination::flush_pending(tx, &task)?;
             }
         }
         if !answered && (native.is_none() || late_owner_identity) {
             let task = if m.immediate {
-                coordination::target_task(&tx, &binding.issue)?
+                coordination::target_task(tx, &binding.issue)?
             } else {
-                coordination::latest_task(&tx, &binding.issue)?
+                coordination::latest_task(tx, &binding.issue)?
             };
             let origin = if m.owner {
                 "deployment owner"
@@ -492,18 +506,17 @@ impl Store {
                 |r| r.get(0),
             )?;
             if let Some(task) = task {
-                deliver_discussion(&tx, &task, &local, summary, m.immediate, now)?;
+                deliver_discussion(tx, &task, &local, summary, m.immediate, now)?;
             } else {
                 // Backlog has no executable Task yet. The first Task picks up
                 // the original messages without using group chat as admission.
                 tx.execute(
-                    "INSERT INTO issue_group_unassigned(local_id,issue_id,summary,urgent,received_ms) VALUES(?,?,?,?,?)",
-                    params![local,binding.issue,summary,m.immediate,now],
-                )?;
+                        "INSERT INTO issue_group_unassigned(local_id,issue_id,summary,urgent,received_ms) VALUES(?,?,?,?,?)",
+                        params![local,binding.issue,summary,m.immediate,now],
+                    )?;
             }
         }
-        super::board::refresh(&tx)?;
-        tx.commit()?;
+        super::board::refresh(tx)?;
         Ok(())
     }
 
@@ -584,6 +597,10 @@ impl Store {
             }));
         }
         let text = match kind.as_str() {
+            "discussion_issue" => Some(format!(
+                "已建立 Issue #{} · {}\n{link}",
+                binding.number, binding.title
+            )),
             "pull_link" => Some(format!("已关联 PR / MR\n{source}")),
             "artifact" => Some(self.db.query_row(
                 "SELECT name FROM artifacts WHERE id=?",

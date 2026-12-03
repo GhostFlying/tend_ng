@@ -1,0 +1,10 @@
+# 飞书群 Discussion 与交办
+
+专属群 Bot 接收开放平台 HTTPS 回调。部署者配置同一应用的 app_id、Bot open_id、本人 open_id 和 Verification Token，订阅明文 v2 事件。在真实群只由用户手动邀请 Bot。通过 bytedcli lark event schema 核实 im.chat.member.bot.added_v1、im.message.receive_v1 及事件的发送者、提及和引用字段。通过两种 im 历史命令的帮助核实分页能力。群 @ 事件需要 im:message.group_at_msg:readonly，入群通知需要 im:chat.members:bot_access。获取群历史需额外开通 im:message.group_msg。历史查询以 Bot 凭据执行，chat 页读取话题根，thread 页读取回复，入群前可见性由飞书决定。[历史接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list) · [消息事件](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive)
+
+1. 在独立回调入口验证应用和 Token，按群保存 Discussion 和已接收的本人结构化提及。只在原消息所在话题答复。已有 Issue 群继续走现有群管道。
+2. 为群 Discussion 配置独立的受限工具集合。仅当前本人输入可触发交办，历史只供参考。分页请求固定 Bot、群和可核验归属的话题。
+3. 在普通 Issue 派发事务中绑定来源群，记录原消息、排队告知，并将交接期间已到达的待处理输入交给 Owner。持久去重和串行回复覆盖响应丢失及重启。
+4. 在隔离环境以合成 Bot、群、事件和接收端验证普通回复、交办、重放、并发、第三方及权限边界。提交候选后独立审阅，按仓库 PR 门禁 rebase merge 至 main。
+
+飞书回调在事件已落库后应答。Discussion 回复按原消息引用发送，每个分段使用持久 UUID。发送结果未知时，Server 只在提供方的一小时去重窗口内重试。超窗保留未确认记录，后续提及可继续处理。工作群继续沿用专属 profile 的既有导航、Owner 留言、报告和 Attention 投递规则。[事件验证](https://open.feishu.cn/document/server-docs/event-subscription-guide/event-subscription-configure-/encrypt-key-encryption-configuration-case) · [回复接口](https://open.feishu.cn/document/server-docs/im-v1/message/reply)

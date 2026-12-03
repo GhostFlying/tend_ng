@@ -206,6 +206,16 @@ fn handle(
     if !store.is_discussion(chat)? {
         return Ok(api_error(404, "Discussion not found"));
     }
+    if !matches!(
+        action,
+        ChatAction::Detail | ChatAction::Draft | ChatAction::Handoff
+    ) && store.discussion_group(chat)?.is_some()
+    {
+        return Ok(api_error(
+            409,
+            "Use the source Feishu group for this Discussion",
+        ));
+    }
     match action {
         ChatAction::Detail => {
             let Some(mut meta) = store.discussion_detail(chat)? else {

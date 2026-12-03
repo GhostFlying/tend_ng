@@ -162,7 +162,7 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
         first = db.execute("SELECT count(*) FROM attempts WHERE key=?", (key,)).fetchone()[0] == 1
     lose_report = root / "lose-report-receipt"
     lost_report = lose_report.exists() and text.startswith(lose_report.read_text())
-    if first and ("review report A" in text or "OWNER-ANSWER" in text or text.startswith("已关联 PR / MR\n")
+    if first and (text == "DISCUSSION-ANSWER" or "review report A" in text or "OWNER-ANSWER" in text or text.startswith("已关联 PR / MR\n")
                   or lost_report):
         # Feishu accepted the message before the CLI lost its reply.
         if lost_report:
@@ -181,6 +181,22 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
                 ])
         sys.exit(4)
     data = {"message_id": mid}
+elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bot":
+    container = params["container_id"]
+    assert "start_time" not in params and "end_time" not in params
+    if container == "omt_denied":
+        sys.exit(1)
+    if container == "omt_prior":
+        assert params["container_id_type"] == "thread"
+        data = {"has_more": False, "items": [{"message_id": "om_reply", "parent_id": "om_root"}]}
+    else:
+        assert container == "oc_group" and params["container_id_type"] == "chat"
+        if params.get("page_token") == "older":
+            data = {"has_more": False, "items": [{"message_id": "om_prejoin"}]}
+        else:
+            data = {"has_more": True, "page_token": "older", "items": [
+                {"message_id": "om_root", "thread_id": "omt_prior", "sender": {"id": "ou_other"}},
+                {"message_id": "om_limited", "thread_id": "omt_denied"}]}
 elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1/messages/mget"):
     assert identity == "user"
     if path.endswith("mget"):

@@ -157,6 +157,10 @@ for line in sys.stdin:
                     assert config[f"features.{key}"] == "false", config
                 assert config["tools.experimental_request_user_input.enabled"] == "false"
                 assert config["web_search"] == '"disabled"' and config["mcp_servers"] == "{}"
+            elif "assistant in this Feishu group" in params["developerInstructions"]:
+                assert not roots and config["features.shell_tool"] == "false"
+                assert {tool["name"] for tool in params["dynamicTools"]} == {
+                    "tend_read_group_history", "tend_assign_group_issue"}
             else:
                 assert set(tool["name"] for tool in params["dynamicTools"]) == tools
                 assert "You cannot dispatch work" in params["developerInstructions"]
@@ -227,7 +231,35 @@ for line in sys.stdin:
             answer = "可以。先区分要讨论的想法与之后可能交给 Router 的工作。"
             progress_history = []
             respond(request, {"turn": {"id": turn, "status": "inProgress", "items": []}})
-            if receiver:
+            if "Verified source group oc_group." in context:
+                assert not roots and "ou_owner" in context and receiver
+                def group_tool(tool, args, expected=True):
+                    reply = read(request, thread, turn, str(uuid.uuid4()), tool, args)
+                    assert reply["success"] == expected, reply
+                    return json.loads(reply["contentItems"][0]["text"])
+                if "Assign the fixture" in text:
+                    (home / "assignment-started").touch()
+                    wait_for_gate("release-assignment")
+                    group_tool("tend_assign_group_issue", {"title": "Fixture task",
+                               "objective": "Check the fixture as requested.", "repo_ids": ["example"],
+                               "category": "implementation"})
+                    answer = "SUPPRESS after takeover"
+                elif "What do you think about assigning" in text:
+                    answer = "Which task would you like me to take on?"
+                else:
+                    assert "Read history" in text
+                    history = "tend_read_group_history"
+                    group_tool(history, {"thread_id": "omt_other"}, False)
+                    page = group_tool(history, {})
+                    assert page["items"][0]["sender"]["id"] == "ou_other"
+                    token = page["next_page_token"]
+                    assert group_tool(history, {"page_token": token})["items"][0]["message_id"] == "om_prejoin"
+                    page = group_tool(history, {"thread_id": "omt_prior"})
+                    assert page["items"][0]["parent_id"] == "om_root"
+                    group_tool(history, {"thread_id": "omt_denied"}, False)
+                    group_tool("tend_send_discussion_handoff", {}, False)
+                    answer = "DISCUSSION-ANSWER"
+            elif receiver:
                 assert not roots and text.startswith("讨论转交 · 上下文摘要。"), (roots, text)
                 assert "agent-written handoff" in context
                 for name in ("tend_dispatch_issue", "tend_backlog_issue", "tend_answer_attention"):

@@ -198,18 +198,30 @@ impl Store {
             [source],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let group_assignment = call.tool == "tend_assign_group_issue";
         super::issue_chat::dispatch(
             &tx,
             &operation_id,
             &issue_id,
-            "router",
+            if group_assignment {
+                "Discussion"
+            } else {
+                "router"
+            },
             &work.objective,
             Some(&source_id),
             dispatcher_name.filter(|_| source_chat == "main"),
         )?;
         if !record_only {
+            if group_assignment {
+                anyhow::ensure!(
+                    !background,
+                    "group handoff requires the original user input"
+                );
+                super::group_discussion::take_over(&tx, source, &issue_id, &operation_id)?;
+            }
             start_first_task(&tx, &issue_id, &operation_id, dispatch)?;
-            if !background {
+            if !background && !group_assignment {
                 super::router_feedback::accept_work(
                     &tx,
                     &source_id,
