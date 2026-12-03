@@ -205,7 +205,7 @@ try {
     // Show the short list in the screenshots so the matching Issues and both
     // count columns remain visible together, including on the phone.
     const economyOwner = economy.getByRole("button", {
-      name: /Owner.*1 个 Issue/,
+      name: /上级负责人.*1 个 Issue/,
     });
     await economyOwner.click();
     await drill
@@ -217,7 +217,7 @@ try {
     await drill.getByRole("button", { name: "收起" }).click();
     assert(await economyOwner.evaluate((e) => e === document.activeElement));
     const ownerCount = regular.getByRole("button", {
-      name: /Owner.*45 个 Issue/,
+      name: /上级负责人.*45 个 Issue/,
     });
     await ownerCount.click();
     const loadMore = drill.getByRole("button", { name: "查看更多 Issue" });
@@ -253,7 +253,9 @@ try {
         ),
       );
       await agentsTab.press("End");
-      const zero = regular.getByRole("button", { name: /Owner.*0 个 Issue/ });
+      const zero = regular.getByRole("button", {
+        name: /上级负责人.*0 个 Issue/,
+      });
       await zero.waitFor();
       assert.equal(requests.length, readsBeforeReopen + 1);
       assert.equal(await zero.textContent(), "0");

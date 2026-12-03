@@ -200,10 +200,10 @@ try {
         await childDispatch.getByText("来自主对话", { exact: true }).count(),
         0,
       );
-      assert.deepEqual(await claims.locator(":scope > span").allInnerTexts(), [
-        "coordinator 已接手",
-        "worker 已接手",
-      ]);
+      assert.deepEqual(
+        await claims.locator(":scope > span:first-child").allInnerTexts(),
+        ["coordinator 已接手", "worker 已接手"],
+      );
       assert.equal(await claims.getByRole("button").count(), 0);
       assert.deepEqual(
         await page
@@ -239,7 +239,7 @@ try {
         .waitFor();
       await claims.getByRole("link", { name: "worker", exact: true }).waitFor();
       assert.equal(
-        await claims.locator(":scope > span").innerText(),
+        await claims.locator(":scope > span:first-child").innerText(),
         "worker 已接手",
       );
       assert.equal(await claims.count(), 1);
