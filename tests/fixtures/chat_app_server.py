@@ -391,10 +391,13 @@ for line in sys.stdin:
                 assert not routing_only and "Tend selected todo:" in context
                 line = next(line for line in context.splitlines() if line.startswith("Tend selected todo:"))
                 selection = json.loads(context.split(line + "\n", 1)[1].splitlines()[0])
-                expected_revision = 5 if "交付即结案" in selection["todo"]["text"] else 4
+                expected_revision = 1 if selection["todo"]["id"] == "preview" else 5 if "交付即结案" in selection["todo"]["text"] else 4
                 assert selection["revision"] == expected_revision and selection["todo"]["text"] in text
                 assert "sibling-only" not in json.dumps(selection)
                 assert selection["reference"]["evidence"][0]["id"] == "om_synthetic"
+                if selection["todo"]["id"] == "preview":
+                    assert "客户端预览走 Lynx" not in context
+                    assert len(selection["reference"]["evidence"]) == 6
                 case = {"selected": selection}
             elif text.startswith(("讨论转交 · 上下文摘要。", "Tend Discussion handoff summary")):
                 assert context and "Tend provenance:" in context and "not new implementation authorization" in context
@@ -444,6 +447,10 @@ for line in sys.stdin:
                     respond(request, {"turn": {"id": turn_id, "status": "inProgress", "items": []}})
                     notify("turn/completed", threadId=thread_id, turn={**turn, "items": []})
                     continue
+            if text == "Storage measurement cold board follow-up":
+                denied = decision_tool("tend_read_feishu_source_history", {}, thread_id, turn_id,
+                                       params["clientUserMessageId"], success=False)
+                assert "No current Feishu board handoff" in denied["error"]
             if event := case.get("handoff_background"):
                 assert routing_only and "not a current user request" in context
                 assert event["original_message_provenance"]["kind"] == "agent_generated_discussion_handoff"
@@ -475,15 +482,38 @@ for line in sys.stdin:
                     values = selection["reference"]["progress"].split("、")
                     answer = "\n".join(f"- {v}" for v in values)
                 else:
-                    category = {"investigate": "investigation", "implement": "implementation"}[todo["id"]]
+                    category = {"investigate": "investigation", "implement": "implementation", "preview": "investigation"}[todo["id"]]
                     args = {"category": category, "title": "model title", "objective": "MODEL EXTRA SCOPE"}
                     for fields in ({"repo_ids":["outside"]}, {"base_refs":{"example":"old"}},
-                                   {"agent":{"id":"foreign","runner_id":"foreign"}}, {"required_capabilities":["foreign"]}):
+                                   {"agent":{"id":"foreign","runner_id":"foreign"}}, {"feishu_evidence_ids":["om_foreign"]}):
                         decision_tool("tend_dispatch_issue", {**args, **fields}, thread_id, turn_id, token, success=False)
                     if todo["id"] == "implement":
                         decision_tool("tend_dispatch_issue", {**args, "repo_ids":["fixture"]}, thread_id,
                                       turn_id, token, success=False)
-                        args["repo_ids"] = ["example"]
+                        args.update(repo_ids=["tend_ng"], required_capabilities=["image_gen"])
+                    if todo["id"] == "preview":
+                        invoke = lambda name, arg, **kw: decision_tool(name, arg, thread_id, turn_id, token, **kw)
+                        directory = invoke("tend_query_repositories", {"intent":todo["text"]})
+                        assert directory["repositories"] == [{"id":id,"description":None} for id in ("lynx","tend_ng")]
+                        history = lambda arg, **kw: invoke("tend_read_feishu_source_history", arg, **kw)
+                        for invalid in ({"chat_id":"oc_other"}, {"cursor":"provider-page-two"}, {"thread":"omt_other"}):
+                            history(invalid, success=False)
+                        if selection["item_id"] == "direct":
+                            first = history({})
+                            assert first["has_more"] and [m["id"] for m in first["messages"]] == ["om_unrelated"]
+                            second = history({"cursor":first["next_cursor"]})
+                            assert not second["has_more"] and second["next_cursor"] is None
+                            thread = second["messages"][0]["source"]["thread_id"]
+                            [fact] = history({"thread":thread})["messages"]
+                            assert fact["source"]["reply_to"] == "om_root" and fact["source"]["quote_ids"] == ["om_comparison"]
+                            assert fact["source"]["author_id"] == "ou_engineer" and "Lynx" in fact["text"]
+                            assert fact["href"].endswith("thread_position=2")
+                            args.update(repo_ids=["lynx"], feishu_evidence_ids=[fact["id"]])
+                        else:
+                            denied = history({}, success=False)
+                            assert denied["error"] == {"denied":"permission_denied", "offline":"source_unavailable",
+                                "wrong-user":"identity_unavailable", "blocked":"source_chat_blocked"}[selection["item_id"]]
+
                     receipt = decision_tool("tend_dispatch_issue", args, thread_id, turn_id, token)
                     assert receipt["status"] == "awaiting_assignment"
                     assert receipt == decision_tool("tend_dispatch_issue", args, thread_id, turn_id, token,
