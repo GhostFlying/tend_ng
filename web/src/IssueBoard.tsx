@@ -62,6 +62,7 @@ function progress(issue: BoardIssue) {
   if (issue.stage === "todo") return queuedLabels[issue.task_state];
 }
 
+import { ScheduleHint } from "./Schedules";
 export function Card({ issue }: { issue: BoardIssue }) {
   const showStatus = issue.stage !== "cancelled";
   const detail = showStatus ? progress(issue) : undefined;
@@ -75,6 +76,7 @@ export function Card({ issue }: { issue: BoardIssue }) {
       >
         {issueTitle(issue.title, issue.short_number)}
       </a>
+      <ScheduleHint schedule={issue.schedule} />
       {showStatus && (detail || issue.attention) && (
         <div className="board-card-state">
           {detail && <span>{detail}</span>}
@@ -277,6 +279,7 @@ const SearchList = memo(function SearchList({
           >
             {issueTitle(issue.title, issue.short_number)}
           </a>
+          <ScheduleHint schedule={issue.schedule} />
           {issue.parent && (
             <div className="board-card-parent">
               父 Issue{" "}

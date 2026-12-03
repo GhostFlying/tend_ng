@@ -540,6 +540,9 @@ fn schedule(
         if let Err(error) = store.release_child_windows() {
             eprintln!("Release child update windows: {error:#}");
         }
+        if let Err(error) = store.release_due_schedules() {
+            eprintln!("Release Issue schedules: {error:#}");
+        }
         if let Err(error) = store.schedule_assignments(&mut after) {
             eprintln!("Schedule Runner assignments: {error:#}");
         }
@@ -650,6 +653,14 @@ impl Foreground {
                     result,
                 ))
             }
+            Schedules => Ok((200, json!(store.schedules(None)?))),
+            Issue(id, I::Schedules) => Ok((200, json!(store.schedules(Some(id))?))),
+            Issue(id, I::ScheduleHistory(name)) => {
+                let Some(before) = page_cursor(query) else {
+                    return Ok(api_error(400, "invalid history cursor"));
+                };
+                Ok((200, store.schedule_history(id, name, before)?))
+            }
             Hosts => Ok((200, serde_json::to_value(store.execution_hosts()?)?)),
             ImplementationUsage => implementation_usage_api::read(store, request.method(), query),
             Usage => token_usage_api::overview(store, request.method(), query),
@@ -712,6 +723,7 @@ impl Foreground {
             Issue(issue_id, I::Overview) => Ok(match store.issue_overview(issue_id)? {
                 Some(issue) => {
                     let mut value = serde_json::to_value(issue)?;
+                    value["schedules"] = json!(store.schedules(Some(issue_id))?);
                     value["feishu_group"] = store.issue_group_view(issue_id)?;
                     if query == "agent_roster=1" {
                         value["agent_roster"] = json!({

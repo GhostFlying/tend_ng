@@ -20,6 +20,9 @@ import {
 import "./style.css";
 import "./issue-detail.css";
 
+const Schedules = lazy(() =>
+  import("./Schedules").then(({ Schedules }) => ({ default: Schedules })),
+);
 const IssueBoard = lazy(() =>
   import("./IssueBoard").then(({ IssueBoard }) => ({ default: IssueBoard })),
 );
@@ -181,15 +184,17 @@ function App() {
     </a>
   );
   const resourceTitle =
-    path === "/agents"
-      ? "Agent 列表"
-      : path === "/hosts"
-        ? "执行主机"
-        : path === "/token-usage"
-          ? "Token 用量"
-          : path === "/more"
-            ? "更多"
-            : "";
+    path === "/schedules"
+      ? "定时任务"
+      : path === "/agents"
+        ? "Agent 列表"
+        : path === "/hosts"
+          ? "执行主机"
+          : path === "/token-usage"
+            ? "Token 用量"
+            : path === "/more"
+              ? "更多"
+              : "";
   const chatQuery = query.get("chat") ?? "";
   const archivedDiscussions = query.get("archived") === "true";
   const chatId = /^[a-zA-Z0-9_-]{1,128}$/.test(chatQuery) ? chatQuery : "main";
@@ -466,6 +471,10 @@ function App() {
                 search={search}
                 onReachable={setReachable}
               />
+            </Suspense>
+          ) : path === "/schedules" ? (
+            <Suspense fallback={<main aria-busy="true" />}>
+              <Schedules />
             </Suspense>
           ) : path === "/agents" ? (
             <Agents onReachable={setReachable} />

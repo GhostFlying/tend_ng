@@ -14,6 +14,7 @@ pub fn asset(root: &Path, request: &Request) -> Option<ResponseBox> {
         path,
         "/" | "/discussions"
             | "/issues"
+            | "/schedules"
             | "/agents"
             | "/hosts"
             | "/token-usage"

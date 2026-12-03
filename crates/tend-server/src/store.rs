@@ -46,6 +46,7 @@ mod router_history;
 pub(crate) use router_history::HistoryQuery;
 mod run;
 mod runner;
+mod schedules;
 mod schema;
 pub(crate) use schema::SCHEMA_VERSION;
 mod short_numbers;

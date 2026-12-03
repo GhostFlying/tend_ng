@@ -11,6 +11,7 @@ const pages = new Set([
   "/issues",
   "/agents",
   "/hosts",
+  "/schedules",
   "/token-usage",
   "/more",
 ]);

@@ -2,6 +2,8 @@ mod feishu;
 pub use feishu::*;
 use serde::{Deserialize, Serialize};
 
+mod schedule;
+pub use schedule::*;
 mod categories;
 mod investigation_echo;
 pub use investigation_echo::remove_conclusion_echo;

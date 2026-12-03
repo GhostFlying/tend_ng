@@ -328,6 +328,13 @@ fn search(
         ));
     }
     let next_before = trim_page(&mut rows, limit).map(|(number, _)| number.to_string());
+    let ids = json!(rows.iter().map(|(_, v)| &v["id"]).collect::<Vec<_>>()).to_string();
+    let mut schedules = super::super::schedules::summaries(db, &ids)?;
+    for (_, item) in &mut rows {
+        if let Some(summary) = item["id"].as_str().and_then(|id| schedules.remove(id)) {
+            item["schedule"] = json!(summary)
+        }
+    }
     Ok(json!({
         "issues": rows.into_iter().map(|(_, issue)| issue).collect::<Vec<_>>(),
         "next_before": next_before,

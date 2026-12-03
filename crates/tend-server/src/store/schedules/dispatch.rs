@@ -1,0 +1,122 @@
+use super::*;
+
+pub(super) fn occur(
+    db: &Connection,
+    schedule: i64,
+    planned: i64,
+    manual: bool,
+    recurring: bool,
+) -> Result<()> {
+    let overlaps = recurring
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schedule_occurrences
+        WHERE schedule=? AND state IN ('queued','admitted'))",
+            [schedule],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let task = (!overlaps).then(protocol::new_id);
+    db.execute("INSERT INTO schedule_occurrences(schedule,planned_ms,manual,task_id,objective,state,notify)
+        SELECT seq,?2,?3,?4,objective,?5,notify FROM issue_schedules WHERE seq=?1
+        ON CONFLICT(schedule,planned_ms) WHERE manual=0 DO NOTHING",
+        params![schedule,planned,manual,task,if overlaps {"overlap"} else {"queued"}])?;
+    Ok(())
+}
+
+// Keep the pending Task's identity in the occurrence queue until admission. Existing
+// Issue messages and receipts continue to target the live Task while it owns the workspace.
+const READY:&str="FROM schedule_occurrences o JOIN issue_schedules s ON s.seq=o.schedule
+    WHERE o.state='queued' AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=s.issue_id)
+    AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.issue_id=s.issue_id
+        AND t.status NOT IN ('completed','failed','cancelled'))
+    AND NOT EXISTS(SELECT 1 FROM tasks t JOIN task_controls c ON c.task_id=t.id
+        WHERE t.issue_id=s.issue_id AND c.state='pending')
+    AND NOT EXISTS(SELECT 1 FROM schedule_occurrences earlier JOIN issue_schedules es ON es.seq=earlier.schedule
+        WHERE earlier.state='queued' AND es.issue_id=s.issue_id AND earlier.seq<o.seq)";
+
+impl Store {
+    pub fn release_due_schedules(&mut self) -> Result<()> {
+        let now = clock(&self.db)?;
+        self.release_schedules_at(now)
+    }
+    pub(super) fn release_schedules_at(&mut self, now: i64) -> Result<()> {
+        if !self.db.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM issue_schedules WHERE state='active' AND next_ms<=?)
+            OR EXISTS(SELECT 1 {READY})"
+            ),
+            [now],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let due=tx.prepare("SELECT seq,rule,timezone,next_ms FROM issue_schedules WHERE state='active' AND next_ms<=?
+            ORDER BY next_ms,seq LIMIT 64")?.query_map([now],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut due = due
+            .into_iter()
+            .map(|(seq, rule, tz, cursor)| -> Result<_> {
+                let calendar = Calendar::parse(&rule, &tz)?;
+                let latest = calendar.latest(now)?.max(cursor);
+                Ok((latest, seq, calendar))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        due.sort_by_key(|(planned, seq, _)| (*planned, *seq));
+        for (planned, seq, calendar) in due {
+            let recurring = matches!(calendar, Calendar::Cron(..));
+            occur(&tx, seq, planned, false, recurring)?;
+            let next = recurring.then(|| calendar.next(now)).transpose()?;
+            tx.execute("UPDATE issue_schedules SET last_ms=?2,next_ms=?3,state=CASE WHEN ?3 IS NULL THEN 'finished' ELSE 'active' END WHERE seq=?1",params![seq,planned,next])?;
+        }
+        let ready = tx
+            .prepare(&format!(
+                "SELECT o.task_id,s.issue_id {READY} ORDER BY o.seq LIMIT 64"
+            ))?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (task, issue) in ready {
+            admit(&tx, &task, &issue)?
+        }
+        board::commit(tx)
+    }
+}
+
+fn admit(db: &Connection, task: &str, issue: &str) -> Result<()> {
+    let previous = super::super::coordination::latest_task(db, issue)?;
+    if let Some(prior) = previous {
+        db.execute("INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities,pinned_runner_id,pinned_agent_id,
+            previous_task_id,workspace_key,base_refs,requested_agent)
+            SELECT ?1,t.issue_id,t.category,'awaiting_assignment',t.repo_ids,t.required_capabilities,
+            coalesce(a.runner_id,t.pinned_runner_id),coalesce(a.contract->>'$.placement.agent.id',t.pinned_agent_id),
+            t.id,t.workspace_key,t.base_refs,t.requested_agent FROM tasks t LEFT JOIN runner_assignments a
+            ON a.id=(SELECT a2.id FROM tasks t2 JOIN runner_assignments a2 ON a2.task_id=t2.id
+                    WHERE t2.issue_id=t.issue_id AND a2.state='accepted' ORDER BY t2.rowid DESC,a2.rowid DESC LIMIT 1)
+            WHERE t.id=?2",params![task,prior])?;
+        super::super::coordination::move_pending(db, &prior, task)?;
+        super::super::runner::freeze_task_agents(db, task)?;
+    } else {
+        let (op, request): (String, String) = db.query_row(
+            "SELECT operation_id,request FROM router_dispatches WHERE issue_id=?",
+            [issue],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let dispatch = work::DispatchRequest::parse(serde_json::from_str(&request)?)?;
+        if let Err(error) = work::start_first_task(db, issue, &op, &dispatch, task) {
+            if error.is::<super::super::categories::Unavailable>() {
+                db.execute(
+                    "UPDATE schedule_occurrences SET state='failed' WHERE task_id=?",
+                    [task],
+                )?;
+                return Ok(());
+            }
+            return Err(error);
+        }
+    }
+    db.execute(
+        "UPDATE schedule_occurrences SET state='admitted' WHERE task_id=?",
+        [task],
+    )?;
+    Ok(())
+}

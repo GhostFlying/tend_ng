@@ -419,8 +419,34 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
         let feishu_group_source = dispatch.chat_id != "main" && db.prepare_cached(
             "SELECT 1 FROM feishu_group_discussions g JOIN issue_group_bindings b ON b.id=g.binding WHERE b.issue_id=? AND b.state='active'"
         )?.exists([&dispatch.issue_id])?;
+        let scheduled = if let Some((name, planned, objective)) = db
+            .query_row(
+                "SELECT s.name,o.planned_ms,o.objective FROM schedule_occurrences o
+            JOIN issue_schedules s ON s.seq=o.schedule WHERE o.task_id=?",
+                [&dispatch.task_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            dispatch.work.objective = format!(
+                "Execute this occurrence of Issue schedule {name} (planned Unix milliseconds {planned}). Stay within the fixed authorization below. Keep the long-lived Issue open between occurrences.\n\n{objective}"
+            );
+            Some(protocol::ScheduledOccurrence {
+                schedule_id: name,
+                planned_ms: planned,
+            })
+        } else {
+            None
+        };
         let assignment = TaskAssignment {
             feishu_group_source,
+            scheduled,
             placement,
             issue_cancelled_at_assignment,
             agent_role: protocol::legacy_agent_role(&category.id)
@@ -757,6 +783,7 @@ impl Store {
             let controls =
                 super::control::pending(&snapshot, &profile.runner_id, task, &assignments)?;
             return Ok(Some(RunnerSyncReply {
+                issue_schedules: true,
                 execution_slot_limit: super::handoff::execution_slot_limit(&snapshot, profile)?,
                 drain_acknowledged: None,
                 proposal_approval: true,
@@ -1109,6 +1136,7 @@ impl Store {
         super::board::refresh(&tx)?;
         super::timing::commit(tx, timing)?;
         Ok(Some(RunnerSyncReply {
+            issue_schedules: true,
             execution_slot_limit,
             drain_acknowledged,
             proposal_approval: true,

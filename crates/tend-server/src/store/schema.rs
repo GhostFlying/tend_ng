@@ -13,6 +13,7 @@ const MIGRATIONS: &[Migration] = &[
     super::group_discussion::migrate,
     super::group_discussion::migrate_delivery,
     super::group_discussion::migrate_reads,
+    super::schedules::migrate,
 ];
 
 fn activity_order(tx: &Transaction<'_>) -> Result<()> {

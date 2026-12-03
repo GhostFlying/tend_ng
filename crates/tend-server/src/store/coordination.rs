@@ -240,6 +240,11 @@ pub fn apply(
     {
         return Ok(false);
     }
+    if matches!(operation.action, WorkAction::ManageSchedule { .. })
+        && (!has_turn || role == AgentRole::Review)
+    {
+        return Ok(false);
+    }
     let rename_agent = if let WorkAction::RenameIssue { issue_id, title } = &operation.action {
         if issue_id != &source_issue
             || !has_turn
@@ -431,6 +436,15 @@ pub fn apply(
                     super::feishu_groups::CreatePolicy::AllowResume,
                 )?;
             }
+        }
+        WorkAction::ManageSchedule { change } => {
+            super::schedules::owner(
+                db,
+                &source_issue,
+                &operation.assignment_id,
+                &operation.operation_id,
+                change,
+            )?;
         }
         WorkAction::RenameIssue { title, .. } => {
             super::issue_title::apply_owner(

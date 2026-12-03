@@ -128,6 +128,8 @@ pub struct TaskAssignment {
     /// This Issue took over its existing Feishu group after an owner mention.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub feishu_group_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<crate::ScheduledOccurrence>,
     pub placement: Placement,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub issue_cancelled_at_assignment: bool,
@@ -256,6 +258,8 @@ pub struct RunnerSync {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RunnerSyncReply {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub issue_schedules: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_categories: Option<Vec<AgentCategory>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -393,6 +397,9 @@ pub enum WorkAction {
     ManageFeishuGroup {
         #[serde(flatten)]
         change: crate::FeishuGroupChange,
+    },
+    ManageSchedule {
+        change: crate::ScheduleChange,
     },
     RenameIssue {
         issue_id: String,

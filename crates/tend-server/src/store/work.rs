@@ -225,7 +225,7 @@ impl Store {
                 );
                 super::group_discussion::take_over(&tx, source, &issue_id, &operation_id)?;
             }
-            start_first_task(&tx, &issue_id, &operation_id, dispatch)?;
+            start_first_task(&tx, &issue_id, &operation_id, dispatch, &protocol::new_id())?;
             if !background && !group_assignment {
                 super::router_feedback::accept_work(
                     &tx,
@@ -356,18 +356,18 @@ pub(super) fn start_first_recorded(
             return Ok(None);
         }
         let dispatch = DispatchRequest::parse(serde_json::from_str(&raw)?)?;
-        start_first_task(db, id, &operation, &dispatch)?;
+        start_first_task(db, id, &operation, &dispatch, &protocol::new_id())?;
     }
     Ok(Some(receipt(db, &operation)?))
 }
 
-fn start_first_task(
+pub(super) fn start_first_task(
     db: &Connection,
     issue: &str,
     operation: &str,
     dispatch: &DispatchRequest,
+    task: &str,
 ) -> Result<()> {
-    let task = protocol::new_id();
     let work = &dispatch.work;
     let catalogue = super::categories::read(db)?;
     let category = protocol::check_agent_category(&catalogue, dispatch.category(), Some(true))

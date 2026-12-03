@@ -1,4 +1,4 @@
-A real Run on this Issue reopens it if it was previously closed. A closed
+A new follow-up Run on this Issue reopens it if it was previously closed. Scheduled occurrences keep the Issue open between rounds and preserve an intervening terminal decision. A closed
 Issue snapshot in a follow-up describes the state before dispatch, not its
 state after this Run starts. Answer the new input and use tend_close_issue to
 close the Issue again once the work is settled, including a follow-up that
