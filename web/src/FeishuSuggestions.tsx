@@ -16,6 +16,9 @@ import type { Discussion } from "./discussionApi";
 import {
   feishuBoard,
   muteBoard,
+  getNameRules,
+  addNameRule,
+  removeNameRule,
   removeTodo,
   setMemberThreshold,
   feishuItem,
@@ -32,6 +35,7 @@ import type {
   BoardItem,
   ItemDetail,
   FeishuFeed,
+  NameRule,
   FeishuIgnoredChat,
   FeishuMessage,
 } from "./feishuApi";
@@ -328,6 +332,7 @@ export function FeishuSuggestions({
   const narrow = useSyncExternalStore(subscribeScreen, isNarrow);
   const [reload, setReload] = useState(0);
   const [rules, setRules] = useState(false);
+  const [nameSettings, setNameSettings] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const all = usePageURL().searchParams.get("view") === "all";
@@ -419,6 +424,16 @@ export function FeishuSuggestions({
                 >
                   已忽略会话
                 </button>
+                {scan && scan.phase !== "disabled" && (
+                  <button
+                    onClick={() => {
+                      close();
+                      setNameSettings(true);
+                    }}
+                  >
+                    群名排除规则
+                  </button>
+                )}
                 {data?.member_threshold != null && (
                   <button
                     onClick={() => {
@@ -451,6 +466,12 @@ export function FeishuSuggestions({
         <p role="status" className="fs-notice">
           {notice}
         </p>
+      )}
+      {nameSettings && (
+        <NameExclusions
+          close={() => setNameSettings(false)}
+          refresh={refresh}
+        />
       )}
       {threshold !== null && (
         <Dialog title="大群人数阈值" close={() => setThreshold(null)}>
@@ -564,6 +585,112 @@ export function FeishuSuggestions({
   );
 }
 
+function NameExclusions({
+  close,
+  refresh,
+}: {
+  close: () => void;
+  refresh: () => void;
+}) {
+  const [rules, setRules] = useState<NameRule[] | null>(null);
+  const [kind, setKind] = useState<NameRule["kind"]>("literal");
+  const [pattern, setPattern] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    getNameRules(controller.signal)
+      .then((data) => setRules(data.rules))
+      .catch((err) => {
+        if (!controller.signal.aborted) setError(errorText(err));
+      });
+    return () => controller.abort();
+  }, []);
+  async function change(rule?: NameRule) {
+    setBusy(true);
+    setError("");
+    try {
+      const data = await (rule
+        ? removeNameRule(rule.id)
+        : addNameRule(kind, pattern));
+      setRules(data.rules);
+      if (!rule) setPattern("");
+      refresh();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Dialog title="群名排除规则" close={close}>
+      <p>
+        群名命中任一规则即暂停飞书建议，包括明确 @
+        我的消息。已有事项可在「全部群」查看。
+      </p>
+      <form
+        className="fs-rule-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void change();
+        }}
+      >
+        <label>
+          匹配方式
+          <select
+            value={kind}
+            onChange={(e) =>
+              setKind(e.target.value === "regex" ? "regex" : "literal")
+            }
+          >
+            <option value="literal">包含关键词</option>
+            <option value="regex">正则表达式</option>
+          </select>
+        </label>
+        <label>
+          {kind === "literal" ? "群名关键词" : "群名正则"}
+          <input
+            required
+            value={pattern}
+            onChange={(e) => setPattern(e.target.value)}
+          />
+        </label>
+        <button
+          className="fs-button"
+          disabled={busy || !rules || !pattern.trim()}
+        >
+          添加
+        </button>
+      </form>
+      {error && <p role="alert">{error}</p>}
+      {rules?.length ? (
+        <ul className="fs-rule-list">
+          {rules.map((rule) => (
+            <li key={rule.id}>
+              <span>
+                <small>{rule.kind === "regex" ? "正则" : "关键词"}</small>{" "}
+                {rule.pattern}
+              </span>
+              <button
+                className="fs-button"
+                disabled={busy}
+                aria-label={`删除 ${rule.pattern}`}
+                onClick={() => void change(rule)}
+              >
+                删除
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : rules ? (
+        <p>尚未添加规则。</p>
+      ) : (
+        !error && <p>正在读取规则…</p>
+      )}
+    </Dialog>
+  );
+}
+
 function GroupRow({
   board: b,
   active,
@@ -587,6 +714,9 @@ function GroupRow({
             : dayOf(b.source_at)}
         </time>
       </span>
+      {b.name_excluded && (
+        <span className="fs-row-meta">群名规则已暂停建议</span>
+      )}
       {b.mute_until_ms && (
         <span className="fs-row-meta">{muteLabel(b.mute_until_ms)}</span>
       )}

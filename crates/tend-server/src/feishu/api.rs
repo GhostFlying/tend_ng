@@ -290,6 +290,26 @@ fn handle(
                     |item| (200, item),
                 ))
         }
+        (Method::Get, ["name-rules"]) => Ok((200, json!({"rules":store.list_name_rules(owner)?}))),
+        (Method::Post, ["name-rules"]) => {
+            let rule = match input::<crate::store::feishu::name_rules::NameRule>(request)? {
+                Ok(rule) => rule,
+                Err(reply) => return Ok(reply),
+            };
+            let _guard = lock_rules(gate)?;
+            if let Err(message) = store.add_name_rule(owner, rule)? {
+                return Ok(api_error(400, &message));
+            }
+            Ok((200, json!({"rules":store.list_name_rules(owner)?})))
+        }
+        (Method::Post, ["name-rules", id, "remove"]) => {
+            let Some(id) = id.parse::<i64>().ok().filter(|id| *id > 0) else {
+                return Ok(api_error(400, "Invalid rule ID"));
+            };
+            let _guard = lock_rules(gate)?;
+            store.remove_name_rule(owner, id)?;
+            Ok((200, json!({"rules":store.list_name_rules(owner)?})))
+        }
         (Method::Post, ["settings"]) => {
             let req = match input::<Settings>(request)? {
                 Ok(req) => req,

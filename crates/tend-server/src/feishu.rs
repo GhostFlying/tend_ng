@@ -224,12 +224,14 @@ impl Reader {
             reader: self,
             board: None,
             scan_chats: None,
+            metadata_only: false,
         }
     }
 }
 
 struct Access<'a> {
     reader: &'a Reader,
+    metadata_only: bool,
     scan_chats: Option<(&'a Store, &'a [&'a str])>,
     board: Option<(&'a Store, &'a crate::store::feishu_board::BoardRun)>,
 }
@@ -242,11 +244,10 @@ impl Access<'_> {
     fn current(&self) -> ScanResult<()> {
         if let Some((store, chats)) = self.scan_chats {
             for chat in chats {
-                if store
+                let rule = store
                     .feishu_chat_rule(self.owner(), chat)
-                    .map_err(|_| ScanError::Storage)?
-                    .blocked
-                {
+                    .map_err(|_| ScanError::Storage)?;
+                if rule.explicitly_blocked || (!self.metadata_only && rule.blocked) {
                     return Err(ScanError::NotCurrent);
                 }
             }
@@ -518,12 +519,7 @@ fn parse_excerpt(
     });
     Ok(FeishuMessage {
         chat_id: chat.to_owned(),
-        chat_name: raw["chat_name"]
-            .as_str()
-            .unwrap_or_default()
-            .chars()
-            .take(120)
-            .collect(),
+        chat_name: raw["chat_name"].as_str().unwrap_or_default().to_owned(),
         thread_id: thread_id.clone(),
         direct_mention: false,
         evidence: FeishuEvidence {

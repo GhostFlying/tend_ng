@@ -37,6 +37,7 @@ export type FeishuAssessmentUsage = FeishuUsageCounts & {
 };
 
 export type BoardSummary = {
+  name_excluded: boolean;
   chat_id: string;
   chat_name: string;
   headline: string | null;
@@ -225,3 +226,16 @@ export const muteBoard = (chat: string, duration: string) =>
   request(detailPath(chat) + "/mute", { body: { duration } });
 export const setMemberThreshold = (member_threshold: number) =>
   request("/settings", { body: { member_threshold } });
+
+export type NameRule = {
+  id: number;
+  kind: "literal" | "regex";
+  pattern: string;
+};
+type NameRules = { rules: NameRule[] };
+export const getNameRules = (signal: AbortSignal) =>
+  request<NameRules>("/name-rules", { signal });
+export const addNameRule = (kind: NameRule["kind"], pattern: string) =>
+  request<NameRules>("/name-rules", { body: { kind, pattern } });
+export const removeNameRule = (id: number) =>
+  request<NameRules>(`/name-rules/${id}/remove`, { body: {} });

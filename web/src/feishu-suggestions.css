@@ -840,3 +840,43 @@
 .fs-todos li {
   flex-wrap: wrap;
 }
+
+.fs-rule-form {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+  margin-block: 16px;
+}
+.fs-rule-form label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+.fs-rule-form input,
+.fs-rule-form select {
+  min-width: 0;
+  min-height: 34px;
+  border: 1px solid var(--fs-line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  padding-inline: 6px;
+  font: inherit;
+}
+.fs-rule-list {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.fs-rule-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-block: 8px;
+  border-top: 1px solid var(--fs-line);
+}
+.fs-rule-list small {
+  color: var(--fs-muted);
+}

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 mod assessment;
 mod board_actions;
 pub(crate) mod board_recovery;
+pub(crate) mod name_rules;
 pub(in crate::store) use board_actions::board_action_links;
 pub(crate) mod board_scan;
 pub(crate) use assessment::{AssessmentRecoveryProof, migrate_assessment_sessions};
@@ -40,6 +41,7 @@ pub fn source_since(message: &FeishuEvidence, from_ms: Option<i64>) -> bool {
 #[derive(Clone, Copy, Default)]
 pub struct ChatRule {
     pub blocked: bool,
+    pub explicitly_blocked: bool,
     pub observe_from_ms: Option<i64>,
     pub resumed_at_ms: Option<i64>,
 }
@@ -53,11 +55,11 @@ impl ChatRule {
 pub(super) fn chat_rule(db: &Connection, owner: &str, chat: &str) -> Result<ChatRule> {
     Ok(db
         .prepare_cached(
-            "SELECT blocked,observe_from_ms,resumed_at_ms FROM feishu_board_rules WHERE owner=?1 AND chat_id=?2",
+            "SELECT blocked,observe_from_ms,resumed_at_ms,explicitly_blocked FROM feishu_board_rules WHERE owner=?1 AND chat_id=?2",
         )?
         .query_row(params![owner, chat], |r| {
             Ok(ChatRule {
-                blocked:r.get(0)?,
+                blocked:r.get(0)?, explicitly_blocked:r.get(3)?,
                 observe_from_ms:r.get(1)?,
                 resumed_at_ms:r.get(2)?,
             })
@@ -328,7 +330,7 @@ impl Store {
         // keep the trigger ids and selected citations independently of this dedup index.
         self.db.execute("DELETE FROM feishu_board_inputs WHERE seq IN (
             SELECT p.seq FROM feishu_board_inputs p JOIN feishu_boards b USING(owner_identity,chat_id)
-            WHERE p.cause='ordinary' AND p.state IN ('done','ignored','muted','untracked') AND p.source_at<min(?1,b.scanned_at-?2)
+            WHERE p.cause='ordinary' AND p.state IN ('done','ignored','muted','untracked','name_excluded') AND p.source_at<min(?1,b.scanned_at-?2)
             ORDER BY p.source_at LIMIT 4096)",params![now-RETENTION,RETENTION])?;
         Ok(())
     }

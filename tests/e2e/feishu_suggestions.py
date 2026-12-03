@@ -130,6 +130,24 @@ def run(binary, cli, root, screenshots):
         assert use("read", group)["mine_count"] == 0
         assert not use("restore", group, "quota", 3)["ignored"]
         assert use("ignore-chat", group)["ignored"] and not use("restore-chat", group)["ignored"]
+        assert use("name-rules") == {"rules":[]}
+        rule, = use("add-name-rule","[样例].")["rules"]
+        assert rule["kind"] == "literal" and rule["pattern"] == "[样例]."
+        invalid = subprocess.run([cli,"feishu-suggestions","add-name-rule","--regex","["],
+                                 env=env,capture_output=True)
+        assert invalid.returncode and use("name-rules") == {"rules":[rule]}
+        regex = use("add-name-rule","--regex",r"oc_new_[0-9]+$")["rules"][-1]
+        assert regex["kind"] == "regex"
+        source.append({"chat":"oc_new_24","id":"om_excluded","at":int(time.time())-1,
+                       "text":"@_user_1 请确认样例","mention":True})
+        publish()
+        use("sync")
+        wait_for(lambda: sql(db,"SELECT name_excluded FROM feishu_chat_rules WHERE chat_id='oc_new_24'"),
+                 lambda rows: rows == [(1,)])
+        assert not sql(db,"SELECT task_id FROM feishu_boards WHERE chat_id='oc_new_24'")
+        assert not sql(db,"SELECT seq FROM feishu_board_inputs WHERE message_id='om_excluded'")
+        assert use("remove-name-rule",regex["id"])["rules"] == [rule]
+        assert use("remove-name-rule",rule["id"]) == {"rules":[]}
         assert use("list")["member_threshold"] == 30
         assert use("threshold",29)["member_threshold"]==29
         assert use("list")["member_threshold"]==29

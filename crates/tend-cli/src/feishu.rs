@@ -8,6 +8,9 @@ use std::{env, time::Duration};
 const USAGE: &str = "Usage:
   tend feishu-suggestions list [before]
   tend feishu-suggestions list-all [before]
+  tend feishu-suggestions name-rules
+  tend feishu-suggestions add-name-rule [--regex] <pattern>
+  tend feishu-suggestions remove-name-rule <id>
   tend feishu-suggestions threshold <positive-count>
   tend feishu-suggestions mute <oc_chat_id> <1h|2h|4h|8h|1d|3d|7d|forever|off>
   tend feishu-suggestions remove-todo <oc_chat_id> <item> <revision> <todo>
@@ -93,6 +96,29 @@ pub fn run(args: &[String]) -> Result<()> {
             &format!("{root}/handoff-inputs/{message}"),
             &auth,
             &json!({"input_seq":positive(seq)?, "generation":positive(generation)?}),
+        )?,
+        ["name-rules"] => super::checked(
+            http.get(&format!("{root}/name-rules"))
+                .set("Authorization", &auth)
+                .call(),
+        )?,
+        ["add-name-rule", pattern] => super::send(
+            &http,
+            &format!("{root}/name-rules"),
+            &auth,
+            &json!({"pattern":pattern}),
+        )?,
+        ["add-name-rule", "--regex", pattern] => super::send(
+            &http,
+            &format!("{root}/name-rules"),
+            &auth,
+            &json!({"kind":"regex","pattern":pattern}),
+        )?,
+        ["remove-name-rule", id] => super::send(
+            &http,
+            &format!("{root}/name-rules/{}/remove", positive(id)?),
+            &auth,
+            &json!({}),
         )?,
         ["threshold", value] => super::send(
             &http,
