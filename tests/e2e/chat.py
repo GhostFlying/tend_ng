@@ -6,7 +6,6 @@ import http.server
 import json
 import os
 from pathlib import Path
-import selectors
 import sqlite3
 import subprocess
 import sys
@@ -43,24 +42,19 @@ def server(binary, root, env, listen="127.0.0.1:0", web_dir=None, github_cli=Non
     launcher_id = ["--router-app-server-id", router_app_server_id] if router_app_server_id is not None else []
     app = ([router_launcher, "app-server", "--listen", "stdio://"] if router_launcher else
            [sys.executable, router_fixture, root / "app.sqlite"])
-    log = log_file.open("w") if log_file else None
+    log = log_file.open("w") if log_file else tempfile.NamedTemporaryFile(dir=root)
+    path = Path(log.name)
     process = subprocess.Popen(
         [
             binary, "--db", root / "server.sqlite", "--listen", listen,
             "--router-cwd", root, *web, *provider, *origin, *discussion, *feishu, *categories, *channels, *name, *model, *effort, *launcher_id, "--app-server", *app,
         ],
-        stdin=subprocess.DEVNULL, stderr=log or subprocess.PIPE, text=True, env=env, pass_fds=pass_fds,
+        stdin=subprocess.DEVNULL, stderr=log, text=True, env=env, pass_fds=pass_fds,
     )
     try:
-        if log_file:
-            line = wait_for(lambda: next((s for s in log_file.read_text().splitlines()
-                                          if s.startswith("Tend Server listening on ")), ""), bool)
-        else:
-            with selectors.DefaultSelector() as selector:
-                selector.register(process.stderr, selectors.EVENT_READ)
-                assert selector.select(10), "Server did not report a listening address"
-                line = process.stderr.readline().strip()
-        assert line.startswith("Tend Server listening on "), line
+        # Router startup can report progress before HTTP workers start listening.
+        line = wait_for(lambda: next((s for s in path.read_text(errors="replace").splitlines()
+                                      if s.startswith("Tend Server listening on ")), ""), bool)
         if pid_file is not None:
             pid_file.write_text(str(process.pid))
         yield line.rsplit(" ", 1)[1]
@@ -72,14 +66,9 @@ def server(binary, root, env, listen="127.0.0.1:0", web_dir=None, github_cli=Non
             process.kill()
             process.wait(timeout=5)
         # A held App Server can outlive the Server under test.
-        if log:
-            log.close()
-        else:
-            os.set_blocking(process.stderr.fileno(), False)
-            raw = process.stderr.buffer.read()
-            process.stderr.close()
-            if raw:
-                print(raw.decode(errors="replace"), file=sys.stderr, end="")
+        if not log_file:
+            print(path.read_text(errors="replace"), file=sys.stderr, end="")
+        log.close()
 
 
 
