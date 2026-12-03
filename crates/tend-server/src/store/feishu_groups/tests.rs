@@ -1833,7 +1833,7 @@ fn failed_review_thread_preserves_order_without_blocking_another_thread() -> Res
     }
     let first = store.group_outgoing(&b, "origin")?.unwrap();
     assert_eq!(first.reply_id.as_deref(), Some("om_a"));
-    store.retry_group_thread(first.seq)?;
+    store.retry_group_delivery(first.seq)?;
     let second = store.group_outgoing(&b, "origin")?.unwrap();
     assert_eq!(second.reply_id.as_deref(), Some("om_b"));
     store.group_outcome(second.seq, Some("om_answer_b"))?;
@@ -1859,14 +1859,489 @@ fn failed_review_thread_preserves_order_without_blocking_another_thread() -> Res
 #[test]
 fn unknown_group_creation_preserves_the_provider_identity_and_retry_horizon() -> Result<()> {
     let (store, _) = setup()?;
-    assert!(store.can_attempt_group_create("key", "owner", "app")?);
-    assert!(!store.can_attempt_group_create("key", "other", "app")?);
-    assert!(!store.can_attempt_group_create("key", "owner", "other")?);
-    assert!(store.can_attempt_group_create("key", "owner", "app")?);
+    assert!(store.begin_group_create("key", "owner", "app")?);
+    assert!(!store.begin_group_create("key", "other", "app")?);
+    assert!(!store.begin_group_create("key", "owner", "other")?);
+    assert!(store.begin_group_create("key", "owner", "app")?);
     store.db.execute(
         "UPDATE issue_group_creation_attempts SET started=unixepoch()-36000 WHERE key='key'",
         [],
     )?;
-    assert!(!store.can_attempt_group_create("key", "owner", "app")?);
+    assert!(!store.begin_group_create("key", "owner", "app")?);
+    Ok(())
+}
+
+#[test]
+fn membership_callback_invalidates_an_inflight_observation_and_the_history_window() -> Result<()> {
+    let (mut store, binding) = setup()?;
+    store
+        .db
+        .execute("UPDATE issue_group_bindings SET since_time=0", [])?;
+    let before = store.begin_group_membership_read(&binding.id)?;
+    store.group_members_observed(&binding.id, before, true)?;
+    store.group_members_changed("oc_test")?;
+    store.group_members_observed(&binding.id, before, true)?;
+    store.ingest_group_history(
+        &binding,
+        "oc_test",
+        input("om_window", true, "Ordinary comment", None),
+        Some(true),
+    )?;
+    store.ingest_group_callback(
+        "oc_test",
+        "cli_fixture",
+        "ou_owner",
+        "ou_bot",
+        input("om_callback", true, "Another comment", None),
+    )?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_inputs WHERE wake_at IS NOT NULL"
+        )?,
+        2
+    );
+    assert!(store.begin_group_membership_read(&binding.id)?.0 > before.0);
+
+    let before = store.begin_group_membership_read(&binding.id)?;
+    store.ingest_group_callback(
+        "oc_test",
+        "cli_fixture",
+        "ou_owner",
+        "ou_bot",
+        input(
+            "om_unexpected",
+            false,
+            "Joined without an observed callback",
+            None,
+        ),
+    )?;
+    store.group_members_observed(&binding.id, before, true)?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_group_bindings WHERE single_human"
+        )?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn late_group_original_repairs_the_timeline_and_open_batch_in_both_observation_orders() -> Result<()>
+{
+    for callback_first in [false, true] {
+        let (mut store, binding) = setup()?;
+        store
+            .db
+            .execute("UPDATE issue_group_bindings SET since_time=0", [])?;
+        let child = || Incoming {
+            created_ms: 42_003,
+            ..input("om_child", true, "child", Some("om_parent"))
+        };
+        let older = || Incoming {
+            created_ms: 42_001,
+            ..input("om_parent", true, "parent", None)
+        };
+        let cb = |store: &mut Store, incoming| -> Result<()> {
+            assert!(store.ingest_group_callback(
+                "oc_test",
+                "cli_fixture",
+                "ou_owner",
+                "ou_bot",
+                incoming
+            )?);
+            Ok(())
+        };
+        if callback_first {
+            cb(&mut store, child())?;
+            store.ingest_group_message(&binding, "oc_test", older())?;
+        } else {
+            store.ingest_group_message(&binding, "oc_test", child())?;
+            cb(&mut store, older())?;
+        }
+        cb(&mut store, child())?;
+        store.ingest_group_message(&binding, "oc_test", older())?;
+        let parent: String = store.db.query_row(
+            "SELECT local_id FROM issue_group_inbox WHERE provider_id='om_parent'",
+            [],
+            |r| r.get(0),
+        )?;
+        let page = store.issue_messages("issue", i64::MAX)?.unwrap();
+        let originals: Vec<_> = page
+            .messages
+            .iter()
+            .filter(|m| ["parent", "child"].contains(&m.text.as_str()))
+            .collect();
+        assert_eq!(
+            originals
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>(),
+            ["parent", "child"]
+        );
+        assert_eq!(originals[1].reply_to.as_deref(), Some(parent.as_str()));
+        let staged = |db: &Connection| -> Result<Vec<(String, Option<String>)>> {
+            let mut query = db.prepare(
+                "SELECT payload->>'$.message.text',payload->>'$.message.reply_to' FROM issue_inputs i
+                 JOIN issue_input_order o ON o.input_id=i.id ORDER BY o.seq",
+            )?;
+            Ok(query
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        assert_eq!(
+            staged(&store.db)?,
+            [
+                ("parent".into(), None),
+                ("child".into(), Some(parent.clone()))
+            ]
+        );
+        coordination::flush_pending(&store.db, "task")?;
+        assert_eq!(
+            staged(&store.db)?,
+            [("parent".into(), None), ("child".into(), Some(parent))]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_late_outgoing_receipt_repairs_the_quote_without_rewriting_a_delivered_input() -> Result<()> {
+    let (mut store, binding) = setup()?;
+    store.db.execute(
+        "INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES('answer','issue','agent','Owner','Answer')",
+        [],
+    )?;
+    let outbound = store
+        .group_outgoing(&binding, "https://tend.example")?
+        .unwrap();
+    store.ingest_group_message(
+        &binding,
+        "oc_test",
+        Incoming {
+            immediate: true,
+            ..input("om_late_quote", true, "Follow-up", Some("om_answer"))
+        },
+    )?;
+    let stored = |db: &Connection| -> Result<(i64, String)> {
+        Ok(db.query_row(
+            "SELECT o.seq,i.payload FROM issue_inputs i JOIN issue_input_order o ON o.input_id=i.id
+             JOIN issue_group_inbox f ON f.local_id=i.id WHERE f.provider_id='om_late_quote'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    };
+    let accepted = stored(&store.db)?;
+    store.group_outcome(outbound.seq, Some("om_answer"))?;
+    assert_eq!(stored(&store.db)?, accepted);
+    let reply: String = store.db.query_row(
+        "SELECT m.reply_to FROM issue_messages m JOIN issue_group_inbox f ON f.local_id=m.id WHERE f.provider_id='om_late_quote'",
+        [], |r| r.get(0),
+    )?;
+    assert_eq!(reply, "answer");
+    Ok(())
+}
+
+#[test]
+fn backlog_restores_provider_order_without_extending_the_fixed_batch_window() -> Result<()> {
+    use crate::store::direct_issues::Admission;
+    let mut store = Store::test_fixture(Path::new(":memory:"))?;
+    store.configure_issue_groups(true)?;
+    let Admission::Created(recorded) = store.create_issue(protocol::CreateIssue {
+        operation_id: "record-backlog".into(),
+        prompt: "Group backlog".into(),
+        title: None,
+        category: None,
+        repo_ids: vec![],
+        record_only: true,
+        create_feishu_group: true,
+    })?
+    else {
+        panic!("recorded Issue was not admitted");
+    };
+    let id = recorded.feishu_group.as_ref().unwrap()["binding_id"]
+        .as_str()
+        .unwrap();
+    store.activate_group(id, "oc_backlog")?;
+    let binding = store.active_groups()?.pop().unwrap();
+    for (id, stamp, parent) in [
+        ("om_child", 42_003, Some("om_parent")),
+        ("om_parent", 42_001, None),
+    ] {
+        store.ingest_group_message(
+            &binding,
+            "oc_backlog",
+            Incoming {
+                created_ms: stamp,
+                ..input(id, false, id, parent)
+            },
+        )?;
+    }
+    let opened: i64 = store.db.query_row(
+        "SELECT CAST(unixepoch('subsec')*1000 AS INTEGER)-10000",
+        [],
+        |r| r.get(0),
+    )?;
+    store.db.execute(
+        "UPDATE issue_group_unassigned AS q SET received_ms=?1+1000*(
+            SELECT provider_id='om_parent' FROM issue_group_inbox WHERE local_id=q.local_id)",
+        [opened],
+    )?;
+    store
+        .start_recorded_issue(&recorded.issue_id, None)?
+        .unwrap();
+    let mut stmt = store.db.prepare(
+        "SELECT f.provider_id,i.wake_at FROM issue_inputs i
+         JOIN issue_group_inbox f ON f.local_id=i.id JOIN issue_input_order o ON o.input_id=i.id ORDER BY o.seq",
+    )?;
+    let batch = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        batch,
+        [
+            ("om_parent".into(), opened + 300_000),
+            ("om_child".into(), opened + 300_000)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn old_dedicated_peer_history_does_not_inherit_the_owner_shortcut() -> Result<()> {
+    let (mut store, binding) = setup()?;
+    let sample = store.begin_group_membership_read(&binding.id)?;
+    store.group_members_observed(&binding.id, sample, true)?;
+    store.ingest_group_history(
+        &binding,
+        "oc_test",
+        input("om_peer", false, "Before I left", None),
+        Some(true),
+    )?;
+    let urgent = |store: &Store, id: &str| -> Result<bool> {
+        Ok(store.db.query_row(
+            "SELECT i.wake_at IS NULL FROM issue_inputs i JOIN issue_group_inbox f ON f.local_id=i.id
+             WHERE f.provider_id=?", [id], |r| r.get(0),
+        )?)
+    };
+    assert!(!urgent(&store, "om_peer")?);
+    assert_eq!(store.begin_group_membership_read(&binding.id)?.0, sample.0);
+    store.ingest_group_history(
+        &binding,
+        "oc_test",
+        input("om_owner", true, "Owner shortcut", None),
+        Some(true),
+    )?;
+    assert!(urgent(&store, "om_owner")?);
+    store.ingest_group_history(
+        &binding,
+        "oc_test",
+        Incoming {
+            immediate: true,
+            ..input("om_mention", false, "Structured mention", None)
+        },
+        Some(true),
+    )?;
+    assert!(urgent(&store, "om_mention")?);
+    Ok(())
+}
+
+#[test]
+fn feishu_cli_page_cursor_keeps_the_original_order_version() -> Result<()> {
+    let (mut store, binding) = setup()?;
+    for n in 0..55 {
+        store.ingest_group_message(
+            &binding,
+            "oc_test",
+            Incoming {
+                created_ms: 42_010 + n,
+                ..input(&format!("om_p{n}"), true, &format!("Loaded {n}"), None)
+            },
+        )?;
+    }
+    let first = store.issue_messages("issue", i64::MAX)?.unwrap();
+    let cursor = first.next_before.unwrap();
+    assert_eq!(first.messages.len(), 50);
+    store.ingest_group_message(
+        &binding,
+        "oc_test",
+        input("om_older", true, "Late original", None),
+    )?;
+    let older = store.issue_messages("issue", cursor)?.unwrap();
+    let visible = first
+        .messages
+        .iter()
+        .chain(&older.messages)
+        .map(|m| m.text.as_str())
+        .collect::<Vec<_>>();
+    assert!(!visible.contains(&"Late original"));
+    for n in 0..55 {
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|s| **s == format!("Loaded {n}"))
+                .count(),
+            1
+        );
+    }
+
+    let fresh = store.issue_messages("issue", i64::MAX)?.unwrap();
+    let earlier = store
+        .issue_messages("issue", fresh.next_before.unwrap())?
+        .unwrap();
+    let originals = earlier
+        .messages
+        .iter()
+        .chain(&fresh.messages)
+        .map(|m| m.text.as_str())
+        .filter(|text| text.starts_with("Loaded ") || *text == "Late original")
+        .collect::<Vec<_>>();
+    assert_eq!(originals[0], "Late original");
+    for n in 0..55 {
+        assert_eq!(originals[n + 1], format!("Loaded {n}"));
+    }
+    assert_eq!(
+        store.issue_messages("issue", cursor)?.unwrap().messages,
+        older.messages
+    );
+    Ok(())
+}
+
+#[test]
+fn only_completed_negative_progress_checks_close_the_missing_post() -> Result<()> {
+    let (store, binding) = setup()?;
+    store.db.execute(
+        "INSERT INTO task_runs(id,assignment_id,task_id,observation) VALUES('run','assign','task','{}')",
+        [],
+    )?;
+    store.db.execute(
+        "INSERT INTO issue_group_progress(binding,run_id,fenced,pending_text) VALUES(?,'run',1,'Progress')",
+        [&binding.id],
+    )?;
+    let state = || -> Result<(i64, bool)> {
+        Ok(store.db.query_row(
+            "SELECT negative_reads,finished FROM issue_group_progress WHERE run_id='run'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    };
+    for (absent, expected) in [
+        (false, (0, false)),
+        (true, (1, false)),
+        (false, (1, false)),
+        (true, (2, true)),
+    ] {
+        store.db.execute(
+            "UPDATE issue_group_progress SET reconcile_after=0 WHERE run_id='run'",
+            [],
+        )?;
+        assert_eq!(store.missing_group_progress(&binding.id)?.len(), 1);
+        store.note_group_progress_lookup(&binding.id, "run", absent)?;
+        assert_eq!(state()?, expected);
+    }
+    store.db.execute(
+        "UPDATE issue_group_progress SET reconcile_after=0 WHERE run_id='run'",
+        [],
+    )?;
+    assert!(store.missing_group_progress(&binding.id)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn late_owner_parent_records_one_attention_answer_without_replaying_discussion() -> Result<()> {
+    for delivered in [false, true] {
+        let (mut store, binding) = setup()?;
+        attention::register(
+            &store.db,
+            "ask",
+            "issue",
+            "task",
+            1,
+            None,
+            &protocol::AttentionRequest {
+                reply_to: None,
+                question: "Which trace?".into(),
+                context: String::new(),
+                options: vec![],
+                priority: None,
+                due_at: None,
+            },
+        )?;
+        store
+            .db
+            .execute("UPDATE attentions SET question_seq=2 WHERE id='ask'", [])?;
+        let question = store
+            .group_outgoing(&binding, "https://tend.example")?
+            .unwrap();
+        store.group_outcome(question.seq, Some("om_question"))?;
+
+        store.ingest_group_message(
+            &binding,
+            "oc_test",
+            Incoming {
+                root: Some("om_question"),
+                ..input("om_late_parent", true, "Use the local trace", None)
+            },
+        )?;
+        assert_eq!(
+            count(&store.db, "SELECT count(*) FROM issue_attention_replies")?,
+            0
+        );
+        let local: String = store.db.query_row(
+            "SELECT local_id FROM issue_group_inbox WHERE provider_id='om_late_parent'",
+            [],
+            |r| r.get(0),
+        )?;
+        if delivered {
+            store.db.execute(
+                "INSERT INTO task_runs(id,assignment_id,task_id,observation) VALUES('read','assign','task','{}')", [],
+            )?;
+            store.db.execute(
+                "UPDATE issue_inputs SET run_id='read',wake_at=NULL WHERE id=?",
+                [&local],
+            )?;
+        }
+        let ordinary = |db: &Connection| -> Result<(i64, String, Option<String>)> {
+            Ok(db.query_row(
+                "SELECT o.seq,i.payload,i.run_id FROM issue_inputs i
+                 JOIN issue_input_order o ON o.input_id=i.id WHERE i.id=?",
+                [&local],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        };
+        let original = ordinary(&store.db)?;
+        for _ in 0..2 {
+            store.ingest_group_message(
+                &binding,
+                "oc_test",
+                input(
+                    "om_late_parent",
+                    true,
+                    "Use the local trace",
+                    Some("om_question"),
+                ),
+            )?;
+        }
+        assert_eq!(ordinary(&store.db)?, original);
+        assert_eq!(
+            count(
+                &store.db,
+                "SELECT count(*) FROM issue_inputs WHERE payload->>'kind'='issue_message'"
+            )?,
+            1
+        );
+        assert_eq!(
+            count(&store.db, "SELECT count(*) FROM issue_attention_replies")?,
+            1
+        );
+        let answer: (String, String) = store.db.query_row(
+            "SELECT a.answer,r.feishu_local_id FROM attentions a
+             JOIN issue_attention_replies r ON r.attention_id=a.id WHERE a.id='ask'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(answer, ("Use the local trace".into(), local));
+    }
     Ok(())
 }

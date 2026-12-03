@@ -134,6 +134,29 @@ impl Store {
                         }
                     }
                 }
+                IncomingKind::NewIssueGroup { prompt } => {
+                    match binding.split(':').collect::<Vec<_>>().as_slice() {
+                        ["feishu", app, _, owner] => {
+                            use super::direct_issues::Admission;
+                            match super::feishu_realtime::create_entry(
+                                &tx,
+                                app,
+                                owner,
+                                Some(binding),
+                                &input.message_id,
+                                prompt,
+                            )? {
+                                Admission::Created(_) => {
+                                    board::refresh(&tx)?;
+                                    String::new()
+                                }
+                                Admission::Invalid(reason) => reason,
+                                Admission::Conflict => "该消息已用于另一个 Issue。".into(),
+                            }
+                        }
+                        _ => String::new(),
+                    }
+                }
                 IncomingKind::Approve {
                     provider_message_id,
                     version,
@@ -182,6 +205,12 @@ impl Store {
             params![binding, input.cursor],
         )?;
         tx.commit()?;
+        if matches!(
+            input.kind,
+            IncomingKind::NewIssueGroup { .. } | IncomingKind::Approve { .. }
+        ) {
+            crate::feishu::wake_issue_groups();
+        }
         Ok(feedback)
     }
 }

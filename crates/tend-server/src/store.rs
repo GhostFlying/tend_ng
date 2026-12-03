@@ -19,6 +19,7 @@ pub mod feishu;
 pub(crate) mod feishu_board;
 mod feishu_board_usage;
 pub(crate) mod feishu_groups;
+pub(crate) mod feishu_realtime;
 pub(crate) mod feishu_usage;
 mod followup;
 mod handoff;

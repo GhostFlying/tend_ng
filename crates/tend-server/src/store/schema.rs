@@ -17,6 +17,7 @@ const MIGRATIONS: &[Migration] = &[
     super::direct_issues::migrate,
     super::run_commentary::migrate,
     retire_discussions,
+    super::feishu_realtime::migrate,
 ];
 
 fn migrate_group_discussion(tx: &Transaction<'_>) -> Result<()> {

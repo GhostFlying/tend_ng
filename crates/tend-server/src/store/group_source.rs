@@ -83,7 +83,9 @@ impl Store {
                     thread: m.thread.as_deref(),
                 },
             )?;
-            return Ok(tx.commit()?);
+            tx.commit()?;
+            crate::feishu::wake_issue_groups();
+            return Ok(());
         }
         // Stopped, review-only and pending manual bindings are all already
         // associated with an Issue, so none of them can admit a new one.
@@ -120,6 +122,7 @@ impl Store {
                 category: None,
                 repo_ids: vec![],
                 record_only: false,
+                create_feishu_group: false,
             },
             |receipt| {
                 let issue_id = &receipt.issue_id;
@@ -141,6 +144,18 @@ impl Store {
              FROM direct_issue_admissions d JOIN chat_messages c ON c.seq=d.source_seq WHERE d.issue_id=?9",
             params![group.chat, m.id, binding, group.owner, m.parent, m.thread, m.root, m.created_ms, issue_id],
         )?;
+                let local: String = tx.query_row(
+                    "SELECT local_id FROM issue_group_inbox WHERE chat=? AND provider_id=?",
+                    params![group.chat, m.id],
+                    |r| r.get(0),
+                )?;
+                super::feishu_realtime::stage_reaction(
+                    &tx,
+                    &binding,
+                    &local,
+                    None,
+                    receipt.task_id.as_deref(),
+                )?;
                 tx.execute(
             "INSERT INTO issue_group_outbox(binding,kind,source,reply_id) VALUES(?,'issue_opened',?,?)",
             params![binding, issue_id, m.id],
@@ -317,7 +332,7 @@ impl Store {
     }
 }
 
-fn profile_matches(
+pub(super) fn profile_matches(
     db: &rusqlite::Connection,
     binding: &str,
     app: Option<&str>,

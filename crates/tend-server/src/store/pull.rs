@@ -140,6 +140,7 @@ impl Store {
             params![request.operation_id, receipt.issue_id, receipt.url],
         )?;
         tx.commit()?;
+        crate::feishu::wake_issue_groups();
         Ok(Linked::Saved(receipt))
     }
 

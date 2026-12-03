@@ -3,14 +3,16 @@ use super::{Reader, now};
 use crate::store::{
     Store,
     feishu_groups::{Binding, Incoming, Outgoing, OutgoingBody},
+    feishu_realtime::{EntryLookup, Progress},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
     path::Path,
+    sync::{Condvar, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod discovery;
@@ -79,6 +81,43 @@ pub(super) fn load(
     ))
 }
 
+const RECONCILE: Duration = Duration::from_secs(30);
+static WAKE: Wake = Wake::new();
+static HISTORY_WAKE: Wake = Wake::new();
+
+struct Wake {
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl Wake {
+    const fn new() -> Self {
+        Self {
+            generation: Mutex::new(0),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn notify(&self) {
+        let mut generation = self.generation.lock().unwrap();
+        *generation = generation.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, observed: &mut u64, timeout: Duration) {
+        let generation = self.generation.lock().unwrap();
+        let (generation, _) = self
+            .changed
+            .wait_timeout_while(generation, timeout, |n| *n == *observed)
+            .unwrap();
+        *observed = *generation;
+    }
+}
+
+pub(crate) fn wake() {
+    WAKE.notify();
+}
+
 pub(super) fn spawn(
     db: &Path,
     reader: Option<Reader>,
@@ -96,63 +135,263 @@ pub(super) fn spawn(
     }
     let origin = origin.trim_end_matches('/').to_owned();
     let artifacts = db.with_extension("artifacts");
+    let mut history_store = Store::open(db)?;
+    let history_reader = reader.clone();
+    let history_app = app.clone();
+    thread::Builder::new()
+        .name("feishu-group-history".into())
+        .spawn(move || {
+            let mut observed = 0;
+            loop {
+                if let Err(error) =
+                    reconcile(&mut history_store, &history_reader, history_app.as_deref())
+                {
+                    eprintln!("Feishu Issue group reconciliation: {error}");
+                }
+                HISTORY_WAKE.wait(&mut observed, RECONCILE);
+            }
+        })?;
+    let reaction_store = Store::open(db)?;
+    let reaction_reader = reader.clone();
+    let reaction_app = app.clone();
+    thread::Builder::new()
+        .name("feishu-group-reactions".into())
+        .spawn(move || {
+            let mut observed = 0;
+            loop {
+                let timeout = match sync_reactions(
+                    &reaction_store,
+                    &reaction_reader,
+                    reaction_app.as_deref(),
+                ) {
+                    Ok(timeout) => timeout,
+                    Err(error) => {
+                        eprintln!("Feishu Issue group reactions: {error}");
+                        RECONCILE
+                    }
+                };
+                WAKE.wait(&mut observed, timeout);
+            }
+        })?;
     thread::Builder::new()
         .name("feishu-issue-groups".into())
         .spawn(move || {
             let mut navigation = HashMap::new();
+            let mut observed = 0;
+            let mut reconcile_at = Instant::now();
             loop {
-                if cycle(
+                let periodic = Instant::now() >= reconcile_at;
+                if periodic {
+                    reconcile_at = Instant::now() + RECONCILE;
+                }
+                let timeout = match fast_cycle(
                     &mut store,
                     &reader,
                     app.as_deref(),
                     &mut navigation,
                     &origin,
                     &artifacts,
-                )
-                .is_err()
-                {
-                    eprintln!("Feishu Issue group worker could not complete its cycle");
-                }
-                thread::sleep(Duration::from_secs(30));
+                    periodic,
+                ) {
+                    Ok(timeout) => timeout,
+                    Err(error) => {
+                        eprintln!("Feishu Issue group outbound: {error}");
+                        RECONCILE
+                    }
+                };
+                WAKE.wait(
+                    &mut observed,
+                    timeout.min(reconcile_at.saturating_duration_since(Instant::now())),
+                );
             }
         })?;
     Ok(())
 }
 
-fn cycle(
+fn verify_identity(
+    reader: &Reader,
+    app: Option<&str>,
+    bot: &OnceCell<GroupBot>,
+) -> Option<&'static str> {
+    if reader.access().verify_identity().is_err() {
+        Some("owner_identity_unavailable")
+    } else if app
+        .is_some_and(|app| bot.get_or_init(|| reader.group_bot()).app_id.as_deref() != Some(app))
+    {
+        Some("bot_identity_unavailable")
+    } else {
+        None
+    }
+}
+
+fn fast_cycle(
     store: &mut Store,
     reader: &Reader,
     app: Option<&str>,
     navigation: &mut HashMap<String, String>,
     origin: &str,
     artifacts: &Path,
-) -> Result<()> {
-    let groups = store.active_groups()?;
-    if groups.is_empty() {
-        return Ok(());
-    }
-    if reader.access().verify_identity().is_err() {
-        for g in groups {
-            store.group_error(&g.id, Some("owner_identity_unavailable"))?;
-        }
-        return Ok(());
-    }
+    periodic: bool,
+) -> Result<Duration> {
     let bot = OnceCell::new();
-    if let Some(app) = app
-        && bot.get_or_init(|| reader.group_bot()).app_id.as_deref() != Some(app)
-    {
-        for g in groups {
-            store.group_error(&g.id, Some("bot_identity_unavailable"))?;
-        }
-        return Ok(());
-    }
+    let verification = OnceCell::new();
+    let mut timeout = RECONCILE;
+    // Check remote identity only when there is provider work. History and all
+    // its pagination run separately, so a slow room cannot occupy this loop.
+    let mut groups = store.active_groups()?;
+    groups.sort_by_key(|g| !g.active);
     for mut g in groups {
+        if !g.active && g.review_url.is_some() {
+            continue;
+        }
+        let navigate = g.review_url.is_none()
+            && g.external_since_ms.is_none()
+            && (periodic
+                || !g.pinned
+                || g.nav_text.as_deref().is_none_or(|text| {
+                    !text.starts_with(&format!("Tend #{} · {}\n", g.number, g.title))
+                }));
+        if g.active && !navigate && !store.has_fast_group_work(&g.id)? {
+            if let Some(retry) = store.group_outbox_retry_delay(&g.id)? {
+                timeout = timeout.min(retry);
+            }
+            continue;
+        }
+        if let Some(error) = *verification.get_or_init(|| verify_identity(reader, app, &bot)) {
+            store.group_error(&g.id, Some(error))?;
+            continue;
+        }
         if !store.group_profile_matches(&g.id, app, &reader.owner_open_id)? {
             store.group_error(&g.id, Some("original_group_profile_required"))?;
             continue;
         }
-        let user_count = if g.review_url.is_some() {
-            let (Some(app), Some(chat)) = (app, g.chat.as_deref()) else {
+        if !g.active {
+            let sample = store.begin_group_membership_read(&g.id)?;
+            let linked = if let Some(chat) = &g.chat {
+                reader
+                    .group_check(chat)
+                    .map(|count| (chat.clone(), count == Some(1)))
+            } else {
+                let key = g.creation_key.as_deref().unwrap_or(&g.id);
+                let Some(app) = bot.get_or_init(|| reader.group_bot()).app_id.as_deref() else {
+                    store.group_error(&g.id, Some("bot_identity_unavailable"))?;
+                    continue;
+                };
+                if !store.begin_group_create(key, &reader.owner_open_id, app)? {
+                    store.group_error(&g.id, Some("creation outcome unknown outside original provider identity or ten-hour retry window; verify and bind the original group"))?;
+                    continue;
+                }
+                reader
+                    .group_create(key, &format!("Tend #{} · {}", g.number, g.title))
+                    // Even a first receipt can arrive after members have joined.
+                    // Record the chat before a generation-checked membership read
+                    // in the independently woken history worker.
+                    .map(|chat| (chat, false))
+            };
+            let Ok((chat, single)) = linked else {
+                store.group_error(&g.id, Some("group_setup_failed"))?;
+                continue;
+            };
+            if !store.activate_group_with_members(&g.id, &chat, single, sample)? {
+                continue;
+            }
+            g.chat = Some(chat);
+            g.active = true;
+            HISTORY_WAKE.notify();
+            wake();
+        }
+        let chat = g
+            .chat
+            .as_deref()
+            .context("active Feishu group missing chat ID")?;
+        let send = sync_outbox(store, reader, origin, &g, chat, artifacts);
+        let progress = if g.review_url.is_none() {
+            sync_progress(store, reader, &g, chat).inspect(|delay| timeout = timeout.min(*delay))
+        } else {
+            Ok(RECONCILE)
+        };
+        let settle = if g.review_url.is_none() {
+            settle_progress(store, reader, &g)
+        } else {
+            Ok(())
+        };
+        let nav = if navigate
+            || (g.nav_id.is_none() && g.review_url.is_none() && g.external_since_ms.is_none())
+        {
+            sync_navigation(store, reader, origin, &g, chat, app, navigation)
+        } else {
+            Ok(())
+        };
+        let retry = store.group_outbox_retry_delay(&g.id)?;
+        if let Some(retry) = retry {
+            timeout = timeout.min(retry);
+        }
+        if send.is_err() {
+            store.group_error(&g.id, Some("send_group_message_failed"))?;
+            // An unknown send may already have replies in the room. Try
+            // recovering them without tying this lane to history latency.
+            HISTORY_WAKE.notify();
+        } else if nav.is_err() {
+            store.group_error(&g.id, Some("pin_navigation_failed"))?;
+        } else if progress.is_err() || settle.is_err() {
+            store.group_error(&g.id, Some("update_group_progress_failed"))?;
+        } else if retry.is_none() {
+            store.group_clear_outbound_error(&g.id)?;
+        }
+    }
+    if let Some(app) = app {
+        for _ in 0..16 {
+            let Some(notice) =
+                store.next_group_entry_notice(Some(app), Some(&reader.owner_open_id), None)?
+            else {
+                break;
+            };
+            if verification
+                .get_or_init(|| verify_identity(reader, Some(app), &bot))
+                .is_some()
+            {
+                break;
+            }
+            if let Err(error) = store.deliver_group_entry_notice(&notice, |reconcile| {
+                if reconcile {
+                    reader.find_group_entry(&notice, None)
+                } else {
+                    reader
+                        .group_entry_card(&notice, true)
+                        .map(EntryLookup::Found)
+                }
+            }) {
+                eprintln!("Feishu Issue group entry: {error}");
+                timeout = timeout.min(Duration::from_secs(2));
+            }
+        }
+        if let Some(retry) = store.group_entry_retry_delay(app, &reader.owner_open_id)? {
+            timeout = timeout.min(retry);
+        }
+    }
+    Ok(timeout)
+}
+
+fn reconcile(store: &mut Store, reader: &Reader, app: Option<&str>) -> Result<()> {
+    let bot = OnceCell::new();
+    let verification = OnceCell::new();
+    for g in store.active_groups()? {
+        let Some(chat) = g
+            .chat
+            .as_deref()
+            .filter(|_| g.active || g.review_url.is_some())
+        else {
+            continue;
+        };
+        if let Some(error) = *verification.get_or_init(|| verify_identity(reader, app, &bot)) {
+            store.group_error(&g.id, Some(error))?;
+            continue;
+        }
+        if !store.group_profile_matches(&g.id, app, &reader.owner_open_id)? {
+            continue;
+        }
+        let count = if g.review_url.is_some() {
+            let Some(app) = app else {
                 store.group_error(&g.id, Some("dedicated_bot_profile_required"))?;
                 continue;
             };
@@ -170,8 +409,11 @@ fn cycle(
                     if pending {
                         store.review_invitation(chat, app, false)?;
                     }
-                    if !g.active && !store.activate_group(&g.id, chat)? {
-                        continue;
+                    if !g.active {
+                        if !store.activate_group_with_members(&g.id, chat, false, (0, 0))? {
+                            continue;
+                        }
+                        wake();
                     }
                     count
                 }
@@ -180,71 +422,48 @@ fn cycle(
                     continue;
                 }
             }
-        } else if g.active {
-            g.chat
-                .as_deref()
-                .and_then(|chat| reader.group_user_count(chat))
         } else {
-            let linked = if let Some(chat) = &g.chat {
-                reader.group_check(chat).map(|count| (chat.clone(), count))
-            } else {
-                let key = g.creation_key.as_deref().unwrap_or(&g.id);
-                let Some(app) = bot.get_or_init(|| reader.group_bot()).app_id.as_deref() else {
-                    store.group_error(&g.id, Some("bot_identity_unavailable"))?;
-                    continue;
-                };
-                if !store.can_attempt_group_create(key, &reader.owner_open_id, app)? {
-                    store.group_error(&g.id,Some("creation outcome unknown outside original provider identity or ten-hour retry window; verify and bind the original group"))?;
-                    continue;
-                }
-                reader
-                    .group_create(key, &format!("Tend #{} · {}", g.number, g.title))
-                    .map(|chat| {
-                        let count = reader.group_user_count(&chat);
-                        (chat, count)
-                    })
-            };
-            let (chat, count) = match linked {
-                Ok(linked) => linked,
-                Err(_) => {
-                    store.group_error(&g.id, Some("group_setup_failed"))?;
-                    continue;
-                }
-            };
-            if !store.activate_group(&g.id, &chat)? {
-                continue;
+            let sample = store.begin_group_membership_read(&g.id)?;
+            if let Some(count) = reader.group_user_count(chat) {
+                store.group_members_observed(&g.id, sample, count == 1)?;
             }
-            g.chat = Some(chat);
-            count
-        };
-        let chat = g
-            .chat
-            .as_deref()
-            .context("active Feishu group missing chat ID")?;
-        // Failures in a send or pin do not disable inbound discussions.
-        let nav = if g.review_url.is_none() && g.external_since_ms.is_none() {
-            sync_navigation(store, reader, origin, &g, chat, app, navigation)
-        } else {
-            Ok(())
-        };
-        let send = sync_outbox(store, reader, origin, &g, chat, artifacts);
-        let receive = if g.external_since_ms.is_some() {
-            // Callback intake is the authority for external groups. History is
-            // only read on demand and never routes ordinary group traffic.
-            Ok(())
-        } else {
-            sync_history(store, reader, &g, chat, user_count == Some(1), &bot)
-        };
-        let error = if receive.is_err() {
-            Some("read_group_history_failed")
-        } else if send.is_err() {
-            Some("send_group_message_failed")
-        } else if nav.is_err() {
-            Some("pin_navigation_failed")
-        } else {
             None
         };
-        store.group_error(&g.id, error)?;
+        // An external origin remains callback-driven. Reading its past
+        // conversation on demand is not admission of historical messages.
+        let received = g.external_since_ms.is_some()
+            || sync_history(store, reader, &g, chat, count == Some(1), &bot).is_ok();
+        store.group_history_result(&g.id, received)?;
+        let pending = if g.review_url.is_none() {
+            store.missing_group_progress(&g.id)?
+        } else {
+            vec![]
+        };
+        if !pending.is_empty()
+            && let Some(app) =
+                app.or_else(|| bot.get_or_init(|| reader.group_bot()).app_id.as_deref())
+        {
+            for pending in pending {
+                match reader.bounded(Duration::from_secs(2)).find_own_message(
+                    chat,
+                    pending.reply.as_deref(),
+                    app,
+                    pending.started,
+                    "post",
+                    &progress_marker(&g.id, &pending.run)?,
+                ) {
+                    Ok(Some(id)) => {
+                        store.found_group_progress(&g.id, &pending.run, &id)?;
+                        wake();
+                    }
+                    result => store.note_group_progress_lookup(
+                        &g.id,
+                        &pending.run,
+                        matches!(result, Ok(None)),
+                    )?,
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -321,10 +540,10 @@ fn sync_outbox(
         let seq = out.seq;
         let threaded = out.reply_id.is_some();
         if let Err(err) = send_outgoing(store, reader, origin, g, chat, artifacts, out) {
+            store.retry_group_delivery(seq)?;
             if !threaded {
                 return Err(err);
             }
-            store.retry_group_thread(seq)?;
             failed = true;
         }
     }
@@ -373,7 +592,63 @@ fn send_outgoing(
             return Ok(());
         }
         OutgoingBody::Message { author, text, link } => {
-            let content = post::message(&author, &text, &link);
+            let full = post::full_message(&author, &text, &link);
+            if let Some(mut progress) = store.group_final_progress(out.seq)? {
+                if progress.same_destination
+                    && let Some(content) = &full
+                {
+                    if progress.provider.is_none()
+                        && let Some((pending, started)) =
+                            store.pending_group_progress(&g.id, &progress.run)?
+                    {
+                        let recovery = reader.bounded(Duration::from_secs(3));
+                        let mut found = None;
+                        if started > now() - 3500 {
+                            found = send_progress(
+                                &recovery.bounded(Duration::from_millis(1250)),
+                                &g.id,
+                                chat,
+                                &pending,
+                            )
+                            .ok();
+                        }
+                        if found.is_none()
+                            && let Some(app) = recovery.group_bot().app_id
+                        {
+                            found = recovery
+                                .find_own_message(
+                                    chat,
+                                    pending.reply.as_deref(),
+                                    &app,
+                                    started,
+                                    "post",
+                                    &progress_marker(&g.id, &progress.run)?,
+                                )
+                                .ok()
+                                .flatten();
+                        }
+                        if let Some(id) = found {
+                            store.group_progress_rendered(&g.id, &pending, &id)?;
+                            progress.provider = Some(id);
+                        }
+                    }
+                    if let Some(id) = &progress.provider {
+                        if reader.group_edit_post(id, content)? {
+                            store.group_progress_final_sent(out.seq, &g.id, &progress.run, id)?;
+                            wake();
+                            return Ok(());
+                        }
+                        store.group_progress_finished(&g.id, &progress.run)?;
+                    }
+                }
+                // Persist the separate-final choice before issuing its POST.
+                // Any older progress POST can only be reconciled read-side now.
+                store.fence_group_progress(&g.id, &progress.run)?;
+                if progress.provider.is_none() {
+                    HISTORY_WAKE.notify();
+                }
+            }
+            let content = full.unwrap_or_else(|| post::message(&author, &text, &link));
             let receipt =
                 reader.group_send_post(chat, out.reply_id.as_deref(), &out.key, &content)?;
             store.group_outcome(out.seq, Some(&receipt))?;
@@ -462,7 +737,7 @@ fn sync_history(
                 .then_with(|| a.id.cmp(&b.id))
         });
         for message in window {
-            store.ingest_group_message(
+            store.ingest_group_history(
                 g,
                 chat,
                 Incoming {
@@ -473,17 +748,115 @@ fn sync_history(
                     sender_kind: &message.sender_kind,
                     root: message.root.as_deref(),
                     human: message.human,
-                    immediate: message.human && (single_human || message.mentions_tend),
+                    immediate: message.human && message.mentions_tend,
                     time: message.created_at,
                     created_ms: message.created_ms,
                     text: &message.text,
                     parent: message.parent.as_deref(),
                     thread: message.thread.as_deref(),
                 },
+                Some(single_human),
             )?;
         }
         store.group_checkpoint(&g.id, until)?;
         cursor = until;
+    }
+    Ok(())
+}
+
+fn sync_reactions(
+    store: &Store,
+    reader: &Reader,
+    configured_app: Option<&str>,
+) -> Result<Duration> {
+    let bot = OnceCell::new();
+    for binding in store.group_reaction_bindings()? {
+        for _ in 0..32 {
+            let Some(action) = store.next_group_reaction(&binding)? else {
+                break;
+            };
+            if !action.add && !action.attempted {
+                store.group_reaction_result(&action.local, false, true)?;
+                continue;
+            }
+            let Some(app) = bot
+                .get_or_init(|| reader.group_bot())
+                .app_id
+                .as_deref()
+                .filter(|app| configured_app.is_none_or(|configured| configured == *app))
+            else {
+                return Ok(Duration::from_secs(2));
+            };
+            if !store.group_profile_matches(&binding, Some(app), &reader.owner_open_id)? {
+                break;
+            }
+            store.group_reaction_attempt(&action.local)?;
+            let outcome = reader.group_processing(&action.provider, app, action.add, || {
+                store.still_wants_group_reaction(&binding, &action.local)
+            });
+            store.group_reaction_result(&action.local, action.add, outcome.is_ok())?;
+        }
+    }
+    Ok(store.group_reaction_retry_delay()?.unwrap_or(RECONCILE))
+}
+
+fn progress_marker(binding: &str, run: &str) -> Result<String> {
+    Ok(format!(
+        "Tend progress {}",
+        super::request_key(&format!("progress-{binding}-{run}"))?
+    ))
+}
+
+fn progress_content(binding: &str, p: &Progress) -> Result<String> {
+    Ok(post::post(
+        "⏳ 正在处理",
+        &[
+            post::literal(&p.text),
+            post::literal(&progress_marker(binding, &p.run)?),
+        ],
+    ))
+}
+
+fn send_progress(reader: &Reader, binding: &str, chat: &str, p: &Progress) -> Result<String> {
+    reader.group_send_post(
+        chat,
+        p.reply.as_deref(),
+        &format!("progress-{binding}-{}", p.run),
+        &progress_content(binding, p)?,
+    )
+}
+
+fn sync_progress(store: &Store, reader: &Reader, g: &Binding, chat: &str) -> Result<Duration> {
+    let Some(mut p) = store.next_group_progress(&g.id)? else {
+        return Ok(RECONCILE);
+    };
+    if p.wait_ms > 0 {
+        return Ok(Duration::from_millis(p.wait_ms as u64));
+    }
+    if p.provider.is_none() {
+        store.reserve_group_progress(&g.id, &mut p)?;
+    }
+    if let Some(id) = &p.provider {
+        let content = progress_content(&g.id, &p)?;
+        if reader.group_edit_post(id, &content)? {
+            store.group_progress_rendered(&g.id, &p, id)?;
+        } else {
+            store.group_progress_finished(&g.id, &p.run)?;
+        }
+    } else {
+        let id = send_progress(&reader.bounded(Duration::from_secs(2)), &g.id, chat, &p)?;
+        store.group_progress_rendered(&g.id, &p, &id)?;
+    }
+    // Commentary can arrive while the provider call is in flight.
+    Ok(store.next_group_progress(&g.id)?.map_or(RECONCILE, |p| {
+        Duration::from_millis(p.wait_ms.max(1) as u64)
+    }))
+}
+
+fn settle_progress(store: &Store, reader: &Reader, g: &Binding) -> Result<()> {
+    for p in store.group_settled_progress(&g.id)? {
+        reader.group_edit_post(&p.provider, &post::post("", &[post::literal(p.status)]))?;
+        store.group_progress_finished(&g.id, &p.run)?;
     }
     Ok(())
 }

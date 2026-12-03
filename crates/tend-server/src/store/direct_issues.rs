@@ -86,17 +86,26 @@ impl Store {
             )
             .optional()?;
         if let Some((normalized, receipt)) = prior {
-            let receipt: CreateIssueReceipt = serde_json::from_str(&receipt)?;
+            let mut receipt: CreateIssueReceipt = serde_json::from_str(&receipt)?;
             input
                 .category
                 .get_or_insert_with(|| receipt.category.clone());
             return Ok(if normalized == serde_json::to_string(&input)? {
+                if input.create_feishu_group {
+                    receipt.feishu_group =
+                        Some(super::feishu_groups::status(tx, &receipt.issue_id, None)?);
+                }
                 Admission::Created(receipt)
             } else {
                 Admission::Conflict
             });
         }
 
+        if input.create_feishu_group && !super::feishu_groups::enabled(tx)? {
+            return Ok(Admission::Invalid(
+                super::feishu_groups::Unavailable.to_string(),
+            ));
+        }
         let catalogue = super::categories::read(tx)?;
         let work = DispatchIssue {
             title: title.clone(),
@@ -172,11 +181,17 @@ impl Store {
             params![source_id, issue_id, input.prompt],
         )?;
         let dispatch = work::DispatchRequest {
+            create_feishu_group: input.create_feishu_group,
             category: input.category.clone().filter(|id| id != "issue-router"),
             work,
         };
         let task_id = (!input.record_only).then(protocol::new_id);
+        let feishu_group = input
+            .create_feishu_group
+            .then(|| super::feishu_realtime::request_group(tx, &issue_id, &input.operation_id))
+            .transpose()?;
         let receipt = CreateIssueReceipt {
+            feishu_group,
             short_number: tx.query_row(
                 "SELECT number FROM issue_short_numbers WHERE issue_id=?1",
                 [&issue_id],
@@ -321,6 +336,7 @@ mod tests {
             category: None,
             repo_ids: vec![],
             record_only: true,
+            create_feishu_group: false,
         };
         let Admission::Created(recorded) =
             store.create_issue(input(format!("  \n {prompt}\n  "), Some(" ".into())))?
@@ -384,6 +400,7 @@ mod tests {
                 category: None,
                 repo_ids: vec![],
                 record_only: true,
+                create_feishu_group: false,
             })?
             else {
                 panic!("expected fallback");

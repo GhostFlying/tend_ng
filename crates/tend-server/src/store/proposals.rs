@@ -212,6 +212,7 @@ impl Store {
             super::board::refresh(&tx)?;
         }
         super::timing::commit(tx, timing)?;
+        crate::feishu::wake_issue_groups();
         Ok(result)
     }
 }

@@ -31,7 +31,12 @@ def call(tool, arguments, call_id=None, allow_unavailable=False):
         "threadId": thread, "turnId": turn, "callId": call_id or request_id,
         "tool": tool, "arguments": arguments,
     })
-    reply = read()["result"]
+    response = read()
+    while response.get("method") == "thread/turns/list":
+        respond(response, read_history(response))
+        response = read()
+    assert response.get("id") == request_id and "result" in response, response
+    reply = response["result"]
     if allow_unavailable and not reply["success"]:
         return None
     assert reply["success"], reply
@@ -70,6 +75,54 @@ def native_reply(question):
         items.append(blank)
     # The completion summary retains the last non-blank answer, not the whole turn.
     return {"itemsView": "summary", "items": [answer]}, items
+
+
+def realtime_fixture(assignment, messages):
+    issue = assignment["issue_id"]
+    objective = assignment["work"]["objective"]
+    description = messages[-1]["message"]["text"] if messages else objective
+    if not description.startswith("RT "):
+        return {}
+    if description == "RT router":
+        assert assignment["work"]["repo_ids"] == ["example"]
+    elif description in {"RT single", "RT dm prompt"}:
+        assert assignment["work"]["repo_ids"] == []
+    if description not in {"RT single", "RT silent", "RT report", "RT deleted", "RT blocking history"}:
+        return native_reply(f"RT FINAL {description}")[0]
+
+    def progress(id, text):
+        item = {"id":id, "type":"agentMessage", "phase":"commentary", "text":text}
+        send(method="item/completed", params={"threadId":thread,"turnId":turn,"item":item})
+
+    def until(name):
+        until = time.monotonic() + 60
+        while not (root / f"{issue}-{name}").exists():
+            assert time.monotonic() < until, (name,description)
+            if not select.select([sys.stdin], [], [], 0.05)[0]:
+                continue
+            command = read()
+            if command["method"] == "thread/turns/list":
+                respond(command, read_history(command))
+                continue
+            assert command["method"] == "turn/steer", command
+            assert command["params"]["expectedTurnId"] == turn
+            (root / f"{issue}-steered").write_text(command["params"]["input"][0]["text"])
+            respond(command, {"turnId":turn})
+
+    progress("progress-first", f"RT FIRST {description}")
+    until("advance")
+    progress("progress-second", f"RT MIDDLE {description}")
+    progress("progress-last", f"RT LATEST {description}")
+    until("finish")
+    if description == "RT report":
+        call("tend_report_result", {"summary": "\n\n".join(
+            f"RT report paragraph {i} " + "evidence " * 155 for i in range(27))})
+        if (root / "hold-after-live-report").exists():
+            (root / f"{issue}-reported").touch()
+            until("stop-after-report")
+    if description in {"RT silent", "RT report"}:
+        return {}
+    return native_reply(f"RT FINAL {description}")[0]
 
 
 def report_fixture(case):
@@ -176,7 +229,10 @@ if direct_group and not (root / "owner-read-original").exists():
     (root / "owner-read-original").touch()
 terminal = {}
 native_items = []
-if direct_group:
+if (root / "realtime-group-mode").exists():
+    terminal = realtime_fixture(assignment, messages)
+    native_items = terminal.get("items", [])
+elif direct_group:
     terminal, native_items = native_reply("OWNER-NEXT-ANSWER" if messages else "OWNER-FIRST-ANSWER")
 elif (root / "race-group-create").exists():
     assert not inputs

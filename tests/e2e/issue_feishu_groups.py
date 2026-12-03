@@ -164,7 +164,8 @@ def run(args, root, pass_fds):
         with start():
             wait_for(lambda: sql(provider, "SELECT count(*) FROM messages WHERE text LIKE '%OWNER-ANSWER%'"),
                      lambda r: r == [(1,)], timeout=45)
-            assert sql(provider, "SELECT count(*),count(DISTINCT key) FROM attempts WHERE text=?", notice) == [(2, 1)]
+            wait_for(lambda: sql(provider, "SELECT count(*),count(DISTINCT key) FROM attempts WHERE text=?", notice),
+                     lambda rows: rows == [(2, 1)], timeout=45)
             assert sql(provider, "SELECT count(*) FROM messages WHERE text=?", notice) == [(1,)]
         time.sleep(1.1)
         with start():
@@ -235,7 +236,11 @@ def run(args, root, pass_fds):
         with start(groups):
             created = wait_for(group, lambda g: g["state"] == "active" and g["navigation_pinned"], timeout=45)
             assert created["chat_id"] == "oc_group2"
-            [(new_nav,)] = sql(provider, "SELECT text FROM messages WHERE chat='oc_group2'")
+            # Identify the navigation by the persisted pin, independently of
+            # replies from in-flight Owner work now that sends are event-driven.
+            [(nav_receipt,)] = sql(root / "server.sqlite", "SELECT nav_id FROM issue_group_bindings WHERE id=?",
+                                  created["binding_id"])
+            [(new_nav,)] = sql(provider, "SELECT text FROM messages WHERE chat='oc_group2' AND id=?", nav_receipt)
             assert new_nav.splitlines()[-2:] == [first_pull, pull]
             for operation in ("create-once", "confirm-existing"):
                 assert group("create", operation)["binding_id"] == created["binding_id"]

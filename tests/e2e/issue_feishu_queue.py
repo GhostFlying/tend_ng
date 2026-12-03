@@ -173,9 +173,12 @@ def run(args, root, *, first_task_user_count=None):
         with start():
             [s1, s2] = await_intake(solo)
             assert all(r[2:4] == (original_task, None) for r in [s1, s2])
-            assert group_calls("/open-apis/im/v1/chats/oc_group") == 1
-            assert group_calls("/open-apis/bot/v3/info") == 1
-            assert questions().keys() == {None, 1}, questions()
+            # Binding checks, reaction identity and periodic history now run
+            # independently, so total CLI calls no longer equal the poll count.
+            membership_reads = group_calls("/open-apis/im/v1/chats/oc_group")
+            assert membership_reads >= 1
+            assert group_calls("/open-apis/bot/v3/info") >= 1
+            wait_for(questions, lambda rows: rows.keys() == {None, 1})
             assert sql(ledger, "SELECT provider_id FROM issue_group_inbox ORDER BY rowid") == [(id,) for id in solo]
             assert sql(ledger, "SELECT reply_to FROM issue_messages WHERE id=?", s2[1]) == [(s1[1],)]
             [ordinary, proposal] = [questions()[k] for k in (None, 1)]
@@ -196,7 +199,8 @@ def run(args, root, *, first_task_user_count=None):
                 row(negative[6], "@_user_1 from another bot", who="cli_other", kind="app", **at("ou_tend")),
             ])
             batched = await_intake(negative)
-            assert group_calls("/open-apis/im/v1/chats/oc_group") == 2
+            next_membership_reads = group_calls("/open-apis/im/v1/chats/oc_group")
+            assert next_membership_reads > membership_reads
             [(batch_task, deadline)] = {r[2:4] for r in batched}
             assert batch_task == original_task and before_receipt + 300_000 <= deadline <= int(time.time() * 1000) + 300_000
             delay_ids = [r[1] for r in batched]
@@ -219,8 +223,7 @@ def run(args, root, *, first_task_user_count=None):
                 row("om_same_batch_tail", "Still delayed after the tags", who="ou_owner"),
             ])
             ordered = await_intake(negative + [later] + tagged + ["om_same_batch_tail"])
-            assert group_calls("/open-apis/im/v1/chats/oc_group") == 3
-            assert group_calls("/open-apis/bot/v3/info") == 3
+            assert group_calls("/open-apis/im/v1/chats/oc_group") > next_membership_reads
             assert all(r[3] is None for r in ordered[:-1]) and ordered[-1][3] > deadline
             assert len({r[4] for r in ordered[:len(negative) + 2]}) == 1 and ordered[0][4]
             [(later_received, later_wake)] = sql(ledger, "SELECT received_ms,first_wake_at FROM fixture_intake WHERE id=?", ordered[len(negative)][1])

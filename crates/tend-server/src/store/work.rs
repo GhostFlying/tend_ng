@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct DispatchRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub create_feishu_group: bool,
     #[serde(flatten)]
     pub work: DispatchIssue,
 }
@@ -25,7 +27,13 @@ impl DispatchRequest {
             .remove("category")
             .map(serde_json::from_value)
             .transpose()?;
+        let create_feishu_group = fields
+            .remove("create_feishu_group")
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or(false);
         Ok(Self {
+            create_feishu_group,
             category: category.filter(|value| value != "issue-router"),
             work: DispatchIssue::deserialize(serde_json::Value::Object(fields))?,
         })
@@ -173,6 +181,9 @@ impl Store {
                 }
             }
         }
+        if dispatch.create_feishu_group && !super::feishu_groups::enabled(&tx)? {
+            return Err(super::feishu_groups::Unavailable.into());
+        }
         if record_only {
             // A backlog record has no Task yet. Check enablement on explicit start.
             protocol::admitted_agent_category(
@@ -218,6 +229,9 @@ impl Store {
                     "已受理派发，等待 Agent 接手。",
                 )?;
             }
+        }
+        if dispatch.create_feishu_group {
+            super::feishu_realtime::request_group(&tx, &issue_id, &operation_id)?;
         }
         let result = receipt(&tx, &operation_id)?;
         super::board::commit(tx)?;

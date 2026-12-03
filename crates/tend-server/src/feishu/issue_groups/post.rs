@@ -23,17 +23,23 @@ pub(super) fn fits(content: &str) -> bool {
         < POST_REQUEST_LIMIT
 }
 
-pub(super) fn message(author: &str, text: &str, issue_url: &str) -> String {
-    let markdown = markdown::feishu_markdown(text);
-    if author.len() + text.len() + issue_url.len() + 2 <= 15_000 {
-        let body = markdown
-            .as_deref()
-            .map_or_else(|| literal(text), markdown::feishu_md_row);
-        let content = post(author, &[body, link(issue_url)]);
-        if fits(&content) {
-            return content;
-        }
+pub(super) fn full_message(author: &str, text: &str, issue_url: &str) -> Option<String> {
+    if author.len() + text.len() + issue_url.len() + 2 > 15_000 {
+        return None;
     }
+    let markdown = markdown::feishu_markdown(text);
+    let body = markdown
+        .as_deref()
+        .map_or_else(|| literal(text), markdown::feishu_md_row);
+    let content = post(author, &[body, link(issue_url)]);
+    fits(&content).then_some(content)
+}
+
+pub(super) fn message(author: &str, text: &str, issue_url: &str) -> String {
+    if let Some(content) = full_message(author, text, issue_url) {
+        return content;
+    }
+    let markdown = markdown::feishu_markdown(text);
     // An ordinary reply has a single receipt. Keep a readable preview and its exact anchor.
     let preview = match markdown {
         Some(source) => markdown::feishu_md_row(

@@ -5,9 +5,18 @@ mod board_scan;
 mod context;
 pub(crate) mod evidence;
 mod issue_group_provider;
-pub(crate) use issue_group_provider::{page_rows, request_key};
+pub(crate) use issue_group_provider::{EntryNotDispatched, page_rows, request_key};
 mod board_reads;
 pub(crate) mod group_intake;
+pub(crate) use issue_groups::wake as wake_issue_groups;
+
+static ENTRY_CALLBACK_PROFILE: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
+pub(crate) fn entry_callback_matches(app: &str, owner: &str) -> bool {
+    ENTRY_CALLBACK_PROFILE
+        .get()
+        .is_some_and(|(a, o)| a == app && o == owner)
+}
 pub(crate) mod handoff_history;
 mod issue_groups;
 pub(crate) mod locator;
@@ -113,6 +122,11 @@ pub fn serve(
         gateway.is_none() || web_origin.is_some(),
         "Feishu group intake requires a Web origin"
     );
+    if gateway.is_some()
+        && let (Some(app), Some(reader)) = (&group_app, &group_reader)
+    {
+        let _ = ENTRY_CALLBACK_PROFILE.set((app.clone(), reader.owner_open_id.clone()));
+    }
     issue_groups::spawn(db, group_reader, group_app, cq_cli, web_origin)?;
     let (owner, assessor) = if let Some(config) = &mut config {
         if let Some(assessment) = config.agent.take() {
@@ -226,6 +240,24 @@ impl Config {
 }
 
 impl Reader {
+    pub(crate) fn for_entry(cli: PathBuf, profile: Option<String>, owner_open_id: String) -> Self {
+        Self {
+            cli,
+            profile,
+            owner_open_id,
+            deadline: None,
+            gate: Default::default(),
+        }
+    }
+
+    fn bounded(&self, timeout: Duration) -> Self {
+        let deadline = Instant::now() + timeout;
+        Self {
+            deadline: Some(self.deadline.map_or(deadline, |d| d.min(deadline))),
+            ..self.clone()
+        }
+    }
+
     fn access(&self) -> Access<'_> {
         Access {
             reader: self,

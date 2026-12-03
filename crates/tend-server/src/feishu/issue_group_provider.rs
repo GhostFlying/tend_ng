@@ -2,6 +2,7 @@ use super::{
     CardContent, Reader, locator, message_text, provider_id, provider_process, sender_open_id,
     timestamp_ms,
 };
+use crate::store::feishu_realtime::{EntryHistoryCursor, EntryLookup, EntryNotice};
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
@@ -595,6 +596,290 @@ impl Reader {
         Ok(true)
     }
 
+    pub(super) fn group_edit_post(&self, id: &str, content: &str) -> Result<bool> {
+        ensure!(provider_id(id, "om_"), "invalid Feishu progress message ID");
+        let data = self.group_bot_api(
+            "PUT",
+            &format!("/open-apis/im/v1/messages/{id}"),
+            None,
+            Some(json!({"msg_type":"post","content":content})),
+            true,
+        )?;
+        if data.is_null() {
+            return Ok(false);
+        }
+        ensure!(data["message_id"] == id, "missing Feishu post edit receipt");
+        Ok(true)
+    }
+
+    pub(crate) fn group_entry_card(
+        &self,
+        notice: &crate::store::feishu_realtime::EntryNotice,
+        interactive: bool,
+    ) -> Result<String> {
+        let body = json!({"receive_id":notice.owner,"msg_type":"interactive",
+            "content":notice.content(interactive).to_string(),"uuid":request_key(&notice.key())?});
+        let mut command = provider_process::command(
+            &self.cli,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(250),
+        )
+        .map_err(|_| EntryNotDispatched)?;
+        command.args([
+            provider_process::BOT_ERROR_CODE,
+            "api",
+            "POST",
+            "/open-apis/im/v1/messages",
+            "--as",
+            "bot",
+            "--params",
+            r#"{"receive_id_type":"open_id"}"#,
+            "--data",
+            &body.to_string(),
+        ]);
+        if let Some(profile) = &self.profile {
+            command.args(["--profile", profile]);
+        }
+        let child = provider_process::start(command).map_err(|_| EntryNotDispatched)?;
+        let dispatched = child.dispatched();
+        let output = child.output(None);
+        if !dispatched {
+            return Err(EntryNotDispatched.into());
+        }
+        let response: Value = serde_json::from_slice(&output?)?;
+        ensure!(
+            response["identity"] == "bot",
+            "missing group entry bot identity"
+        );
+        // Explicit validation/authorization errors mean the provider did not
+        // create a message. A timeout, duplicate UUID or missing receipt does not.
+        if response["ok"] == false
+            && matches!(
+                response["error"]["code"].as_i64(),
+                Some(230001 | 230002 | 230006 | 230013)
+            )
+        {
+            return Err(EntryNotDispatched.into());
+        }
+        ensure!(response["ok"] == true, "Feishu entry card declined");
+        Ok(id_field(&response["data"], "message_id", "om_")
+            .context("missing Feishu group entry card receipt")?
+            .into())
+    }
+
+    pub(crate) fn find_group_entry(
+        &self,
+        notice: &EntryNotice,
+        chat: Option<&str>,
+    ) -> Result<EntryLookup> {
+        let reader = self.bounded(std::time::Duration::from_secs(4));
+        let saved = notice.scan.as_ref();
+        if let Some(scan) = saved
+            && chat.is_some_and(|chat| chat != scan.chat)
+        {
+            return Ok(EntryLookup::Restart);
+        }
+        let chat = if let Some(chat) = chat.or_else(|| saved.map(|s| s.chat.as_str())) {
+            chat
+        } else {
+            reader.group_identity()?;
+            let bot = reader.group_bot();
+            ensure!(
+                bot.app_id.as_deref() == Some(&notice.app),
+                "unexpected group entry bot"
+            );
+            let bot = bot.open_id.context("missing group entry bot open ID")?;
+            let response = reader
+                .access()
+                .read(&[
+                    "api",
+                    "POST",
+                    "/open-apis/im/v1/chat_p2p/batch_query",
+                    "--as",
+                    "user",
+                    "--params",
+                    r#"{"chatter_id_type":"open_id"}"#,
+                    "--data",
+                    &json!({"chatter_ids":[bot]}).to_string(),
+                ])
+                .map_err(|_| anyhow!("Feishu entry DM lookup failed"))?;
+            ensure!(
+                response["ok"] == true && response["identity"] == "user",
+                "Feishu entry DM unavailable"
+            );
+            let rooms = response["data"]["p2p_chats"]
+                .as_array()
+                .context("missing Feishu entry DM lookup")?;
+            let room = match rooms.as_slice() {
+                [] => return Ok(EntryLookup::Absent),
+                [room] => room,
+                _ => anyhow::bail!("ambiguous Feishu entry DM lookup"),
+            };
+            // Commit the authenticated destination even when history is slow.
+            // An empty page token starts the fixed window at its first page.
+            return Ok(EntryLookup::More(EntryHistoryCursor {
+                chat: id_field(room, "chat_id", "oc_")
+                    .context("missing Feishu entry DM ID")?
+                    .to_owned(),
+                until: super::now() + 1,
+                page: String::new(),
+            }));
+        };
+
+        // Checkpoint each successful page. The provider token belongs to this
+        // exact chat, window and sort order, even across a Server restart.
+        let mut params =
+            chat_recovery_params(chat, notice.started.context("notice was not attempted")?)?;
+        let until = saved.map_or(super::now() + 1, |s| s.until);
+        params["end_time"] = json!(until.to_string());
+        let prior = saved.map_or("", |s| s.page.as_str());
+        if !prior.is_empty() {
+            params["page_token"] = json!(prior);
+        }
+        let response = reader
+            .access()
+            .read(&[
+                provider_process::BOT_ERROR_CODE,
+                "api",
+                "GET",
+                "/open-apis/im/v1/messages",
+                "--as",
+                "bot",
+                "--params",
+                &params.to_string(),
+            ])
+            .map_err(|_| anyhow!("Feishu entry DM history unavailable"))?;
+        ensure!(
+            response["identity"] == "bot",
+            "Feishu entry DM history identity unavailable"
+        );
+        if !prior.is_empty() && response["ok"] == false && response["error"]["code"] == 230001 {
+            // A rejected continuation is not evidence of absence.
+            return Ok(EntryLookup::Restart);
+        }
+        ensure!(response["ok"] == true, "Feishu entry DM history declined");
+        let data = &response["data"];
+        if !prior.is_empty() && data["has_more"] == true && data["page_token"] == prior {
+            return Ok(EntryLookup::Restart);
+        }
+        let (rows, next) = page_rows(data, prior)?;
+        if let Some(id) = own_marker(rows, chat, &notice.app, "interactive", &notice.marker()) {
+            Ok(EntryLookup::Found(id.into()))
+        } else if let Some(page) = next {
+            Ok(EntryLookup::More(EntryHistoryCursor {
+                chat: chat.into(),
+                until,
+                page: page.into(),
+            }))
+        } else {
+            Ok(EntryLookup::Absent)
+        }
+    }
+
+    pub(super) fn find_own_message(
+        &self,
+        chat: &str,
+        reply: Option<&str>,
+        app: &str,
+        started: i64,
+        kind: &str,
+        marker: &str,
+    ) -> Result<Option<String>> {
+        let mut params = chat_recovery_params(chat, started)?;
+        if let Some(parent) = reply {
+            let data = self.group_bot_api(
+                "GET",
+                &format!("/open-apis/im/v1/messages/{parent}"),
+                None,
+                None,
+                false,
+            )?;
+            let message = data["items"]
+                .as_array()
+                .and_then(|v| v.first())
+                .filter(|m| m["message_id"] == parent && m["chat_id"] == chat)
+                .context("Feishu recovery parent unavailable")?;
+            let Some(thread) = id_field(message, "thread_id", "omt_") else {
+                return Ok(None);
+            };
+            params = json!({"container_id_type":"thread","container_id":thread,"page_size":50,
+                "card_msg_content_type":"raw_card_content"});
+        }
+        let mut cursor = String::new();
+        for _ in 0..20 {
+            if !cursor.is_empty() {
+                params["page_token"] = json!(cursor);
+            }
+            let data = self.group_bot_api(
+                "GET",
+                "/open-apis/im/v1/messages",
+                Some(params.clone()),
+                None,
+                false,
+            )?;
+            let (rows, next) = page_rows(&data, &cursor)?;
+            if let Some(id) = own_marker(rows, chat, app, kind, marker) {
+                return Ok(Some(id.into()));
+            }
+            let Some(next) = next else {
+                return Ok(None);
+            };
+            cursor = next.into();
+        }
+        anyhow::bail!("incomplete Feishu recovery history")
+    }
+
+    pub(super) fn group_processing(
+        &self,
+        target: &str,
+        app: &str,
+        add: bool,
+        still_wants_add: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
+        ensure!(provider_id(target, "om_"), "invalid Feishu reaction target");
+        let path = format!("/open-apis/im/v1/messages/{target}/reactions");
+        let mut token = None;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let mut params = json!({"reaction_type":"OnIt","page_size":50});
+            if let Some(t) = &token {
+                params["page_token"] = json!(t);
+            }
+            let data = self.group_bot_api("GET", &path, Some(params), None, false)?;
+            let (rows, next) = page_rows(&data, token.as_deref().unwrap_or_default())?;
+            if let Some(own) = rows.iter().find(|r| {
+                r["operator"]["operator_type"] == "app"
+                    && r["operator"]["operator_id"] == app
+                    && r["reaction_type"]["emoji_type"] == "OnIt"
+            }) {
+                if !add {
+                    let id = own["reaction_id"]
+                        .as_str()
+                        .filter(|s| protocol::valid_id(s))
+                        .context("invalid Feishu reaction ID")?;
+                    self.group_bot_api("DELETE", &format!("{path}/{id}"), None, None, false)?;
+                }
+                return Ok(());
+            }
+            let Some(next) = next else { break };
+            ensure!(
+                seen.insert(next.to_owned()),
+                "Feishu repeated a reaction page cursor"
+            );
+            token = Some(next.to_owned());
+        }
+        if add && still_wants_add()? {
+            self.group_bot_api(
+                "POST",
+                &path,
+                None,
+                Some(json!({"reaction_type":{"emoji_type":"OnIt"}})),
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn group_pin(&self, id: &str, chat: &str) -> Result<()> {
         ensure!(
             provider_id(chat, "oc_") && provider_id(id, "om_"),
@@ -608,6 +893,55 @@ impl Reader {
             false,
         )?;
         Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct EntryNotDispatched;
+impl std::fmt::Display for EntryNotDispatched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Feishu entry card was not dispatched")
+    }
+}
+impl std::error::Error for EntryNotDispatched {}
+
+fn chat_recovery_params(chat: &str, started: i64) -> Result<Value> {
+    ensure!(provider_id(chat, "oc_"), "invalid Feishu recovery chat");
+    Ok(
+        json!({"container_id_type":"chat","container_id":chat,"page_size":50,
+              "card_msg_content_type":"raw_card_content", "sort_type":"ByCreateTimeAsc",
+              "start_time":(started-3).max(0).to_string()}),
+    )
+}
+
+fn own_marker<'a>(
+    rows: &'a [Value],
+    chat: &str,
+    app: &str,
+    kind: &str,
+    marker: &str,
+) -> Option<&'a str> {
+    rows.iter().find_map(|m| {
+        (m["chat_id"].as_str().is_none_or(|id| id == chat)
+            && m["sender"]["sender_type"] == "app"
+            && m["sender"]["id"] == app
+            && m["deleted"] != true
+            && m["msg_type"] == kind
+            && m["body"]["content"]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .is_some_and(|v| has_marker(&v, marker)))
+        .then(|| id_field(m, "message_id", "om_"))
+        .flatten()
+    })
+}
+
+fn has_marker(v: &Value, marker: &str) -> bool {
+    match v {
+        Value::String(s) => s == marker,
+        Value::Array(a) => a.iter().any(|v| has_marker(v, marker)),
+        Value::Object(o) => o.values().any(|v| has_marker(v, marker)),
+        _ => false,
     }
 }
 

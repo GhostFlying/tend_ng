@@ -57,6 +57,14 @@ struct Feishu {
 }
 
 impl Feishu {
+    fn entry_reader(&self) -> crate::feishu::Reader {
+        crate::feishu::Reader::for_entry(
+            self.config.cli.clone(),
+            self.config.profile.clone(),
+            self.config.owner_open_id.clone(),
+        )
+    }
+
     fn run(&self, args: &[&str], dir: Option<&Path>, input: Option<&[u8]>) -> Result<Vec<u8>> {
         let mut cmd = provider_process::command(
             &self.config.cli,
@@ -136,6 +144,13 @@ impl Feishu {
             .map(str::to_owned);
         let ty = raw["msg_type"].as_str().unwrap_or_default();
         let text = visible_message_text(raw).unwrap_or_default();
+        if ty == "text"
+            && let Some(prompt) = crate::store::feishu_realtime::new_prompt(&text)
+        {
+            return Ok(IncomingKind::NewIssueGroup {
+                prompt: prompt.into(),
+            });
+        }
         if ty == "text" && text.split_whitespace().next() == Some("/approve") {
             let mut args = text.split_whitespace().skip(1);
             let version = args
@@ -326,6 +341,26 @@ fn checkpoint(cursor: String) -> Incoming {
 }
 
 impl Provider for Feishu {
+    fn send_group_entry(
+        &mut self,
+        notice: &crate::store::feishu_realtime::EntryNotice,
+    ) -> Result<String> {
+        self.verify()
+            .map_err(|_| crate::feishu::EntryNotDispatched)?;
+        let can_click =
+            crate::feishu::entry_callback_matches(&self.config.app_id, &self.config.owner_open_id);
+        self.entry_reader().group_entry_card(notice, can_click)
+    }
+
+    fn find_group_entry(
+        &mut self,
+        notice: &crate::store::feishu_realtime::EntryNotice,
+    ) -> Result<super::EntryLookup> {
+        self.verify()?;
+        self.entry_reader()
+            .find_group_entry(notice, Some(&self.config.chat_id))
+    }
+
     fn reaction_client(&self) -> Box<dyn Provider> {
         Box::new(self.clone())
     }

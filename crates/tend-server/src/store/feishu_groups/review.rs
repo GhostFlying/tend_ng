@@ -24,17 +24,12 @@ pub(super) fn status(db: &Connection, issue: &str) -> Result<Value> {
 }
 
 impl Store {
-    pub(crate) fn can_attempt_group_create(
-        &self,
-        key: &str,
-        owner: &str,
-        app: &str,
-    ) -> Result<bool> {
+    pub(crate) fn begin_group_create(&self, key: &str, owner: &str, app: &str) -> Result<bool> {
         let tx = self.db.unchecked_transaction()?;
         tx.execute("INSERT OR IGNORE INTO issue_group_creation_attempts(key,owner,app,started) VALUES(?,?,?,unixepoch())",[key,owner,app])?;
         // The provider deduplicates for ten hours. Leave two minutes for identity verification, the
         // bounded avatar upload and request before the provider receives it.
-        let safe = tx.query_row(
+        let safe: bool = tx.query_row(
             "SELECT owner IS ?2 AND app IS ?3 AND unixepoch()-started BETWEEN 0 AND 35879
             FROM issue_group_creation_attempts WHERE key=?1",
             [key, owner, app],

@@ -85,8 +85,10 @@ def exercise(args, root):
         return sql(db, "SELECT p.part,p.provider_id FROM issue_group_outbox o"
                        " JOIN issue_group_report_parts p ON p.seq=o.seq WHERE o.source=? ORDER BY p.part", report)
 
-    def lose_part(report, part):
-        (root / "lose-report-receipt").write_text(f"交付报告 · {report} · 正文 {part}/")
+    def lose_part(part):
+        # Arm the next multipart failure before releasing its tool call.
+        # Delivery can start as soon as that operation commits.
+        (root / "lose-report-part").write_text(str(part))
 
     block_upload = Event()
     with lose_first_response(address, drop_when=lambda _: False,
@@ -105,17 +107,15 @@ def exercise(args, root):
                 wait_for(lambda: sql(db, "SELECT available FROM artifacts WHERE id=?", good),
                          lambda rows: rows == [(1,)])
                 block_upload.set()
+                [(since,)] = sql(db, "SELECT since_time FROM issue_group_bindings WHERE id=?", first)
+                wait_for(lambda: int(time.time()), lambda second: second > since)
+                lose_part(2)
+                (root / "quote-lost-report").touch()
                 (root / "report-has-original").touch()
                 long = wait_report("long")
                 missing = wait_id("missing")
                 assert sql(db, "SELECT available FROM artifacts WHERE id=?", missing) == [(0,)]
                 assert not sql(db, "SELECT 1 FROM issue_group_outbox WHERE source=?", before)
-                [(since,)] = sql(db, "SELECT since_time FROM issue_group_bindings WHERE id=?", first)
-                wait_for(lambda: int(time.time()), lambda second: second > since)
-                lose_part(long, 2)
-                (root / "quote-lost-report").touch()
-
-            with start():
                 wait_for(group, lambda g: g["last_error"] == "send_group_message_failed", timeout=45)
                 initial = group_reports()
                 assert len(initial) == 4, initial
@@ -134,6 +134,12 @@ def exercise(args, root):
                         "title": "交付报告", "content": [[node], [{"tag": "a", "text": link, "href": link}]]}
                 pending = receipts(long)
                 assert len(pending) > 2 and pending[0][1] and all(pid is None for _, pid in pending[1:])
+            # Restart after the provider has committed the part. Close the
+            # previous whole-second window before the new history scan so its
+            # checkpoint cannot hide the late-indexed quotes in that window.
+            stopped_second = int(time.time())
+            wait_for(lambda: int(time.time()), lambda second: second > stopped_second)
+            with start():
                 before_quotes = wait_for(quotes, lambda rows: len(rows) == 2)
                 raw_inputs = raw_quote_inputs()
                 assert len(raw_inputs) == 2 and all(row[3] and row[4] is None for row in raw_inputs)
@@ -143,8 +149,6 @@ def exercise(args, root):
                             "report_id": long, "part": 1, "provider_message_id": pending[0][1]}
                     else:
                         assert "feishu_report_quote" not in m
-
-            with start():
                 wait_for(lambda: receipts(long), lambda rows: rows and all(pid for _, pid in rows), timeout=45)
                 confirmed = receipts(long)
                 deliveries = group_reports()
@@ -188,11 +192,9 @@ def exercise(args, root):
                 block_upload.clear()
                 wait_for(lambda: sql(db, "SELECT available FROM artifacts WHERE id=?", missing),
                          lambda rows: rows == [(1,)])
+                lose_part(1)
                 (root / "report-send-interrupted").touch()
                 interrupted = wait_report("interrupted")
-                lose_part(interrupted, 1)
-
-            with start():
                 wait_for(group, lambda g: g["last_error"] == "send_group_message_failed", timeout=45)
                 assert group_reports()[:-1] == deliveries
                 assert group_reports()[-1][1].startswith(f"交付报告 · {interrupted} · 正文 1/")

@@ -142,7 +142,7 @@ fn assert_same_rows(db: &Connection, table: &str, columns: &str) -> Result<()> {
 fn retirement_keeps_existing_group_and_delivered_item_receipts() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    migrate(&mut db, &MIGRATIONS[..(108 - BASELINE) as usize])?;
     db.execute_batch(
         "INSERT INTO discussions(chat_id,operation_id,creation,title) VALUES
             ('group-origin','create-group','{}','Group'),
@@ -201,7 +201,7 @@ fn retirement_separates_legacy_originals_and_live_cursors() -> Result<()> {
 
     let mut db = Connection::open_in_memory()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    migrate(&mut db, &MIGRATIONS[..(108 - BASELINE) as usize])?;
     db.execute_batch(
         "INSERT INTO discussions(chat_id,operation_id,creation,title) VALUES
             ('group-origin','create-group','{}','Group'),('unbound','create-unbound','{}','Unbound');
@@ -268,7 +268,7 @@ fn retirement_settles_only_unconsumable_router_inputs_and_rejects_legacy_retry()
     let path = fixture.0.join("upgrade.sqlite");
     let mut db = Connection::open(&path)?;
     db.pragma_update(None, "foreign_keys", true)?;
-    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    migrate(&mut db, &MIGRATIONS[..(108 - BASELINE) as usize])?;
     for (name, rev, state, error) in [
         ("pending", Some(1), None, None),
         ("failed", Some(2), Some("failed"), Some("original failure")),
@@ -381,6 +381,51 @@ fn retirement_settles_only_unconsumable_router_inputs_and_rejects_legacy_retry()
     );
     assert_eq!(store.pending_chats()?, ["main"]);
     assert!(!store.db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    Ok(())
+}
+
+#[test]
+fn realtime_groups_upgrade_preserves_bindings_and_outbox_receipts() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut db, &MIGRATIONS[..(109 - BASELINE) as usize])?;
+    db.execute_batch(
+        "INSERT INTO chat_messages(id,chat_id,text) VALUES ('original','main','Old group');
+         INSERT INTO issues(id,source_seq,title,objective) SELECT 'issue',seq,'Title','Scope' FROM chat_messages;
+         INSERT INTO issue_group_bindings(id,issue_id,chat_id,state,creation_key)
+            VALUES ('binding','issue','oc_previous','active','original-create-key');
+         INSERT INTO issue_group_outbox(binding,kind,source,provider_id)
+            VALUES ('binding','message','original','om_delivered');",
+    )?;
+
+    for _ in 0..2 {
+        migrate(&mut db, MIGRATIONS)?;
+        assert_eq!(version(&db)?, SCHEMA_VERSION);
+        assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        assert!(db.prepare("SELECT 1 FROM issue_group_bindings b JOIN issue_group_outbox o ON o.binding=b.id
+            WHERE b.id='binding' AND b.chat_id='oc_previous' AND b.state='active' AND NOT b.single_human
+              AND b.creation_key='original-create-key' AND o.provider_id='om_delivered'")?.exists([])?);
+        for table in [
+            "issue_group_entries",
+            "issue_group_reactions",
+            "issue_group_progress",
+            "issue_group_message_order",
+            "issue_group_message_cursors",
+        ] {
+            assert!(!db.prepare(&format!("SELECT 1 FROM {table}"))?.exists([])?);
+        }
+    }
+    assert_eq!(SCHEMA_VERSION, 110);
+    for (table, column) in [
+        ("issue_group_entries", "notice_scan"),
+        ("issue_group_progress", "negative_reads"),
+        ("issue_group_message_order", "version"),
+    ] {
+        assert!(
+            db.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name=?2")?
+                .exists([table, column])?
+        );
+    }
     Ok(())
 }
 

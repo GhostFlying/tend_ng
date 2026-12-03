@@ -21,6 +21,7 @@ PROPOSAL_REQUEST = "请设计任务摘要导出，等我批准对应版本后再
 ISSUE_CHAT_REQUEST = "请整理示例仓库的快速上手指南。"
 CROSS_CHAT_LOOKUP = "Verify cross-chat Issue access "
 ISSUE_CHAT_RELAY = "请让负责指南的 Agent 补一段常见问题。"
+cases["RT create group for example repository"] = {"answer": ""}
 ROUTER_SUBSCRIBE = "Subscribe to demo CI."
 cases[ROUTER_SUBSCRIBE] = {"answer": "I will follow demo CI."}
 CHECK_ISSUE = "Check the finished fixture Issue."
@@ -563,6 +564,12 @@ for line in sys.stdin:
                 assert issue["issue_state"] == "closed" and issue["status"] == "completed"
                 assert issue["issue_id"] == root["id"]
                 answer = case["answer"]
+            elif text == "RT create group for example repository":
+                receipt = decision_tool("tend_dispatch_issue",
+                                        {"title":"RT router","objective":"RT router","repo_ids":["example"],
+                                         "create_feishu_group":True}, thread_id, turn_id, params["clientUserMessageId"])
+                assert receipt["feishu_group"]["state"] in {"pending", "active"}, receipt
+                answer = f"Issue #{receipt['short_number']} has a Feishu group request."
             elif text == ROUTER_SUBSCRIBE:
                 condition = {"url": "https://github.com/example/guide/pull/82",
                              "event": "ci", "state": "pending"}
