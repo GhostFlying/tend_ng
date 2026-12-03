@@ -1235,13 +1235,15 @@ impl TurnHandler for Handler<'_> {
                 .arguments
                 .get("before")
                 .map_or(Some(i64::MAX), Value::as_i64);
+            let offset = call.arguments.get("offset").map_or(Some(0), Value::as_u64);
             let page = if self.run.assignment.feishu_group_source
                 && self.run.assignment.uses_owner_input()
                 && matches!(source, "discussion" | "history")
                 && let Some(before) = before.filter(|n| *n > 0)
+                && let Some(offset) = offset
             {
                 self.server.read_owner_input::<Value>(&format!(
-                    "/api/v1/runners/{}/group-source/{}/{source}/{before}",
+                    "/api/v1/runners/{}/group-source/{}/{source}/{before}/{offset}",
                     placement.runner_id, placement.assignment_id
                 ))
             } else {

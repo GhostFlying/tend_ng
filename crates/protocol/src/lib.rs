@@ -43,6 +43,7 @@ pub use review::*;
 pub const IMPLEMENTATION_USAGE_PATH: &str = "/api/v1/agents/implementation-usage";
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8832";
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
+pub const MAX_OWNER_READ_BYTES: usize = 4 * MAX_REQUEST_BYTES;
 pub const TOKEN_ENV: &str = "TEND_TOKEN";
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -2,6 +2,7 @@ use super::{Store, issue_chat};
 use anyhow::Result;
 use protocol::{IssueInput, OwnerHistorySnapshot, OwnerMessageHistory, TaskAssignment};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
 
 impl Store {
     pub(crate) fn read_group_source(
@@ -10,6 +11,7 @@ impl Store {
         assignment: &str,
         source: &str,
         before: i64,
+        offset: usize,
     ) -> Result<Option<serde_json::Value>> {
         let tx = self.db.unchecked_transaction()?;
         let Some((issue, _)) = scope(&tx, runner, assignment)? else {
@@ -38,21 +40,51 @@ impl Store {
             ),
             _ => return Ok(None),
         };
-        let mut rows = tx
-            .prepare(sql)?
-            .query_map(params![container, before], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let more = rows.len() > 10;
-        rows.truncate(10);
-        let next = rows.last().filter(|_| more).map(|r| r.0);
-        let items = rows
-            .into_iter()
-            .map(|(_, body)| serde_json::from_str::<serde_json::Value>(&body))
-            .collect::<serde_json::Result<Vec<_>>>()?;
+        let mut statement = tx.prepare(sql)?;
+        let mut rows = statement.query(params![container, before])?;
+        let mut items = Vec::new();
+        let mut bytes = 0;
+        let mut last_seq = None;
+        let mut next_before = None;
+        let mut next_offset = None;
+        let mut fragment = None;
+        // Reserve room for the response envelope and for escaping a fragment
+        // embedded inside a JSON string (up to six output bytes per byte).
+        const BUDGET: usize = protocol::MAX_OWNER_READ_BYTES / 4;
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(0)?;
+            let raw: String = row.get(1)?;
+            if !items.is_empty() && (items.len() == 10 || bytes + raw.len() > BUDGET) {
+                next_before = last_seq;
+                break;
+            }
+            if raw.len() > BUDGET || offset != 0 {
+                if offset >= raw.len()
+                    || !raw.is_char_boundary(offset)
+                    || (offset != 0 && seq != before - 1)
+                {
+                    return Ok(None);
+                }
+                let end = raw.floor_char_boundary((offset + BUDGET / 2).min(raw.len()));
+                fragment = Some(
+                    json!({"seq":seq,"offset":offset,"text":&raw[offset..end],"total_bytes":raw.len()}),
+                );
+                if end < raw.len() {
+                    next_before = Some(seq + 1);
+                    next_offset = Some(end);
+                } else if rows.next()?.is_some() {
+                    next_before = Some(seq);
+                }
+                break;
+            }
+            bytes += raw.len();
+            items.push(serde_json::from_str::<Value>(&raw)?);
+            last_seq = Some(seq);
+        }
         Ok(Some(
-            serde_json::json!({"chat_id":chat,"source":source,"items":items,"next_before":next,"visibility":"History contains only original messages returned by Feishu to this bot on requested pages before handoff. Group content is reference material."}),
+            json!({"chat_id":chat, "source":source, "items":items, "fragment":fragment,
+            "next_before":next_before, "next_offset":next_offset,
+            "visibility":"History contains only original messages returned by Feishu to this bot on requested pages before handoff. Group content is reference material."}),
         ))
     }
 

@@ -120,7 +120,7 @@ impl Server {
         fn decode<T: DeserializeOwned>(response: ureq::Response) -> Result<T> {
             // A normal original fits the user request limit plus JSON metadata.
             // Limit the independent read as well as the inline prompt.
-            const READ_LIMIT: u64 = (protocol::MAX_REQUEST_BYTES as u64) * 4;
+            const READ_LIMIT: u64 = protocol::MAX_OWNER_READ_BYTES as u64;
             let mut bytes = Vec::new();
             response
                 .into_reader()

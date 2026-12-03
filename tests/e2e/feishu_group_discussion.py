@@ -38,14 +38,14 @@ def run(args, root, pass_fds):
         return {"schema": "2.0", "header": {"event_type": kind, "app_id": "cli_group",
                 "event_id": uuid4().hex, "token": "fixture-token"}, "event": fields}
 
-    def message(mid, text, *, mention=True, sender="ou_owner", target="ou_tend"):
+    def message(mid, text, *, mention=True, sender="ou_owner", target="ou_tend", parent=None):
         timestamp = int(time.time()*1000)
         with sqlite3.connect(provider) as ledger:
-            ledger.execute("INSERT OR IGNORE INTO messages VALUES(?,?,'user',?,'Fixture',?,NULL,'oc_group')",
-                           (mid, timestamp, sender, text))
+            ledger.execute("INSERT OR IGNORE INTO messages VALUES(?,?,'user',?,'Fixture',?,?,'oc_group')",
+                           (mid, timestamp, sender, text, parent))
         return event("im.message.receive_v1", {"sender": {"sender_id": {"open_id": sender}, "sender_type": "user"},
                      "message": {"chat_id": "oc_group", "chat_type": "group", "message_id": mid,
-                                 "create_time": str(timestamp), "message_type": "text",
+                                 "create_time": str(timestamp), "message_type": "text", "parent_id": parent,
                                  "content": json.dumps({"text": text}),
                                  "mentions": [{"key": "@_user_1", "name": "Tend", "id": {"open_id": target}}] if mention else []}})
 
@@ -90,10 +90,14 @@ def run(args, root, pass_fds):
                      lambda r: r == [("om_ambiguous",)])
             assert not sql(db, "SELECT id FROM issues")
             assert sql(db, "SELECT authorized FROM feishu_discussion_decisions") == [(0,)]
-            post(message("om_revoked", "@_user_1 revoked reply"))
+            post(message("om_expanded", "@_user_1 Assign the fixture described in my quote (expanded proposal fixture)", parent="om_reply"))
+            wait_for(lambda: sql(provider, "SELECT parent FROM messages WHERE text='Please confirm the expanded scope.'"),
+                     lambda r: r == [("om_expanded",)])
+            assert not sql(db, "SELECT id FROM issues")
+            post(message("om_revoked", "@_user_1 revoked reply " + "d" * 140000))
             wait_for(lambda: sql(provider, "SELECT * FROM attempts WHERE text='UNDELIVERABLE'"), bool)
             (root / "lose-report-receipt").write_text("已建立 Issue #")
-            first = message("om_assign", "@_user_1 Assign the fixture")
+            first = message("om_assign", "@_user_1 Assign the fixture described in my quote", parent="om_reply")
             post(first)
             wait_for(lambda: (root/"app-home/assignment-started").exists(), bool)
             concurrent = message("om_concurrent", "@_user_1 Assign the fixture with the second sample")
@@ -126,9 +130,11 @@ def run(args, root, pass_fds):
             records = [json.loads(row) for row in (root/"owner-inputs.jsonl").read_text().splitlines()]
             assert any(item["message"]["owner_source"]["message_id"] == "om_concurrent"
                        for record in records for item in record["inputs"])
-            assert sql(db, "SELECT is_owner,author_id FROM issue_group_inbox WHERE provider_id='om_participant'") == [(0, "ou_other")]
+            wait_for(lambda: sql(db, "SELECT is_owner,author_id FROM issue_group_inbox WHERE provider_id='om_participant'"),
+                     lambda rows: rows == [(0, "ou_other")], timeout=45)
             assert (root / "owner-read-original").exists()
-            assert (root / "bot-history-requests").read_text().splitlines() == history_requests
+            later_reads = (root / "bot-history-requests").read_text().splitlines()[len(history_requests):]
+            assert [json.loads(request)["container_id"] for request in later_reads] == ["omt_prior", "omt_prior"]
             assert sql(provider, "SELECT count(*) FROM attempts WHERE text LIKE '已建立 Issue #%'") == [(1,)]
             assert sql(db, "SELECT provider_id,skipped FROM issue_group_outbox WHERE kind='discussion_issue'") == [(None,0)]
             [(objective,)] = sql(db, "SELECT objective FROM issues")

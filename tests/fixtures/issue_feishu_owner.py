@@ -129,22 +129,45 @@ items = request["params"]["input"]
 assignment = work_assignment(items)
 inputs = work_context(items)["child_inputs"] if len(items) > 1 else []
 messages = [i for i in inputs if i["kind"] == "issue_message"]
-if (root / "verify-group-source").exists():
+if (root / "verify-group-source").exists() and not (root / "owner-read-original").exists():
     # Local claims can start before the Server receives the accepted assignment.
     until = time.monotonic() + 20
     while not (history := call("tend_read_group_source", {"source":"history"}, allow_unavailable=True)):
         assert time.monotonic() < until, "Server never accepted the source read"
         time.sleep(0.25)
-    assert history["chat_id"] == "oc_group"
-    assert any(row["original"].get("body", {}).get("content") == "exact second-page evidence"
-               and row["original"]["sender"]["id"] == "ou_historic" for row in history["items"])
-    assert history["next_before"]
-    older = call("tend_read_group_source", {"source":"history", "before":history["next_before"]})
-    assert any(row["original"]["message_id"] == "om_root" for row in older["items"])
-    assert older["next_before"] is None
-    discussion = call("tend_read_group_source", {"source":"discussion"})
-    assert any(row.get("owner_mention") and row["owner_mention"]["id"] == "om_assign"
-               for row in discussion["items"])
+    def originals(source, page):
+        result = []
+        chunks = bytearray()
+        cursors = set()
+        while True:
+            assert page["chat_id"] == "oc_group"
+            result.extend(page["items"])
+            if part := page["fragment"]:
+                assert len(chunks) == part["offset"]
+                chunks.extend(part["text"].encode())
+                if len(chunks) == part["total_bytes"]:
+                    result.append(json.loads(chunks))
+                    chunks.clear()
+            if page["next_before"] is None:
+                assert not chunks
+                return result
+            cursor = (page["next_before"], page["next_offset"] or 0)
+            assert cursor not in cursors
+            cursors.add(cursor)
+            page = call("tend_read_group_source", {"source":source,"before":cursor[0],"offset":cursor[1]})
+
+    records = [row["original"] for row in originals("history", history)]
+    by_id = {r["message_id"]:r for r in records}
+    assert len(by_id) == len(records) == 12
+    assert by_id["om_prejoin"]["body"]["content"] == "exact second-page evidence"
+    assert by_id["om_prejoin"]["sender"]["id"] == "ou_historic"
+    assert by_id["om_root"]["thread_id"] == "omt_prior"
+    assert by_id["om_filler_0"]["body"]["content"] == "数据" * 50000
+    assert all(by_id[f"om_filler_{n}"]["body"]["content"] == "x" * 140000 for n in range(1,8))
+    discussion = originals("discussion", call("tend_read_group_source", {"source":"discussion"}))
+    mentions = {r["owner_mention"]["id"]:r for r in discussion if r.get("owner_mention")}
+    assert mentions["om_assign"]["owner_mention"]["parent"] == "om_reply"
+    assert mentions["om_revoked"]["text"].endswith("d" * 140000)
     (root / "owner-read-original").touch()
 terminal = {}
 native_items = []

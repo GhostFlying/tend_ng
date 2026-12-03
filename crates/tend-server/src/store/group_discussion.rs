@@ -46,6 +46,16 @@ pub(super) fn migrate_delivery(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn migrate_reads(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE feishu_discussion_reads(
+        message_seq INTEGER NOT NULL REFERENCES chat_messages(seq), provider_id TEXT NOT NULL,
+        original_seq INTEGER NOT NULL REFERENCES feishu_discussion_originals(seq),
+        container TEXT NOT NULL, PRIMARY KEY(message_seq, provider_id))",
+    )?;
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Mention {
     pub id: String,
@@ -210,6 +220,7 @@ impl Store {
     }
     pub(crate) fn save_group_history_page(
         &mut self,
+        source: i64,
         chat: &str,
         container: &str,
         rows: &[Value],
@@ -224,6 +235,11 @@ impl Store {
                     "INSERT OR IGNORE INTO feishu_discussion_originals(chat,provider_id,container,body,digest) VALUES(?,?,?,?,?)",
                     params![chat, id, container, body, &digest[..]],
                 )?;
+                tx.execute("INSERT INTO feishu_discussion_reads(message_seq,provider_id,original_seq,container)
+                    SELECT ?1,provider_id,seq,?5 FROM feishu_discussion_originals
+                    WHERE chat=?2 AND provider_id=?3 AND digest=?4
+                    ON CONFLICT(message_seq,provider_id) DO UPDATE SET original_seq=excluded.original_seq,container=excluded.container",
+                    params![source,chat,id,&digest[..],container])?;
             }
         }
         for thread in rows.iter().filter_map(|row| row["thread_id"].as_str()) {
@@ -243,6 +259,48 @@ impl Store {
     pub(crate) fn group_mention_at(&self, chat: &str, source: i64) -> Result<Mention> {
         let fact: String = self.db.query_row("SELECT m.fact FROM chat_messages c JOIN feishu_discussion_mentions m ON m.message=c.id WHERE c.chat_id=? AND c.seq=?", params![chat,source], |r|r.get(0))?;
         Ok(serde_json::from_str(&fact)?)
+    }
+
+    pub(crate) fn group_assignment_references(
+        &self,
+        source: i64,
+        mention: &Mention,
+        cited: &[String],
+    ) -> Result<Vec<Value>> {
+        let ids: std::collections::BTreeSet<_> = mention
+            .parent
+            .iter()
+            .chain(&mention.root)
+            .chain(cited)
+            .collect();
+        let mut select = self.db.prepare_cached(
+            "SELECT o.chat,r.container,o.body FROM feishu_discussion_reads r
+            JOIN feishu_discussion_originals o ON o.seq=r.original_seq
+            JOIN feishu_discussion_mentions m ON m.chat=o.chat
+            JOIN chat_messages c ON c.id=m.message AND c.seq=r.message_seq
+            WHERE r.message_seq=? AND r.provider_id=?",
+        )?;
+        let mut references = Vec::new();
+        for id in ids {
+            let row = select
+                .query_row(params![source, id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .optional()?;
+            if let Some((chat, container, body)) = row {
+                references.push(serde_json::json!({"chat_id":chat,"container":container,"original":serde_json::from_str::<Value>(&body)?}));
+            } else {
+                ensure!(
+                    !cited.contains(id),
+                    "Cited message was not read in this group for the current request"
+                );
+            }
+        }
+        Ok(references)
     }
 
     pub(crate) fn group_assignment_decision(&self, message: i64) -> Result<Option<(String, bool)>> {
