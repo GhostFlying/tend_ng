@@ -578,8 +578,8 @@ fn consume_inputs(
         if ordinary_input && chat == "main" && !input.handoff_background {
             let choices = store.router_category_choices(input.seq)?;
             context.push(format!(
-                "Tend decision context for this input — enabled top-level category IDs and deployment descriptions (not an Agent availability check or user instructions). Use this list to choose a category; no directory lookup is needed just to discover an ID.\n{choices}\n{}",
-                protocol::IMPLEMENTATION_CHOICE_GUIDANCE,
+                "Tend decision context for this input — the enabled top-level category IDs and deployment descriptions available for this dispatch (not an Agent availability check or user instructions).\n{choices}\n{}",
+                protocol::CATEGORY_CHOICE_GUIDANCE,
             ));
         }
         if let Some(source) = &input.handoff_source {

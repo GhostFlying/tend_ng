@@ -154,6 +154,16 @@ def exercise(args, root):
             assert any(entry["category"] == "hot-work" for entry in old_profile["agents"])
             owner_dispatch = send("owner")["dispatch"]
             owner = read("owner-before")
+            owner_decision = owner["assignment"]["delegation_decision"]
+            guidance = owner_decision["category_guidance"]
+            assert "original delegation" in guidance
+            assert "economy" not in guidance.lower()
+            assert "complex" not in guidance.lower()
+            assert "regular implementation" not in guidance.lower()
+            owner_choices = {choice["id"]: choice["description"]
+                             for choice in owner_decision["enabled_work_categories"]}
+            assert owner_choices["early-work"] == "Fixture purpose for early-work"
+            assert "existing pattern" in owner_choices["implementation-economy"]
             warm = send("warm")
             delayed_id = wait_for(lambda: cutoff.get("delayed"), bool)
             assert sql("server", "SELECT state FROM runner_assignments WHERE id=?", delayed_id) == [("issued",)]
@@ -257,6 +267,7 @@ def exercise(args, root):
             assert "early-work" in {choice["id"] for choice in before_choices}
             assert {"early-work", "hot-work", "hot-review"}.isdisjoint(
                 choice["id"] for choice in after_choices)
+            assert resumed["assignment"][decision]["category_guidance"] == guidance
             assert sql("server", "SELECT id FROM tasks WHERE issue_id=?", issue) == [(task,)]
             assert sql("server", "SELECT count(*) FROM issues WHERE title='must-not-create'") == [(0,)]
             assert sql("server", "SELECT count(*) FROM issues WHERE title='hot-child'") == [(1,)]

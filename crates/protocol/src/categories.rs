@@ -129,7 +129,7 @@ pub fn category_choices(categories: &[AgentCategory], top_level: bool) -> serde_
     )
 }
 
-pub const IMPLEMENTATION_CHOICE_GUIDANCE: &str = "Choose by the actual work, not a target category mix. Prefer an economy category when an existing pattern can be reused and the location, approach and acceptance check are all clear. Prefer a suitable complex category only when you can state the concrete cross-component correctness difficulty (such as a cross-generation handoff, shared-resource deletion or out-of-order reconciliation). Otherwise default to regular implementation. Use the available category IDs and descriptions; explain the concrete difficulty in the objective when selecting a specialist.";
+pub const CATEGORY_CHOICE_GUIDANCE: &str = "Choose by the actual work in the original delegation, not by a target category mix. Use only the category IDs and descriptions provided for this decision. Their descriptions define deployment-specific scope and fit, so do not assume any other category or tier exists. Explain any concrete difficulty that supports the chosen category in the objective. No directory lookup is needed just to discover an ID; use candidate lookup only for current availability or a named configuration.";
 
 pub fn valid_additional_work_reason(reason: &str) -> bool {
     !reason.trim().is_empty() && reason.len() <= 2048
@@ -158,7 +158,7 @@ pub fn default_agent_categories() -> Vec<AgentCategory> {
         (
             "implementation",
             "Implementation",
-            "Own a regular implementation or other directly deliverable change.",
+            "Own a regular implementation or other directly deliverable change that does not match a more specific implementation description.",
             Work,
             true,
             true,
@@ -166,7 +166,7 @@ pub fn default_agent_categories() -> Vec<AgentCategory> {
         (
             "implementation-economy",
             "Economy implementation",
-            "Small, clear implementations with straightforward acceptance.",
+            "Small, clear implementations with straightforward acceptance, especially when an existing pattern can be reused and the location, approach and acceptance check are clear.",
             Work,
             true,
             true,
@@ -283,5 +283,127 @@ mod reload_tests {
         assert!(reload.due(late));
         assert!(!reload.due(late));
         assert!(!reload.due(late + Duration::from_secs(59)));
+    }
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::*;
+
+    fn work(
+        id: &str,
+        description: &str,
+        top_level: bool,
+        delegated: bool,
+        enabled: bool,
+    ) -> AgentCategory {
+        AgentCategory {
+            id: id.into(),
+            display_name: id.into(),
+            description: description.into(),
+            role: AgentRole::Work,
+            top_level,
+            delegated,
+            enabled,
+        }
+    }
+
+    fn by_id(choices: &serde_json::Value) -> std::collections::HashMap<String, String> {
+        choices
+            .as_array()
+            .expect("category choices")
+            .iter()
+            .map(|entry| {
+                (
+                    entry["id"].as_str().expect("category ID").to_owned(),
+                    entry["description"]
+                        .as_str()
+                        .expect("category description")
+                        .to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn choices_follow_scope_and_keep_deployment_descriptions() {
+        let categories = vec![
+            work("custom-top", "Top-level custom work.", true, false, true),
+            work(
+                "shared-work",
+                "Both top-level and delegated work.",
+                true,
+                true,
+                true,
+            ),
+            work(
+                "delegated-only",
+                "Delegated custom work.",
+                false,
+                true,
+                true,
+            ),
+            work("disabled-work", "Disabled work.", true, true, false),
+        ];
+
+        let top = by_id(&category_choices(&categories, true));
+        assert_eq!(
+            top.keys()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>(),
+            ["custom-top", "shared-work"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+        assert_eq!(top["custom-top"], "Top-level custom work.");
+
+        let delegated = by_id(&category_choices(&categories, false));
+        assert_eq!(
+            delegated
+                .keys()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>(),
+            ["shared-work", "delegated-only"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+        assert_eq!(delegated["delegated-only"], "Delegated custom work.");
+    }
+
+    #[test]
+    fn public_guidance_does_not_assume_named_tiers() {
+        let guidance = CATEGORY_CHOICE_GUIDANCE.to_ascii_lowercase();
+        assert!(guidance.contains("original delegation"));
+        assert!(guidance.contains("provided for this decision"));
+        assert!(!guidance.contains("economy"));
+        assert!(!guidance.contains("complex"));
+        assert!(!guidance.contains("regular implementation"));
+    }
+
+    #[test]
+    fn default_category_descriptions_explain_their_scope() {
+        let categories = default_agent_categories();
+        let implementation = categories
+            .iter()
+            .find(|entry| entry.id == "implementation")
+            .expect("default implementation category");
+        assert!(
+            implementation
+                .description
+                .contains("more specific implementation")
+        );
+
+        let economy = categories
+            .iter()
+            .find(|entry| entry.id == "implementation-economy")
+            .expect("default economy category");
+        assert!(economy.description.contains("existing pattern"));
+        assert!(
+            economy
+                .description
+                .contains("location, approach and acceptance")
+        );
     }
 }
