@@ -942,8 +942,73 @@ fn recover_an_answer_received_before_the_question_send_receipt() -> Result<()> {
         count(&store.db, "SELECT count(*) FROM issue_attention_replies")?,
         0
     );
+    let message: String = store.db.query_row(
+        "SELECT local_id FROM issue_group_inbox WHERE provider_id='om_answer'",
+        [],
+        |r| r.get(0),
+    )?;
+    let latest = || store.activity_page("issue", i64::MAX, None, None);
+    let original = latest()?
+        .unwrap()
+        .delivery_entries
+        .unwrap()
+        .into_iter()
+        .find(|row| row.message_id.as_ref() == Some(&message))
+        .unwrap();
+    assert!(
+        !original
+            .receipts
+            .receipts
+            .iter()
+            .any(|r| r.kind == "attention_answered")
+    );
+    store.db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<115)
+        INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at)
+        SELECT 'later-'||i,'issue','agent','Pine','Later',100 FROM n",
+        [],
+    )?;
+    let before = latest()?.unwrap();
+    assert!(
+        before
+            .delivery_entries
+            .unwrap()
+            .iter()
+            .all(|row| row.seq != original.seq)
+    );
+    let delta = |since| store.activity_page("issue", i64::MAX, None, since);
     store.group_outcome(question.seq, Some("om_question"))?;
+    let restored = delta(before.activity_version)?.unwrap();
+    let rows = restored.delivery_entries.unwrap();
+    let matches: Vec<_> = rows.iter().filter(|row| row.seq == original.seq).collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "the delta must refresh the already loaded original"
+    );
+    let row = matches[0];
+    assert_eq!(
+        (&row.message_id, row.sort_ms),
+        (&original.message_id, original.sort_ms)
+    );
+    assert_eq!(
+        row.receipts
+            .receipts
+            .iter()
+            .filter(|r| r.kind == "attention_answered")
+            .count(),
+        1
+    );
+    assert_eq!(
+        restored.removed_entries.len(),
+        1,
+        "one temporary entry was removed"
+    );
+    assert_ne!(restored.removed_entries[0], original.seq);
     store.group_outcome(question.seq, Some("om_question"))?;
+    let replay = delta(restored.activity_version)?.unwrap();
+    assert_eq!(replay.activity_version, restored.activity_version);
+    assert!(replay.delivery_entries.unwrap().is_empty() && replay.removed_entries.is_empty());
     assert_eq!(
         count(&store.db, "SELECT count(*) FROM issue_attention_replies")?,
         1

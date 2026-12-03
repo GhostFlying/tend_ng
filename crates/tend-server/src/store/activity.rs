@@ -110,7 +110,11 @@ pub(super) fn changes(
             |r| r.get(0),
         )?
     };
-    Ok((version, rows.into_iter().map(|r| r.1).collect(), more))
+    // Several versions or subtree scopes may concern the same entry in this batch.
+    let mut entries: Vec<_> = rows.into_iter().map(|r| r.1).collect();
+    entries.sort_unstable();
+    entries.dedup();
+    Ok((version, entries, more))
 }
 
 pub(super) fn original(
