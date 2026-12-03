@@ -114,7 +114,7 @@ pub(super) fn project_message_source(db: &Connection, message: &mut IssueMessage
              SELECT m.id, m.issue_id, m.author, m.created_at, m.kind,
                     f.provider_id, f.chat, f.author_id, f.is_owner,
                     c.id, c.chat_id, c.created_at,
-                    EXISTS(SELECT 1 FROM discussion_handoffs h WHERE h.message_id = c.id),
+                    EXISTS(SELECT 1 FROM legacy_chat_handoffs h WHERE h.message_id = c.id),
                     c.text = ?2, c.operation_id IS NOT NULL
                FROM chain root JOIN issue_messages m ON m.id = root.id
                LEFT JOIN issue_group_inbox f ON f.local_id = m.id
@@ -640,32 +640,22 @@ impl Store {
         attempt: &str,
         call: &ToolCall,
         issue: &str,
-        handoff_relay: Option<&str>,
     ) -> Result<Option<IssueMessage>> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let user: Option<(String, String, bool)> = tx.query_row(
-            "SELECT user.id, user.text, EXISTS(SELECT 1 FROM discussion_handoffs h
-                JOIN discussion_quick_handoffs q ON q.draft_id=h.draft_id WHERE h.message_id=user.id)
-             FROM router_attempts r JOIN router_inputs input ON input.seq = r.seq
+        let user: Option<(String, String)> = tx.query_row(
+            "SELECT user.id, user.text FROM router_attempts r JOIN router_inputs input ON input.seq = r.seq
              JOIN chat_messages user ON user.seq = input.message_seq
              JOIN issues i ON i.id = ?4 JOIN chat_messages origin ON origin.seq = i.source_seq
              WHERE r.id = ?1 AND r.thread_id = ?2 AND r.turn_id = ?3 AND input.outcome IS NULL
-               AND input.is_request AND origin.chat_id = input.chat_id",
+               AND input.is_request AND origin.chat_id = input.chat_id
+               AND NOT EXISTS(SELECT 1 FROM legacy_chat_handoffs h WHERE h.message_id=user.id)",
             params![attempt, call.thread_id, call.turn_id, issue],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
-        let Some((source, text, quick)) = user else {
+        let Some((source, text)) = user else {
             return Ok(None);
-        };
-        let text = if quick {
-            let Some(relay) = handoff_relay else {
-                return Ok(None);
-            };
-            relay
-        } else {
-            &text
         };
         let prior: Option<String> = tx.query_row(
             "SELECT id FROM issue_messages WHERE issue_id = ?1 AND source_message_id = ?2 AND kind = 'relay'",
@@ -772,6 +762,22 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn a_real_user_reply_is_not_a_generated_handoff() -> Result<()> {
+        let store = Store::test_fixture(Path::new(":memory:"))?;
+        store.db.execute_batch(
+            "INSERT INTO chat_messages(id,chat_id,text,operation_id,reply_to) VALUES
+                ('handoff','main','Frozen material','handoff-op',NULL),
+                ('router','main','Received',NULL,'handoff'),
+                ('user','main','Please act on this now','user-op','handoff');
+             INSERT INTO feishu_item_syncs VALUES('owner','group','item',1,'handoff','{}');",
+        )?;
+        assert!(store.generated_handoff_quote("handoff")?.is_some());
+        assert!(store.generated_handoff_quote("router")?.is_some());
+        assert!(store.generated_handoff_quote("user")?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn generated_relay_is_material_even_when_it_claims_to_be_an_instruction() -> Result<()> {
         let store = Store::test_fixture(Path::new(":memory:"))?;
         let db = &store.db;
@@ -780,12 +786,7 @@ mod tests {
                ('draft-message','discussion','Draft','draft-input',100),
                ('handoff','main','Generated text','transfer',101),
                ('direct','main','  User words.  ','user-input',102);
-             INSERT INTO discussions(chat_id,operation_id,creation,title)
-               VALUES('discussion','create','{}','Fixture');
-             INSERT INTO discussion_drafts(id,chat_id,message_id)
-               VALUES('draft','discussion','draft-message');
-             INSERT INTO discussion_handoffs(operation_id,chat_id,draft_id,intent,message_id)
-               VALUES('transfer','discussion','draft','continue','handoff');
+             INSERT INTO legacy_chat_handoffs VALUES('handoff',0);
              INSERT INTO issues (id,source_seq,title,objective) SELECT 'issue',seq,'Fixture','Original'
                FROM chat_messages WHERE id='direct';
              INSERT INTO issue_messages (id,issue_id,kind,author,text,source_message_id) VALUES

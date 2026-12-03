@@ -92,19 +92,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn start_assignment_check_metering(
-        &self,
-        thread: &str,
-        rollout: Option<&Path>,
-        process: &codex_app::ProcessIdentity,
-    ) -> Result<String> {
-        let id = protocol::new_id();
-        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        launch(&tx, &id, Source::Discussion, thread, rollout, process)?;
-        tx.commit()?;
-        Ok(id)
-    }
-
+    #[cfg(test)]
     pub(crate) fn bind_agent_metering(&self, id: &str, turn: &str) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         bind(&tx, id, turn)?;
@@ -996,7 +984,7 @@ mod tests {
             policy: Default::default(),
         };
         store.start_token_backfill(&job)?;
-        history::drain(&mut store, Path::new("/unused-startup-home"), None)?;
+        history::drain(&mut store, Path::new("/unused-startup-home"))?;
         let status = store.token_backfill_status(&job.job_id, 0)?.unwrap();
         assert_eq!(status["server"][0]["native_keys"], 1, "{status}");
         Ok(())
@@ -1053,7 +1041,7 @@ mod tests {
                 policy: Default::default(),
             };
             store.start_token_backfill(&job)?;
-            history::drain(&mut store, Path::new("/fixture/router"), None)?;
+            history::drain(&mut store, Path::new("/fixture/router"))?;
             let status = store.token_backfill_status(&job.job_id, 0)?.unwrap();
             assert_eq!(status["server"][0]["state"], "scanned");
             assert_eq!(status["server"][0]["native_keys"], 1);

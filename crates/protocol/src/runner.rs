@@ -514,6 +514,9 @@ pub struct IssueDelivery {
     pub assignment_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_run_id: Option<String>,
+    /// Server intake order, independent of when the input becomes deliverable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_seq: Option<i64>,
     #[serde(flatten)]
     pub input: IssueInput,
 }

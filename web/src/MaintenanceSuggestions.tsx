@@ -1,8 +1,6 @@
 import { useEffect, useState } from "react";
-import { listDiscussions, notifyDiscussionChanged } from "./discussionApi";
-import type { Discussion } from "./discussionApi";
 import {
-  discussMaintenance,
+  openMaintenanceIssue,
   handoffMaintenance,
   ignoreMaintenance,
   listMaintenance,
@@ -16,8 +14,9 @@ import type {
   ShareReceipt,
   Suggestion,
 } from "./maintenanceApi";
+import type { SuggestionIssue } from "./api";
 import { Markdown } from "./Markdown";
-import { replacePageQuery } from "./navigation";
+import { navigate, replacePageQuery, trackPageVisit } from "./navigation";
 import "./maintenance-suggestions.css";
 
 const root = "/maintenance-suggestions";
@@ -66,27 +65,14 @@ function message(error: unknown) {
   return error instanceof Error ? error.message : "暂时无法处理维护建议。";
 }
 
-type ShareIntent = {
-  suggestion: Suggestion;
-} & (
-  | { target: "main" }
-  | { target: "new_discussion" }
-  | { target: "discussion"; chat: string; title: string }
-);
+type ShareIntent = { suggestion: Suggestion; target: "main" | "issue" };
 type ShareState =
   | { status: "sending" | "uncertain"; intent: ShareIntent }
-  | { status: "saved"; receipt: ShareReceipt }
+  | { status: "saved"; receipt: ShareReceipt | SuggestionIssue }
   | { status: "rejected"; reason: string };
 
 function shareDestination(intent: ShareIntent) {
-  switch (intent.target) {
-    case "main":
-      return "发到主对话";
-    case "new_discussion":
-      return "新建讨论并带入";
-    case "discussion":
-      return `带入讨论「${intent.title}」`;
-  }
+  return intent.target === "main" ? "发到主对话" : "新建 Issue 探讨";
 }
 
 export function MaintenanceSuggestions({
@@ -128,16 +114,14 @@ export function MaintenanceSuggestions({
     if (pending && (pending.status === "sending" || pending.intent !== intent))
       return;
     setSharing({ status: "sending", intent });
+    const stayed = trackPageVisit();
     try {
       const receipt =
         intent.target === "main"
           ? await handoffMaintenance(intent.suggestion)
-          : await discussMaintenance(
-              intent.suggestion,
-              intent.target === "discussion" ? intent.chat : undefined,
-            );
+          : await openMaintenanceIssue(intent.suggestion);
       setSharing({ status: "saved", receipt });
-      if (receipt.chat_id !== "main") notifyDiscussionChanged(receipt.chat_id);
+      if ("short_number" in receipt && stayed()) navigate(receipt.href);
     } catch (error) {
       setSharing(
         error instanceof MaintenanceRejection
@@ -145,6 +129,7 @@ export function MaintenanceSuggestions({
           : { status: "uncertain", intent },
       );
     } finally {
+      stayed();
       rescan();
     }
   }
@@ -257,7 +242,11 @@ export function MaintenanceSuggestions({
           <p role="status" className="maint-reconcile maint-result">
             已保存说明。
             <a href={sharing.receipt.href}>
-              打开{sharing.receipt.chat_id === "main" ? "主对话" : "讨论"} ↗
+              打开
+              {"short_number" in sharing.receipt
+                ? `Issue #${sharing.receipt.short_number}`
+                : "主对话"}{" "}
+              ↗
             </a>
           </p>
         )}
@@ -355,36 +344,18 @@ function SuggestionDetail({
   submitShare: (intent: ShareIntent) => void;
 }) {
   const item = detail.suggestion;
-  const [form, setForm] = useState<"discussion" | "handoff">();
+  const [form, setForm] = useState<"handoff">();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [discussions, setDiscussions] = useState<Discussion[]>();
-  const [discussionsError, setDiscussionsError] = useState("");
-  const [chat, setChat] = useState("");
   // The selected, previewed version stays explicit even if polling sees an update.
   const [preview, setPreview] = useState(detail);
   const changed = preview.suggestion.revision !== item.revision;
-
-  useEffect(() => {
-    if (form !== "discussion") return;
-    const controller = new AbortController();
-    void listDiscussions(false, controller.signal)
-      .then((page) => {
-        if (!controller.signal.aborted) setDiscussions(page.discussions);
-      })
-      .catch((error: unknown) => {
-        if (!controller.signal.aborted) setDiscussionsError(message(error));
-      });
-    return () => controller.abort();
-  }, [form]);
 
   function open(target: typeof form) {
     pinForShare();
     setPreview(detail);
     setForm(target);
     setError("");
-    setDiscussionsError("");
-    setChat("");
   }
 
   async function ignore() {
@@ -405,19 +376,7 @@ function SuggestionDetail({
   function confirmShare() {
     if (busy || sharePending || changed || !form) return;
     const suggestion = preview.suggestion;
-    const destination: ShareIntent =
-      form === "handoff"
-        ? { target: "main", suggestion }
-        : chat
-          ? {
-              target: "discussion",
-              suggestion,
-              chat,
-              title:
-                discussions?.find((item) => item.chat_id === chat)?.title ??
-                chat,
-            }
-          : { target: "new_discussion", suggestion };
+    const destination: ShareIntent = { target: "main", suggestion };
     setForm(undefined);
     setError("");
     submitShare(destination);
@@ -480,15 +439,24 @@ function SuggestionDetail({
       </section>
       <section className="maint-actions" aria-labelledby="maint-actions">
         <h3 id="maint-actions">人工处置</h3>
-        <p>只转入证据说明，不会自动启动调查或改变原 Issue。</p>
+        <p>
+          可以在新 Issue 中探讨当前证据，或仅把说明发到主对话。两者都不会改变原
+          Issue。
+        </p>
         <div className="maint-buttons">
-          <button
-            type="button"
-            onClick={() => open("discussion")}
-            disabled={busy || sharePending}
-          >
-            带入讨论
-          </button>
+          {detail.issue ? (
+            <a href={detail.issue.href}>
+              打开 Issue #{detail.issue.short_number} ↗
+            </a>
+          ) : (
+            <button
+              type="button"
+              onClick={() => submitShare({ target: "issue", suggestion: item })}
+              disabled={busy || sharePending}
+            >
+              新建 Issue 探讨
+            </button>
+          )}
           <button
             type="button"
             onClick={() => open("handoff")}
@@ -515,30 +483,10 @@ function SuggestionDetail({
                 </button>
               </p>
             )}
-            {form === "discussion" ? (
-              <>
-                <label htmlFor="maint-discussion">选择讨论</label>
-                <select
-                  id="maint-discussion"
-                  value={chat}
-                  disabled={busy}
-                  onChange={(event) => setChat(event.target.value)}
-                >
-                  <option value="">新建讨论</option>
-                  {discussions?.map((discussion) => (
-                    <option key={discussion.chat_id} value={discussion.chat_id}>
-                      {discussion.title}
-                    </option>
-                  ))}
-                </select>
-                {discussionsError && <p role="alert">{discussionsError}</p>}
-              </>
-            ) : (
-              <div>
-                <h4>发送前查看说明</h4>
-                <Markdown text={preview.note} variant="chat" maintenanceLinks />
-              </div>
-            )}
+            <div>
+              <h4>发送前查看说明</h4>
+              <Markdown text={preview.note} variant="chat" maintenanceLinks />
+            </div>
             <div className="maint-buttons">
               <button
                 className="maint-primary"
@@ -546,11 +494,7 @@ function SuggestionDetail({
                 disabled={busy || changed}
                 onClick={confirmShare}
               >
-                {form === "handoff"
-                  ? "确认发到主对话"
-                  : chat
-                    ? "带入所选讨论"
-                    : "新建讨论并带入"}
+                确认发到主对话
               </button>
               <button
                 type="button"

@@ -3,7 +3,7 @@ use protocol::{
     Artifact, IssueMessage, IssueMessageKind, IssueNativeReply, IssueReplyPrimary, RunObservation,
     RunOutcome, RunPhase,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 
 fn completed(run: &RunObservation) -> bool {
@@ -129,6 +129,23 @@ pub(super) fn record(db: &Connection, run: &RunObservation) -> Result<()> {
         rusqlite::named_params! {":run": run.run_id},
         |row| row.get(0),
     )?;
+    let user_messages: String = if user_messages == "[]" {
+        // The first turn consumes the Issue objective, rather than an Issue
+        // input. Its native answer still belongs to the original Feishu mention.
+        db.query_row(
+            "SELECT json_array(f.local_id) FROM tasks t JOIN direct_issue_admissions d
+             ON d.issue_id=t.issue_id AND d.task_id=t.id JOIN chat_messages c ON c.seq=d.source_seq
+             JOIN issue_group_inbox f ON f.local_id=c.id
+             WHERE t.id=?1 AND NOT EXISTS(SELECT 1 FROM issue_native_replies n
+                 JOIN task_runs r ON r.id=n.run_id WHERE r.task_id=t.id)",
+            [&run.task_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(user_messages)
+    } else {
+        user_messages
+    };
     db.execute(
         "INSERT INTO issue_messages(id, issue_id, kind, author, text, reply_to, run_id)
          SELECT ?1, t.issue_id, 'agent', json_extract(a.contract, '$.placement.agent.id'), ?3,
@@ -137,6 +154,9 @@ pub(super) fn record(db: &Connection, run: &RunObservation) -> Result<()> {
          JOIN tasks t ON t.id = r.task_id WHERE r.id = ?2",
         params![run.event_id, run.run_id, text, user_messages],
     )?;
+    if let [parent] = serde_json::from_str::<Vec<String>>(&user_messages)?.as_slice() {
+        super::feishu_groups::thread_work_group_reply(db, &run.event_id, parent)?;
+    }
     db.execute(
         "INSERT INTO issue_native_replies(run_id,message_id,user_message_ids) VALUES(?1,?2,?3)",
         params![run.run_id, run.event_id, user_messages],
@@ -345,30 +365,12 @@ mod tests {
 
     #[test]
     fn group_issue_startup_failure_stays_out_of_main_on_replay() -> Result<()> {
-        use crate::store::group_discussion::{Group, Mention};
-
-        let mut store = fixture()?;
-        store.feishu_discussion_event(
-            &Group {
-                chat: "group".into(),
-                app: "app".into(),
-                owner: "owner".into(),
-                bot: "bot".into(),
-            },
-            &Mention {
-                id: "group-source".into(),
-                sender: "owner".into(),
-                text: "Assign the fixture".into(),
-                created_ms: 1000,
-                parent: None,
-                root: None,
-                thread: None,
-            },
+        let store = fixture()?;
+        store.db.execute_batch(
+            "UPDATE chat_messages SET chat_id='legacy-group-origin' WHERE seq=(SELECT source_seq FROM issues WHERE id='root');
+             INSERT INTO issue_group_bindings(id,issue_id,chat_id,state) VALUES('group','root','oc_group','active');
+             INSERT INTO issue_group_origins VALUES('group','app','owner','bot',1000,'legacy-group-origin');"
         )?;
-        store.db.execute(
-            "UPDATE issues SET source_seq=(SELECT c.seq FROM chat_messages c
-                JOIN feishu_discussion_mentions m ON m.message=c.id WHERE m.provider_id='group-source')
-             WHERE id='root'", [])?;
         verify_failed_start_replay(&store.db, 0)
     }
 

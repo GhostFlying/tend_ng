@@ -77,7 +77,7 @@ impl Store {
                 "id": m.id, "text": m.text, "author": m.author, "created_at": m.created_at,
                 "reply_to": m.reply_to, "channel_origin": m.channel_origin, "artifacts": m.artifacts,
                 "issue_ids": m.issue_ids, "issue_numbers": m.issue_numbers,
-                "discussion_id": m.discussion_id, "attention_id": m.attention.map(|a| a.id),
+                "attention_id": m.attention.map(|a| a.id),
                 "provenance": self.generated_handoff_quote(&id)?,
             }})));
         }
@@ -87,7 +87,6 @@ impl Store {
             "SELECT m.seq, m.id, substr(m.text,1,256), m.reply_to
              FROM chat_messages m WHERE m.chat_id='main' AND m.seq<?1
                AND (?2 IS NULL OR instr(lower(m.text),lower(?2))>0)
-               AND NOT EXISTS(SELECT 1 FROM discussion_drafts d WHERE d.message_id=m.id)
              ORDER BY m.seq DESC LIMIT ?3",
         )?;
         let mut rows = stmt

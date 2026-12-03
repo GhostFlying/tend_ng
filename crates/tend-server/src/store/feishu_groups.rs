@@ -105,25 +105,42 @@ pub(crate) fn operate(
                 params![chat,issue],|r|r.get::<_,bool>(0))? {
                 return Ok(json!({"error":"group was associated with a different Issue"}));
             }
-            let id = protocol::new_id();
-            let prior = if action == "create" {
-                db.query_row("SELECT creation_key,chat_id FROM issue_group_bindings WHERE issue_id=? AND creation_key IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-                    [issue], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()?
+            let external = db.query_row(
+                "SELECT b.id FROM issue_group_bindings b JOIN issue_group_origins g ON g.binding=b.id
+                 WHERE b.id=(SELECT id FROM issue_group_bindings WHERE issue_id=?1
+                             AND review_url IS NULL AND state='stopped' AND (?2 IS NULL OR chat_id=?2)
+                             ORDER BY rowid DESC LIMIT 1)",
+                params![issue, chat], |r| r.get::<_, String>(0),
+            ).optional()?;
+            if let Some(id) = external {
+                // Re-verify membership but retain its original identity, source
+                // access, and external-room delivery behavior.
+                db.execute(
+                    "UPDATE issue_group_bindings SET state='pending' WHERE id=?",
+                    [&id],
+                )?;
+                Some(id)
             } else {
-                None
-            };
-            let (key, known_chat) = prior.map_or_else(
-                || {
-                    (
-                        (action == "create").then_some(id.clone()),
-                        chat.map(str::to_owned),
-                    )
-                },
-                |(key, chat)| (Some(key), chat),
-            );
-            db.execute("INSERT INTO issue_group_bindings(id,issue_id,chat_id,state,creation_key) VALUES(?,?,?,'pending',?)",
+                let id = protocol::new_id();
+                let prior = if action == "create" {
+                    db.query_row("SELECT creation_key,chat_id FROM issue_group_bindings WHERE issue_id=? AND creation_key IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+                    [issue], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()?
+                } else {
+                    None
+                };
+                let (key, known_chat) = prior.map_or_else(
+                    || {
+                        (
+                            (action == "create").then_some(id.clone()),
+                            chat.map(str::to_owned),
+                        )
+                    },
+                    |(key, chat)| (Some(key), chat),
+                );
+                db.execute("INSERT INTO issue_group_bindings(id,issue_id,chat_id,state,creation_key) VALUES(?,?,?,'pending',?)",
                 params![id,issue,known_chat,key])?;
-            Some(id)
+                Some(id)
+            }
         }
         _ => return Ok(json!({"error":"unknown Feishu group action"})),
     };
@@ -161,7 +178,7 @@ pub(crate) struct Binding {
     pub number: i64,
     pub since: i64,
     pub cursor: i64,
-    pub handoff_ms: Option<i64>,
+    pub external_since_ms: Option<i64>,
     pub nav_id: Option<String>,
     pub nav_text: Option<String>,
     pub pinned: bool,
@@ -253,7 +270,7 @@ impl Store {
         let mut group = status(&tx, issue, None)?;
         group["creation_enabled"] = json!(enabled(&tx)?);
         group["review_groups"] = review::status(&tx, issue)?;
-        if let Some(notice) = tx.query_row("SELECT o.reply_id,o.provider_id,n.first_attempt,CASE WHEN o.provider_id IS NOT NULL THEN 'delivered' WHEN n.first_attempt<=unixepoch()-3500 THEN 'unknown' ELSE 'pending' END FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding LEFT JOIN feishu_discussion_notice_attempts n ON n.seq=o.seq WHERE b.issue_id=? AND o.kind='discussion_issue'",[issue],|r|Ok(json!({"reply_to":r.get::<_,String>(0)?,"provider_id":r.get::<_,Option<String>>(1)?,"first_attempt":r.get::<_,Option<i64>>(2)?,"state":r.get::<_,String>(3)?}))).optional()? {
+        if let Some(notice) = tx.query_row("SELECT o.reply_id,o.provider_id,n.first_attempt,CASE WHEN o.provider_id IS NOT NULL THEN 'delivered' WHEN n.first_attempt<=unixepoch()-3500 THEN 'unknown' ELSE 'pending' END FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding LEFT JOIN issue_group_notice_attempts n ON n.seq=o.seq WHERE b.issue_id=? AND o.kind IN ('discussion_issue','issue_opened')",[issue],|r|Ok(json!({"reply_to":r.get::<_,String>(0)?,"provider_id":r.get::<_,Option<String>>(1)?,"first_attempt":r.get::<_,Option<i64>>(2)?,"state":r.get::<_,String>(3)?}))).optional()? {
             group["handoff_notice"]=notice;
         }
         tx.commit()?;
@@ -287,8 +304,8 @@ impl Store {
         Ok(result)
     }
     pub fn active_groups(&self) -> Result<Vec<Binding>> {
-        let mut stmt=self.db.prepare_cached("SELECT b.id,b.issue_id,b.chat_id,b.state,i.title,n.number,b.since_time,b.cursor,b.nav_id,b.nav_text,b.pinned,b.review_url,b.creation_key,g.handoff_ms
-            FROM issue_group_bindings b JOIN issues i ON i.id=b.issue_id JOIN issue_short_numbers n ON n.issue_id=i.id LEFT JOIN feishu_group_discussions g ON g.binding=b.id
+        let mut stmt=self.db.prepare_cached("SELECT b.id,b.issue_id,b.chat_id,b.state,i.title,n.number,b.since_time,b.cursor,b.nav_id,b.nav_text,b.pinned,b.review_url,b.creation_key,g.first_ms
+            FROM issue_group_bindings b JOIN issues i ON i.id=b.issue_id JOIN issue_short_numbers n ON n.issue_id=i.id LEFT JOIN issue_group_origins g ON g.binding=b.id
             WHERE b.state!='stopped' ORDER BY b.rowid")?;
         Ok(stmt
             .query_map([], |r| {
@@ -306,7 +323,7 @@ impl Store {
                     pinned: r.get(10)?,
                     review_url: r.get(11)?,
                     creation_key: r.get(12)?,
-                    handoff_ms: r.get(13)?,
+                    external_since_ms: r.get(13)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -369,8 +386,7 @@ impl Store {
     ) -> Result<()> {
         let echo_or_seen:bool=tx.query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM issue_group_bindings WHERE id=?1 AND state='active' AND chat_id=?2)
-                 OR EXISTS(SELECT 1 FROM feishu_discussion_mentions m JOIN chat_messages c ON c.id=m.message
-                    JOIN router_inputs i ON i.message_seq=c.seq WHERE m.chat=?2 AND m.provider_id=?3 AND i.outcome IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM issue_group_seen_mentions m WHERE m.chat=?2 AND m.provider_id=?3)
                  OR EXISTS(SELECT 1 FROM issue_group_inbox WHERE chat=?2 AND provider_id=?3)
                  OR EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.chat_id=?2 AND (
                      EXISTS(SELECT 1 FROM issue_group_navigation n WHERE n.binding=b.id AND n.provider_id=?3)
@@ -529,7 +545,7 @@ impl Store {
             .query_row(
                 "SELECT o.seq,send_key,kind,source,reply_id,d.run_id FROM issue_group_outbox o
             LEFT JOIN issue_group_post_decisions d ON d.seq=o.seq
-            WHERE binding=? AND provider_id IS NULL AND skipped=0 AND NOT EXISTS(SELECT 1 FROM feishu_discussion_notice_attempts n WHERE n.seq=o.seq AND n.first_attempt<=unixepoch()-3500) AND (retry_at IS NULL OR retry_at<=unixepoch())
+            WHERE binding=? AND provider_id IS NULL AND skipped=0 AND NOT EXISTS(SELECT 1 FROM issue_group_notice_attempts n WHERE n.seq=o.seq AND n.first_attempt<=unixepoch()-3500) AND (retry_at IS NULL OR retry_at<=unixepoch())
             AND (d.seq IS NULL OR (SELECT observation->>'$.phase.state' FROM task_runs WHERE id=d.run_id)='stopped')
             AND (reply_thread IS NULL OR NOT EXISTS(SELECT 1 FROM issue_group_outbox earlier
                 WHERE earlier.binding=o.binding AND earlier.reply_thread=o.reply_thread AND earlier.provider_id IS NULL
@@ -551,14 +567,14 @@ impl Store {
         let Some((seq, key, kind, source, reply_id, candidate_run)) = next else {
             return Ok(None);
         };
-        if kind == "discussion_issue" {
+        if matches!(kind.as_str(), "discussion_issue" | "issue_opened") {
             // Start the provider UUID window before issuing the first request. An
             // expired unconfirmed notice remains inspectable and cannot be resent.
             self.db.execute(
-                "INSERT OR IGNORE INTO feishu_discussion_notice_attempts VALUES(?,unixepoch())",
+                "INSERT OR IGNORE INTO issue_group_notice_attempts VALUES(?,unixepoch())",
                 [seq],
             )?;
-            if !self.db.prepare_cached("SELECT 1 FROM feishu_discussion_notice_attempts WHERE seq=? AND first_attempt>unixepoch()-3500")?.exists([seq])? {
+            if !self.db.prepare_cached("SELECT 1 FROM issue_group_notice_attempts WHERE seq=? AND first_attempt>unixepoch()-3500")?.exists([seq])? {
                 return Ok(None);
             }
         }
@@ -611,7 +627,7 @@ impl Store {
             }));
         }
         let text = match kind.as_str() {
-            "discussion_issue" => Some(format!(
+            "discussion_issue" | "issue_opened" => Some(format!(
                 "已建立 Issue #{} · {}\n{link}",
                 binding.number, binding.title
             )),

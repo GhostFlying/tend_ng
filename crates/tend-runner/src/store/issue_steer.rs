@@ -26,7 +26,8 @@ impl Store {
         let next = self.0.query_row(
             "SELECT i.id,i.payload FROM local_issue_inputs i JOIN local_issue_steers s ON s.input_id=i.id
              WHERE s.run_id=?1 AND s.state='pending' AND i.id=(
-                SELECT id FROM local_issue_inputs WHERE assignment_id=?2 AND run_id IS NULL ORDER BY rowid LIMIT 1)",
+                SELECT q.id FROM local_issue_inputs q WHERE q.assignment_id=?2 AND q.run_id IS NULL
+                ORDER BY coalesce(q.order_seq, 0), q.rowid LIMIT 1)",
             params![run,assignment], |row| Ok((row.get::<_,String>(0)?,row.get(1)?)),
         ).optional()?;
         if let Some((id, _)) = &next {

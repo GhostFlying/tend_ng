@@ -12,8 +12,7 @@ pub fn asset(root: &Path, request: &Request) -> Option<ResponseBox> {
     let path = request.url().split('?').next()?;
     if matches!(
         path,
-        "/" | "/discussions"
-            | "/issues"
+        "/" | "/issues"
             | "/schedules"
             | "/agents"
             | "/hosts"

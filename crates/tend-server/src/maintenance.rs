@@ -2,8 +2,7 @@ use crate::http::Request;
 use crate::{
     api_error, json_response, request_bytes,
     store::{
-        Store,
-        discussion::Change,
+        Change, Store,
         maintenance::{Destination, TaskCursors},
     },
 };
@@ -45,7 +44,7 @@ impl Endpoint {
         match (method, action) {
             (Method::Get, "") => (Self::Detail(id.to_owned()), !rest.ends_with('/')),
             (Method::Post, "ignore") => (Self::Change(id.to_owned(), "ignore"), true),
-            (Method::Post, "discussions") => (Self::Change(id.to_owned(), "discussions"), true),
+            (Method::Post, "issues") => (Self::Change(id.to_owned(), "issues"), true),
             (Method::Post, "handoff") => (Self::Change(id.to_owned(), "handoff"), true),
             _ => (Self::Method, false),
         }
@@ -106,12 +105,6 @@ struct Ignore {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Discuss {
-    revision: i64,
-    chat_id: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Handoff {
     revision: i64,
 }
@@ -164,19 +157,9 @@ fn handle(
             }
             _ => Change::Invalid,
         },
-        "discussions" => match serde_json::from_slice::<Discuss>(&bytes) {
-            Ok(input)
-                if input.revision > 0
-                    && input
-                        .chat_id
-                        .as_deref()
-                        .is_none_or(|id| id != "main" && valid_id(id)) =>
-            {
-                let target = input
-                    .chat_id
-                    .as_deref()
-                    .map_or(Destination::New, Destination::Existing);
-                store.maintenance_share(&id, input.revision, target)?
+        "issues" => match serde_json::from_slice::<Handoff>(&bytes) {
+            Ok(input) if input.revision > 0 => {
+                store.maintenance_share(&id, input.revision, Destination::New)?
             }
             _ => Change::Invalid,
         },
@@ -194,7 +177,7 @@ fn handle(
 fn change<T>(result: Change<T>, body: impl FnOnce(T) -> Value) -> Reply {
     match result {
         Change::Ok(receipt) => (200, body(receipt)),
-        Change::Missing => api_error(404, "Maintenance suggestion or discussion not found"),
+        Change::Missing => api_error(404, "Maintenance suggestion not found"),
         Change::Conflict => api_error(409, "Maintenance evidence revision changed"),
         Change::Invalid => api_error(400, "Invalid maintenance action"),
     }

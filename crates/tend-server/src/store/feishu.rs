@@ -12,6 +12,28 @@ pub(in crate::store) use board_actions::board_action_links;
 pub(crate) mod board_scan;
 pub(crate) use assessment::AssessmentRecoveryProof;
 
+#[derive(Debug)]
+pub(crate) enum BoardActionConflict {
+    IssueCancelled { short_number: i64 },
+    HandoffRetired,
+}
+
+impl std::fmt::Display for BoardActionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::IssueCancelled { short_number } => write!(
+                f,
+                "Issue #{short_number} is cancelled. Reopen it before sending the new revision."
+            ),
+            Self::HandoffRetired => {
+                f.write_str("This legacy Discussion handoff was retired and cannot be retried.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BoardActionConflict {}
+
 pub const RETENTION: i64 = 7 * 24 * 60 * 60;
 
 pub fn source_since(message: &FeishuEvidence, from_ms: Option<i64>) -> bool {
@@ -129,8 +151,8 @@ impl Store {
         owner: &str,
         chat: &str,
         until_ms: Option<i64>,
-    ) -> Result<super::discussion::Change<()>> {
-        use super::discussion::Change;
+    ) -> Result<super::Change<()>> {
+        use super::Change;
         let (tx, clock) = timing::begin(&mut self.db, "board_mute")?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM feishu_boards WHERE owner_identity=?1 AND chat_id=?2)",
@@ -237,17 +259,5 @@ impl Store {
                 "last_success_at":r.get::<_,Option<i64>>(2)?,"gap":r.get::<_,Option<String>>(3)?,
             })),
         ).optional()?.unwrap_or_else(|| json!({"phase":"starting"})))
-    }
-
-    pub fn feishu_discussion_snapshot(
-        &self,
-        chat: &str,
-        id: &str,
-        revision: i64,
-    ) -> Result<Option<Value>> {
-        self.db.query_row(
-            "SELECT evidence FROM feishu_discussion_snapshots WHERE chat_id=?1 AND suggestion_id=?2 AND revision=?3",
-            params![chat,id,revision], |r| r.get::<_,String>(0),
-        ).optional()?.map(|raw| Ok(serde_json::from_str(&raw)?)).transpose()
     }
 }

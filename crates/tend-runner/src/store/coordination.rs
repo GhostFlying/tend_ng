@@ -54,6 +54,14 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn migrate_input_order(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "ALTER TABLE local_issue_inputs ADD COLUMN order_seq INTEGER;
+         PRAGMA user_version = 12;",
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub(crate) fn owner_history_context(
         &self,
@@ -998,6 +1006,7 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
         assignment_id,
         input,
         steer_run_id,
+        order_seq,
     } = delivery;
     let received_order: Option<i64> = db
         .query_row(
@@ -1019,9 +1028,15 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
     }
     let payload = serde_json::to_string(input)?;
     let inserted = db.execute(
-        "INSERT INTO local_issue_inputs (id, assignment_id, child_issue_id, payload)
-         VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO NOTHING",
-        params![input.input_id, assignment_id, input.child_issue_id, payload],
+        "INSERT INTO local_issue_inputs (id, assignment_id, child_issue_id, payload, order_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO NOTHING",
+        params![
+            input.input_id,
+            assignment_id,
+            input.child_issue_id,
+            payload,
+            order_seq
+        ],
     )?;
     if inserted != 0
         && let Some(run) = steer_run_id
@@ -1108,6 +1123,16 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
                 params![input.input_id, payload],
             )?;
         }
+        // A newer Server can fill a missing sequence without moving the input.
+        // Preserve the ordering of a Run that already claimed it.
+        if run_id.is_none()
+            && let Some(order_seq) = order_seq
+        {
+            db.execute(
+                "UPDATE local_issue_inputs SET order_seq = ?2 WHERE id = ?1 AND order_seq IS NULL",
+                params![input.input_id, order_seq],
+            )?;
+        }
         // Only the ordered Runner-wide stream issues assignments. A Task-scoped
         // reply can arrive after that stream has received a successor and moved
         // this input. Use assignment receipt order, not delivery arrival order.
@@ -1156,7 +1181,7 @@ pub(super) fn run_inputs(db: &Connection, run: &str) -> Result<Vec<IssueInput>> 
     let mut statement =
         db.prepare("SELECT payload FROM local_issue_inputs i WHERE run_id = ?1
             AND NOT EXISTS(SELECT 1 FROM local_issue_steers s WHERE s.input_id=i.id AND s.state='delivered')
-            ORDER BY rowid")?;
+            ORDER BY coalesce(i.order_seq, 0), i.rowid")?;
     statement
         .query_map([run], |row| row.get::<_, String>(0))?
         .map(|row| Ok(serde_json::from_str(&row?)?))
@@ -1370,7 +1395,7 @@ mod timer_tests {
 }
 
 #[cfg(test)]
-mod feishu_group_tests {
+mod delivery_tests {
     use super::*;
     use crate::{config::Config, tools};
     use serde_json::json;
@@ -1389,6 +1414,7 @@ mod feishu_group_tests {
         )?;
         create_tables(&db)?;
         super::super::issue_steer::create_tables(&db)?;
+        migrate_input_order(&db)?;
         let original: IssueDelivery = serde_json::from_value(json!({
             "assignment_id":"assignment", "input_id":"feedback", "child_issue_id":"issue",
             "child_task_id":"task", "kind":"issue_message", "summary":"Original Feishu quote.",
@@ -1468,6 +1494,186 @@ mod feishu_group_tests {
         )?;
         let run = store.load_run("run")?;
         Ok((root, config, store, run))
+    }
+
+    #[test]
+    fn interleaved_sync_deliveries_follow_server_intake_order_on_continuation() -> Result<()> {
+        let (root, config, store, first) = claimed_owner()?;
+        store.0.execute_batch(
+            "UPDATE received_assignments SET execution_state='active' WHERE id='assignment';
+             ALTER TABLE local_issue_inputs DROP COLUMN order_seq;
+             PRAGMA user_version=11;",
+        )?;
+        let legacy = |id: &str| {
+            json!({"assignment_id":"assignment", "input_id":id, "kind":"issue_closed",
+                   "child_issue_id":id, "child_task_id":id, "summary":"Child closed"})
+        };
+        // Populate a v11 store with legacy inputs already queued behind the live Run.
+        for id in ["legacy-z", "legacy-a"] {
+            let input: IssueDelivery = serde_json::from_value(legacy(id))?;
+            store.0.execute(
+                "INSERT INTO local_issue_inputs(id,assignment_id,child_issue_id,payload)
+                 VALUES (?1,'assignment',?1,?2)",
+                params![id, serde_json::to_string(&input.input)?],
+            )?;
+        }
+        drop(store);
+        let mut store = Store::open(&root.join("runner.sqlite"), &config)?;
+        let sync = |store: &mut Store, inputs| {
+            store.apply_sync(
+                &config,
+                serde_json::from_value(json!({
+                    "assignments":[], "confirmed_receipts":[], "inputs":inputs
+                }))?,
+                true,
+            )
+        };
+        let mut fact = json!({
+            "assignment_id":"assignment", "input_id":"fact", "order_seq":30,
+            "child_issue_id":"issue", "child_task_id":"task", "kind":"external_fact",
+            "summary":"Matching CI fact", "watch_id":"watch", "fact_id":"ci", "mode":"wait",
+            "fact":{"event":"ci", "state":"success", "url":"https://github.com/example/repo/pull/1"}
+        });
+        sync(&mut store, vec![fact.clone()])?;
+        let mut early = legacy("child-first");
+        early["order_seq"] = json!(10);
+        let mut middle = legacy("child-second");
+        middle["order_seq"] = json!(20);
+        fact.as_object_mut().unwrap().remove("order_seq");
+        sync(&mut store, vec![early, middle, fact])?;
+        assert!(store.native_turn_active(&first.id)?);
+        assert!(run_inputs(&store.0, &first.id)?.is_empty());
+        assert!(store.next_queued_run(1)?.is_none());
+        store.finish(
+            &first,
+            protocol::RunOutcome::Completed,
+            None,
+            None,
+            &[],
+            None,
+        )?;
+
+        let next = store.next_queued_run(1)?.expect("queued continuation");
+        let expected = [
+            "legacy-z",
+            "legacy-a",
+            "child-first",
+            "child-second",
+            "fact",
+        ];
+        assert_eq!(run_inputs(&store.0, &next.id)?, next.inputs);
+        assert_eq!(
+            next.inputs
+                .iter()
+                .map(|input| input.input_id.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+        );
+        store.0.execute(
+            "UPDATE local_runs SET thread_id='thread' WHERE id=?1",
+            [&next.id],
+        )?;
+        store.mark_started(&next, "next-turn", &[])?;
+        let observed = store
+            .records()?
+            .into_iter()
+            .find_map(|record| match record {
+                protocol::RunnerRecord::Run(run) if run.run_id == next.id => Some(run),
+                _ => None,
+            })
+            .expect("continuation RunObservation");
+        assert_eq!(observed.phase, protocol::RunPhase::Started);
+        assert_eq!(observed.input_ids, expected);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn sequenced_steer_waits_behind_legacy_queue_input() -> Result<()> {
+        let (root, config, mut store, first) = claimed_owner()?;
+        store.0.execute(
+            "UPDATE received_assignments SET execution_state='active' WHERE id='assignment'",
+            [],
+        )?;
+        let queue = json!({
+            "assignment_id":"assignment", "input_id":"A", "child_issue_id":"issue",
+            "child_task_id":"task", "kind":"issue_message", "summary":"Older queued message",
+            "message":{"id":"A", "issue_id":"issue", "issue_title":"Fixture",
+                       "kind":"user", "author":"Ada", "text":"Older queued message"}
+        });
+        let steer = json!({
+            "assignment_id":"assignment", "input_id":"B", "child_issue_id":"issue",
+            "child_task_id":"task", "kind":"issue_message", "summary":"Newer direct message",
+            "message":{"id":"B", "issue_id":"issue", "issue_title":"Fixture",
+                       "kind":"user", "author":"Ada", "text":"Newer direct message"},
+            "order_seq":25, "steer_run_id":first.id
+        });
+        for input in [queue, steer] {
+            store.apply_sync(
+                &config,
+                serde_json::from_value(json!({
+                    "assignments":[], "confirmed_receipts":[], "inputs":[input]
+                }))?,
+                true,
+            )?;
+        }
+        assert!(store.native_turn_active(&first.id)?);
+        let state: String = store.0.query_row(
+            "SELECT state FROM local_issue_steers WHERE input_id='B'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(state, "pending");
+        assert!(store.begin_issue_steer(&first.id, "assignment")?.is_none());
+
+        store.finish(
+            &first,
+            protocol::RunOutcome::Completed,
+            None,
+            None,
+            &[],
+            None,
+        )?;
+        let next = store.next_queued_run(1)?.expect("queued continuation");
+        assert_eq!(
+            next.inputs
+                .iter()
+                .map(|input| input.input_id.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "B"],
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn replay_enriches_unclaimed_order_without_reversing_reassignment() -> Result<()> {
+        let (root, _, store, _) = claimed_owner()?;
+        store.0.execute_batch(
+            "INSERT INTO received_assignments(id,task_id,contract,repositories,decision)
+             SELECT 'successor',task_id,contract,repositories,decision
+             FROM received_assignments WHERE id='assignment';",
+        )?;
+        let mut delivery: IssueDelivery = serde_json::from_value(json!({
+            "assignment_id":"assignment", "input_id":"input", "kind":"issue_closed",
+            "child_issue_id":"child", "child_task_id":"child-task", "summary":"Child closed"
+        }))?;
+        accept_input(&store.0, &delivery)?;
+        delivery.order_seq = Some(17);
+        accept_input(&store.0, &delivery)?;
+        delivery.assignment_id = "successor".into();
+        delivery.order_seq = None;
+        accept_input(&store.0, &delivery)?;
+        delivery.assignment_id = "assignment".into();
+        accept_input(&store.0, &delivery)?;
+        let saved: (String, Option<i64>) = store.0.query_row(
+            "SELECT assignment_id, order_seq FROM local_issue_inputs WHERE id='input'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(saved, ("successor".into(), Some(17)));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

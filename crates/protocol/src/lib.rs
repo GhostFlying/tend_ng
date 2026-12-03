@@ -13,8 +13,8 @@ pub use runner::*;
 pub mod token_prices;
 mod token_usage;
 pub use token_usage::*;
-mod discussion;
-pub use discussion::*;
+mod legacy_inspection;
+pub use legacy_inspection::*;
 mod attention;
 pub use attention::*;
 mod control;
@@ -68,7 +68,6 @@ pub struct Receipt {
 pub enum Author {
     User,
     Router,
-    Discussion,
     Maintenance,
 }
 
@@ -119,17 +118,6 @@ pub struct Message {
     pub artifacts: Vec<Artifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<AttentionStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub discussion_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub discussion_progress: Vec<DiscussionProgress>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct DiscussionProgress {
-    pub attempt_id: String,
-    pub item_id: String,
-    pub text: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -153,7 +141,6 @@ pub struct MessagePage {
 #[serde(rename_all = "snake_case")]
 pub enum ChatKind {
     Main,
-    Discussion,
     Archived,
 }
 

@@ -9,7 +9,7 @@ import time
 
 from chat import server, wait_for
 from child_windows import expire_child_window
-from discussions import sql
+from fixture_sql import sql
 from issue_chat import free_port, prepare
 from issue_feishu_groups import fixture_process_lifetime, running_runner, setup_provider
 from issue_feishu_reports import ORIGIN, PROMPT

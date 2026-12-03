@@ -913,7 +913,6 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
                 text,
                 context,
                 effort: agent.reasoning_effort.as_deref(),
-                discussion_scope: None,
             },
             &mut handler,
         );
@@ -1263,17 +1262,25 @@ impl TurnHandler for Handler<'_> {
                 && let Some(before) = before.filter(|n| *n > 0)
                 && let Some(offset) = offset
             {
-                self.server.read_owner_input::<Value>(&format!(
-                    "/api/v1/runners/{}/group-source/{}/{source}/{before}/{offset}",
-                    placement.runner_id, placement.assignment_id
-                ))
+                let query: Vec<_> = ["thread_id", "page_token"]
+                    .into_iter()
+                    .filter_map(|key| call.arguments[key].as_str().map(|value| (key, value)))
+                    .collect();
+                self.server.read_owner_input_query::<Value>(
+                    &format!(
+                        "/api/v1/runners/{}/group-source/{}/{source}/{before}/{offset}",
+                        placement.runner_id, placement.assignment_id
+                    ),
+                    &query,
+                    Duration::from_secs(20),
+                )
             } else {
                 None
             };
             return Ok(ToolOutput {
                 success: page.is_some(),
                 body: page.unwrap_or_else(
-                    || json!({"error":"Feishu handoff source unavailable. If this Run has just started or Server sync is reconnecting, retry after the assignment is acknowledged."}),
+                    || json!({"error":"Feishu group source unavailable. If this Run has just started or Server sync is reconnecting, retry after the assignment is acknowledged."}),
                 ),
             });
         }

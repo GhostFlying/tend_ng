@@ -76,8 +76,7 @@ impl Store {
             .query_row(
                 "SELECT i.message_seq, a.seq, a.number,
                         NOT i.is_request,
-                        EXISTS(SELECT 1 FROM chat_messages m JOIN discussion_handoffs h ON h.message_id=m.id
-                            JOIN discussion_quick_handoffs q ON q.draft_id=h.draft_id WHERE m.seq=i.message_seq)
+                        EXISTS(SELECT 1 FROM chat_messages m JOIN legacy_chat_handoffs h ON h.message_id=m.id WHERE m.seq=i.message_seq AND h.generated)
                  FROM router_attempts a
              JOIN router_inputs i ON i.seq = a.seq
              WHERE a.id = ?1 AND a.thread_id = ?2 AND a.turn_id = ?3
@@ -113,11 +112,6 @@ impl Store {
                            WHERE old.seq=?1 AND old.number<?2)",
             params![input_seq, attempt_number], |row| row.get::<_, bool>(0),
         )? {
-            return Ok(None);
-        }
-        let group_source = tx.prepare_cached("SELECT 1 FROM chat_messages c JOIN feishu_discussion_mentions m ON m.message=c.id WHERE c.seq=?")?.exists([source])?;
-        if group_source && (record_only || call.tool != "tend_assign_group_issue" ||
-            !tx.prepare_cached("SELECT 1 FROM feishu_discussion_decisions WHERE message_seq=? AND proposal=? AND authorized=1")?.exists(params![source,call.arguments.to_string()])?) {
             return Ok(None);
         }
         let request = serde_json::to_string(dispatch)?;
@@ -204,30 +198,18 @@ impl Store {
             [source],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let group_assignment = call.tool == "tend_assign_group_issue";
         super::issue_chat::dispatch(
             &tx,
             &operation_id,
             &issue_id,
-            if group_assignment {
-                "Discussion"
-            } else {
-                "router"
-            },
+            "router",
             &work.objective,
             Some(&source_id),
             dispatcher_name.filter(|_| source_chat == "main"),
         )?;
         if !record_only {
-            if group_assignment {
-                anyhow::ensure!(
-                    !background,
-                    "group handoff requires the original user input"
-                );
-                super::group_discussion::take_over(&tx, source, &issue_id, &operation_id)?;
-            }
             start_first_task(&tx, &issue_id, dispatch, &protocol::new_id())?;
-            if !background && !group_assignment {
+            if !background {
                 super::router_feedback::accept_work(
                     &tx,
                     attempt_id,

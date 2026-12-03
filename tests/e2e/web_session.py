@@ -74,6 +74,8 @@ def check_loopback(root, address):
     origin = f"http://{address}"
     headers = web_headers(origin)
     check(401, call(address, "GET"))
+    check(404, call(address, "GET", "/api/v1/discussions",
+                    {"Authorization": f"Bearer {TOKEN}"}))
     check(401, login(address, headers, False, token="invalid-fixture"))
     check(403, login(address, headers, True))
     for unsafe in [

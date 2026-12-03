@@ -356,7 +356,7 @@ export type Message = {
   channel_origin?: string | null;
   id: string;
   text: string;
-  author: "user" | "router" | "discussion" | "maintenance";
+  author: "user" | "router" | "maintenance";
   created_at?: number | null;
   reply_to: string | null;
   router_state: "queued" | "awaiting_turn" | "completed" | "failed" | null;
@@ -371,14 +371,6 @@ export type Message = {
   commentary?: RunCommentary[];
   title_change?: IssueTitleChange;
   attention?: AttentionStatus;
-  discussion_id?: string;
-  discussion_progress?: DiscussionProgressItem[];
-};
-
-export type DiscussionProgressItem = {
-  attempt_id: string;
-  item_id: string;
-  text: string;
 };
 
 export type RunCommentary = {
@@ -601,7 +593,7 @@ export type Page = {
   chat_id?: string;
   direct_origin?: boolean;
   awaiting_start?: boolean;
-  chat_kind?: "main" | "discussion" | "archived";
+  chat_kind?: "main" | "archived";
   receipts?: IssueInputReceipts;
   title_history?: IssueTitleHistory;
 };
@@ -1532,3 +1524,9 @@ export function mergeMessages(
       )
     : rows;
 }
+
+export type SuggestionIssue = {
+  issue_id: string;
+  short_number: number;
+  href: string;
+};

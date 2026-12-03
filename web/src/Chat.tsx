@@ -54,8 +54,6 @@ import {
   useTimeRow,
 } from "./chatTime";
 import { ChatProposal, DecisionTime } from "./ProposalApproval";
-import { discussionLink } from "./discussionApi";
-import { DiscussionProgress } from "./DiscussionProgress";
 import { groupImageMessages } from "./imageMessageGroups";
 import type { ImageMessageGroup } from "./imageMessageGroups";
 import {
@@ -494,8 +492,6 @@ function MessageHeading({
                 source: message.router_signature.config,
               }}
             />
-          ) : message.author === "discussion" ? (
-            "讨论助手"
           ) : message.author === "maintenance" ? (
             "维护建议"
           ) : (
@@ -560,7 +556,6 @@ const MessageRow = memo(function MessageRow({
   onReply,
   onRefresh,
   historical,
-  discussion,
   receipts,
 }: {
   message: Message;
@@ -574,7 +569,6 @@ const MessageRow = memo(function MessageRow({
   onReply?: (message: Message) => void;
   onRefresh: () => void;
   historical: boolean;
-  discussion: boolean;
   receipts?: ReactNode;
 }) {
   const [error, setError] = useState("");
@@ -590,10 +584,6 @@ const MessageRow = memo(function MessageRow({
   const pending =
     message.router_state === "queued" ||
     message.router_state === "awaiting_turn";
-  const progress =
-    discussion && user && message.discussion_progress?.length
-      ? message.discussion_progress
-      : undefined;
   const imageFiles =
     message.artifacts?.filter((file) => isImageArtifactName(file.name)) ?? [];
   const otherFiles =
@@ -692,16 +682,8 @@ const MessageRow = memo(function MessageRow({
           />
         )
       )}
-      {message.discussion_id && (
-        <a className="issue-link" href={discussionLink(message.discussion_id)}>
-          回到原讨论 ↗
-        </a>
-      )}
-      {progress ? (
-        <DiscussionProgress items={progress} pending={pending} />
-      ) : (
-        pending &&
-        receiptLabel && <span className="message-state">{receiptLabel}</span>
+      {pending && receiptLabel && (
+        <span className="message-state">{receiptLabel}</span>
       )}
       {message.router_error && (
         <span className="message-state error">{message.router_error}</span>
@@ -743,7 +725,7 @@ const MessageRow = memo(function MessageRow({
       {onReply &&
       !message.attention &&
       (detail ||
-        (!discussion && sourceChat === "main") ||
+        sourceChat === "main" ||
         message.author === "maintenance" ||
         message.issue_ids?.length ||
         source?.issue_ids?.length) ? (
@@ -821,13 +803,6 @@ function ImageGalleryRow({
   );
 }
 
-type Standalone = {
-  timeline?: RefObject<HTMLElement | null>;
-  beforeTimelinePosition?: () => void;
-  onPromptAccepted?: () => void;
-  renderMention?: (query: string, done: () => void) => ReactNode;
-};
-
 function Composer({
   issue,
   chatId,
@@ -836,7 +811,6 @@ function Composer({
   textarea,
   onCancelReply,
   onSent,
-  standalone,
   dock,
   onExpand,
   editingLocked,
@@ -851,7 +825,6 @@ function Composer({
   textarea: RefObject<HTMLTextAreaElement | null>;
   onCancelReply: () => void;
   onSent: (reply: string | null) => void;
-  standalone?: Standalone;
   dock?: RefObject<HTMLElement | null>;
   onExpand?: () => void;
   editingLocked?: RefObject<boolean>;
@@ -867,7 +840,7 @@ function Composer({
     const record = unconfirmedSends.get(key);
     return record && "receipt" in record ? record : undefined;
   });
-  const acceptsFiles = !issue && !standalone && chatId === "main";
+  const acceptsFiles = !issue && chatId === "main";
   const mainBusy =
     useSyncExternalStore(subscribeMainSend, isMainSendBusy) && acceptsFiles;
   const update = useWebUpdate(acceptsFiles);
@@ -905,8 +878,6 @@ function Composer({
     const record = unconfirmedSends.get(key);
     return record && "failure" in record ? retryMessage(record.failure) : "";
   });
-
-  const mention = standalone && /(?:^|\s)@([^\s@]*)$/.exec(text);
 
   useLayoutEffect(() => () => preparing.current?.abort(), []);
 
@@ -1124,20 +1095,8 @@ function Composer({
   const editor = (
     <textarea
       ref={textarea}
-      aria-label={
-        issue
-          ? "发消息给负责人"
-          : standalone
-            ? "在讨论中发消息"
-            : "发消息给 Tend"
-      }
-      placeholder={
-        issue
-          ? "发消息给负责人…"
-          : standalone
-            ? "发消息，或输入 @ 附加资料…"
-            : "发消息给 Tend…"
-      }
+      aria-label={issue ? "发消息给负责人" : "发消息给 Tend"}
+      placeholder={issue ? "发消息给负责人…" : "发消息给 Tend…"}
       value={text}
       rows={2}
       readOnly={sending || draftBusy}
@@ -1275,23 +1234,7 @@ function Composer({
               ))}
             </ul>
           )}
-          {standalone ? (
-            <div className="discussion-composer-input">
-              {editor}
-              <div
-                className="discussion-composer-mirror"
-                aria-hidden="true"
-                data-value={`${text}\u200B`}
-              />
-            </div>
-          ) : (
-            editor
-          )}
-          {mention &&
-            standalone?.renderMention?.(mention[1], () => {
-              setText((value) => value.replace(/(^|\s)@[^\s@]*$/, "$1"));
-              textarea.current?.focus();
-            })}
+          {editor}
           <div
             className={
               acceptsFiles
@@ -1376,12 +1319,10 @@ export function Chat({
   chatId,
   onReachable,
   detail,
-  standalone,
 }: {
   issue?: string;
   chatId: string;
   onReachable: (online: boolean) => void;
-  standalone?: Standalone;
   detail?: {
     overviewLoaded: boolean;
     header: ReactNode;
@@ -1406,10 +1347,9 @@ export function Chat({
   const [sourceChat, setSourceChat] = useState(chatId);
   const [directOrigin, setDirectOrigin] = useState(false);
   const [chatKind, setChatKind] = useState<Page["chat_kind"] | "missing">();
-  const ordinaryLink = !issue && !standalone && chatId !== "main";
-  const canCompose = !ordinaryLink || chatKind === "discussion";
-  const showLineTimes =
-    !standalone && (issue !== undefined || chatKind === "main");
+  const ordinaryLink = !issue && chatId !== "main";
+  const canCompose = !ordinaryLink;
+  const showLineTimes = issue !== undefined || chatKind === "main";
   const [canonicalIssue, setCanonicalIssue] = useState<string>();
   const issueLoaded = useRef(false);
   const activitySnapshot = useRef<number | undefined>(undefined);
@@ -1442,29 +1382,20 @@ export function Chat({
   const [replyId, setReplyId] = useState(
     () => savedMessage(chatId, issue)?.reply_to ?? null,
   );
-  const mainChat = !issue && !standalone && chatId === "main";
+  const mainChat = !issue && chatId === "main";
   const [initialRefreshDraft] = useState(() =>
     mainChat ? refreshDraftId() : null,
   );
   const editingLocked = useRef(!!initialRefreshDraft);
   const draftEdited = useRef(false);
   const textarea = useRef<HTMLTextAreaElement>(null);
-  const ownTimeline = useRef<HTMLElement>(null);
-  const timeline = standalone?.timeline ?? ownTimeline;
+  const timeline = useRef<HTMLElement>(null);
   const dock = useRef<HTMLElement>(null);
   const { beforePosition, focusEditor } = useMainChatComposer(
     mainChat,
     timeline,
     dock,
     textarea,
-  );
-  const standalonePosition = standalone?.beforeTimelinePosition;
-  const beforeTimelinePosition = useCallback(
-    (clearInset?: boolean) => {
-      standalonePosition?.();
-      beforePosition(clearInset);
-    },
-    [standalonePosition, beforePosition],
   );
   const mainChatEtag = useRef<string | undefined>(undefined);
   const requestRefresh = useCallback(
@@ -1753,13 +1684,13 @@ export function Chat({
         ) {
           if (parent instanceof HTMLDetailsElement) parent.open = true;
         }
-        beforeTimelinePosition(true);
+        beforePosition(true);
         target.scrollIntoView({ block: "center" });
         return;
       }
     }
     if (preserve.current) {
-      beforeTimelinePosition();
+      beforePosition();
       element.scrollTop =
         preserve.current.top + element.scrollHeight - preserve.current.height;
       preserve.current = null;
@@ -1771,17 +1702,10 @@ export function Chat({
         mainChat ||
         element.scrollHeight - element.clientHeight - element.scrollTop > 1
       )
-        beforeTimelinePosition(true);
+        beforePosition(true);
       element.scrollTop = element.scrollHeight;
     }
-  }, [
-    messages,
-    readyForAnchor,
-    anchor,
-    timeline,
-    beforeTimelinePosition,
-    mainChat,
-  ]);
+  }, [messages, readyForAnchor, anchor, timeline, beforePosition, mainChat]);
 
   const loadHistory = useCallback(
     async (before: number | null, target?: string, middle = false) => {
@@ -2152,7 +2076,6 @@ export function Chat({
         descendant={descendant}
         onRefresh={requestRefresh}
         historical={!latestIds.has(message.id)}
-        discussion={!!standalone && !issue}
         onReply={reply}
         receipts={allReceipts(message)}
       />
@@ -2235,13 +2158,6 @@ export function Chat({
         <p className="detail-muted" role="status">
           {titleError}
         </p>
-      )}
-      {standalone && before !== undefined && !messages.length && (
-        <div className="discussion-blank">
-          <span aria-hidden="true">✳</span>
-          <h3>可以直接开聊</h3>
-          <p>发第一条消息；如果需要背景，可以随时添上参考资料。</p>
-        </div>
       )}
       <ol aria-label="对话记录" className="messages">
         {activityRows}
@@ -2350,7 +2266,6 @@ export function Chat({
               : undefined
           }
           textarea={textarea}
-          standalone={standalone}
           dock={mainChat ? dock : undefined}
           onExpand={mainChat ? focusEditor : undefined}
           editingLocked={mainChat ? editingLocked : undefined}
@@ -2362,12 +2277,11 @@ export function Chat({
             setReplyId(null);
           }}
           onSent={(sentReply) => {
-            standalone?.onPromptAccepted?.();
             follow.current = true;
             if (mainChat && timeline.current) {
               // The poll may already contain the sent message. A conditional
               // refresh in that case need not produce another layout commit.
-              beforeTimelinePosition(true);
+              beforePosition(true);
               timeline.current.scrollTop = timeline.current.scrollHeight;
             }
             setReplyId((current) => (current === sentReply ? null : current));

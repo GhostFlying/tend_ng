@@ -47,10 +47,6 @@ jobs:
         run: python3 -B tests/e2e/http_dispatch.py target/release/tend-server
       - name: Check Web session and Bearer boundaries
         run: python3 -B tests/e2e/web_session.py target/release/tend-server target/release/tend target/release/tend-runner
-      - name: Check Discussion repository continuation and handoff receipts
-        run: |
-          python3 -B tests/e2e/discussions.py target/release/tend-server target/release/tend target/release/tend-runner
-          python3 -B tests/e2e/discussion_quick_handoff.py target/release/tend-server target/release/tend
       - name: Check main Chat validators and static asset variants
         run: python3 -B tests/e2e/main_chat_web.py target/release/tend-server
       - name: Check Server schema baseline and read-only ordinary Chat archives
@@ -113,7 +109,7 @@ jobs:
         run: python3 -B tests/e2e/feishu_board_router.py target/release/tend-server target/release/tend
       - name: Check dedicated Issue group identity and navigation handover
         run: python3 -B tests/e2e/issue_feishu_groups.py target/release/tend-server target/release/tend target/release/tend-runner
-      - name: Check Feishu group Discussion and Issue takeover
+      - name: Check Feishu owner mentions, direct Issue binding and source reads
         run: python3 -B tests/e2e/feishu_group_discussion.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check bound Feishu formal reports and restart recovery
         run: |

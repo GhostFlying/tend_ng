@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::discussion::Change;
+use crate::store::Change;
 
 const SUMMARY: &str = "WITH item_counts AS (
     SELECT owner_identity,chat_id,count(DISTINCT item_id) open_count,sum(kind='mine') mine_count,sum(kind='waiting') waiting_count

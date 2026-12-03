@@ -68,6 +68,34 @@ fn released_schema_and_populated_database_survive_startup() -> Result<()> {
     let tables = store.db.prepare("SELECT name,wr FROM pragma_table_list WHERE schema='released' AND type='table' AND name != 'sqlite_schema'")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, bool>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (name, without_rowid) in tables {
+        if matches!(
+            name.as_str(),
+            "feishu_discussion_reads"
+                | "feishu_discussion_originals"
+                | "feishu_discussion_decisions"
+                | "feishu_discussion_replies"
+                | "feishu_discussion_mentions"
+                | "feishu_discussion_history_keys"
+                | "feishu_group_discussions"
+                | "discussion_edit_sends"
+                | "discussion_action_sources"
+                | "discussion_prompt_references"
+                | "discussion_thread_tools"
+                | "discussion_scope_refresh"
+                | "discussion_progress"
+                | "feishu_handoff_bridges"
+                | "feishu_discussion_links"
+                | "feishu_discussion_snapshots"
+                | "maintenance_default_discussions"
+                | "discussion_handoffs"
+                | "discussion_quick_handoffs"
+                | "discussion_drafts"
+                | "discussion_references"
+                | "discussions"
+        ) {
+            assert!(!store.db.table_exists(Some("main"), name.as_str())?);
+            continue;
+        }
         if name == "router_inputs" {
             assert!(
                 !store
@@ -107,6 +135,252 @@ fn assert_same_rows(db: &Connection, table: &str, columns: &str) -> Result<()> {
         );
         assert!(!db.prepare(&sql)?.exists([])?, "{table} differs in {left}");
     }
+    Ok(())
+}
+
+#[test]
+fn retirement_keeps_existing_group_and_delivered_item_receipts() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    db.execute_batch(
+        "INSERT INTO discussions(chat_id,operation_id,creation,title) VALUES
+            ('group-origin','create-group','{}','Group'),
+            ('bridge','create-bridge','{}','Board');
+         INSERT INTO chat_messages(id,chat_id,text) VALUES
+            ('mention','group-origin','Original'),('draft-message','bridge','Draft'),
+            ('delivered','main','Frozen summary');
+         INSERT INTO issues(id,source_seq,title,objective)
+            SELECT 'issue',seq,'Bound work','Original' FROM chat_messages WHERE id='mention';
+         INSERT INTO issue_group_bindings(id,issue_id,chat_id,state)
+            VALUES('binding','issue','oc_group','active');
+         INSERT INTO feishu_group_discussions VALUES
+            ('oc_group','group-origin','cli_original','ou_owner','ou_bot','binding',1234);
+         INSERT INTO feishu_discussion_mentions VALUES ('oc_group','om_original','mention','{}');
+         INSERT INTO feishu_discussion_history_keys VALUES ('oc_group','thread','omt_original');
+         INSERT INTO discussion_drafts(id,chat_id,message_id) VALUES ('draft','bridge','draft-message');
+         INSERT INTO discussion_handoffs(operation_id,chat_id,draft_id,intent,message_id)
+            VALUES('discussion-handoff-bridge','bridge','draft','{}','delivered');
+         INSERT INTO feishu_handoff_bridges VALUES ('ou_owner','board:ou_owner:oc_group:item',4,'bridge');
+         INSERT INTO feishu_discussion_snapshots VALUES ('bridge','board:ou_owner:oc_group:item',4,
+            json_object('owner_identity','ou_owner','chat_id','oc_group','item',json_object('id','item')));",
+    )?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    for (sql, expected) in [
+        (
+            "SELECT legacy_origin FROM issue_group_origins WHERE binding='binding'",
+            "group-origin",
+        ),
+        (
+            "SELECT provider_id FROM issue_group_seen_mentions WHERE chat='oc_group'",
+            "om_original",
+        ),
+        (
+            "SELECT token FROM issue_group_source_keys WHERE binding='binding'",
+            "omt_original",
+        ),
+        (
+            "SELECT message_id FROM feishu_item_syncs WHERE revision=4 AND item_id='item'",
+            "delivered",
+        ),
+        (
+            "SELECT text FROM chat_messages WHERE id='mention'",
+            "Original",
+        ),
+    ] {
+        assert_eq!(db.query_row(sql, [], |r| r.get::<_, String>(0))?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn retirement_separates_legacy_originals_and_live_cursors() -> Result<()> {
+    use crate::store::group_source::Group;
+    use serde_json::json;
+
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    db.execute_batch(
+        "INSERT INTO discussions(chat_id,operation_id,creation,title) VALUES
+            ('group-origin','create-group','{}','Group'),('unbound','create-unbound','{}','Unbound');
+         INSERT INTO chat_messages(id,chat_id,text) VALUES ('mention','group-origin','Original');
+         INSERT INTO issues(id,source_seq,title,objective)
+            SELECT 'issue',seq,'Bound work','Original' FROM chat_messages WHERE id='mention';
+         INSERT INTO issue_group_bindings(id,issue_id,chat_id,state)
+            VALUES ('binding','issue','oc_group','active');
+         INSERT INTO feishu_group_discussions VALUES
+            ('oc_group','group-origin','cli_original','ou_owner','ou_bot','binding',1234),
+            ('oc_unbound','unbound','cli_original','ou_owner','ou_bot',NULL,NULL);
+         INSERT INTO feishu_discussion_originals VALUES
+            (40,'oc_group','om_first','oc_group',json_object('text','first'),X'01'),
+            (41,'oc_group','om_second','omt_original',json_object('text','second'),X'02'),
+            (90,'oc_unbound','om_unbound','oc_unbound','{}',X'03');",
+    )?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    assert!(
+        !db.prepare("SELECT 1 FROM issue_group_legacy_originals WHERE seq=90")?
+            .exists([])?
+    );
+    let mut store = Store { db };
+    let group = Group {
+        binding: "binding".into(),
+        chat: "oc_group".into(),
+        app: "cli_original".into(),
+        owner: "ou_owner".into(),
+        bot: "ou_bot".into(),
+    };
+    let saved = store.legacy_group_source_page(&group, 41, 0)?.unwrap();
+    assert_eq!(
+        saved["items"],
+        json!([{"container":"oc_group","original":{"text":"first"}}])
+    );
+    let page = store.group_source_page(
+        &group,
+        "oc_group",
+        &[],
+        Some("provider-continuation"),
+        json!({"items":[],"next_page_token":"provider-continuation",
+               "text":"雪".repeat(protocol::MAX_OWNER_READ_BYTES / 4)}),
+    )?;
+    assert!(page["next_before"].as_i64().unwrap() > 42);
+    let cursor: i64 = store
+        .db
+        .query_row("SELECT id FROM issue_group_source_cursors", [], |r| {
+            r.get(0)
+        })?;
+    assert!(cursor > 42);
+    let other = Group {
+        binding: "other".into(),
+        ..group
+    };
+    assert!(store.legacy_group_source_page(&other, 41, 0)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn retirement_settles_only_unconsumable_router_inputs_and_rejects_legacy_retry() -> Result<()> {
+    use crate::store::feishu::BoardActionConflict;
+
+    let fixture = Fixture::new()?;
+    let path = fixture.0.join("upgrade.sqlite");
+    let mut db = Connection::open(&path)?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    for (name, rev, state, error) in [
+        ("pending", Some(1), None, None),
+        ("failed", Some(2), Some("failed"), Some("original failure")),
+        ("settled", Some(3), Some("completed"), None),
+        ("attempt", Some(4), None, None),
+        ("plain", None, None, None),
+    ] {
+        use rusqlite::params;
+        let draft = format!("draft-{name}");
+        let send = format!("discussion-handoff-{name}");
+        db.execute(
+            "INSERT INTO discussions(chat_id,operation_id,creation,title) VALUES(?,?,'{}',?)",
+            params![name, format!("create-{name}"), name],
+        )?;
+        db.execute(
+            "INSERT INTO chat_messages(id,chat_id,text) VALUES(?,?,'frozen draft')",
+            params![draft, name],
+        )?;
+        db.execute(
+            "INSERT INTO discussion_drafts(id,chat_id,message_id) VALUES(?1,?2,?1)",
+            params![draft, name],
+        )?;
+        db.execute("INSERT INTO chat_messages(id,chat_id,text,operation_id) VALUES(?,'main','frozen handoff',?)", params![name,send])?;
+        db.execute(
+            "INSERT INTO discussion_handoffs(operation_id,chat_id,draft_id,intent,message_id)
+                    VALUES(?1,?2,?3,json_object('route_with_source',1),?2)",
+            params![send, name, draft],
+        )?;
+        db.execute(
+            "INSERT INTO router_inputs(chat_id,message_seq,outcome,error)
+                    SELECT 'main',seq,?2,?3 FROM chat_messages WHERE id=?1",
+            params![name, state, error],
+        )?;
+        if let Some(rev) = rev {
+            db.execute(
+                "INSERT INTO discussion_quick_handoffs(operation_id,draft_id,references_snapshot)
+                 VALUES(?,?,'[]')",
+                params![send, draft],
+            )?;
+            db.execute("INSERT INTO feishu_handoff_bridges VALUES('ou_owner','board:ou_owner:oc_group:item',?,?)", params![rev,name])?;
+            db.execute("INSERT INTO feishu_discussion_snapshots VALUES (?1,'board:ou_owner:oc_group:item',?2,
+                        json_object('owner_identity','ou_owner','chat_id','oc_group','item',json_object('id','item')))",
+                        params![name,rev])?;
+        }
+    }
+    db.execute_batch(
+        "INSERT INTO router_attempts(seq,number,id,thread_id,turn_id)
+             SELECT i.seq,1,'original-attempt','original-thread','original-turn' FROM router_inputs i
+             JOIN chat_messages m ON m.seq=i.message_seq WHERE m.id='attempt';
+         INSERT INTO router_attempts(seq,number,id,thread_id)
+             SELECT i.seq,1,'rejected-before-turn','rejected-thread' FROM router_inputs i
+             JOIN chat_messages m ON m.seq=i.message_seq WHERE m.id='failed';
+         INSERT INTO feishu_board_router_failures(input,generation,after_attempt,error)
+             SELECT i.seq,1,1,i.error FROM router_inputs i
+             JOIN chat_messages m ON m.seq=i.message_seq WHERE m.id='failed';
+         INSERT INTO router_inputs(chat_id,message_seq)
+             SELECT chat_id,seq FROM chat_messages WHERE id='draft-plain';
+         INSERT INTO chat_messages(id,chat_id,text) VALUES('ordinary','main','new request');
+         INSERT INTO router_inputs(chat_id,message_seq) SELECT 'main',seq FROM chat_messages WHERE id='ordinary';",
+    )?;
+    drop(db);
+    let mut store = Store::initialize(&path)?;
+    let status = |store: &Store, id| -> Result<_> {
+        Ok(store.board_router_input(id, Some("ou_owner"))?.unwrap())
+    };
+    let pending = status(&store, "pending")?;
+    assert_eq!(
+        (&*pending.state, pending.attempts, pending.error),
+        ("completed", 0, None)
+    );
+    let failure = status(&store, "failed")?;
+    assert_eq!(
+        (&*failure.state, failure.error.as_deref()),
+        ("failed", Some("original failure"))
+    );
+    assert!(!failure.retryable);
+    assert_eq!(
+        failure.last_attempt_id.as_deref(),
+        Some("rejected-before-turn")
+    );
+    assert!(matches!(
+        store
+            .retry_board_router_input("ou_owner", "failed", failure.input_seq, failure.generation)
+            .err()
+            .unwrap()
+            .downcast_ref::<BoardActionConflict>(),
+        Some(BoardActionConflict::HandoffRetired)
+    ));
+    assert_eq!(status(&store, "settled")?.state, "completed");
+    let attempt = status(&store, "attempt")?;
+    assert_eq!(
+        (&*attempt.state, attempt.last_attempt_id.as_deref()),
+        ("failed", Some("original-attempt"))
+    );
+    assert!(attempt.error.unwrap().contains("outcome was confirmed"));
+    assert!(
+        store
+            .db
+            .prepare(
+                "SELECT count(*)=2 FROM router_inputs i JOIN chat_messages m ON m.seq=i.message_seq
+         WHERE m.id IN ('plain','draft-plain') AND i.outcome='failed' AND i.error LIKE '%retired%'"
+            )?
+            .query_row([], |r| r.get::<_, bool>(0))?
+    );
+    let next = store.next_input("main")?.unwrap();
+    assert_eq!(next.message_id, "ordinary");
+    assert_eq!(
+        crate::store::main_processing::queue(&store.db)?.first_pending,
+        Some(next.seq)
+    );
+    assert_eq!(store.pending_chats()?, ["main"]);
+    assert!(!store.db.prepare("PRAGMA foreign_key_check")?.exists([])?);
     Ok(())
 }
 

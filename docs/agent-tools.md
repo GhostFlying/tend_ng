@@ -58,7 +58,7 @@ App Server 以 `item/tool/call` 交给执行端，回调携带 `threadId`、`tur
 1. **本地已受理。** 工具由运行 Agent 的实例处理。本机完成持久受理后返回可查证的操作 ID。Runner 受理时保存原意图和待发送记录，Server 离线时保持待同步。Router 的请求在 Server 本地受理，可以从同一短事务返回已提交的业务结果。
 2. **Server 已结算。** Server 按原操作 ID 去重，应用业务变化并保存回执。主 Chat 的派发或已有 Issue 的补充入队与可见受理消息共用事务和重试身份。受理不表示实际领取。异步匹配和领取沿持久派发记录推进。
 
-`tend_publish_progress` 是 Router 对主 Chat 当前直接用户输入发布完整进展消息的工具。它按原 Router 输入保存首条进展，返回已发布的消息 ID。同一工具重复调用或原输入因丢失回合而重放时，返回同一 ID，不改写已发布内容。它不用于后台回报或 Discussion 转交，不等待本轮最终输出。
+`tend_publish_progress` 是 Router 对主 Chat 当前直接用户输入发布完整进展消息的工具。它按原 Router 输入保存首条进展，返回已发布的消息 ID。同一工具重复调用或原输入因丢失回合而重放时，返回同一 ID，不改写已发布内容。它不用于后台回报或仅供参考的同步，不等待本轮最终输出。
 3. **原操作可查。** 用户 API 重传沿原操作 ID，App Server 重递送原生调用时按持久关联读回原操作。新 session 可以读取相同的输入和回执。执行历史用于追踪原调用，业务操作身份在整个生命周期内保持稳定。
 
 ## 操作身份及首次回执丢失
@@ -70,6 +70,8 @@ App Server 以 `item/tool/call` 交给执行端，回调携带 `threadId`、`tur
 旧 Tend 已为逻辑请求固定 `request_id`，Web 发消息前会生成并保存到发送记录。#393 记录了负责人事件已被处理、SQLite ACK 写入超时后原执行中止的情况。新版收件与推进所需记录一起提交，各入站操作的回执从已提交记录生成，故障恢复沿原身份读取。 [旧请求身份](https://github.com/GhostFlying/tend/blob/83bc15ae/internal/protocol/envelope.go#L16-L32) · [旧 Web 发送记录](https://github.com/GhostFlying/tend/blob/83bc15ae/web/src/queue/sendQueue.ts#L182-L217) · [负责人 ACK 恢复](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/plans/manager-run-timeout-recovery.md#L1-L8) · [首个切片的定向验收](plans/first-product-slice.md#最少验收)
 
 Server 启用 Issue 飞书群后，Owner 可用 `tend_manage_feishu_group` 为本 Issue 创建群、绑定指定群或停止同步。Runner 只持久受理原操作，Server 同步后执行并记录群状态。用户通过 `tend issue feishu-group <issue>` 查看状态，在该命令后加 `create`、`bind <oc_chat_id>` 或 `stop` 发起对应操作。群成员的讨论可在既定目标内采纳，扩大范围或需要本人决定时交给用户。
+
+外部群直接创建的 Issue 可用 `tend_read_group_source` 按需读取专属 Bot 可见的本群和已识别话题。后续页用 `next_page_token` 和同一个 `thread_id`，旧 Runner 可把 `next_before` 作为数值 `before` 读取后续页。收到字节片段时，用 `next_before` 和 `next_offset` 读完并拼接，再解析 JSON。升级前已发给同一群绑定的数值游标及字节偏移仍能续读此前捕获的原件。群历史仅供参考，不替代部署者授权。需要仓库时用 `tend_mount_repo` 挂载登记仓库。 [外部群收件](chat-routing.md#issue-的飞书关联群)
 
 顶层 Owner 用 `tend_post_issue_message` 发进展、确认或独立答复时，可设置 `independent: true`，让工作群不等待本轮结束。复述正式交付时不要标成独立；工作群会关联本轮实际投往该群的报告，保留附件。两种留言都保留原 Issue 消息身份。
 
@@ -107,19 +109,6 @@ Server 前沿之后如果存在本地已送入但来源仍未核实的旧转达�
 `tend_report_result` 的 `artifact_ids` 顺序用于同批交付，重复 ID 保留第一次出现的位置。Router 发布正文时沿用该顺序挂接新原件，已投递到原话题的同一原件不再作为新附件发送。
 
 现有 `tend_report_result` 的操作 ID 是普通报告身份。操作者可以用 Server API 或 CLI 补录两个已发布报告之间的版本关系。未来如扩展 `tend_report_result` 允许显式传入前版 ID，应复用 Server 的同 Issue、普通报告、原 Chat 与发布身份、单前驱/后继、无环及原操作幂等规则。只能在两份报告及其精确发布身份均可校验后提交关系，不凭文本、时间或附件猜配，不把版本关系另行投递为消息或等待。本次不新增 Agent 工具参数、不改变 Runner 协议或 Agent 路由。 [普通报告补录](plans/report-version-backfill.md#implemented-contract)
-
-## 独立讨论工具
-
-独立讨论使用 Server 配置的单独本地 App Server。同一讨论 Chat 续用原生 thread，不因引用变化而切换。启动、续用和回合启动都显式选择 `tend-discussion` 权限配置，以 `runtimeWorkspaceRoots` 将当轮目录绑定到只读 `:workspace_roots`。启动和续用时核对 App Server 确认的根目录集合、无审批及无网络的只读沙箱。原生 shell 可读系统最小运行环境、空白工作目录及当轮明确附加的本机仓库或挂载（含验证过的 Git 元数据路径）。服务模型认证在独立 Codex home 或该服务指定的模型密钥文件内。App Server 不继承 Server 或 Router 凭据，原生 shell 不继承该服务环境。讨论 Agent 可在普通用户回合受理两项明确请求，草稿和转交生成回合只可查阅资料。
-
-- `tend_attach_discussion_repo` 按登记仓库 ID 查找和关联本讨论，同句需要查阅时登记刷新并续接。
-- `tend_send_discussion_handoff` 以当前真实用户消息申请转交。先返回排队回执，待该输入结算后生成并发送，最终状态沿同一操作 ID 查证。
-
-- `tend_read_discussion_history` 分页读本讨论当前输入以前的可见消息，不能传 Chat ID。
-- `tend_read_discussion_reference` 用同一讨论已附加的身份读精确 Issue 的事实、对话、交付索引，或查询已配置的 GitHub provider。工作目录只由原生文件系统读取。
-- `tend_read_discussion_delivery` 核对已附加的确切 Issue 与文件身份，读取同步完成的文本原件。大文件和非文本原件沿原下载入口查看。
-
-GitHub PR 查询沿 Server 的只读凭据。受支持格式的 Codebase 或 GitLab MR 规范化并保留来源链接，目前没有内置 MR 读取 provider，显示不可读原因。已附加 Issue 的作用域不会改变 Router 工具原有的 Chat 检查。 [讨论与转交](chat-routing.md#独立讨论与显式转交)
 
 顶层 Owner 的 `tend_publish_investigation(text, corrects?, artifact_ids?)` 返回已保存消息和正式结论共用的操作 ID。评阅以此 ID 调用 `tend_request_attention(after_report_id, report_review=true, question)`。首发及每一条被更正消息分别只接受一份结论。子调查通过原责任链向父 Owner 交付。
 

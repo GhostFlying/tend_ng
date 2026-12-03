@@ -12,9 +12,10 @@ import tempfile
 import time
 
 from chat import server, wait_for
-from discussions import sql
+from fixture_sql import sql
 from feishu_board_scan import run as scan_replay
 from issue_chat import TESTS, WEB, free_port
+from web_session import call as http
 
 
 def board_fixture(root, screenshots=None):
@@ -136,6 +137,10 @@ def run(binary, cli, root, screenshots):
         assert result.returncode == 0, (words, result.stderr)
         return json.loads(result.stdout)
 
+    def lifecycle(action, issue):
+        subprocess.run([cli, "issue", action, issue["issue_id"], f"Fixture {action}"],
+                       env=env, check=True, capture_output=True, timeout=10)
+
     def completed(count):
         def read():
             rows = sql(db, "SELECT state,error FROM feishu_board_runs ORDER BY rowid")
@@ -164,6 +169,21 @@ def run(binary, cli, root, screenshots):
         assert approval["id"] == "approval" and approval["tracking"] == "waiting"
         assert approval["assignee"] == "other" and approval["owner_next_step"] == "验收设备额度"
         assert {"om_ask", "om_history"} == set(item["evidence_ids"])
+        if screenshots:
+            subprocess.run(["node", WEB / "tests/suggestion-issues.mjs", "feishu",
+                            f"/feishu-suggestions?chat={group}&item=quota"], cwd=WEB,
+                           env={**env, "TEND_SCREENSHOTS": str(screenshots)}, check=True, timeout=90)
+        issue = use("open-issue", group, "quota", 1)
+        assert issue["href"] == f"/issues/{issue['short_number']}"
+        assert use("open-issue", group, "quota", 1) == issue
+        [[objective, repos]] = sql(db, "SELECT i.objective,t.repo_ids FROM issues i JOIN tasks t ON t.issue_id=i.id WHERE i.id=?", issue["issue_id"])
+        assert repos == "[]" and "并非用户指令" in objective and "om_ask" in objective
+        assert use("item", group, "quota")["issues"][0]["short_number"] == issue["short_number"]
+        sync = use("handoff", group, "quota", 1)
+        assert use("handoff", group, "quota", 1) == sync
+        status = use("input-status", sync["message_id"])
+        assert (status["state"], status["attempts"], status["issues"]) == ("completed", 0, 0)
+        lifecycle("cancel", issue)
         # Restart while the exact same @ is still visible to the global discovery reader.
     source.append({"id": "om_reply", "at": start + 86400, "sender": owner, "text": "包名是 com.example.fixture"})
     source.append({"id":"om_ack","at":start+86401,"text":"包名收到了，我来申请额度，生效后请你验收。"})
@@ -183,13 +203,40 @@ def run(binary, cli, root, screenshots):
         assert detail["mine_count"] == 0 and detail["waiting_count"] == 1
         assert item["todos"][1]["id"] == approval["id"] and item["todos"][1]["tracking"] == "waiting"
         assert set(item["evidence_ids"]) == {"om_reply","om_ack"}
+        assert use("open-issue", group, "quota", 1) == issue
+        status_code, _, body = http(options["listen"], "POST",
+            f"/api/v1/feishu-suggestions/boards/{group}/items/quota/issues",
+            {"Authorization": f"Bearer {env['TEND_TOKEN']}", "Content-Type": "application/json"},
+            json.dumps({"revision": 2}))
+        conflict = json.loads(body)
+        assert status_code == 409 and conflict["code"] == "issue_cancelled", (status_code, conflict)
+        assert conflict["short_number"] == issue["short_number"]
+        assert f"Issue #{issue['short_number']} is cancelled" in conflict["error"]
+        assert sql(db, "SELECT count(*) FROM feishu_item_issues") == [(1,)]
+        assert sql(db, "SELECT state FROM issues WHERE id=?", issue["issue_id"]) == [("cancelled",)]
+        if screenshots:
+            subprocess.run(["node", WEB / "tests/suggestion-issues.mjs", "feishu-cancelled",
+                            f"/feishu-suggestions?chat={group}&item=quota", str(issue["short_number"])], cwd=WEB,
+                           env={**env, "TEND_SCREENSHOTS": str(screenshots)}, check=True, timeout=90)
+        lifecycle("reopen", issue)
+        assert use("open-issue", group, "quota", 2) == issue
+        assert use("open-issue", group, "quota", 2) == issue
+        assert sql(db, "SELECT count(*) FROM tasks WHERE issue_id=? AND previous_task_id IS NOT NULL",
+                   issue["issue_id"]) == [(1,)]
+        assert use("handoff", group, "quota", 1) == sync
+        assert sql(db, "SELECT count(*) FROM feishu_item_issues") == [(2,)]
+        assert sql(db, "SELECT count(*) FROM issue_messages WHERE issue_id=? AND text LIKE '%冻结证据摘录%'", issue["issue_id"]) == [(2,)]
         runs = events(rollout(first[2]), "fixture_input")
         assert [r["trigger_ids"] for r in runs] == [["om_ask"], ["om_reply", "om_ack"]]
     # No ordinary message body cache is needed. Move the original native rollout out
     # of the fixture provider. The new session must read the old thread and item from scratch.
     old = rollout(first[2])
     old.rename(root / "previous-rollout.jsonl")
-    source.append({"id": "om_reopen", "at": int(time.time()) - 1, "text": "额度已生效，可以验收了。验收包稍后发，收到后也请核对签名。",
+    # A second-resolution fixture message must fall strictly after the last
+    # scan cursor and strictly before the next provider window's end.
+    reopen_at = int(time.time()) + 1
+    time.sleep(max(0, reopen_at + 1 - time.time()))
+    source.append({"id": "om_reopen", "at": reopen_at, "text": "额度已生效，可以验收了。验收包稍后发，收到后也请核对签名。",
                    "thread": "omt_quota", "root": "om_history", "thread_only": True})
     publish()
     with server(binary, root, env, **options):

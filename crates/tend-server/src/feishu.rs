@@ -7,7 +7,7 @@ pub(crate) mod evidence;
 mod issue_group_provider;
 pub(crate) use issue_group_provider::{page_rows, request_key};
 mod board_reads;
-pub(crate) mod group_discussion;
+pub(crate) mod group_intake;
 pub(crate) mod handoff_history;
 mod issue_groups;
 pub(crate) mod locator;
@@ -59,11 +59,7 @@ fn default_cli() -> PathBuf {
     "lark-cli".into()
 }
 
-pub fn load(
-    path: Option<&Path>,
-    router_home: &Path,
-    discussion_home: Option<&Path>,
-) -> Result<Option<Config>> {
+pub fn load(path: Option<&Path>, router_home: &Path) -> Result<Option<Config>> {
     path.map(|path| -> Result<Config> {
         let path = path
             .canonicalize()
@@ -79,7 +75,7 @@ pub fn load(
             config.cli = root.join(&config.cli).canonicalize()?;
         }
         if let Some(agent) = &mut config.agent {
-            agent.resolve(root, router_home, discussion_home)?;
+            agent.resolve(root, router_home)?;
         }
         Ok(config)
     })
@@ -94,10 +90,6 @@ impl Config {
     pub fn private_paths(&self) -> Option<[PathBuf; 2]> {
         self.agent.as_ref().map(agent::Config::private_paths)
     }
-
-    pub fn private_home(&self) -> Option<&Path> {
-        self.agent.as_ref().map(agent::Config::private_home)
-    }
 }
 
 pub fn serve(
@@ -108,7 +100,7 @@ pub fn serve(
     web_origin: Option<&str>,
 ) -> Result<(
     SyncSender<(Request, api::Endpoint)>,
-    Option<group_discussion::Gateway>,
+    Option<group_intake::Gateway>,
 )> {
     spawn_retention(db)?;
     let (group_reader, group_app, cq_cli, gateway) = if let Some(path) = groups_config {
@@ -119,7 +111,7 @@ pub fn serve(
     };
     ensure!(
         gateway.is_none() || web_origin.is_some(),
-        "group Discussion requires a Web origin"
+        "Feishu group intake requires a Web origin"
     );
     issue_groups::spawn(db, group_reader, group_app, cq_cli, web_origin)?;
     let (owner, assessor) = if let Some(config) = &mut config {

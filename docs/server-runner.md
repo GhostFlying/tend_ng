@@ -225,6 +225,8 @@ Issue Chat 消息页用已有的 Run 引用呈现折叠入口。用户点开或�
 
 Issue 即时留言随原有序输入带可选 `steer_run_id`；旧 Runner 忽略该提示，继续 Queue。Runner 在原输入上持久记录发送尝试，明确送达才绑定原 Run 并以 `issue_steered` 回传，同一事务写出回执。回执重放不改变确认时间。原生响应不明时用 `clientUserMessageId` 查原 thread/turn 的完整记录，不重发，不因超时转 Queue。只有明确拒收、未尝试，或可核对的终态历史证明未收件时才走原队列。
 
+Issue 投递可携带 Server 持久收件序号 `order_seq`。Runner 判断 Steer 队首和排列新 Run 的输入及对应回执时，沿用 Server 的无序号优先规则。无序号按零排序，彼此维持本地收件顺序，未消费的旧 Queue 输入不会被新 Steer 越过。已知的正序号按 Server 收件顺序排列，不受同步批次先后影响，也不为尚未送达的输入等待。旧 Runner 忽略该字段，Runner 数据库迁移保留已有输入和消费归属。旧 Server 可省略该字段，Runner 不凭本地收件次序推断未知的 Server 序号。 [跨批次排序验证](plans/issue-input-order-across-sync.md)
+
 后续流式 Agent 体验从 App Server 的原生增量事件开始。Router 由 Server 直接转发，工作执行经 Runner 和 Server 转发。SSE 用于订阅指定执行的实时事件，具体转发端点在实现时确定。全屏干预的操作继续走普通 API 和持久投递。完整消息和业务回执按原身份持久保存，重连后可通过普通 API 重读。
 
 ## 首期验收
@@ -246,10 +248,8 @@ Issue 即时留言随原有序输入带可选 `steer_run_id`；旧 Runner 忽略
 
 旧 Tend 的离线执行设计提供了本地执行恢复、持久原件和真实停妥证据的参考。 [旧离线执行设计](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/plans/offline-runner-execution.md#L5-L23)
 
-## 讨论读取已存在的同机 worktree
+## 交互式 Issue 的仓库与外部群历史
 
-用户先在 Issue 树选择具体 Task 及 repo。Server 从该 Task 当前已确认的 assignment 读取权威 Runner 和 Host，再沿已配置的 Runner inspection HTTP 通道查询 `/api/v1/inspect/discussion-workspaces/<issue>/<task>/<assignment>`。该查询只承载路径身份和不可用原因，复用已有鉴权，不改变同步协议版本或兼容窗口。不联系异机 Runner；旧 Runner 返回缺路径，Server 标为不支持。
-
-Runner 从该 assignment 的实际 workspace 路径、Run 记录或同机接替 stamp 检查当前目录，并核实其 mount 清单、repo 登记和真实 Git root。目录查找兼容共用目录、隔离 worktree、绑定作者 workspace 和 Task fallback。查询不准入目录、不创建或刷新 worktree、不获取写入权、不 fetch，也不传文件内容。Server 收到响应后再次核对 assignment、Runner、Host、规范路径和设备/inode。只有同 Host 且仍存在的登记挂载进入讨论 App Server 的下一回合只读范围；路径不会作为 Web/CLI 的用户字段返回。文件的后续访问仍受原生文件系统当前状态约束，目录消失或挂载变化会在重新检查时反映，已同步交付与讨论历史保持可读。
+前一版 Server 查询工作区的 Runner inspection 端点仅为 N / N-1 兼容保留。当前 Server 不再调用它，也无需为独立讨论配置本机 Git 目录。交互式 Issue 的 Owner 在原 workspace 使用标准 `tend_mount_repo`。外部群历史由 Server 验证 Runner assignment 与活跃绑定后，通过原专属 Bot 读取。话题和分页游标限于同一绑定，超长页按 UTF-8 字节分段。若活跃 Runner 正在使用升级前发出的数值游标或字节偏移，从该绑定原先捕获的历史原件继续读取，不重新请求飞书。首次新读仍使用专属 Bot。
 
 Issue 排程由 Server 在现有派发循环处理。Runner 按 Server 宣告的 issue_schedules 能力提供本 Issue 管理工具。定时 Task 的 assignment 包含 scheduled（排程 ID、UTC 毫秒计划时刻）和冻结工作指令。Server 选择准入时的 Owner，Runner 沿用当前 Issue 的独占与恢复机制；下一轮不会占住空闲 slot。 [定时契约](task-lifecycle.md#issue-定时任务)

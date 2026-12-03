@@ -162,7 +162,6 @@ try {
       const json = (body) => route.fulfill({ json: body });
       if (pathname === "/api/v1/web/session")
         return route.fulfill({ status: 204 });
-      if (pathname === "/api/v1/discussions") return json({ discussions: [] });
       if (pathname === "/api/v1/chats/main/notifications")
         return json({ activities: [], next_before: null });
       if (pathname === root + "/boards" && get) {

@@ -102,7 +102,7 @@ target/release/tend chat read main
 target/release/tend --help
 ```
 
-Send new ordinary messages to `main`. Use `tend chat list --archived` to find historical ordinary Chats and `tend chat read <id>` to read them in place. Archived Chats are read-only. Registered Discussions and Issue Owner conversations keep their own send commands and behavior. [Chat routing and archive API](docs/chat-routing.md#默认主-chat-与历史归档)
+Send new ordinary messages to `main`. Use `tend chat list --archived` to find historical ordinary Chats and `tend chat read <id>` to read them in place. Archived Chats are read-only. Issue Owner conversations keep their own send commands and behavior. [Chat routing and archive API](docs/chat-routing.md#默认主-chat-与历史归档)
 
 Register `inspect.listen` and `inspect.url` on a Runner to open its native Run history from the Server. `inspect.url` is the HTTP base address that the Server can reach.
 
@@ -208,9 +208,9 @@ Keep the Telegram bot token in a private file readable by Server and start the d
 
 To use this same Feishu bot in Issue groups, pass `--feishu-issue-groups-config /path/to/groups.json`. Its JSON takes `app_id`, `owner_open_id`, `cli` and optional `profile` from the Feishu entry above. This profile also needs the owner's user authorization for group history and threaded search. Before switching, add the new bot to existing bound groups and grant it permission to pin messages. The suggestions scanner keeps its own configuration. Deployments without this flag continue using their existing suggestions profile for groups. [Issue group cutover](docs/plans/issue-group-identity.md)
 
-To enable group Discussions, configure the isolated Discussion service and Web origin, then add a `discussion` object to the dedicated Issue group profile. Set its `bot_open_id` to the open ID returned by the same app's `/open-apis/bot/v3/info` endpoint and its `verification_token` to the app's Feishu Verification Token. Keep this configuration file private. Configure Feishu to POST unencrypted v2 JSON events over HTTPS to `/api/v1/feishu/group-events` on the Server. The route answers Feishu's URL challenge. Subscribe to `im.message.receive_v1` and enable group mentions and sending as the bot. For on-demand group and thread history, grant the bot message read access and `im:message.group_msg`. Group settings determine which earlier messages it can see. [Feishu history permissions](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list)
+To enable owner mention intake, configure the Web origin and add an `intake` object to the dedicated Issue group profile. Set its `bot_open_id` to the open ID returned by the same app's `/open-apis/bot/v3/info` endpoint and its `verification_token` to the app's Feishu Verification Token. Keep this configuration file private. Configure Feishu to POST unencrypted v2 JSON events over HTTPS to `/api/v1/feishu/group-events` on the Server. The route answers Feishu's URL challenge. Subscribe to `im.message.receive_v1` and enable group mentions and sending as the bot. For on-demand group and thread history, grant the bot message read access and `im:message.group_msg`. Group settings determine which earlier messages it can see. [Feishu history permissions](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list)
 
-Group invitations and ordinary conversation are silent. The first structured mention from the configured owner starts a private group-specific exchange. Tend replies in the originating topic. An explicit assignment creates an Issue and binds that same group. The Owner receives later group inputs and can page through the original discussion and the bot’s previously requested source messages with `tend_read_group_source`. An unconfirmed takeover notice stops retrying before Feishu’s one-hour UUID window expires; check the source topic before any manual resend. [Group Discussion contract](docs/plans/feishu-group-discussion.md)
+Group invitations and ordinary conversation are silent. A structured mention from the configured owner opens an interactive Issue and binds the originating group, or continues its existing work Issue. Tend replies in the originating topic. The Owner can page through messages visible to the dedicated bot with `tend_read_group_source` and mount registered repositories as needed. Existing external group names, avatars and pins are unchanged. [Group intake and migration](docs/plans/retire-standalone-discussions.md)
 
 ## Web sign-in over HTTPS
 
@@ -241,7 +241,7 @@ An Issue Owner can explicitly rename the claimed Issue from its own Run. For a m
 
 ## Token usage
 
-Open `/token-usage` from Resources on desktop or More on mobile. The page shows the system-wide usage observed for Issue Runs (including their native child Agents), the Main Chat Router, Discussion and handoff turns, and Feishu assessments. The source rows show what was observed, not what the provider billed. Token usage is a personal reference panel, not an accounting, settlement, quota, or budget source. Raw request records remain authoritative; unknown fields and incomplete coverage stay unknown or partial rather than zero-filled. Summaries are derived, rebuildable from raw records, and may briefly lag them. See the [Token usage contract](docs/token-usage.md). Browse top-level Issues or expand immediate children to compare direct and subtree values. The Token usage section on Issue detail remains available.
+Open `/token-usage` from Resources on desktop or More on mobile. The page shows the system-wide usage observed for Issue Runs (including their native child Agents), the Main Chat Router, historical Discussion and handoff turns, and Feishu assessments. The source rows show what was observed, not what the provider billed. Token usage is a personal reference panel, not an accounting, settlement, quota, or budget source. Raw request records remain authoritative; unknown fields and incomplete coverage stay unknown or partial rather than zero-filled. Summaries are derived, rebuildable from raw records, and may briefly lag them. See the [Token usage contract](docs/token-usage.md). Browse top-level Issues or expand immediate children to compare direct and subtree values. The Token usage section on Issue detail remains available.
 
 ```sh
 tend token-usage overview
@@ -299,45 +299,9 @@ request for the separate whole-workspace operation.
 
 The [Server and Runner contract](docs/server-runner.md) covers reconnects, original Run history, and same-host replacement. See the [phase-one acceptance log](docs/plans/phase-one-closeout.md) for fixture entry points, native Codex checks, and SQLite diagnostics. The [product design](docs/design.md) and [engineering guide](docs/engineering.md) describe the implementation boundaries.
 
-### 独立讨论
+### 交互式 Issue
 
-Web 的「讨论」与 `tend discussion --help` 使用相同用户 API。要启用讨论答复，在 Server 加 `--discussion-config /path/to/discussion.json`。未配置时仍可创建讨论和整理引用，发言会显示讨论执行未配置，绝不回退到主 Router。配置示例：
-
-```json
-{
-  "host_id": "devbox",
-  "program": "/path/to/standalone/codex",
-  "codex_home": "/path/to/discussion-codex-home",
-  "cwd": "/path/to/empty-discussion-cwd",
-  "repos": {
-    "tend_ng": "/path/to/existing/tend_ng",
-    "lynx": "/path/to/existing/lynx"
-  }
-}
-```
-
-`host_id` 必须与同机 Runner 登记的官方 Host ID 一致。仓库映射取 Server 本机实际 checkout，只有同一 repo ID 已登记才可附加和读取。主 Chat 继续使用自己的原配置。讨论需要 Linux 和支持自定义原生只读 profile 与 `runtimeWorkspaceRoots` 的 Codex App Server（以 0.172.0 的受限沙箱验证），使用独立 Codex home（不放在 `/tmp`）和空白工作目录。该 home 仅配置讨论服务的模型认证，不复制主 Router 的配置、插件或 MCP。可在讨论配置内用 `model`、`effort` 指定模型，或用 `model_api_keys` 把模型服务所需的 `*_API_KEY` 环境名称映射到独立 Codex home 内的密钥文件；不从 Server 环境继承。资料只读权限由实际 App Server 确认。同机 Task worktree 还需要 Runner 的已有 `inspect` 配置。
-
-```sh
-tend discussion create "整理想法"
-tend discussion attach "$DISCUSSION_ID" repo tend_ng
-tend chat send "$DISCUSSION_ID" "先梳理问题和可选方案"
-tend discussion handoff-now "$DISCUSSION_ID"
-tend discussion handoff-status "$DISCUSSION_ID"
-# If failed, retry using the recorded operation ID and failed generation.
-tend discussion handoff-retry "$DISCUSSION_ID" "$OPERATION_ID" "$FAILED_GENERATION"
-```
-
-Web 通过独立的「+ 新建讨论」按钮创建讨论，空讨论显示「未命名讨论」，未手动命名时使用首条真实用户输入的完整空白归一化标题，界面只在渲染时截断。迁移 42 回填仍可识别为默认的旧标题，旧 Server 无法读取升级后的数据库。归档只改变列表归属，仍可使用原链接查看消息和引用，也可从「已归档」列表打开原讨论并恢复。CLI 使用同一接口：
-
-```sh
-tend discussion list
-tend discussion archive "$DISCUSSION_ID"
-tend discussion list --archived
-tend discussion restore "$DISCUSSION_ID"
-```
-
-Web 的「转交主 Chat」和 CLI `tend discussion handoff-now` 会用原讨论上下文写出下一步请求、最终结论或待决事项，再投递到主 Chat。重复请求使用同一个操作 ID，失败不发送，可查证后重试。主 Chat Router 根据可查证的讨论原话行动：已明确授权的工作正常派发，只讨论或待决定的事项不启动实施。生成正文、引用和点击不新增授权，转交也不能代答 Attention。可从「预览 / 编辑」手动发送，CLI 保留 `draft`、`draft-read` 和 `handoff`，另有 `draft-manual` 不依赖模型。手动发送丢失响应时使用相同操作 ID 和原 JSON 重试。 [讨论 API 与迁移边界](docs/chat-routing.md#独立讨论与显式转交)
+在 Web 的「新建 Issue」或 CLI `tend issue create "先梳理问题和可选方案"` 开始探讨，不必先选仓库。飞书建议与维护建议也能用所见版本直接打开 Issue。需要实施时，在原 Issue 明确说明即可。
 
 ### 飞书建议（可选 Server 配置）
 
@@ -355,6 +319,6 @@ Web 的「转交主 Chat」和 CLI `tend discussion handoff-now` 会用原讨论
 }
 ```
 
-`profile` 可省略，`cli` 默认 `lark-cli`（需在 Server 的 PATH 上）。Server 验证实际 CLI 启动，独立监督进程负责超时和回收，即使 Server 已退出。CLI 文本时间按 UTC 解析。官方 `@larksuite/cli` npm 入口使用包内已安装的二进制，不在采集时下载。自定义 `cli` 应指向实际读取程序，不应再启动包装器。省略 `agent` 时仍发现新的明确提及，群事项和待办由配置的研判 Agent 更新。配置具名研判时，`home` 是独立用户目录（默认 `codex-ark` 从其中的 `.codex-ark` 读取已准备好的 Ark 配置），`cwd` 是单独的空目录。可选覆盖 `program`、`model`、`reasoning_effort`，默认值分别为 `codex-ark`、`deepseek-v4.1-flash`、`high`。`timeout_seconds` 默认 120 秒，限制整个本机研判进程。扫描及研判不使用 Runner，显式快转沿已有 Discussion 配置与权限。用 `tend feishu-suggestions --help` 查 CLI，用 `tend feishu-suggestions list` 查最后一次成功扫描与来源缺口。
+`profile` 可省略，`cli` 默认 `lark-cli`（需在 Server 的 PATH 上）。Server 验证实际 CLI 启动，独立监督进程负责超时和回收，即使 Server 已退出。CLI 文本时间按 UTC 解析。官方 `@larksuite/cli` npm 入口使用包内已安装的二进制，不在采集时下载。自定义 `cli` 应指向实际读取程序，不应再启动包装器。省略 `agent` 时仍发现新的明确提及，群事项和待办由配置的研判 Agent 更新。配置具名研判时，`home` 是独立用户目录（默认 `codex-ark` 从其中的 `.codex-ark` 读取已准备好的 Ark 配置），`cwd` 是单独的空目录。可选覆盖 `program`、`model`、`reasoning_effort`，默认值分别为 `codex-ark`、`deepseek-v4.1-flash`、`high`。`timeout_seconds` 默认 120 秒，限制整个本机研判进程。扫描及研判不使用 Runner，整项同步直接写入主 Chat，不调用模型。用 `tend feishu-suggestions --help` 查 CLI，用 `tend feishu-suggestions list` 查最后一次成功扫描与来源缺口。
 
 首次升级到群看板时，收件箱从切换时刻开始接收新消息，旧建议私有记录按代清理。已交付的讨论或主 Chat 快照、群忽略规则与全系统计量保留。用 `tend feishu-suggestions read <oc_chat_id>` 查看具体群的待办、进展和依据。 [飞书群看板](docs/feishu-suggestions.md)

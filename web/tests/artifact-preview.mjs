@@ -789,21 +789,6 @@ try {
         () => !document.querySelector("dialog.artifact-image-dialog[open]"),
       );
 
-      await page.goto(`${url}/discussions?chat=discussion-image`);
-      const discussion = page.locator("#message-discussion-artifact");
-      await discussion.getByText("讨论里的设计稿", { exact: false }).waitFor();
-      await discussion.scrollIntoViewIfNeeded();
-      const discussionImage = discussion
-        .locator(".markdown .artifact-image-inline img")
-        .first();
-      await waitForImage(discussionImage);
-      const discussionBox = await imageBox(discussionImage);
-      assert.ok(
-        discussionBox.height <= singleHeight + 0.5,
-        `discussion inline image height ${discussionBox.height} exceeds ${singleHeight}`,
-      );
-      assert.ok(discussionBox.width <= discussionBox.naturalWidth + 0.5);
-
       assert.equal(
         await page.evaluate(() => document.documentElement.scrollWidth),
         width,

@@ -391,7 +391,7 @@ for line in sys.stdin:
                 assert not routing_only and "Tend selected todo:" in context
                 line = next(line for line in context.splitlines() if line.startswith("Tend selected todo:"))
                 selection = json.loads(context.split(line + "\n", 1)[1].splitlines()[0])
-                expected_revision = 1 if selection["todo"]["id"] == "preview" else 5 if "交付即结案" in selection["todo"]["text"] else 4
+                expected_revision = selection["revision"] if selection["todo"]["id"] == "recover" else 1 if selection["todo"]["id"] == "preview" else 5 if "交付即结案" in selection["todo"]["text"] else 4
                 assert selection["revision"] == expected_revision and selection["todo"]["text"] in text
                 assert "sibling-only" not in json.dumps(selection)
                 assert selection["reference"]["evidence"][0]["id"] == "om_synthetic"
@@ -399,14 +399,6 @@ for line in sys.stdin:
                     assert "客户端预览走 Lynx" not in context
                     assert len(selection["reference"]["evidence"]) == 6
                 case = {"selected": selection}
-            elif text.startswith(("讨论转交 · 上下文摘要。", "Tend Discussion handoff summary")):
-                assert context and "Tend provenance:" in context and "not new implementation authorization" in context
-                case = {"answer": "Router 已收到核对后的转交，先确认下一步。", "discussion_handoff": True}
-                if text.startswith("Tend Discussion handoff summary"):
-                    assert "the current turn is an agent-written Discussion handoff" in context
-                    assert json.loads(text.splitlines()[1])["generated_handoff_text"].startswith("讨论转交 · 上下文摘要。")
-                    line = next(line for line in context.splitlines() if line.startswith("Tend provenance:"))
-                    case["handoff_source"] = json.loads(context.split(line + "\n", 1)[1].splitlines()[0])
             elif context and "Files attached to this message" in context and (not text or text.startswith("Storage measurement ")):
                 attached = json.loads(context.split("Files attached to this message or its quoted message. Use the local originals when needed.\n", 1)[1].splitlines()[0])
                 images = [entry["path"] for entry in params["input"] if entry["type"] == "localImage"]
@@ -433,9 +425,8 @@ for line in sys.stdin:
             ).fetchone()[0]
             if starts <= case.get("drop_before_start", 0):
                 sys.exit(0)
-            if context and "Tend Feishu board provenance:" in context:
-                assert not routing_only and "transmission only" in context
-                assert "om_qa_anchor" in context and "fixture-original" in context
+            if case.get("selected", {}).get("todo", {}).get("id") == "recover":
+                assert not routing_only and "fixture-original" in context
                 if release.with_suffix(".board-turn-failure").exists():
                     turn = {"id": turn_id, "status": "failed", "error": {"message": "fixture native failure"},
                             "items": [{"type": "userMessage", "clientId": params["clientUserMessageId"]}]}
@@ -453,7 +444,7 @@ for line in sys.stdin:
                 assert "No current Feishu board handoff" in denied["error"]
             if event := case.get("handoff_background"):
                 assert routing_only and "not a current user request" in context
-                assert event["original_message_provenance"]["kind"] == "agent_generated_discussion_handoff"
+                assert event["original_message_provenance"]["kind"] in {"legacy_chat_handoff", "feishu_todo_handoff", "feishu_item_sync"}
                 assert event["original_message_provenance"]["authorizes_work"] is False
                 assert event["generated_handoff_context"] and "original_request" not in event
                 for name, arguments in (("tend_dispatch_issue", {"title":"Unexpected issue", "objective":"Do more"}),
@@ -468,7 +459,7 @@ for line in sys.stdin:
                 assert "cannot admit or change work" in denied["error"]
             # Independent discussions may produce the same synthetic summary
             # text. A text match does not make the second delivery a replay.
-            if starts > 1 and not case.get("discussion_handoff") and text != repo_ownership.DIRECTORY:
+            if starts > 1 and text != repo_ownership.DIRECTORY:
                 replay = json.loads(context.splitlines()[-1])
                 assert replay["kind"] == "replay" and replay["attempt_number"] == 2, replay
                 assert replay["source_message_id"]
@@ -478,7 +469,9 @@ for line in sys.stdin:
                 token = params["clientUserMessageId"]
                 todo = selection["todo"]
                 decision_tool("tend_backlog_issue", {"issue_id": "#9876"}, thread_id, turn_id, token, success=False)
-                if todo["id"] == "format":
+                if todo["id"] == "recover":
+                    answer = "Recovered the original selection."
+                elif todo["id"] == "format":
                     values = selection["reference"]["progress"].split("、")
                     answer = "\n".join(f"- {v}" for v in values)
                 else:
@@ -519,95 +512,6 @@ for line in sys.stdin:
                     assert receipt == decision_tool("tend_dispatch_issue", args, thread_id, turn_id, token,
                                                     call_id="repeat-after-receipt-loss")
                     answer = "TEND_NO_UPDATE"
-            elif source := case.get("handoff_source"):
-                page = source["source_history"]
-                assert source["href"] == f"/discussions?chat={source['discussion_chat_id']}"
-                assert all(m["href"] == f"{source['href']}#message-{m['id']}" for m in page["messages"])
-                assert all("后续再确认保留天数，但不是原转交" not in m["text"] for m in page["messages"])
-                token = params["clientUserMessageId"]
-                fixture_call = lambda name, args, **kw: decision_tool(name, args, thread_id, turn_id, token, **kw)
-                work = {"title": "Implement synthetic CSV marker", "objective": "Implement the local CSV marker on synthetic data only. Do not deploy."}
-                for name, arguments in (("tend_dispatch_issue", work), ("tend_backlog_issue", {}), ("tend_answer_attention", {})):
-                    fixture_call(name, arguments, success=False)
-                fixture_call("tend_dispatch_issue", {**work, "source_message_ids": [source["handoff_message_id"]]}, success=False)
-                for m in page["messages"]:
-                    if m["role"] == "assistant":
-                        fixture_call("tend_dispatch_issue", {**work, "source_message_ids": [m["id"]]}, success=False)
-                        break
-                probe = release.with_suffix(".handoff-out-of-scope.json")
-                if probe.exists():
-                    pair = json.loads(probe.read_text())
-                    if source["discussion_chat_id"] == pair["chat"]:
-                        for invalid in pair["ids"]:
-                            denied = fixture_call("tend_dispatch_issue",
-                                                  {**work, "source_message_ids": [invalid]}, success=False)
-                            assert "in this Discussion before the handoff" in denied["error"]
-                assert fixture_call("tend_read_handoff_source", {"before": 2**63 - 1}) == page
-                answer = "Router 已收到讨论转交，可以在已授权范围内协助。"
-                if "只同步仓库归属设计" in str(page):
-                    assert "每轮是否注入仓库 ID 仍待定" in str(page) and "LATER_INPUT" not in str(page)
-                    answer = "已收到设计结论，每轮是否注入仓库 ID 仍待定。"
-                if "Fixture final instruction for authorized handoff" in str(page):
-                    assert page["next_before"], "the original instruction should be on an older page"
-                    more = fixture_call("tend_read_handoff_source", {"before": page["next_before"]})
-                    [original] = [m for m in more["messages"] if m["text"].startswith("Fixture authorizes implementation")]
-                    assert original["role"] == "user" and original["text"].endswith("Do not deploy.\n")
-                    [limits] = [m for m in page["messages"] if m["text"].startswith("Fixture final instruction")]
-                    assert limits["reply_to"] == original["id"]
-                    args = {**work, "source_message_ids": [original["id"], limits["id"]]}
-                    if starts == 1:
-                        receipt = fixture_call("tend_dispatch_issue", args)
-                        assert receipt == fixture_call("tend_dispatch_issue", args)
-                        sys.exit(0)  # Lose the response after the committed dispatch; exercise Router replay.
-                    replay = json.loads(context.splitlines()[-1])
-                    [original_receipt] = replay["committed_dispatches"]
-                    args.update(title="Add the synthetic CSV marker", objective="Add a local marker for synthetic CSV only, with no deployment.")
-                    duplicate = fixture_call("tend_dispatch_issue", args, success=False)
-                    assert duplicate["committed_dispatches"] == [original_receipt]
-                    receipt = read_dispatch(thread_id, turn_id, token, original_receipt["operation_id"])
-                    assert receipt == original_receipt
-                    answer = f"Authorized work dispatched once to #{receipt['short_number']}."
-                elif controls := [m for m in page["messages"] if m["role"] == "user"
-                                  and m["text"].startswith("Fixture authorizes Issue control ")]:
-                    [original] = controls
-                    action, short = original["text"].removeprefix("Fixture authorizes Issue control ").split()
-                    tool = f"tend_{action}_issue"
-                    assert action in ("start", "backlog")
-                    saved = release.with_suffix(f".control-{action}.json")
-                    unblock = release.with_suffix(f".control-{action}-release")
-                    if starts == 1:
-                        receipt = fixture_call(tool, {"issue_id": short, "source_message_ids": [original["id"]]},
-                                               call_id=f"original-{action}")
-                        if action == "backlog":
-                            assert receipt["stop_control_ids"], receipt
-                        pending = saved.with_suffix(".tmp")
-                        pending.write_text(json.dumps(receipt))
-                        pending.rename(saved)
-                        deadline = time.monotonic() + 20
-                        while not unblock.exists():
-                            assert time.monotonic() < deadline, "independent user action did not finish"
-                            time.sleep(.02)
-                        sys.exit(0)  # The control committed, but there is no recoverable native turn.
-                    replay = json.loads(context.splitlines()[-1])
-                    assert replay["attempt_number"] == 2 and replay["source_message_id"] == source["handoff_message_id"]
-                    prior = json.loads(saved.read_text())
-                    assert prior["issue_id"] != short
-                    receipt = fixture_call(tool, {"issue_id": prior["issue_id"], "source_message_ids": [original["id"]]},
-                                           call_id=f"different-{action}")
-                    if receipt != prior:
-                        release.with_suffix(f".control-{action}-duplicate.json").write_text(json.dumps(receipt))
-                    assert receipt == prior, (prior, receipt)
-                    answer = f"Recovered original {action} receipt without applying it again."
-                elif "Fixture authorizes relay to #" in str(page):
-                    [original] = [m for m in page["messages"] if m["text"].startswith("Fixture authorizes relay")]
-                    issue = original["text"].split()[4].rstrip(".")
-                    scoped = "Use synthetic CSV only and stop after the local check."
-                    args = {"issue_id": issue, "source_message_ids": [original["id"]], "relay_text": scoped}
-                    receipt = fixture_call("tend_relay_issue_message", args)
-                    assert receipt == fixture_call("tend_relay_issue_message", args)
-                    assert scoped in receipt["text"] and original["text"] in receipt["text"]
-                    assert receipt["source_message_id"] == source["handoff_message_id"]
-                    answer = "Authorized scope relayed."
             elif case.get("attention"):
                 fact = case["attention"]
                 receipt = decision_tool(

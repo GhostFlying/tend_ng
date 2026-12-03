@@ -196,7 +196,7 @@ pub fn apply_parent(
     Ok(())
 }
 
-pub(super) struct DiscussionReply {
+pub(super) struct AnswerOrigin {
     pub issue_message: Option<String>,
     pub chat_message: Option<String>,
     pub feishu_message: Option<String>,
@@ -204,18 +204,19 @@ pub(super) struct DiscussionReply {
 
 // Use the answer's persisted origin. Web/CLI Issue answers can lack a
 // separate Issue message; the saved conclusion anchors the reply there.
-pub(super) fn discussion_reply(
+
+pub(super) fn answer_origin(
     db: &Connection,
     issue: &str,
     input: &str,
-) -> Result<Option<DiscussionReply>> {
+) -> Result<Option<AnswerOrigin>> {
     Ok(db.query_row("SELECT coalesce(r.feishu_local_id,c.message_id),source.id,r.feishu_local_id
         FROM issue_inputs i JOIN attentions a ON a.id=i.payload->>'attention_id' AND a.answer_input_id=i.id
         LEFT JOIN issue_attention_replies r ON r.input_id=i.id
         LEFT JOIN investigation_conclusions c ON c.review_attention_id=a.id
         LEFT JOIN chat_messages source ON source.seq=a.answer_seq
         WHERE i.id=? AND a.issue_id=? AND i.payload->>'kind'='attention_answered'",
-        params![input,issue], |r| Ok(DiscussionReply {issue_message:r.get(0)?,chat_message:r.get(1)?,feishu_message:r.get(2)?})).optional()?)
+        params![input,issue], |r| Ok(AnswerOrigin {issue_message:r.get(0)?,chat_message:r.get(1)?,feishu_message:r.get(2)?})).optional()?)
 }
 
 pub(super) fn answer_task(
@@ -264,7 +265,7 @@ pub(super) fn project_owner_answer(db: &Connection, input: &mut IssueInput) -> R
     *user_source = db
         .prepare_cached(
             "SELECT m.id, m.chat_id, m.created_at,
-                    EXISTS(SELECT 1 FROM discussion_handoffs h WHERE h.message_id = m.id)
+                    EXISTS(SELECT 1 FROM legacy_chat_handoffs h WHERE h.message_id = m.id)
                FROM attentions a JOIN chat_messages m ON m.seq = a.answer_seq
               WHERE a.answer_input_id = ?1",
         )?
@@ -430,8 +431,8 @@ fn router_input(db: &Connection, attempt: &str, call: &ToolCall) -> Result<Optio
         .query_row(
             "SELECT i.chat_id, m.id, m.seq, m.reply_to,
                 i.is_request
-                    AND NOT EXISTS(SELECT 1 FROM discussion_handoffs h
-                        JOIN discussion_quick_handoffs q ON q.draft_id=h.draft_id WHERE h.message_id=m.id), m.text
+                    AND NOT EXISTS(SELECT 1 FROM legacy_chat_handoffs h
+                        WHERE h.generated AND h.message_id=m.id), m.text
          FROM router_attempts r JOIN router_inputs i ON i.seq = r.seq
          JOIN chat_messages m ON m.seq = i.message_seq
          WHERE r.id = ?1 AND r.thread_id = ?2 AND r.turn_id = ?3 AND i.outcome IS NULL",
@@ -769,28 +770,23 @@ mod tests {
         super::super::board::commit(tx)?;
         // A regular delivery row with no reply_to is normally a candidate
         // user decision. Its persisted quick-handoff origin must override that.
-        let discussion = store.create_discussion(&protocol::CreateDiscussion {
-            operation_id: "create-discussion".into(),
-            title: None,
-            origin: None,
-        })?;
-        let super::super::discussion::Change::Ok(chat) = discussion else {
-            panic!("fixture")
-        };
-        let operation_id = store.quick_handoff(&chat, None)?.operation_id;
-        store.request_quick_handoff(
-            &chat,
-            &protocol::DiscussionQuickRequest {
-                operation_id: operation_id.clone(),
-                retry_generation: None,
+        let operation_id = "legacy-generated";
+        let receipt = store.accept(
+            "main",
+            &protocol::SendMessage {
+                operation_id: operation_id.into(),
+                text: "The draft said to continue.".into(),
+                reply_to: None,
+                attachment_ids: vec![],
             },
         )?;
-        let (input_seq, input_message): (i64, String) = store.db.query_row(
-            "SELECT i.seq,m.id FROM router_inputs i JOIN chat_messages m ON m.seq=i.message_seq WHERE i.chat_id=?1",
-            [&chat], |row| Ok((row.get(0)?,row.get(1)?)),
+        let crate::store::Accepted::Received(receipt) = receipt else {
+            panic!("fixture")
+        };
+        store.db.execute(
+            "INSERT INTO legacy_chat_handoffs VALUES(?,1)",
+            [&receipt.message_id],
         )?;
-        let quick = store.quick_input(&input_message)?.unwrap();
-        store.finish_quick_handoff(input_seq, &quick, "The discussion draft said to continue.")?;
         store.db.execute(
             "INSERT INTO router_attempts (seq,number,id,thread_id,turn_id)
              SELECT i.seq,1,'quick-attempt','router-thread','router-turn' FROM router_inputs i

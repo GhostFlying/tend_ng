@@ -1,3 +1,4 @@
+import type { SuggestionIssue } from "./api";
 import { sessionFetch } from "./webSession";
 
 export type MaintenanceView = "active" | "history" | "ignored";
@@ -27,7 +28,11 @@ export type MaintenancePage = {
   next_before: string | null;
   feishu_configured: boolean;
 };
-export type MaintenanceDetail = { suggestion: Suggestion; note: string };
+export type MaintenanceDetail = {
+  suggestion: Suggestion;
+  note: string;
+  issue?: SuggestionIssue | null;
+};
 export type ShareReceipt = {
   chat_id: string;
   message_id: string;
@@ -51,7 +56,7 @@ async function request<T>(path: string, signal?: AbortSignal, body?: unknown) {
     if (response.status === 409)
       throw new MaintenanceRejection("证据版本已更新，请查看新证据后再试。");
     if (response.status === 404)
-      throw new MaintenanceRejection("找不到此建议，或所选讨论已归档。");
+      throw new MaintenanceRejection("找不到此建议。");
     throw new Error("暂时无法处理维护建议。");
   }
   return (await response.json()) as T;
@@ -93,9 +98,8 @@ async function share(path: string, body: unknown): Promise<ShareReceipt> {
   };
 }
 
-export const discussMaintenance = (s: Suggestion, chat?: string) =>
-  share(`/${s.id}/discussions`, {
-    chat_id: chat,
+export const openMaintenanceIssue = (s: Suggestion) =>
+  request<SuggestionIssue>(`/${s.id}/issues`, undefined, {
     revision: s.revision,
   });
 export const handoffMaintenance = (s: Suggestion) =>

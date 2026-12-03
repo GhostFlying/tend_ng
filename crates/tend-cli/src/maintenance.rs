@@ -8,10 +8,10 @@ const USAGE: &str = "Usage:
   tend maintenance-suggestions read <suggestion>
   tend maintenance-suggestions ignore <suggestion> <revision>
   tend maintenance-suggestions restore <suggestion> <revision>
-  tend maintenance-suggestions discuss <suggestion> <revision> [existing-chat]
+  tend maintenance-suggestions open-issue <suggestion> <revision>
   tend maintenance-suggestions handoff <suggestion> <revision>
 
-Discuss and handoff share a snapshot without arranging work or triggering an Agent.";
+Open-issue starts an interactive Issue from the saved evidence. Handoff only saves a reference in Main Chat.";
 
 pub fn run(args: &[String]) -> Result<()> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
@@ -51,10 +51,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     "ignore",
                     json!({"revision":version,"ignored":*command=="ignore"}),
                 ),
-                ("discuss", [] | [_]) if rest.first().is_none_or(|chat| valid_id(chat)) => (
-                    "discussions",
-                    json!({"revision":version,"chat_id":rest.first()}),
-                ),
+                ("open-issue", []) => ("issues", json!({"revision":version})),
                 ("handoff", []) => ("handoff", json!({"revision":version})),
                 _ => bail!("{USAGE}"),
             };

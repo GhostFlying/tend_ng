@@ -38,3 +38,5 @@ Token 用量是 Tend 单用户部署中的个人参考面板，用于查看已�
 - 新增持久汇总或其他持久状态是否写明了用户可见错误和仅靠现有原始记录重算不足的原因，以及重建或核对方式。
 
 没有这些说明或检查不通过时，不把候选作为符合本契约的交付。
+
+独立 Discussion 退役后不再产生此类用量，`discussion`、`discussion_summary` 和 `handoff_receiver` 的历史 attempt、请求及原件仍由全局面板、重算和 `tend token-usage backfill --all` 读取。未登记可验证原件的旧记录仍按实际覆盖缺口显示。

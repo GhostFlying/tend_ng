@@ -85,7 +85,7 @@ describe("image-only message grouping", () => {
     });
     const otherAuthor = message({
       id: "image-three",
-      author: "discussion",
+      author: "maintenance",
       artifacts: [{ ...image, id: "image-three" }],
     });
     const three = message({

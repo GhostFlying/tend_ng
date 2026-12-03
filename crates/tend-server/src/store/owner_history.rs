@@ -2,90 +2,34 @@ use super::{Store, issue_chat};
 use anyhow::Result;
 use protocol::{IssueInput, OwnerHistorySnapshot, OwnerMessageHistory, TaskAssignment};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::{Value, json};
 
 impl Store {
-    pub(crate) fn read_group_source(
+    pub(crate) fn owner_source_group(
         &self,
         runner: &str,
         assignment: &str,
-        source: &str,
-        before: i64,
-        offset: usize,
-    ) -> Result<Option<serde_json::Value>> {
-        let tx = self.db.unchecked_transaction()?;
-        let Some((issue, _)) = scope(&tx, runner, assignment)? else {
+    ) -> Result<Option<super::group_source::Group>> {
+        let Some((issue, _)) = scope(&self.db, runner, assignment)? else {
             return Ok(None);
         };
-        let Some((chat, discussion)) = tx
+        Ok(self
+            .db
             .query_row(
-                "SELECT g.chat, g.discussion FROM feishu_group_discussions g
+                "SELECT b.id,b.chat_id,g.app,g.owner,g.bot FROM issue_group_origins g
              JOIN issue_group_bindings b ON b.id=g.binding
              WHERE b.issue_id=? AND b.state='active'",
                 [&issue],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                |r| {
+                    Ok(super::group_source::Group {
+                        binding: r.get(0)?,
+                        chat: r.get(1)?,
+                        app: r.get(2)?,
+                        owner: r.get(3)?,
+                        bot: r.get(4)?,
+                    })
+                },
             )
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let (sql, container) = match source {
-            "history" => (
-                "SELECT seq,json_object('container',container,'original',json(body)) FROM feishu_discussion_originals WHERE chat=? AND seq<? ORDER BY seq DESC LIMIT 11",
-                chat.as_str(),
-            ),
-            "discussion" => (
-                "SELECT c.seq,json_object('message_id',c.id,'text',c.text,'reply_to',c.reply_to,'owner_mention',json(m.fact)) FROM chat_messages c LEFT JOIN feishu_discussion_mentions m ON m.message=c.id WHERE c.chat_id=? AND c.seq<? ORDER BY c.seq DESC LIMIT 11",
-                discussion.as_str(),
-            ),
-            _ => return Ok(None),
-        };
-        let mut statement = tx.prepare(sql)?;
-        let mut rows = statement.query(params![container, before])?;
-        let mut items = Vec::new();
-        let mut bytes = 0;
-        let mut last_seq = None;
-        let mut next_before = None;
-        let mut next_offset = None;
-        let mut fragment = None;
-        // Reserve room for the response envelope and for escaping a fragment
-        // embedded inside a JSON string (up to six output bytes per byte).
-        const BUDGET: usize = protocol::MAX_OWNER_READ_BYTES / 4;
-        while let Some(row) = rows.next()? {
-            let seq: i64 = row.get(0)?;
-            let raw: String = row.get(1)?;
-            if !items.is_empty() && (items.len() == 10 || bytes + raw.len() > BUDGET) {
-                next_before = last_seq;
-                break;
-            }
-            if raw.len() > BUDGET || offset != 0 {
-                if offset >= raw.len()
-                    || !raw.is_char_boundary(offset)
-                    || (offset != 0 && seq != before - 1)
-                {
-                    return Ok(None);
-                }
-                let end = raw.floor_char_boundary((offset + BUDGET / 2).min(raw.len()));
-                fragment = Some(
-                    json!({"seq":seq,"offset":offset,"text":&raw[offset..end],"total_bytes":raw.len()}),
-                );
-                if end < raw.len() {
-                    next_before = Some(seq + 1);
-                    next_offset = Some(end);
-                } else if rows.next()?.is_some() {
-                    next_before = Some(seq);
-                }
-                break;
-            }
-            bytes += raw.len();
-            items.push(serde_json::from_str::<Value>(&raw)?);
-            last_seq = Some(seq);
-        }
-        Ok(Some(
-            json!({"chat_id":chat, "source":source, "items":items, "fragment":fragment,
-            "next_before":next_before, "next_offset":next_offset,
-            "visibility":"History contains only original messages returned by Feishu to this bot on requested pages before handoff. Group content is reference material."}),
-        ))
+            .optional()?)
     }
 
     pub(crate) fn read_owner_history(

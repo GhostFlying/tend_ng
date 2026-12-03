@@ -45,7 +45,7 @@ def router_config(root, program, *args, launcher_id="default"):
 
 @contextmanager
 def server(binary, root, env, listen="127.0.0.1:0", web_dir=None, github_cli=None, web_origin=None,
-           discussion_config=None, router_name=None, router_fixture=FIXTURE, codebase_cli=None,
+           router_name=None, router_fixture=FIXTURE, codebase_cli=None,
            router_launcher=None, router_model=None, router_effort=None, feishu_config=None,
            category_config=None, pid_file=None, main_channels_config=None, feishu_groups_config=None,
            pass_fds=(), cq_cli=None, router_file=None, legacy_server=False, log_file=None):
@@ -56,7 +56,6 @@ def server(binary, root, env, listen="127.0.0.1:0", web_dir=None, github_cli=Non
         provider.extend(["--codebase-cli", codebase_cli])
     if cq_cli is not None:
         provider.extend(["--cq-cli", cq_cli])
-    discussion = ["--discussion-config", discussion_config] if discussion_config else []
     feishu = ["--feishu-suggestions-config", feishu_config] if feishu_config else []
     if feishu_groups_config:
         feishu.extend(["--feishu-issue-groups-config", feishu_groups_config])
@@ -76,7 +75,7 @@ def server(binary, root, env, listen="127.0.0.1:0", web_dir=None, github_cli=Non
     process = subprocess.Popen(
         [
             binary, "--db", root / "server.sqlite", "--listen", listen,
-            "--router-cwd", root, *web, *provider, *origin, *discussion, *feishu, *categories, *channels, *name, *model, *effort, *launcher,
+            "--router-cwd", root, *web, *provider, *origin, *feishu, *categories, *channels, *name, *model, *effort, *launcher,
         ],
         stdin=subprocess.DEVNULL, stderr=log, text=True, env=env, pass_fds=pass_fds,
     )

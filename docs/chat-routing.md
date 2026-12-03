@@ -6,7 +6,7 @@ Router 的个人助理职责、主 Chat 与 Issue Chat 的对话边界、Attenti
 
 **已确认。** 用户在主 Chat 始终与同一个助手对话。Router Agent 接收全部用户消息、追问和 Attention 答复，并以同一助手身份在原话题送回答复、交付和需要用户处理的问题。用户可以留在原对话继续交流，需要时按引用查看工作详情。主动在 Issue Chat 发言时，可以直接和对应 Owner 对话。Web 和 CLI 使用同一套对话规则，消息与工作的关联可跨 session 恢复。
 
-主 Chat 和 Issue 对话的每条语义行可显示该行持久业务时间，默认隐藏。桌面在行内 hover 或键盘 focus 时显示；手机轻点正文显示，再点同一行或点其他位置隐藏。时间不改变排版，不拦截链接、按钮、折叠、选择/复制和滑动；长消息滚到正文中段、原标题离开可见区域时，显示中的时间落到当前可见的头部空白，头部空间不足时落到输入区操作行或页脚空白，并避开导航、标题、操作区、控件和正文。按读者本地日历显示到秒：今天 `HH:mm:ss`，昨天 `昨天 HH:mm:ss`，距今 7 天及以内的其它日期 `周X HH:mm:ss`，8 天起 `YYYY-MM-DD HH:mm:ss`。缺失的历史时间不补造。批准、收据和 MR 评审评论的作者/收件时间沿用各自现有字段。独立 Discussion 和飞书入口不启用此行级时间。
+主 Chat 和 Issue 对话的每条语义行可显示该行持久业务时间，默认隐藏。桌面在行内 hover 或键盘 focus 时显示；手机轻点正文显示，再点同一行或点其他位置隐藏。时间不改变排版，不拦截链接、按钮、折叠、选择/复制和滑动；长消息滚到正文中段、原标题离开可见区域时，显示中的时间落到当前可见的头部空白，头部空间不足时落到输入区操作行或页脚空白，并避开导航、标题、操作区、控件和正文。按读者本地日历显示到秒：今天 `HH:mm:ss`，昨天 `昨天 HH:mm:ss`，距今 7 天及以内的其它日期 `周X HH:mm:ss`，8 天起 `YYYY-MM-DD HH:mm:ss`。缺失的历史时间不补造。批准、收据和 MR 评审评论的作者/收件时间沿用各自现有字段。飞书入口不启用此行级时间。
 
 默认 Web 主 Chat 在手机由底部最新消息区主动向上翻阅历史时，将底部编辑区收成「发消息…」；回到底部最新消息时或点击该行恢复。显隐由是否离开最新消息区和是否回到底部决定，不按手势或滚动方向判断。聚焦编辑时保持展开，收放保留草稿、引用、选区和阅读位置。新回复、发送完成、历史补页和引用定位仍按各自规则移动时间线，不当作阅读手势。
 
@@ -20,11 +20,11 @@ Router 的个人助理职责、主 Chat 与 Issue Chat 的对话边界、Attenti
 
 普通 Chat 只有默认 `main` 接受新用户消息。其他普通 ID 不能通过读取或第一次发信建立会话，Server 不会改投 `main`。升级时已有非默认普通 Chat 归档，仅供读取，不提供恢复为可发信普通 Chat 的入口。原 URL、消息锚点、引用、附件和 Issue 来源保持可读。原有队列、报告和回执沿原 Chat 收尾，完全匹配的历史收件操作可只读重放原回执，不再写入或入队。需要发新的普通消息时，从旧页显式返回默认主 Chat。
 
-- `GET /api/v1/chats/<id>/messages`（`tend chat read <id> [before]`）返回历史及 `chat_kind`，其值为 `main`、`discussion` 或 `archived`。未知 Chat 返回 404，不创建记录。
-- `GET /api/v1/chats/archived`（`tend chat list --archived`）返回 `{"chat_ids":[…]}`，仅列普通 Chat 历史归档，不包含独立归档的 Discussion。
+- `GET /api/v1/chats/<id>/messages`（`tend chat read <id> [before]`）返回历史及 `chat_kind`，其值为 `main` 或 `archived`。未知 Chat 返回 404，不创建记录。
+- `GET /api/v1/chats/archived`（`tend chat list --archived`）返回 `{"chat_ids":[…]}`，仅列普通 Chat 历史归档。
 - `POST /api/v1/chats/<id>/messages`（`tend chat send <id> ...`）新发到未知 Chat 返回 404，新发或引用回复到历史归档返回 403。旧归档不接受从原 Chat 新提交的结构化批准。
 
-正式 Discussion 仍按显式登记身份收件和转交，独立归档只影响列表。Issue Owner 消息仍通过 Issue 入口收件，不取决于来源 Chat 是否归档。 [实施及验收计划](plans/default-chat-and-legacy-archive.md)
+已退役的独立 Discussion 不再收件，原消息及原生用量仍保留。Issue Owner 消息仍通过 Issue 入口收件，不取决于来源 Chat 是否归档。 [实施及验收计划](plans/default-chat-and-legacy-archive.md)
 
 ### 收件与回复
 
@@ -42,7 +42,7 @@ Web、Telegram 和飞书单聊共用一个 `main`、同一条用户时间线和�
 
 主 Chat 消息在 Telegram 和飞书按各自原生富文本显示，保留命名链接、强调、代码和列表。较长正文按 Markdown 段落拆分，过长代码块分段保留代码样式。状态变更原位更新时使用同一格式。图片和普通附件沿原件投递。
 
-Telegram 镜像其他端的用户发言时，首行加粗标明「你」和已记录的来源。服务端已关联的 Discussion 快速转交会显示「Codex 代转」，普通 CLI 发言显示「来自 CLI」。正文用原生引用，长文可展开或收起；文字和链接实体在平台上限内共用一个气泡，超限后每段均可引用回原消息。
+Telegram 镜像其他端的用户发言时，首行加粗标明「你」和已记录的来源。历史上已关联的生成转交会显示「Codex 代转」，普通 CLI 发言显示「来自 CLI」。正文用原生引用，长文可展开或收起；文字和链接实体在平台上限内共用一个气泡，超限后每段均可引用回原消息。
 
 Telegram 把一条公开消息内连续、可作为照片发送的原件按顺序组成原生图集，每组最多 10 张。普通文件仍单独投递并保留混排顺序，单张沿用原路径。长报告先投递正文，再按原顺序投递附件。引用任一张图会解析到同一条 Tend 消息，渠道回执同时保留每张图对应的原件。图集不跨公开消息合并，也不会等待以后补发的图片。
 
@@ -135,11 +135,13 @@ Web 的业务投递时间线在同一游标内展示实际持久入队的输入�
 
 Issue 详情页标题下可以直接创建或打开工作群。Web、CLI 与 Owner 共用 Server 的工作群绑定；创建请求不发 Issue 留言，也不放行 Owner 待办。页面按 Server 受理和群链接显示进度；停止同步不移除已有链接。在工作属性中，每个 MR 只展示该 Issue 在此 MR 下已发现的评审群。[详情页与隔离验证](plans/issue-feishu-group-entry.md)
 
+专属 Bot 入群、未提及 Bot 的普通消息和其他成员消息不触发外部群收件。通过 Feishu HTTPS 事件验证后，仅部署者本人的结构化 @Bot 提及可接续已绑定工作 Issue；只有从未绑定的群才在同一事务创建无预选仓库的顶层交互式 Issue、绑定原群并启动首个 Task。回调和轮询按相同的 Feishu 消息 ID 去重。显式停止的群须由用户或 Owner 明确重新绑定，评审专用群仍沿现有评审轮询和话题路由。外部群恢复原绑定，不修改群名、头像或置顶。回复沿原群话题投递，Runner 启动失败不发到个人主 Chat。Owner 可用 `tend_read_group_source` 按需读取专属 Bot 可见的本群和已识别话题，并按需 `tend_mount_repo`。其他成员消息仅供参考。 [退役与迁移](plans/retire-standalone-discussions.md)
+
 一个 Issue 最多由 Tend 创建一个工作群，停止后再次创建会接回该群。配置专属群 Bot 后，Server 用 `dev-lynx cq change show --repo <lynx 仓库> --change <iid>` 核对直接关联的 Lynx MR，定期重查空结果和已发现群。新关联不区分 MR 创建者或关联入口，Issue 结案也能发现稍后出现的群；不因升级追扫此前已结案的旧绑定，取消期间不发现新群。专属群配置的 `cq_cli` 可指定命令路径。Server 在本人身份下将专属应用加入评审群，检查机器人实际成员状态。审批中保留原邀请。群状态接口的 `review_groups` 列出 MR、群和失败原因。评审群从发现时刻起收件。
 
 评审回复、报告和 Attention 通过来源 Issue 消息 ID 回到原飞书消息的话题。多个来源的 Run 可逐条指定 `reply_to`；无法唯一归属的输出保存在 Tend。共享评审群依赖 MR 链接、父消息或已识别的话题确定唯一归属。真人 @ 只改变排队速度。Owner 可调查、评价和回话，因意见产生的代码或 MR 修改需要本人已明确授权该意见或方案。本人可以在原 Chat、Issue 或相应群中引用原件作决定。[实施和隔离验收](plans/codebase-review-groups.md)
 
-用户需要围绕一个 Issue 邀请其他人讨论时，可以要求 Owner 新建关联群。新建群时，Server 用建群应用上传 Tend 图标并将其设为群头像。头像上传失败时使用飞书默认头像继续建群。绑定已有群保留原有头像。重复请求返回该 Issue 已绑定的群。建群或绑定后，首条导航消息列出 Issue 和本 Issue 已登记的 PR / MR 链接并置顶。群激活后首次登记新的 PR / MR 时，群内会收到一条含可打开链接的普通消息，置顶导航也会更新。重复登记和后续 CI、审阅状态更新沿用原关联。
+用户需要围绕一个 Issue 邀请其他人讨论时，可以要求 Owner 新建关联群。新建群时，Server 用建群应用上传 Tend 图标并将其设为群头像。头像上传失败时使用飞书默认头像继续建群。绑定已有群保留原有头像。手动绑定须经群类型和成员资格检查，收到本人 @Bot 也不会提前激活。重复请求返回该 Issue 已绑定的群。建群或绑定后，首条导航消息列出 Issue 和本 Issue 已登记的 PR / MR 链接并置顶。群激活后首次登记新的 PR / MR 时，群内会收到一条含可打开链接的普通消息，置顶导航也会更新。重复登记和后续 CI、审阅状态更新沿用原关联。
 
 Server 收取已绑定群内的普通发言、相互回复和引用，在收到时立即持久显示于该 Issue 的讨论，保留原消息身份、真实作者、时间、顺序和回复关系。入群、置顶等系统消息及当前 Tend 应用的回声不作为讨论收件。Tend 向群里同步该 Issue 自己的公开对话、报告、交付及 Attention。子 Issue 的结果由 Owner 汇报到绑定 Issue 后进入群。出群消息的回执关联原记录，回读时按原身份去重。
 
@@ -183,7 +185,7 @@ Router 不在 Server 本机制作交付文件。普通主 Chat 复用 routing-on
 
 ## Issue Chat 的留言与执行过程
 
-直接创建的 Issue 使用独立来源 Chat 保存首条原话和精确的交付、决定关联，不进入主 Chat 或要求 Router 生成内容。首条原话在 Issue 讨论中可读；正式报告和问题由 Server 按原操作投递，用户在 Issue 直接回答普通 Attention 或批准确切方案版本。既有主 Chat 派发及独立讨论不变。
+直接创建的 Issue 使用独立来源 Chat 保存首条原话和精确的交付、决定关联，不进入主 Chat 或要求 Router 生成内容。首条原话在 Issue 讨论中可读；正式报告和问题由 Server 按原操作投递，用户在 Issue 直接回答普通 Attention 或批准确切方案版本。既有主 Chat 派发不变。
 
 直接创建的 Issue 在原讨论记录未进入模型回合的启动失败，沿原 Run 保存一次原因与已知重试状态。Issue 内普通 Attention 按原 ID 展示 Owner 的问题、背景和选项，答复历史保留原内容。
 
@@ -237,50 +239,18 @@ Issue 详情也可逐项回答已在原 Chat 发布、仍待用户回答且原 T
 
 旧 Tend 的逻辑会话、按承诺发布结果和同一个 Attention 跨入口接续提供了行为参考。首期用一条 A、B 并行、C 继续聊天的 fixture 核对归属、结果和用户注意力。 [旧主 Agent 职责](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/design.md#L105) · [按约定发布的旧设计](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/plans/quiet-chat-publication.md#L3-L14) · [旧 Attention 接续设计](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/plans/attention-planner.md#L23-L44)
 
-## 独立讨论与显式转交
-
-Web 的「讨论」入口打开 `/discussions`，单个讨论使用 `/discussions?chat=<id>`。普通站内导航留在同一文档，保留 URL、浏览器后退和前进、消息深链及新标签打开。切换页面不会重新提交还在等待回执的消息。Web 从讨论导航或目录创建空白讨论，主 Chat 消息和 Issue 详情标题区不提供快捷创建。需要背景时可在讨论页主动搜索和附加资料，例如 Issue 引用。已有讨论的来源回链及 CLI/API 的来源创建能力保留。标题及来源属于讨论，历史、原生 thread 和输入回执独立绑定该 Chat ID。Discussion 的归档与普通 Chat 的只读历史归档是不同契约。
-
-完整桌面侧栏在「讨论」导航右侧提供独立的「新建讨论」加号。窄窗和移动端从讨论首页新建。仅当前未归档会话在侧栏最近讨论中标记选中。讨论首页可切换到「已归档」列表（`/discussions?archived=true`）。未指定标题时显示「未命名讨论」。首条成功接受的普通用户输入在同一事务内设置自动标题，首尾空白去除、连续 Unicode 空白折叠为一个空格，完整值保留在 SQLite，页面和列表仅在渲染时截断并保留完整文本。引用、来源、原生答复、内部草稿和转交回执不能生成标题。显式创建标题或改名始终按手动标题保存，包括手动改为「未命名讨论」。
-
-`GET /api/v1/discussions` 默认返回未归档讨论。使用 `?archived=true` 仅返回已归档讨论，`?archived=false` 等同默认。列表和详情返回布尔 `archived`。`PATCH /api/v1/discussions/<id>` 接受单独的 `{"archived":true}` 或 `{"archived":false}`，并返回 `chat_id` 和当前设置的 `archived`。改标题继续使用单独的 `{"title":"…"}`。同一设置可重试，不改变活动时间。Web 与 CLI 使用同一接口。
-
-归档当前讨论后，Web 返回普通列表，不创建或自动打开其他会话。可从已归档列表或原链接打开归档会话，恢复后保留同一个页和 Chat ID。归档仅改变列表归属，不删除历史、引用或转交回链，不停止已登记的回合，也不增加读写限制。 [实施及验收计划](plans/discussion-archive.md)
-
-普通讨论发言复用 `/api/v1/chats/<id>/messages`，日常收件、原生回合尝试和恢复沿现有 Chat 模式。讨论不进入普通 Router 工具集，不订阅工作事实，也不派发。已断开的 discussion App Server 有原尝试时先查原生历史。添加、撤销或替换引用不改变同一 Chat 的原生 thread ID，重试也优先续用原 thread。若旧版已清除绑定但仍有原生尝试记录，按最近的尝试查找可续用的 ID，并恢复绑定。每轮在只读 profile 中重新绑定当前所选的本机目录，上一轮撤掉的目录不再可读，但已进入对话的内容不会被删除。只有原生 resume 明确报告已有历史缺失或不可用，才创建新 thread 并从原 Chat 的持久历史接续。只读配置缺失或未被 App Server 确认时不提交回合，也不回退到 Router。 [引用变化与线程接续](plans/discussion-thread-continuity.md)
-
-普通讨论消息页可在对应的用户消息上附带 `discussion_progress`。每项保留原尝试 ID、原生 item ID 和正文。只接收已确认回合中完整的 `agentMessage` commentary。运行中轮询替换最新一行，结算后默认收起，无进展则不占位。进展以纯文本呈现，不生成正式回复，不加入讨论历史工具或转交材料。 [回合进展与恢复](plans/discussion-turn-progress.md)
-
-在普通讨论里要求「帮我关联某仓库」，Agent 按登记 ID 精确匹配或查找唯一候选。遇到多个候选时列出供选择；同句要求读代码时，沿该用户输入续接原讨论，用刷新后的只读范围查阅。Web、@、CLI 和讨论工具共用引用。
-
-用户可以直接要求「把结论发给主 Chat」，也可点击「转交主 Chat」或使用 CLI。任一入口都把转交请求、隐藏输入及当时附加的引用快照一并持久化，不要求填写、预览、确认或选择执行目标。原讨论 Agent 写出一段主 Chat 可直接理解的任务说明、结论或待决请求，只保留必要理由、约束与明确授权，不复述讨论、不套固定字段，也不会把末尾题外话或按钮提示当任务。Server 加简短的非授权提示和原引用快照，并在一个事务内提交转交正文、主 Chat 普通用户消息、Router 输入和双向链接。附加引用不是执行目标，移除引用后不能重新读取已移除的资源。
-
-转交生成优先续用原讨论的原生 thread。登记时同时固定已结算、可见原生回合的前缀。登记时仍活跃的原生回合从原生前缀中排除。转交排在原输入之后，按回复关系补入该输入持久化的最终答复。后到用户输入及其答复始终在边界外。原 thread 含边界外回合时，使用边界前的原生分支，或在无法确认安全前缀、原生历史丢失时，用有界的持久记录恢复。分支不改写正在使用的讨论，不引入新的 Agent 或 summarizer，Discussion Agent 仍使用原只读权限。
-
-新投递由主 Chat 的普通 Router 接收，使用主 Chat 已配置的模型与原生会话。Server 把生成正文与截至触发输入的讨论原话及其正式答复分开，给出每条消息的作者角色、ID、原文链接和回复关系。较早原话由 Router 用专用只读工具按同一边界翻页。Router 根据用户原话、修正和限制判断实际目标及停点。原话已明确授权实施就按正常路径分发，不要求再确认；只同步结论时简短回执，只在用户要求继续讨论时接着所留问题。只有实际授权或决定不明确时才在主 Chat 提问。生成正文、Agent 建议、引用及点击本身都不授予权限。任何工作写入需引用同讨论内、截至触发输入的真实用户消息 ID。Server 核实出处，Router 判断具体操作是否在原话授权范围内。向现有 Issue 转达时附核实原话及 Router 整理的实际请求与停点。转交不能作为 Attention 答复或结构化批准。
-
-用户从 Discussion 主动发起的快转按主 Chat 普通输入排队。已有普通 App Server 在消费队列时，直接用已加载的 thread 开下一轮，不因快转切换进程或重新 resume。队列排空后的正常续接规则不变。显式快转沿用普通 Router 的工具和权限，不另设原生工具禁用或逐回合隔离。Router 按普通指令遵循处理转交材料，不将摘要或建议当成用户指令，不以转交为由自行用 shell 或集成执行工作。普通 Chat 的授权检查照常生效，Tend 业务写入仍受本轮来源校验与原话授权范围约束。
-
-用户主动提交看板事项时，普通主 Router 接续主 Chat 的 thread，读取随该版本冻结的原文与来源链接。转交引出的报告、Attention 与外部事实仍在独立的受限 App Server 中处理，关闭原生执行与集成。不能验证限制时不降级到普通回合。背景输入只能回报结果或发布对应待决问题，不能借后台输入开工、改动或代答。普通主 Chat 输入随后按正常方式续接。原生会话重建时，转交正文和回复可按消息 ID 连同来源补读。 [Discussion 快转接收计划](plans/discussion-handoff-main-router.md)
-
-转交回合中断且查不到原生终态时，已提交的工作回执仍可按原 ID 查证。若同一转交已创建或登记 Issue，重放不再新建或登记，即使模型改写了标题或目标。对现有 Issue 开工、退回待办则按原转交消息、动作和目标 Issue 查回原回执，重放不会覆盖用户之后的操作。回执反映原操作，当前状态从 Issue 读取。仍未处理的部分在主 Chat 说明，避免把未完成与重复创建混淆。需要切换 App Server 时仍先确认旧进程停妥。已持久化为旧版只读接收模式的投递不切换执行方式，也不重跑已经完成的历史。旧版在主 Chat 线程之外生成的晚到回复仍沿原有方式补齐上下文。
-
-共享 API 为 `GET/POST /api/v1/discussions/<id>/handoff`。GET 返回当前操作 ID 与请求状态（尚未发起时为 null），也能按 `operation_id` 读历史请求。POST 使用该 `operation_id` 显式登记。同一讨论在下一条真实用户消息前复用相同操作 ID，不因 Agent 回复、引用修改或丢回执重复发送。原操作仍可显式查证和重放。失败不降级投递，提供错误及 `generation`，以同一操作 ID 和失败代次 `retry_generation` 重试。重复重试不启动另一代，原快照和请求边界不变。旧失败与当前提示的操作分别显示，发送新提示后仍可发起新的转交。CLI 在未收到完整回执时保留已经选择的操作 ID，沿原 ID 查证或重试。
-
-「预览 / 编辑」保留手动编辑入口。可以请求模型生成草稿，或不依赖模型手动填写，再编辑待定事项、挑选参考资料与指定主 Chat 范围内的推进 Issue。只有显式发送才投递。同一源输入的首次发送固定正文或生成请求，其余入口查回同一排队状态、失败代次或主 Chat 消息。原 `/draft` 与 `/handoffs` 以及 CLI `draft`、`draft-read`、`handoff` 继续支持，旧草稿没有待定字段时按空白处理。参考 Issue 可以来自其他 Chat，但不能默认为推进目标。 [实施及验收计划](plans/discussion-quick-handoff-and-titles.md)
-
 ## 飞书看板的待办委托、同步与讨论
 
-飞书建议按本人身份和原生会话 ID 提供持久群看板。明确提及和开放事项所在群的新进展进入研判，用户选择具体事项及其版本后才附入讨论或转交主 Chat。来源群、事项和冻结的依据随引用保留。
+飞书建议按本人身份和原生会话 ID 提供持久群看板。明确提及和开放事项所在群的新进展进入研判，用户选择具体事项及其版本后才打开交互式 Issue 或同步到主 Chat。来源群、事项和冻结的依据随引用保留。
 
-- 「带入讨论」只附上所选材料，不发用户消息、不启回合。可以进入已有讨论或创建、继续该建议的讨论。用户后来补充的决定由普通讨论快转按原话授权规则处理。
-- 「仅同步整项到主 Chat」（旧版「转交主 Chat」）把当前选定材料交给现有只读 Discussion Agent 写说明，再由普通主 Router 接收。Server 以持久的看板操作和原消息识别该轮，只接受读取类 Tend 工具调用。该入口没有原始 Tend 用户指令。外部材料、判断结果和点击本身不授予执行、派发或代答权限。两种动作分别记账，直接转交提供原主 Chat 消息链接，内部快转上下文不增加普通讨论列表项目。
+- 「新建 Issue 探讨」以选定的冻结版本启动无预选仓库的普通 Issue。相同版本重试返回同一个 Issue，新版本仅在用户明示时作为参考资料追加到同一 Issue。若原 Issue 已取消，先重开再发送新版，既有版本的回执仍可打开。
+- 「仅同步整项到主 Chat」按冻结版本确定性写入参考消息和原消息回执，不启动模型，也不授予执行、派发或代答权限。
 
 待办行的「预览与转交」展示版本、所选原文、个人下一步和参考证据。关闭预览即可结束。「转交主 Chat 并开始工作」将这条具体待办作为已登录用户的当次委托。主 Router 按工作性质直接处理或派给相应类型的 Owner。「仅同步这条待办」在主 Chat 留存消息，不运行模型。页面链接到主消息、实际答复或受理的 Issue，领取状态从 Issue 的执行记录读取。
 
 Web 和 CLI 共用 `/api/v1/feishu-suggestions/boards/<group>/items/<item>/todos/<todo>/handoff`。GET 以 `revision` 预览，POST 指定 `revision` 和 `mode`（`work` 或 `sync`）。CLI 对应 `todo-preview`、`todo-work`、`todo-sync`。Server 在同一事务中从该账户的版本原件核实待办，冻结所选原文与证据，保存交付、主消息和 Router 输入。群内发言和事项背景仅供参考。确认同一条、同一版、同一模式会返回原消息，事项后来更新也能核对原结果。消费查证和失败重试共用下述原消息接口。所选待办沿普通主 Chat thread 受理。Router 可依据所选目标、冻结证据、补读消息及登记目录推断相关仓库和必要能力。目录无说明时仍可按证据关联；仓库待定时可先派无仓调查，由 Owner 确认后挂载。资源选择沿用原委托的写授权与交付边界。当前直接看板转交可用 `tend_read_feishu_source_history` 分页补读原群和已读消息中的话题，每页使用建议配置的本人身份并检查群规则。返回作者、消息 ID、引用、链接、读取缺口和下一页游标。派单用 `feishu_evidence_ids` 引用本回合实读的相关原文，随冻结来源交给 Owner。已受理 Issue 的纯文字报告在 Router 无法转述时，Server 也会按原 report_id 投回原话题。以报告为交付的独立调查沿用主 Chat 的评阅停点，所选原文明确要求免等待时照办。若后台回合没有发布依赖该报告的普通评阅问题，Server 在确认原报告已送达同一话题后发布原问题，保留原 Attention 身份和待答状态。
 
-看板转交的 `sent` 回执证明摘要、主消息和 Router 输入已入库。按原主消息查消费结果可使用 `tend feishu-suggestions input-status <main-message-id>`，返回冻结快照、桥接讨论、原操作、输入序号、代次、状态、错误、尝试数、回复与 Issue 数。生成摘要失败仍用原 `handoff-retry` 命令，已发送摘要的消费失败用 `input-retry <main-message-id> <input-seq> <failed-generation>`。两者均需引用查到的失败代次。认证 API 为 `GET/POST /api/v1/feishu-suggestions/handoff-inputs/<main-message-id>`，POST 正文包含整数 `input_seq` 和 `generation`。
+整项同步和单条待办都可按原消息使用 `tend feishu-suggestions input-status <main-message-id>` 查询。若待办处理失败且可重试，使用 `input-retry <main-message-id> <input-seq> <failed-generation>`。认证 API 为 `GET/POST /api/v1/feishu-suggestions/handoff-inputs/<main-message-id>`，POST 正文包含整数 `input_seq` 和 `generation`。退役的历史整项转交保留状态及消息回执，不能重试。
 
 消费重试只在本代尚未启动原生尝试、App Server 已明确拒绝该次启动，或已有完整原生历史证实原尝试失败且只含对话内容，并且未产生回复或 Issue 时开放。重启先查原尝试；无法确认执行结果时保留失败供查证。重试重开同一输入，每个失败代次至多受理一次。旧代次的重复请求返回当前回执，当前代次已完成、证据不足或序号不符返回 HTTP 409。返回 `pending` 后按原消息只读查询至终态。 [验证路径](plans/feishu-board-router-recovery.md)
 
@@ -295,6 +265,4 @@ Web 和 CLI 共用 `/api/v1/feishu-suggestions/boards/<group>/items/<item>/todos
 
 顶层调查通过 `tend_publish_investigation` 在 Issue 讨论中发表完整正文。原 Chat 收到同 ID 的正文，工作群按原绑定和线程收到正式报告投递。评阅引用原结论。普通追问在原渠道直接答复，追加或续跑沿用既有登记。
 
-专属 Bot 入群及群内普通聊天均保持安静。首次收到部署者本人的飞书结构化提及时才按 chat_id 保存这次交流，回复引用原群消息。明确交办在 Issue 派发事务内绑定已有群，将未完成的后续提及移交 Owner。群历史按当前 Bot 实际可见范围逐页获取。 [群 Discussion 契约](plans/feishu-group-discussion.md)
-
-主 Chat 在部署者直接要求时可管理已有 Issue 的定时。普通后台输入、讨论转交和飞书建议投递沿用各自的授权范围。Server 到期直接向原 Issue 安排工作，每次结果按排程通知偏好投影到通知流。 [排程管理](agent-tools.md#管理-issue-定时)
+主 Chat 在部署者直接要求时可管理已有 Issue 的定时。普通后台输入、历史转交和飞书建议投递沿用各自的授权范围。Server 到期直接向原 Issue 安排工作，每次结果按排程通知偏好投影到通知流。 [排程管理](agent-tools.md#管理-issue-定时)

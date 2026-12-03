@@ -75,16 +75,7 @@ impl Config {
         [self.home.clone(), self.cwd.clone()]
     }
 
-    pub fn private_home(&self) -> &Path {
-        &self.home
-    }
-
-    pub fn resolve(
-        &mut self,
-        root: &Path,
-        router_home: &Path,
-        discussion_home: Option<&Path>,
-    ) -> Result<()> {
+    pub fn resolve(&mut self, root: &Path, router_home: &Path) -> Result<()> {
         ensure!(
             protocol::valid_id(&self.id)
                 && !self.model.trim().is_empty()
@@ -113,12 +104,13 @@ impl Config {
                 "Feishu assessment requires a separate home from the Server"
             );
         }
-        for other in std::iter::once(router_home).chain(discussion_home) {
+        {
+            let other = router_home;
             ensure!(
                 [&self.home, &self.cwd]
                     .into_iter()
                     .all(|path| !path.starts_with(other) && !other.starts_with(path)),
-                "Feishu assessment requires a separate home and cwd from Router and Discussion"
+                "Feishu assessment requires a separate home and cwd from Router"
             );
         }
         let expected = self.home.join(".codex-ark");
@@ -398,7 +390,6 @@ fn assess(store: &mut Store, reader: &Reader, config: &Config, run: &BoardRun) -
                 text: BOARD_PROMPT,
                 context: Some(&input),
                 effort: Some(&config.reasoning_effort),
-                discussion_scope: None,
             },
             &mut handler,
         )

@@ -7,7 +7,6 @@ import { allowsWebLogin } from "./webSession";
 import { useWebSession } from "./useWebSession";
 import { createBoardMemory } from "./boardBrowse";
 import { Chat } from "./Chat";
-import { DiscussionStart } from "./DiscussionStart";
 import { CreateIssueComposer } from "./CreateIssueComposer";
 import { Notifications } from "./Notifications";
 import { issuePath, navigate, pageLink, usePageURL } from "./navigation";
@@ -47,17 +46,6 @@ const FeishuSuggestions = lazy(() =>
 const MaintenanceSuggestions = lazy(() =>
   import("./MaintenanceSuggestions").then(({ MaintenanceSuggestions }) => ({
     default: MaintenanceSuggestions,
-  })),
-);
-
-const DiscussionSidebar = lazy(() =>
-  import("./Discussions").then(({ DiscussionSidebar }) => ({
-    default: DiscussionSidebar,
-  })),
-);
-const DiscussionPage = lazy(() =>
-  import("./Discussions").then(({ DiscussionPage }) => ({
-    default: DiscussionPage,
   })),
 );
 
@@ -176,7 +164,6 @@ function App() {
   const { pathname: path, search, searchParams: query } = usePageURL();
   const page = path === "/agents" ? path : path + search;
   const board = path === "/issues";
-  const discussions = path === "/discussions";
   const feishu = path === "/feishu-suggestions";
   const maintenance = path === "/maintenance-suggestions";
   const feishuLink = (
@@ -198,9 +185,7 @@ function App() {
               ? "更多"
               : "";
   const chatQuery = query.get("chat") ?? "";
-  const archivedDiscussions = query.get("archived") === "true";
   const chatId = /^[a-zA-Z0-9_-]{1,128}$/.test(chatQuery) ? chatQuery : "main";
-  const discussionChat = chatId !== "main" ? chatId : null;
   const issueRoute = issuePath.exec(path);
   const issue = issueRoute ? decodeURIComponent(issueRoute[1]) : undefined;
   const navigation =
@@ -273,12 +258,7 @@ function App() {
             <a
               href="/"
               aria-current={
-                issue ||
-                board ||
-                discussions ||
-                feishu ||
-                maintenance ||
-                resourceTitle
+                issue || board || feishu || maintenance || resourceTitle
                   ? undefined
                   : "page"
               }
@@ -287,29 +267,6 @@ function App() {
               <NavIcon name="chat" />
               <span>主对话</span>
             </a>
-            <div>
-              <div className="discussion-nav-row">
-                <a
-                  href="/discussions"
-                  aria-current={
-                    discussions && !discussionChat ? "page" : undefined
-                  }
-                  aria-label="讨论"
-                >
-                  <NavIcon name="discussion" />
-                  <span>讨论</span>
-                </a>
-                {!feishu && <DiscussionStart sidebar />}
-              </div>
-              {discussions && (
-                <Suspense fallback={null}>
-                  <DiscussionSidebar
-                    key={discussionChat}
-                    chat={discussionChat}
-                  />
-                </Suspense>
-              )}
-            </div>
             {feishu && feishuLink}
             <a
               href="/issues"
@@ -394,7 +351,6 @@ function App() {
                 {(connected &&
                   (resourceTitle ||
                     (board && "Issue 看板") ||
-                    (discussions && "讨论") ||
                     (maintenance && "维护建议"))) ||
                   "Tend"}
               </h1>
@@ -455,20 +411,6 @@ function App() {
                 onOverview={rememberIssueOverview}
               />
             </Suspense>
-          ) : discussions ? (
-            <Suspense
-              fallback={
-                <main className="lane chat" role="status">
-                  正在读取讨论…
-                </main>
-              }
-            >
-              <DiscussionPage
-                chat={discussionChat}
-                archived={archivedDiscussions}
-                onReachable={setReachable}
-              />
-            </Suspense>
           ) : feishu ? (
             <Suspense
               fallback={<main className="resource-page" aria-busy="true" />}
@@ -526,7 +468,6 @@ function App() {
             key={page}
             resource={!!resourceTitle}
             board={board || !!issue}
-            discussions={discussions}
             feishu={feishu}
             maintenance={maintenance}
             onCreateIssue={() => setCreatingIssue(true)}

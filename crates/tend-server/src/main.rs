@@ -3,7 +3,6 @@ mod chat_uploads;
 mod codebase;
 mod codebase_comments;
 mod cq;
-mod discussion;
 mod feishu;
 mod github;
 mod http;
@@ -42,7 +41,7 @@ use std::{
 use store::{Accepted, Store};
 use tiny_http::{Header, Method, Response};
 
-const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--router-cwd <dir>] [--router-name <name>] --router-config <json-file> [--router-model <model>] [--router-effort <effort>] [--web-dir <dist-dir>] [--web-origin <https-origin>] [--github-cli <program>] [--codebase-cli <program>] [--cq-cli <program>] [--agent-categories <json-file>] [--main-channels-config <json-file>] [--discussion-config <json-file>] [--feishu-suggestions-config <json-file>] [--feishu-issue-groups-config <json-file>]\n       tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]\n\nTEND_TOKEN authenticates users of the API.";
+const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--router-cwd <dir>] [--router-name <name>] --router-config <json-file> [--router-model <model>] [--router-effort <effort>] [--web-dir <dist-dir>] [--web-origin <https-origin>] [--github-cli <program>] [--codebase-cli <program>] [--cq-cli <program>] [--agent-categories <json-file>] [--main-channels-config <json-file>] [--feishu-suggestions-config <json-file>] [--feishu-issue-groups-config <json-file>]\n       tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]\n\nTEND_TOKEN authenticates users of the API.";
 const MAX_REQUEST_BYTES: u64 = protocol::MAX_REQUEST_BYTES as u64;
 
 fn main() -> Result<()> {
@@ -69,7 +68,6 @@ fn main() -> Result<()> {
     let mut router_effort = None;
     let mut router_name = None;
     let mut router_file = None;
-    let mut discussion_config = None;
     let mut category_config = None;
     let mut main_channels_config = None;
     let mut feishu_config = None;
@@ -151,12 +149,6 @@ fn main() -> Result<()> {
                         .context("--agent-categories needs a JSON file")?,
                 ));
             }
-            Some("--discussion-config") => {
-                discussion_config = Some(PathBuf::from(
-                    args.next()
-                        .context("--discussion-config needs a JSON file")?,
-                ));
-            }
             Some("--feishu-suggestions-config") => {
                 feishu_config = Some(PathBuf::from(
                     args.next()
@@ -217,24 +209,8 @@ fn main() -> Result<()> {
     let inspections = inspect::serve(Store::open(&db)?, auth.clone());
     let retention = store::retention::Policy::from_env()?;
     let retention_stats = retention_api::serve(Store::open(&db)?);
-    let synchronization = runner_api::serve(&db, codebase_cli.clone(), retention)?;
     let pull_links = serve_pull_links(&db, codebase_cli.clone())?;
-    let mut discussion = discussion::Service::new(
-        discussion_config.as_deref(),
-        &db,
-        github_cli.clone(),
-        auth.clone(),
-    )?;
-    discussion.protect_router_homes(router_home, &deployment.homes())?;
-    let discussion_home = discussion.codex_home();
-    let feishu = feishu::load(
-        feishu_config.as_deref(),
-        router_home,
-        discussion_home.as_deref(),
-    )?;
-    if let Some(home) = feishu.as_ref().and_then(feishu::Config::private_home) {
-        discussion.protect_feishu_home(home.to_owned())?;
-    }
+    let feishu = feishu::load(feishu_config.as_deref(), router_home)?;
     codex_app::prepare_home(router_home)?;
     let feishu_paths = feishu.as_ref().and_then(feishu::Config::private_paths);
     let feishu_owner = feishu.as_ref().map(|config| config.owner().to_owned());
@@ -247,15 +223,10 @@ fn main() -> Result<()> {
         &db,
         web_origin.as_deref(),
     )?;
-    if let (Some(profile), Some(gateway)) =
-        (feishu_groups_config.as_deref(), group_gateway.as_ref())
-    {
-        discussion.configure_group_gateway(gateway.clone(), profile)?;
-    }
-    let discussion = std::sync::Arc::new(discussion);
-    let history = store::agent_metering::spawn_history(&db, router_home.clone(), discussion_home)?;
+    let synchronization =
+        runner_api::serve(&db, codebase_cli.clone(), retention, group_gateway.clone())?;
+    let history = store::agent_metering::spawn_history(&db, router_home.clone())?;
     let token_usage_maintenance = token_usage_api::serve(&db, history)?;
-    let discussion_api = discussion.serve_api(&db)?;
     let maintenance_api = maintenance::serve(&db, feishu_owner)?;
     thread::spawn(move || schedule(placement, category_path, optional_path, reload));
     pull_worker::spawn(
@@ -293,7 +264,6 @@ fn main() -> Result<()> {
         effort: router_effort,
         model: router_model,
         name: router_name,
-        discussion,
     })?;
     let foreground = Arc::new(Foreground {
         group_gateway,
@@ -304,7 +274,6 @@ fn main() -> Result<()> {
         retention_stats,
         token_usage_maintenance,
         feishu_api,
-        discussion_api,
         maintenance_api,
         inspections,
         transfers,
@@ -359,7 +328,7 @@ fn main() -> Result<()> {
 }
 
 struct Foreground {
-    group_gateway: Option<feishu::group_discussion::Gateway>,
+    group_gateway: Option<feishu::group_intake::Gateway>,
     auth: String,
     sessions: web_session::Sessions,
     web_dir: Option<PathBuf>,
@@ -370,7 +339,6 @@ struct Foreground {
     retention_stats: SyncSender<Request>,
     token_usage_maintenance: SyncSender<Request>,
     feishu_api: SyncSender<(Request, feishu::api::Endpoint)>,
-    discussion_api: SyncSender<(Request, discussion::api::Endpoint)>,
     maintenance_api: SyncSender<(Request, maintenance::Endpoint)>,
     inspections: SyncSender<(Request, String)>,
     transfers: SyncSender<(Request, artifacts::Endpoint)>,
@@ -458,7 +426,6 @@ impl Foreground {
                 (request, e),
                 "Feishu suggestions API is busy",
             ),
-            Discussion(e) => enqueue(&self.discussion_api, (request, e), "Discussion API is busy"),
             Maintenance(e) => enqueue(
                 &self.maintenance_api,
                 (request, e),
@@ -1088,9 +1055,6 @@ impl Foreground {
                         "Quoted message not found in this conversation",
                     )),
                     Accepted::UnknownChat => Ok(unknown_chat_error()),
-                    Accepted::FeishuGroupChat => {
-                        Ok(api_error(409, "Send a mention in the source Feishu group"))
-                    }
                     Accepted::ArchivedChat => Ok(archived_chat_error()),
                 }
             }

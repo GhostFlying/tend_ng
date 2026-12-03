@@ -2,7 +2,6 @@ import { Notifications } from "./Notifications";
 
 type IconName =
   | "chat"
-  | "discussion"
   | "board"
   | "feishu"
   | "maintenance"
@@ -31,7 +30,6 @@ export function NavIcon({ name }: { name: IconName }) {
       <path d="m8 12 4-4m-3.4 6-1.6 1.6a3.3 3.3 0 0 1-4.7-4.7l3.4-3.4a3.3 3.3 0 0 1 4.7 0m-.8 5a3.3 3.3 0 0 0 4.7 0l3.4-3.4a3.3 3.3 0 0 0-4.7-4.7L11.4 6" />
     ),
     chat: <path d="M3.5 4.5h13v9h-8l-4.5 3v-3H3.5z" />,
-    discussion: <path d="M3.5 4.5h13v9h-8l-4.5 3v-3H3.5zM7 8h6m-6 2.5h4" />,
     feishu: (
       <path d="m2.7 9 14.5-5.4-4.4 13.1-3.3-5-6.8-2.7Zm6.8 2.7 4.4-4.2" />
     ),
@@ -108,14 +106,12 @@ export const resourceLinks = [
 export function PhoneNavigation({
   resource,
   board,
-  discussions,
   feishu,
   maintenance,
   onCreateIssue,
 }: {
   resource: boolean;
   board: boolean;
-  discussions: boolean;
   feishu: boolean;
   maintenance: boolean;
   onCreateIssue: () => void;
@@ -126,9 +122,7 @@ export function PhoneNavigation({
         className="phone-item"
         href="/"
         aria-current={
-          !resource && !board && !discussions && !feishu && !maintenance
-            ? "page"
-            : undefined
+          !resource && !board && !feishu && !maintenance ? "page" : undefined
         }
       >
         <NavIcon name="chat" />
@@ -152,14 +146,6 @@ export function PhoneNavigation({
         <NavIcon name="plus" />
         新建 Issue
       </button>
-      <a
-        className="phone-item"
-        href="/discussions"
-        aria-current={discussions ? "page" : undefined}
-      >
-        <NavIcon name="discussion" />
-        讨论
-      </a>
       <a
         className="phone-item"
         href="/feishu-suggestions"

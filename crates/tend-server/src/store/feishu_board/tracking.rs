@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::discussion::Change;
+use crate::store::Change;
 
 impl Store {
     pub fn member_threshold(&self, owner: &str) -> Result<i64> {

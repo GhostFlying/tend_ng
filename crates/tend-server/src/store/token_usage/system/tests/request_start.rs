@@ -51,7 +51,7 @@ fn feishu_request_start_fixture() -> Result<()> {
             policy: Default::default(),
         };
         store.start_token_backfill(&job)?;
-        history::drain(&mut store, Path::new("/fixture/router"), None)?;
+        history::drain(&mut store, Path::new("/fixture/router"))?;
         let status = store.token_backfill_status(&job.job_id, 0)?.unwrap();
         assert_eq!(status["server"][0]["attempts"], 184);
         assert_eq!(
@@ -176,7 +176,7 @@ fn feishu_request_start_needs_one_confirmed_request_and_loses_to_exact_evidence(
     };
     for _ in 0..2 {
         store.start_token_backfill(&job)?;
-        history::drain(&mut store, Path::new("/fixture/router"), None)?;
+        history::drain(&mut store, Path::new("/fixture/router"))?;
         assert_eq!(root_page(&store)?, before);
         assert_eq!(
             occurrence(&store, "legacy-single")?,
@@ -237,7 +237,7 @@ fn feishu_request_start_needs_one_confirmed_request_and_loses_to_exact_evidence(
         job_id: "rescan".into(),
         ..job
     })?;
-    history::drain(&mut store, Path::new("/fixture/router"), None)?;
+    history::drain(&mut store, Path::new("/fixture/router"))?;
     assert_eq!(occurrence(&store, "legacy-single")?, exact_time);
     assert_eq!(daily(&store, midnight - 1)?["total_tokens"]["tokens"], "40");
     assert_eq!(daily(&store, midnight + 1)?["total_tokens"]["tokens"], "80");
@@ -401,7 +401,7 @@ fn feishu_history_reconciles_identity_and_time_even_when_native_counts_are_rejec
             scope: protocol::TokenUsageScope::All,
             policy: Default::default(),
         })?;
-        history::drain(store, &home, None)?;
+        history::drain(store, &home)?;
         Ok(store.token_backfill_status(id, 0)?.unwrap()["server"].clone())
     };
     let status = history(&mut store, "native-conflict")?;

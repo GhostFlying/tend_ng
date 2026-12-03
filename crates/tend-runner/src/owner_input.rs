@@ -117,6 +117,15 @@ impl History {
 
 impl Server {
     pub(crate) fn read_owner_input<T: DeserializeOwned>(&self, path: &str) -> Option<T> {
+        self.read_owner_input_query(path, &[], Duration::from_secs(2))
+    }
+
+    pub(crate) fn read_owner_input_query<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Option<T> {
         fn decode<T: DeserializeOwned>(response: ureq::Response) -> Result<T> {
             // A normal original fits the user request limit plus JSON metadata.
             // Limit the independent read as well as the inline prompt.
@@ -133,13 +142,15 @@ impl Server {
             Ok(serde_json::from_slice(&bytes)?)
         }
 
-        match self
+        let mut request = self
             .http
             .get(&format!("{}{path}", self.base))
-            .timeout(Duration::from_secs(2))
-            .set("Authorization", &self.auth)
-            .call()
-        {
+            .timeout(timeout)
+            .set("Authorization", &self.auth);
+        for (key, value) in query {
+            request = request.query(key, value);
+        }
+        match request.call() {
             Ok(response) => match decode(response) {
                 Ok(value) => Some(value),
                 Err(error) => {

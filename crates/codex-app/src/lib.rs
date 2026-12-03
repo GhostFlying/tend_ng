@@ -23,7 +23,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DISCUSSION_PROFILE: &str = "tend-discussion";
 const ROUTING_PROFILE: &str = "tend-router-routing";
 const RESPONSE_COMPLETED: &str = "rawResponse/completed";
 const IMAGE_GENERATION_FEATURE: &str = "image_generation";
@@ -132,25 +131,6 @@ pub struct TurnInput<'a> {
     pub text: &'a str,
     pub context: Option<&'a str>,
     pub effort: Option<&'a str>,
-    pub discussion_scope: Option<DiscussionScope<'a>>,
-}
-
-#[derive(Clone, Copy)]
-pub struct DiscussionScope<'a> {
-    pub cwd: &'a Path,
-    // The Discussion service has already resolved and approved these canonical paths.
-    pub roots: &'a BTreeSet<PathBuf>,
-}
-
-impl DiscussionScope<'_> {
-    fn apply(self, params: &mut Value) -> Result<()> {
-        params["cwd"] = serde_json::to_value(self.cwd)?;
-        params["permissions"] = json!(DISCUSSION_PROFILE);
-        params["approvalPolicy"] = json!("never");
-        // An empty set is explicit so it also revokes the previous turn's roots.
-        params["runtimeWorkspaceRoots"] = serde_json::to_value(self.roots)?;
-        Ok(())
-    }
 }
 
 #[derive(Deserialize)]
@@ -639,13 +619,6 @@ impl Client {
         Ok((id, selected))
     }
 
-    fn start_persistent_thread(&mut self, mut params: Value) -> Result<Value> {
-        persistent_params(&mut params);
-        let response = self.call("thread/start", params)?;
-        verify_persistent_thread(&response)?;
-        Ok(response)
-    }
-
     fn remember_work_rollout(&mut self, thread: &Value, id: &str) {
         self.rollout_fresh = false;
         self.work_rollout = thread["path"]
@@ -659,119 +632,6 @@ impl Client {
             .as_ref()
             .filter(|(id, _)| id == thread)
             .map(|(_, path)| path.as_path())
-    }
-
-    pub fn check_discussion_config(&mut self) -> Result<()> {
-        let response = self.call("config/read", json!({"includeLayers": false}))?;
-        ensure!(
-            response["config"].is_object(),
-            "App Server did not confirm the service config"
-        );
-        ensure!(
-            response["config"]["mcp_servers"]
-                .as_object()
-                .is_none_or(|servers| servers.is_empty()),
-            "Discussion App Server must not configure MCP servers"
-        );
-        Ok(())
-    }
-
-    pub fn start_discussion_thread(
-        &mut self,
-        scope: DiscussionScope<'_>,
-        instructions: &str,
-        tools: &[Value],
-        model: Option<&str>,
-    ) -> Result<String> {
-        let mut params = json!({
-            "experimentalRawEvents": true,
-            "developerInstructions": instructions, "dynamicTools": tools, "model": model,
-        });
-        scope.apply(&mut params)?;
-        let response = self.start_persistent_thread(params)?;
-        verify_discussion_permissions(&response, scope.roots)?;
-        let id = response["thread"]["id"]
-            .as_str()
-            .context("thread/start missing thread ID")?
-            .to_owned();
-        self.remember_work_rollout(&response["thread"], &id);
-        self.rollout_fresh = true;
-        Ok(id)
-    }
-
-    pub fn resume_discussion_thread(
-        &mut self,
-        thread_id: &str,
-        scope: DiscussionScope<'_>,
-        model: Option<&str>,
-    ) -> Result<bool> {
-        let mut params = json!({ "threadId": thread_id, "excludeTurns": true, "model": model });
-        scope.apply(&mut params)?;
-        match self.call("thread/resume", params) {
-            Ok(response) => {
-                verify_persistent_thread(&response)?;
-                verify_discussion_permissions(&response, scope.roots)?;
-                ensure!(
-                    response["thread"]["id"] == thread_id,
-                    "resumed an unexpected Discussion thread"
-                );
-                self.remember_work_rollout(&response["thread"], thread_id);
-                Ok(true)
-            }
-            Err(error) if missing_thread(&error, thread_id) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn discussion_tail_turn(&mut self, thread: &str) -> Result<Option<String>> {
-        let response = self.call(
-            "thread/turns/list",
-            json!({"threadId":thread,"itemsView":"full","limit":1}),
-        )?;
-        Ok(response["data"]
-            .as_array()
-            .context("App Server did not confirm the native turn list")?
-            .first()
-            .map(|turn| turn["id"].as_str().context("A native turn has no identity"))
-            .transpose()?
-            .map(str::to_owned))
-    }
-
-    /// Fork through the last native turn known settled at registration. A
-    /// prefix check is independent of any later turn being known to Tend.
-    pub fn fork_discussion_through(
-        &mut self,
-        thread: &str,
-        through_turn: &str,
-        scope: DiscussionScope<'_>,
-        model: Option<&str>,
-    ) -> Result<Option<String>> {
-        let mut params = json!({
-            "threadId": thread, "lastTurnId": through_turn, "excludeTurns": true,
-            "ephemeral": false, "model": model,
-        });
-        scope.apply(&mut params)?;
-        let response = match self.call("thread/fork", params) {
-            Ok(response) => response,
-            // Older App Servers or compacted rollouts may not support a
-            // bounded fork. The caller can use saved, bounded history.
-            Err(error) if error.downcast_ref::<RpcError>().is_some() => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        verify_persistent_thread(&response)?;
-        verify_discussion_permissions(&response, scope.roots)?;
-        let fork = response["thread"]["id"]
-            .as_str()
-            .context("thread/fork missing thread ID")?;
-        ensure!(
-            fork != thread,
-            "bounded Discussion fork reused its parent identity"
-        );
-        if self.discussion_tail_turn(fork)?.as_deref() != Some(through_turn) {
-            return Ok(None);
-        }
-        self.remember_work_rollout(&response["thread"], fork);
-        Ok(Some(fork.to_owned()))
     }
 
     pub fn process_identity(&self) -> Result<ProcessIdentity> {
@@ -1080,7 +940,6 @@ impl Client {
             text,
             context,
             effort,
-            discussion_scope,
         } = input;
         let mut items = Vec::new();
         if let Some(context) = context {
@@ -1094,14 +953,7 @@ impl Client {
             "threadId": thread_id, "clientUserMessageId": client_id, "input": items,
             "effort": effort,
         });
-        if let Some(scope) = discussion_scope {
-            scope.apply(&mut params)?;
-        }
         if let Some(cwd) = &self.routing_cwd {
-            ensure!(
-                discussion_scope.is_none(),
-                "Discussion scope cannot override a routing-only turn"
-            );
             params["cwd"] = json!(cwd);
             params["permissions"] = json!(ROUTING_PROFILE);
             params["approvalPolicy"] = json!("never");
@@ -1505,39 +1357,6 @@ fn verify_routing_scope(response: &Value) -> Result<()> {
     Ok(())
 }
 
-fn verify_discussion_permissions(response: &Value, roots: &BTreeSet<PathBuf>) -> Result<()> {
-    ensure!(
-        response["activePermissionProfile"]["id"] == DISCUSSION_PROFILE
-            && response["activePermissionProfile"]["extends"].is_null()
-            && response["approvalPolicy"] == "never"
-            && response["sandbox"]["type"] == "readOnly"
-            && response["sandbox"]["networkAccess"] == false,
-        "App Server did not confirm the read-only Discussion permission profile"
-    );
-    let actual: BTreeSet<_> = response["runtimeWorkspaceRoots"]
-        .as_array()
-        .context("App Server did not confirm Discussion runtime workspace roots")?
-        .iter()
-        .map(|root| -> Result<_> {
-            let root = Path::new(
-                root.as_str()
-                    .context("invalid Discussion runtime workspace root")?,
-            );
-            ensure!(
-                root.is_absolute(),
-                "relative Discussion runtime workspace root"
-            );
-            root.canonicalize()
-                .context("could not resolve Discussion runtime workspace root")
-        })
-        .collect::<Result<_>>()?;
-    ensure!(
-        &actual == roots,
-        "App Server returned unexpected Discussion runtime workspace roots"
-    );
-    Ok(())
-}
-
 fn rpc_result(event: &Value, method: &str) -> Result<Value> {
     if let Some(error) = event.get("error") {
         return Err(RpcError {
@@ -1718,33 +1537,6 @@ mod answer_tests {
             turn.status = status;
             assert_eq!(turn.final_reply(), None);
         }
-    }
-}
-
-#[cfg(test)]
-mod discussion_tests {
-    use super::*;
-
-    #[test]
-    fn discussion_responses_confirm_exact_canonical_workspace_roots() -> Result<()> {
-        let cwd = std::env::current_dir()?.canonicalize()?;
-        let parent = cwd.parent().context("test cwd has no parent")?.to_owned();
-        let expected = BTreeSet::from([cwd.clone(), parent.clone()]);
-        let mut response = json!({
-            "activePermissionProfile": {"id": DISCUSSION_PROFILE, "extends": null},
-            "approvalPolicy": "never",
-            "sandbox": {"type": "readOnly", "networkAccess": false},
-        });
-        assert!(verify_discussion_permissions(&response, &BTreeSet::new()).is_err());
-        response["runtimeWorkspaceRoots"] = json!([]);
-        verify_discussion_permissions(&response, &BTreeSet::new())?;
-        assert!(verify_discussion_permissions(&response, &expected).is_err());
-        response["runtimeWorkspaceRoots"] = json!([cwd.join("."), parent]);
-        verify_discussion_permissions(&response, &expected)?;
-        assert!(verify_discussion_permissions(&response, &BTreeSet::from([cwd])).is_err());
-        response["sandbox"]["networkAccess"] = json!(true);
-        assert!(verify_discussion_permissions(&response, &expected).is_err());
-        Ok(())
     }
 }
 

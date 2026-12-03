@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from chat import server, wait_for
-from discussions import sql
+from fixture_sql import sql
 from issue_feishu_groups import fixture_process_lifetime
 
 
@@ -86,8 +86,9 @@ def scan_group(binary, root, pass_fds):
         assert sql(db,"SELECT chat_name,name_excluded FROM feishu_chat_rules WHERE chat_id='oc_service'")==[("Old room",0)]
         assert sql(db,"SELECT state FROM feishu_board_inputs WHERE message_id='om_also'")==[("queued",)]
     # Only a new ordinary message carries the rename. The provider timestamps in whole seconds.
-    time.sleep(1.1)
-    (root / "ordinary-rename").write_text(str(int(time.time())))
+    rename_at = int(time.time()) + 1
+    (root / "ordinary-rename").write_text(str(rename_at))
+    time.sleep(max(0, rename_at + 1 - time.time()))
     with server(binary,root,env,**options):
         wait_for(lambda:sql(db,"SELECT chat_name,name_excluded FROM feishu_chat_rules WHERE chat_id='oc_service'"),
                  lambda r:r==[("Capacity",1)])

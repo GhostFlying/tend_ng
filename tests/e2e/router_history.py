@@ -84,8 +84,9 @@ def exercise(args, root, tg):
         assert settled(active) != old
         eventually((root/"lookup-started").exists)
         future = send(sample.FILLER+sample.PRIVATE)
-        disc = cli("discussion","create")["chat_id"]
-        private = cli("chat","send",disc,sample.PRIVATE)["message_id"]
+        private = "private-chat-message"
+        sql("INSERT INTO archived_chats(chat_id) VALUES('private-archive')")
+        sql("INSERT INTO chat_messages(id,chat_id,text) VALUES(?,'private-archive',?)", private, sample.PRIVATE)
         receipt = json.loads((root/"dispatch-held").read_text())
         issue_note = cli("issue","message",receipt["issue_id"],sample.PRIVATE)["message_id"]
         config["model_reasoning_effort"] = "high"

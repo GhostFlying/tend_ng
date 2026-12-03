@@ -2,12 +2,12 @@ use super::{RuleGate, lock_rules};
 use crate::http::Request;
 use crate::{
     api_error, json_response, request_bytes,
-    store::{Store, discussion::Change},
+    store::{Change, Store, feishu::BoardActionConflict},
 };
 use anyhow::Result;
 use protocol::{
-    FeishuChatIgnoreRequest, FeishuDiscussionRequest, FeishuHandoffRequest, FeishuIgnoreRequest,
-    valid_feishu_chat_id, valid_id,
+    FeishuChatIgnoreRequest, FeishuHandoffRequest, FeishuIgnoreRequest, valid_feishu_chat_id,
+    valid_id,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -73,25 +73,16 @@ impl Endpoint {
                 // The legacy suggestion named "handoff-inputs" also matched these actions.
                 let cookie = match *id {
                     "handoff" => matches!(method, Get | Post),
-                    "ignore" | "discussions" => method == &Post,
+                    "ignore" | "issues" => method == &Post,
                     _ => false,
                 };
                 (RouterInput(id.to_string()), cookie)
             }
-            (
-                _,
-                [
-                    "boards",
-                    g,
-                    "items",
-                    i,
-                    action @ ("handoff" | "discussions"),
-                ],
-            ) => {
+            (_, ["boards", g, "items", i, action @ ("handoff" | "issues")]) => {
                 let action = if *action == "handoff" {
                     "handoff"
                 } else {
-                    "discussions"
+                    "issues"
                 };
                 (
                     ItemAction(g.to_string(), i.to_string(), action),
@@ -131,7 +122,7 @@ impl Endpoint {
             {
                 (Ignore(g.to_string(), i.to_string()), true)
             }
-            (_, [id] | [id, "ignore" | "discussions" | "handoff"]) if valid_id(id) => {
+            (_, [id] | [id, "ignore" | "issues" | "handoff"]) if valid_id(id) => {
                 let cookie = match parts.get(1) {
                     None => method == &Get,
                     Some(&"handoff") => matches!(method, Get | Post),
@@ -301,17 +292,14 @@ fn handle(
                     Ok(_) => return Ok(invalid()),
                     Err(reply) => return Ok(reply),
                 };
-                match store.retry_board_router_input(
-                    owner,
-                    message,
-                    req.input_seq,
-                    req.generation,
-                )? {
-                    Change::Conflict => api_error(
+                match store.retry_board_router_input(owner, message, req.input_seq, req.generation)
+                {
+                    Ok(Change::Conflict) => api_error(
                         409,
                         "Input identity, state or failure generation does not permit retry",
                     ),
-                    other => change(other, |row| json!(row)),
+                    Ok(other) => change(other, |row| json!(row)),
+                    Err(error) => return board_action_error(error),
                 }
             }
             _ => api_error(405, "Use GET or POST"),
@@ -322,37 +310,23 @@ fn handle(
             return Ok(api_error(400, "Invalid group or board item identifier"));
         }
         return match (action, method) {
-            ("discussions", Method::Post) => {
-                let req = match input::<FeishuDiscussionRequest>(request)? {
-                    Ok(req) => req,
-                    Err(reply) => return Ok(reply),
-                };
-                if req.revision <= 0 || req.chat_id.as_deref().is_some_and(|id| !valid_id(id)) {
-                    return Ok(invalid());
-                }
-                Ok(change(
-                    store.board_discuss(
-                        owner,
-                        group,
-                        item,
-                        req.revision,
-                        req.chat_id.as_deref(),
-                    )?,
-                    |chat| json!({"chat_id":chat}),
-                ))
-            }
-            ("handoff", Method::Post) => {
+            ("issues" | "handoff", Method::Post) => {
                 let req = match input::<FeishuHandoffRequest>(request)? {
-                    Ok(req) => req,
+                    Ok(req) if req.revision > 0 => req,
+                    Ok(_) => return Ok(invalid()),
                     Err(reply) => return Ok(reply),
                 };
-                if req.revision <= 0 || req.retry_generation.is_some_and(|n| n <= 0) {
-                    return Ok(invalid());
+                if action == "issues" {
+                    match store.board_open_issue(owner, group, item, req.revision) {
+                        Ok(result) => Ok(change(result, |row| row)),
+                        Err(error) => board_action_error(error),
+                    }
+                } else {
+                    Ok(change(
+                        store.board_handoff(owner, group, item, req.revision)?,
+                        |receipt| json!(receipt),
+                    ))
                 }
-                Ok(change(
-                    store.board_handoff(owner, group, item, req.revision, req.retry_generation)?,
-                    |receipt| json!(receipt),
-                ))
             }
             ("handoff", Method::Get) => {
                 let Some(revision) = query
@@ -546,10 +520,24 @@ fn input<T: DeserializeOwned>(request: &mut Request) -> Result<std::result::Resu
     Ok(serde_json::from_slice(&bytes).map_err(|_| api_error(400, "Invalid Feishu action")))
 }
 
+fn board_action_error(error: anyhow::Error) -> Result<Reply> {
+    Ok(match error.downcast_ref::<BoardActionConflict>() {
+        Some(BoardActionConflict::IssueCancelled { short_number }) => (
+            409,
+            json!({"code":"issue_cancelled","error":error.to_string(),"short_number":short_number}),
+        ),
+        Some(BoardActionConflict::HandoffRetired) => (
+            409,
+            json!({"code":"handoff_retired","error":error.to_string()}),
+        ),
+        None => return Err(error),
+    })
+}
+
 fn change<T>(value: Change<T>, body: impl FnOnce(T) -> Value) -> Reply {
     match value {
         Change::Ok(value) => (200, body(value)),
-        Change::Missing => api_error(404, "Feishu suggestion or discussion not found"),
+        Change::Missing => api_error(404, "Feishu suggestion not found"),
         Change::Conflict => api_error(
             409,
             "Feishu suggestion changed. Read the current revision or original receipt.",
