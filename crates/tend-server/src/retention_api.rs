@@ -1,6 +1,6 @@
+use crate::http::Request;
 use crate::{api_error, json_response, store::Store};
 use std::{sync::mpsc, thread};
-use tiny_http::Request;
 
 pub const STATS_PATH: &str = "/api/v1/workspace-retention/stats";
 

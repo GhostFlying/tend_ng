@@ -1,4 +1,4 @@
-mod api;
+pub(crate) mod api;
 
 use crate::{
     github, router,
@@ -179,7 +179,7 @@ impl Service {
     pub fn serve_api(
         self: &std::sync::Arc<Self>,
         db: &Path,
-    ) -> Result<std::sync::mpsc::SyncSender<tiny_http::Request>> {
+    ) -> Result<std::sync::mpsc::SyncSender<(crate::http::Request, api::Endpoint)>> {
         api::serve(self, db)
     }
 

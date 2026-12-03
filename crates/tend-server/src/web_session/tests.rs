@@ -55,6 +55,7 @@ fn cookie_policy_uses_only_explicit_https_or_canonical_loopback_authorities() ->
 
 #[test]
 fn cookie_routes_are_explicit_and_method_specific() {
+    let web_route = |method: &Method, url: &str| crate::routes::Route::parse(method, url).cookie;
     assert!(web_route(
         &Method::Get,
         "/api/v1/issues/%2342/deliveries/123?after=5"

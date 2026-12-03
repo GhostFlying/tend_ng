@@ -1,4 +1,4 @@
-use tiny_http::Request;
+use crate::http::Request;
 
 pub fn not_modified(request: &Request, tag: &str) -> bool {
     request

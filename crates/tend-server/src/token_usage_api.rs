@@ -1,3 +1,4 @@
+use crate::http::Request;
 use crate::{
     api_error, json_response, request_bytes,
     store::{Store, TokenUsageWindow},
@@ -13,7 +14,7 @@ use std::{
     sync::mpsc::{self, SyncSender},
     thread,
 };
-use tiny_http::{Method, Request};
+use tiny_http::Method;
 
 // Keep the bounded read on the regular user API, off the maintenance queue.
 pub fn overview(store: &Store, method: &Method, query: &str) -> Result<(u16, Value)> {

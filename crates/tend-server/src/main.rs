@@ -6,6 +6,7 @@ mod cq;
 mod discussion;
 mod feishu;
 mod github;
+mod http;
 mod http_cache;
 mod implementation_usage_api;
 mod inspect;
@@ -14,12 +15,14 @@ mod maintenance;
 mod pull_worker;
 mod retention_api;
 mod router;
+mod routes;
 mod runner_api;
 mod store;
 mod token_usage_api;
 mod web;
 mod web_session;
 
+use crate::http::Request;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use protocol::{ApiError, DEFAULT_LISTEN, SendMessage, TOKEN_ENV};
 use serde_json::{Value, json};
@@ -29,12 +32,15 @@ use std::{
     ffi::OsString,
     io::{Cursor, Read},
     path::{Path, PathBuf},
-    sync::mpsc::TrySendError,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, SyncSender},
+    },
     thread,
     time::{Duration, Instant},
 };
 use store::{Accepted, Store};
-use tiny_http::{Header, Method, Request, Response, Server};
+use tiny_http::{Header, Method, Response};
 
 const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--router-cwd <dir>] [--router-name <name>] [--router-app-server-id <id>] [--router-model <model>] [--router-effort <effort>] [--web-dir <dist-dir>] [--web-origin <https-origin>] [--github-cli <program>] [--codebase-cli <program>] [--cq-cli <program>] [--agent-categories <json-file>] [--main-channels-config <json-file>] [--discussion-config <json-file>] [--feishu-suggestions-config <json-file>] [--feishu-issue-groups-config <json-file>] [--app-server <program> <args>...]\n       tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]\n\nTEND_TOKEN authenticates users of the API.";
 const MAX_REQUEST_BYTES: u64 = protocol::MAX_REQUEST_BYTES as u64;
@@ -213,7 +219,7 @@ fn main() -> Result<()> {
     }
     let reload = protocol::AgentConfigReload::from_env()?;
     store.enable_foreground_writes()?;
-    let server = Server::http(&listen).map_err(|error| anyhow!("{error}"))?;
+    let listener = std::net::TcpListener::bind(&listen)?;
     sessions.prepare(&store)?;
     let placement = Store::open(&db)?;
     let artifact_root = db.with_extension("artifacts");
@@ -286,7 +292,7 @@ fn main() -> Result<()> {
         router_profile["name"] = json!(name);
     }
     router::spawn(router::Config {
-        db,
+        db: db.clone(),
         cwd,
         codex_home: router_home,
         program,
@@ -296,162 +302,192 @@ fn main() -> Result<()> {
         name: router_name,
         discussion,
     });
-    eprintln!("Tend Server listening on {}", server.server_addr());
+    let foreground = Arc::new(Foreground {
+        sessions,
+        auth: auth.clone(),
+        web_dir,
+        pull_links,
+        retention_stats,
+        token_usage_maintenance,
+        feishu_api,
+        discussion_api,
+        maintenance_api,
+        inspections,
+        transfers,
+        router_profile,
+        artifact_root,
+        retention,
+    });
+    const WORKERS: usize = 4;
+    let (tx, rx) = mpsc::sync_channel(8);
+    let rx = Arc::new(Mutex::new(rx));
+    let mut stores = vec![store];
+    for _ in 1..WORKERS {
+        let store = Store::open(&db)?;
+        store.enable_foreground_writes()?;
+        stores.push(store);
+    }
+    for mut store in stores {
+        let rx = rx.clone();
+        let foreground = foreground.clone();
+        thread::spawn(move || {
+            loop {
+                let job = rx.lock().expect("foreground HTTP queue").recv();
+                let Ok(request) = job else { return };
+                if let Err(error) = foreground.process(&mut store, request) {
+                    eprintln!("Foreground HTTP request: {error:#}");
+                }
+            }
+        });
+    }
+    eprintln!("Tend Server listening on {}", listener.local_addr()?);
     start_main_channels()?;
+    http::serve(listener, move |request, connection| {
+        if let Some(endpoint) = runner_api::Endpoint::parse(request.url()) {
+            if web_session::bearer(&request, &auth) == Some(true) {
+                enqueue(
+                    &synchronization,
+                    (request, endpoint),
+                    "Runner sync workers are busy",
+                );
+            } else {
+                request.reject(401, "valid Tend token required");
+            }
+        } else if !connection.admit_foreground() {
+            request.reject(503, "Foreground connections are busy");
+        } else if let Err(
+            mpsc::TrySendError::Full(request) | mpsc::TrySendError::Disconnected(request),
+        ) = tx.try_send(request)
+        {
+            request.reject(503, "Foreground API is busy");
+        }
+    })
+}
 
-    for mut request in server.incoming_requests() {
-        if let Some(root) = &web_dir
+struct Foreground {
+    auth: String,
+    sessions: web_session::Sessions,
+    web_dir: Option<PathBuf>,
+    router_profile: Value,
+    artifact_root: PathBuf,
+    retention: store::retention::Policy,
+    pull_links: SyncSender<(Request, String)>,
+    retention_stats: SyncSender<Request>,
+    token_usage_maintenance: SyncSender<Request>,
+    feishu_api: SyncSender<(Request, feishu::api::Endpoint)>,
+    discussion_api: SyncSender<(Request, discussion::api::Endpoint)>,
+    maintenance_api: SyncSender<(Request, maintenance::Endpoint)>,
+    inspections: SyncSender<(Request, String)>,
+    transfers: SyncSender<(Request, artifacts::Endpoint)>,
+}
+
+fn enqueue<T>(queue: &SyncSender<(Request, T)>, job: (Request, T), busy: &str) {
+    if let Err(
+        mpsc::TrySendError::Full((request, _)) | mpsc::TrySendError::Disconnected((request, _)),
+    ) = queue.try_send(job)
+    {
+        request.reject(503, busy);
+    }
+}
+
+impl Foreground {
+    fn process(&self, store: &mut Store, mut request: Request) -> Result<()> {
+        use routes::Endpoint::*;
+        if let Some(root) = &self.web_dir
             && let Some(response) = web::asset(root, &request)
         {
-            if let Err(error) = request.respond(response) {
-                eprintln!("Send Web asset: {error}");
-            }
-            continue;
+            request.respond(response)?;
+            return Ok(());
         }
-        let session_route = request.url().split('?').next() == Some(web_session::PATH);
-        let checked = if session_route {
-            sessions.handle(&mut store, &mut request, &auth).map(Some)
+        let url = request.url().to_owned();
+        let route = routes::Route::parse(request.method(), &url);
+        let checked = if matches!(route.endpoint, Session) {
+            self.sessions
+                .handle(store, &mut request, &self.auth)
+                .map(Some)
         } else {
-            sessions.authorize(&store, &request, &auth)
+            self.sessions
+                .authorize(store, &request, &self.auth, route.cookie)
         };
-        let response = match checked {
-            Ok(response) => response,
+        match checked {
+            Ok(Some(response)) => {
+                request.respond(response)?;
+                return Ok(());
+            }
             Err(error) => {
                 eprintln!("Web session operation failed: {error:#}");
-                let (_, body) = api_error(500, "Server could not check the request");
-                Some(json_response(500, &body)?.boxed())
+                request.reject(500, "Server could not check the request");
+                return Ok(());
             }
-        };
-        if let Some(response) = response {
-            if let Err(error) = request.respond(response) {
-                eprintln!("Send authentication response: {error}");
-            }
-            continue;
+            Ok(None) => {}
         }
-        let route = request.url().split('?').next().unwrap_or_default();
-        if request.method() == &Method::Post
-            && let Some(issue) = route
-                .strip_prefix("/api/v1/issues/")
-                .and_then(|p| p.strip_suffix("/pulls"))
-            && (protocol::valid_id(issue) || pull_issue_number(issue).is_some())
-        {
-            let issue = issue.to_owned();
-            if let Err(
-                TrySendError::Full((request, _)) | TrySendError::Disconnected((request, _)),
-            ) = pull_links.try_send((request, issue))
-            {
-                let (_, body) = api_error(503, "Pull association API is busy");
-                let _ = request.respond(json_response(503, &body)?);
+        match route.endpoint {
+            Session => unreachable!("session handler returns a response"),
+            Pull(id) => enqueue(
+                &self.pull_links,
+                (request, id.to_owned()),
+                "Pull association API is busy",
+            ),
+            Stats | TokenMaintenance => {
+                let (queue, busy) = if matches!(route.endpoint, Stats) {
+                    (&self.retention_stats, "Workspace statistics API is busy")
+                } else {
+                    (&self.token_usage_maintenance, "Token history API is busy")
+                };
+                if let Err(
+                    mpsc::TrySendError::Full(request) | mpsc::TrySendError::Disconnected(request),
+                ) = queue.try_send(request)
+                {
+                    request.reject(503, busy);
+                }
             }
-            continue;
+            Feishu(e) => enqueue(
+                &self.feishu_api,
+                (request, e),
+                "Feishu suggestions API is busy",
+            ),
+            Discussion(e) => enqueue(&self.discussion_api, (request, e), "Discussion API is busy"),
+            Maintenance(e) => enqueue(
+                &self.maintenance_api,
+                (request, e),
+                "Maintenance suggestions API is busy",
+            ),
+            Rollout(run) if request.method() == &Method::Get => enqueue(
+                &self.inspections,
+                (request, run.to_owned()),
+                "Rollout reader is busy",
+            ),
+            Rollout(_) => request.reject(405, "method not allowed"),
+            Transfer(e) => enqueue(
+                &self.transfers,
+                (request, e),
+                "File transfer worker is busy",
+            ),
+            User(e) => {
+                let main_chat = matches!(
+                    e,
+                    routes::User::Messages {
+                        id: "main",
+                        issue: false,
+                        write: false
+                    }
+                ) && !url.contains('?');
+                let (status, body) =
+                    self.handle(store, &mut request, e, &url)
+                        .unwrap_or_else(|error| {
+                            eprintln!("User API failed: {error:#}");
+                            api_error(500, "Server could not process the request")
+                        });
+                let response = if status == 200 && main_chat {
+                    main_chat_response(&request, &body)?
+                } else {
+                    json_response(status, &body)?.boxed()
+                };
+                request.respond(response)?;
+            }
         }
-        if route == retention_api::STATS_PATH && request.method() == &Method::Get {
-            if let Err(TrySendError::Full(request) | TrySendError::Disconnected(request)) =
-                retention_stats.try_send(request)
-            {
-                let (_, body) = api_error(503, "Workspace statistics API is busy");
-                let _ = request.respond(json_response(503, &body)?);
-            }
-            continue;
-        }
-        if token_usage_api::matches(route) {
-            if let Err(TrySendError::Full(request) | TrySendError::Disconnected(request)) =
-                token_usage_maintenance.try_send(request)
-            {
-                let (_, body) = api_error(503, "Token history API is busy");
-                let _ = request.respond(json_response(503, &body)?);
-            }
-            continue;
-        }
-        if route == protocol::FEISHU_SUGGESTIONS_PATH
-            || route.starts_with("/api/v1/feishu-suggestions/")
-        {
-            if let Err(TrySendError::Full(request) | TrySendError::Disconnected(request)) =
-                feishu_api.try_send(request)
-            {
-                let (_, body) = api_error(503, "Feishu suggestions API is busy");
-                let _ = request.respond(json_response(503, &body)?);
-            }
-            continue;
-        }
-        if route == protocol::DISCUSSIONS_PATH || route.starts_with("/api/v1/discussions/") {
-            if let Err(TrySendError::Full(request) | TrySendError::Disconnected(request)) =
-                discussion_api.try_send(request)
-            {
-                let (_, body) = api_error(503, "Discussion API is busy");
-                let _ = request.respond(json_response(503, &body)?);
-            }
-            continue;
-        }
-        if maintenance::matches(route) {
-            if let Err(TrySendError::Full(request) | TrySendError::Disconnected(request)) =
-                maintenance_api.try_send(request)
-            {
-                let (_, body) = api_error(503, "Maintenance suggestions API is busy");
-                let _ = request.respond(json_response(503, &body)?);
-            }
-            continue;
-        }
-        let (status, body) = if let Some(run) = protocol::rollout_id(request.url()) {
-            if request.method() != &Method::Get {
-                let (_, body) = api_error(405, "method not allowed");
-                let _ = request.respond(json_response(405, &body)?);
-                continue;
-            }
-            let run = run.to_owned();
-            if let Err(
-                TrySendError::Full((request, _)) | TrySendError::Disconnected((request, _)),
-            ) = inspections.try_send((request, run))
-            {
-                let (_, body) = api_error(503, "Rollout reader is busy");
-                let _ = request.respond(json_response(503, &body)?);
-            }
-            continue;
-        } else if let Some(endpoint) = artifacts::Endpoint::parse(request.url()) {
-            if let Err(
-                TrySendError::Full((request, _)) | TrySendError::Disconnected((request, _)),
-            ) = transfers.try_send((request, endpoint))
-            {
-                let (_, body) = api_error(503, "File transfer worker is busy");
-                let _ = request.respond(json_response(503, &body)?);
-            }
-            continue;
-        } else if let Some(endpoint) = runner_api::Endpoint::parse(request.url()) {
-            if let Err(
-                TrySendError::Full((request, _)) | TrySendError::Disconnected((request, _)),
-            ) = synchronization.try_send((request, endpoint))
-            {
-                let (_, body) = api_error(503, "Runner sync workers are busy");
-                let _ = request.respond(json_response(503, &body)?);
-            }
-            continue;
-        } else {
-            handle(
-                &mut store,
-                &mut request,
-                &auth,
-                &router_profile,
-                &artifact_root,
-                retention,
-            )
-            .unwrap_or_else(|error| {
-                eprintln!("User API failed: {error:#}");
-                api_error(500, "Server could not process the request")
-            })
-        };
-        let response = if status == 200
-            && request.method() == &Method::Get
-            && request.url() == "/api/v1/chats/main/messages"
-        {
-            main_chat_response(&request, &body)?
-        } else {
-            json_response(status, &body)?.boxed()
-        };
-        if let Err(error) = request.respond(response) {
-            eprintln!("Send user API response: {error}");
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn schedule(
@@ -516,22 +552,488 @@ fn main_chat_response(request: &Request, body: &Value) -> Result<tiny_http::Resp
     } else {
         200
     };
-    // tiny_http suppresses the 304 body and retains the length of the 200
-    // representation in the headers.
+    // HEAD and 304 retain the length of the selected representation.
     Ok(Response::from_data(bytes)
         .with_status_code(status)
-        .with_chunked_threshold(usize::MAX)
         .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
         .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
         .with_header(Header::from_bytes("ETag", tag).unwrap())
         .boxed())
 }
 
-fn handle(
+impl Foreground {
+    fn handle(
+        &self,
+        store: &mut Store,
+        request: &mut Request,
+        endpoint: routes::User<'_>,
+        url: &str,
+    ) -> Result<(u16, Value)> {
+        use routes::{Issue as I, User::*};
+        let query = url.split_once('?').map_or("", |(_, q)| q);
+        let router = &self.router_profile;
+        let resolved;
+        let number = match endpoint {
+            Issue(id, _)
+            | Messages {
+                id, issue: true, ..
+            } => pull_issue_number(id),
+            _ => None,
+        };
+        let endpoint = if let Some(number) = number {
+            let Some(id) = store.resolve_issue(&number)? else {
+                return Ok(api_error(404, "Issue not found"));
+            };
+            resolved = id.into_owned();
+            match endpoint {
+                Issue(_, action) => Issue(&resolved, action),
+                Messages { write, .. } => Messages {
+                    id: &resolved,
+                    issue: true,
+                    write,
+                },
+                _ => unreachable!(),
+            }
+        } else {
+            endpoint
+        };
+        match endpoint {
+            Issue(issue, I::GroupStatus) => Ok(match store.group_status(issue)? {
+                Some(status) => (200, status),
+                None => api_error(404, "Issue not found"),
+            }),
+            Issue(issue, I::ChangeGroup) => {
+                let Some(bytes) = request_bytes(request)? else {
+                    return Ok(api_error(413, "request too large"));
+                };
+                let Ok(command) =
+                    serde_json::from_slice::<protocol::ChangeIssueFeishuGroup>(&bytes)
+                else {
+                    return Ok(api_error(400, "invalid Feishu group command"));
+                };
+                if !protocol::valid_id(&command.operation_id) || !command.change.valid() {
+                    return Ok(api_error(400, "invalid Feishu group action or chat ID"));
+                }
+                let result = if web_session::bearer(request, &self.auth) == Some(true) {
+                    store.change_group(
+                        issue,
+                        &command.operation_id,
+                        command.change.action.as_str(),
+                        command.change.chat_id.as_deref(),
+                    )?
+                } else if command.change.action == protocol::FeishuGroupAction::Create {
+                    store.create_group_from_web(issue, &command.operation_id)?
+                } else {
+                    return Ok(api_error(
+                        403,
+                        "binding or stopping a group requires a Tend token",
+                    ));
+                };
+                Ok((
+                    if result.get("error").is_some() {
+                        409
+                    } else {
+                        200
+                    },
+                    result,
+                ))
+            }
+            Hosts => Ok((200, serde_json::to_value(store.execution_hosts()?)?)),
+            ImplementationUsage => implementation_usage_api::read(store, request.method(), query),
+            Usage => token_usage_api::overview(store, request.method(), query),
+            Runners => Ok((200, serde_json::to_value(store.runner_instances()?)?)),
+            Agents => {
+                let assignment = if query.is_empty() {
+                    None
+                } else if let Some(id) = query
+                    .strip_prefix("assignment=")
+                    .filter(|id| protocol::valid_id(id))
+                {
+                    Some(id)
+                } else {
+                    return Ok(api_error(400, "invalid agent source assignment"));
+                };
+                Ok((200, store.agent_directory(router, assignment)?))
+            }
+            BoardView => Ok(match store.issue_board_view(query)? {
+                Some(view) => (200, view),
+                None => api_error(400, "invalid Issue board view parameters"),
+            }),
+            Issue(issue, I::TitleHistory) => {
+                let Some(before) = page_cursor(query) else {
+                    return Ok(api_error(400, "invalid Issue title history cursor"));
+                };
+                Ok(match store.issue_title_history(issue, before)? {
+                    Some(history) => (200, serde_json::to_value(history)?),
+                    None => api_error(404, "Issue not found"),
+                })
+            }
+            Issue(issue, I::State) => {
+                let issue = issue.to_owned();
+                let Some(bytes) = request_bytes(request)? else {
+                    return Ok(api_error(413, "request too large"));
+                };
+                let Ok(input) = serde_json::from_slice::<protocol::IssueTransition>(&bytes) else {
+                    return Ok(api_error(400, "expected operation_id, state and reason"));
+                };
+                if !protocol::valid_id(&input.operation_id)
+                    || !matches!(input.state.as_str(), "open" | "cancelled")
+                    || input.reason.trim().is_empty()
+                {
+                    return Ok(api_error(
+                        400,
+                        "a valid issue transition and reason are required",
+                    ));
+                }
+                control_response(match store.transition_issue(&issue, &input)? {
+                    store::control::ResultState::Found(()) => {
+                        store::control::ResultState::Found(input)
+                    }
+                    store::control::ResultState::Conflict => store::control::ResultState::Conflict,
+                    store::control::ResultState::Missing => store::control::ResultState::Missing,
+                })
+            }
+            Issue(issue_id, I::Usage) => Ok(match store.issue_token_usage(issue_id)? {
+                Some(usage) => (200, serde_json::to_value(usage)?),
+                None => api_error(404, "Issue not found"),
+            }),
+            Issue(issue_id, I::Overview) => Ok(match store.issue_overview(issue_id)? {
+                Some(issue) => {
+                    let mut value = serde_json::to_value(issue)?;
+                    value["feishu_group"] = store.issue_group_view(issue_id)?;
+                    if query == "agent_roster=1" {
+                        value["agent_roster"] = json!({
+                            "runners": store.agent_preview_roster()?,
+                            "router": router_agent_preview(router),
+                        });
+                    }
+                    (200, value)
+                }
+                None => api_error(404, "Issue not found"),
+            }),
+            Issue(issue, I::Answer(attention)) => {
+                let (issue, attention) = (issue.to_owned(), attention.to_owned());
+                let Some(bytes) = request_bytes(request)? else {
+                    return Ok(api_error(413, "Attention reply is too large"));
+                };
+                let Ok(input) = serde_json::from_slice::<protocol::AnswerIssueAttention>(&bytes)
+                else {
+                    return Ok(api_error(400, "expected operation_id and text"));
+                };
+                if !protocol::valid_id(&input.operation_id) || input.text.trim().is_empty() {
+                    return Ok(api_error(
+                        400,
+                        "a valid operation ID and non-empty reply are required",
+                    ));
+                }
+                use store::attention::IssueReply;
+                Ok(
+                    match store.answer_issue_attention(&issue, &attention, &input)? {
+                        IssueReply::Recorded(receipt) => (200, serde_json::to_value(receipt)?),
+                        IssueReply::NotFound => {
+                            api_error(404, "ordinary Attention not found on this Issue")
+                        }
+                        IssueReply::Conflict(message) => api_error(409, message),
+                    },
+                )
+            }
+            Issue(issue, I::Replies) => {
+                let Some(before) = page_cursor(query) else {
+                    return Ok(api_error(400, "invalid Attention reply cursor"));
+                };
+                Ok(match store.issue_attention_history(issue, before)? {
+                    Some(page) => (200, serde_json::to_value(page)?),
+                    None => api_error(404, "Issue not found"),
+                })
+            }
+            Approve(chat, attention) => {
+                let (chat, attention) = (chat.to_owned(), attention.to_owned());
+                let Ok(input) =
+                    serde_json::from_reader::<_, protocol::ApproveProposal>(request.as_reader())
+                else {
+                    return Ok(api_error(400, "expected a proposal version"));
+                };
+                if input.version == 0 {
+                    return Ok(api_error(400, "invalid proposal version"));
+                }
+                use store::proposals::Approval;
+                Ok(match store.approve_proposal(&chat, &attention, &input)? {
+                    Approval::Recorded(decision) => (200, serde_json::to_value(decision)?),
+                    Approval::NotFound => {
+                        api_error(404, "structured proposal not found in this Chat")
+                    }
+                    Approval::ArchivedChat => archived_chat_error(),
+                    Approval::Conflict => api_error(
+                        409,
+                        "proposal changed or is not available for approval; reload it before deciding",
+                    ),
+                })
+            }
+            Attentions(chat_id) => Ok((
+                200,
+                serde_json::to_value(store.attentions(chat_id, false)?)?,
+            )),
+            Notifications(chat_id) => {
+                let Some(before) = page_cursor(query) else {
+                    return Ok(api_error(400, "invalid notification cursor"));
+                };
+                Ok((
+                    200,
+                    serde_json::to_value(store.notifications(chat_id, before)?)?,
+                ))
+            }
+            Board {
+                chat: issue_chat,
+                roots: roots_only,
+            } => {
+                let before = if query.is_empty() {
+                    None
+                } else {
+                    let Some(cursor) = query
+                        .strip_prefix("before=")
+                        .and_then(protocol::IssueBoardCursor::decode)
+                    else {
+                        return Ok(api_error(
+                            400,
+                            "invalid Issue board cursor; restart at the first page",
+                        ));
+                    };
+                    Some(cursor)
+                };
+                return Ok((
+                    200,
+                    serde_json::to_value(store.issue_board(
+                        issue_chat,
+                        before.as_ref(),
+                        roots_only,
+                    )?)?,
+                ));
+            }
+            Issue(issue_id, I::Admission { backlog }) => {
+                let issue_id = issue_id.to_owned();
+                let Some(bytes) = request_bytes(request)? else {
+                    return Ok(api_error(413, "request too large"));
+                };
+                let input = if bytes.is_empty() {
+                    protocol::IssueAdmission::default()
+                } else if let Ok(input) = serde_json::from_slice::<protocol::IssueAdmission>(&bytes)
+                {
+                    input
+                } else {
+                    return Ok(api_error(400, "expected an operation ID"));
+                };
+                if input
+                    .operation_id
+                    .as_deref()
+                    .is_some_and(|id| !protocol::valid_id(id))
+                {
+                    return Ok(api_error(400, "invalid operation ID"));
+                }
+                let result = if backlog {
+                    let Some(operation) = &input.operation_id else {
+                        return Ok(api_error(400, "a valid operation ID is required"));
+                    };
+                    store.return_to_backlog(&issue_id, None, operation)?
+                } else {
+                    match store.start_issue(&issue_id, None, input.operation_id.as_deref()) {
+                        Ok(result) => result,
+                        Err(error) => match error.downcast::<store::categories::Unavailable>() {
+                            Ok(error) => return Ok(api_error(409, &error.0)),
+                            Err(error) => return Err(error),
+                        },
+                    }
+                };
+                use store::control::ResultState;
+                Ok(match result {
+                    ResultState::Found(receipt) => (200, receipt),
+                    ResultState::Missing => api_error(404, "Issue not found"),
+                    ResultState::Conflict => api_error(
+                        409,
+                        "Issue admission conflict: verify its state, subtree stop receipts and operation ID",
+                    ),
+                })
+            }
+            Issue(issue_id, I::Detail) => {
+                if query == "include=reports" {
+                    return Ok(match store.issue_with_reports(issue_id)? {
+                        Some(issue) => (200, issue),
+                        None => api_error(404, "issue not found"),
+                    });
+                }
+                Ok(match store.issue(issue_id)? {
+                    Some(issue) => (200, serde_json::to_value(issue)?),
+                    None => api_error(404, "issue not found"),
+                })
+            }
+            Attention(chat, attention) => Ok(match store.attention(chat, attention)? {
+                Some(attention) => (200, serde_json::to_value(attention)?),
+                None => api_error(404, "Attention not found in this Chat"),
+            }),
+            Issue(issue, I::Delivery(delivery)) => {
+                let after = if query.is_empty() {
+                    Some(0)
+                } else {
+                    query
+                        .strip_prefix("after=")
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .filter(|n| *n >= 0)
+                };
+                let Some(after) = after else {
+                    return Ok(api_error(400, "invalid delivery evidence cursor"));
+                };
+                if let routes::Delivery::Anchor(id) = delivery {
+                    if !query.is_empty() {
+                        return Ok(api_error(400, "invalid message anchor"));
+                    }
+                    let id = id.replace("%3A", ":");
+                    let resolved = store.issue_delivery_anchor(issue, &id)?;
+                    let before =
+                        store.activity_anchor_cursor(issue, resolved.as_deref().unwrap_or(&id))?;
+                    return Ok((200, json!({"message_id":resolved,"before":before})));
+                }
+                let evidence = match delivery {
+                    routes::Delivery::Cohort(seed, flush) => {
+                        store.issue_delivery_batch(issue, seed, after, flush)?
+                    }
+                    routes::Delivery::Entry(entry) => {
+                        store.issue_delivery_evidence(issue, entry, after)?
+                    }
+                    _ => None,
+                };
+                Ok(match evidence {
+                    Some(evidence) => (200, serde_json::to_value(evidence)?),
+                    None => api_error(404, "Issue delivery not found"),
+                })
+            }
+            Messages {
+                id,
+                issue,
+                write: false,
+            } => {
+                let activity = issue
+                    && (query == "timeline=activity" || query.starts_with("timeline=activity&"));
+                let delivery_cursor = issue
+                    .then(|| {
+                        if activity {
+                            Some(query.strip_prefix("timeline=activity&").unwrap_or(""))
+                        } else if query == "timeline=deliveries" {
+                            Some("")
+                        } else {
+                            query.strip_prefix("timeline=deliveries&")
+                        }
+                    })
+                    .flatten();
+                let Some(before) = page_cursor(delivery_cursor.unwrap_or(query)) else {
+                    return Ok(api_error(400, "invalid message cursor"));
+                };
+                if issue {
+                    let page = if activity {
+                        store.activity_page(id, before)?
+                    } else if delivery_cursor.is_some() {
+                        store.issue_delivery_page(id, before)?
+                    } else {
+                        store.issue_messages(id, before)?
+                    };
+                    return Ok(match page {
+                        Some(mut page) => {
+                            if let Some(preview) = router_agent_preview(router) {
+                                let name = preview.name();
+                                for message in &mut page.messages {
+                                    if let Some(protocol::DispatchProvenance::MainChat {
+                                        agent_name: Some(original),
+                                    }) = &message.dispatch_provenance
+                                        && original == name
+                                    {
+                                        message.agent_link =
+                                            Some(protocol::AgentDefinitionLink::Router {
+                                                name: name.to_owned(),
+                                            });
+                                        message.agent_preview = Some(Box::new(preview.clone()));
+                                    }
+                                }
+                            }
+                            (200, serde_json::to_value(page)?)
+                        }
+                        None => api_error(404, "Issue not found"),
+                    });
+                }
+                Ok(match store.messages(id, before)? {
+                    Some(page) => (200, serde_json::to_value(page)?),
+                    None => unknown_chat_error(),
+                })
+            }
+            Messages {
+                id,
+                issue,
+                write: true,
+            } => {
+                let id = id.to_owned();
+                let Some(bytes) = request_bytes(request)? else {
+                    return Ok(api_error(413, "message request too large"));
+                };
+                let Ok(message) = serde_json::from_slice::<SendMessage>(&bytes) else {
+                    return Ok(api_error(400, "expected operation_id and text"));
+                };
+                if !protocol::valid_id(&message.operation_id)
+                    || (message.text.trim().is_empty() && message.attachment_ids.is_empty())
+                {
+                    return Ok(api_error(
+                        400,
+                        "valid operation ID and message text required",
+                    ));
+                }
+                if message
+                    .reply_to
+                    .as_ref()
+                    .is_some_and(|id| !protocol::valid_id(id))
+                {
+                    return Ok(api_error(400, "valid reply message ID required"));
+                }
+                if !message.attachment_ids.is_empty() && (issue || id != "main") {
+                    return Ok(api_error(400, "File uploads require the main Chat"));
+                }
+                let accepted = if issue {
+                    let Some(accepted) = store.post_issue_message(&id, &message)? else {
+                        return Ok(api_error(404, "Issue or assigned Task not found"));
+                    };
+                    accepted
+                } else {
+                    let client = request
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.equiv("X-Tend-Chat-Client"))
+                        .map(|h| h.value.as_str());
+                    store.accept_from_client(&id, &message, client)?
+                };
+                match accepted {
+                    Accepted::Received(receipt) => Ok((200, serde_json::to_value(receipt)?)),
+                    Accepted::Conflict => Ok(api_error(
+                        409,
+                        "operation ID is already used for a different message",
+                    )),
+                    Accepted::InvalidAttachment => {
+                        Ok(api_error(400, "Unknown or duplicate Chat attachment"))
+                    }
+                    Accepted::InvalidReply => Ok(api_error(
+                        404,
+                        "Quoted message not found in this conversation",
+                    )),
+                    Accepted::UnknownChat => Ok(unknown_chat_error()),
+                    Accepted::ArchivedChat => Ok(archived_chat_error()),
+                }
+            }
+            Admin => admin(store, request, &self.artifact_root, self.retention),
+            Issue(_, I::MethodNotAllowed) | MethodNotAllowed => {
+                Ok(api_error(405, "method not allowed"))
+            }
+            MissingUpload => Ok(api_error(404, "endpoint not found")),
+        }
+    }
+}
+
+fn admin(
     store: &mut Store,
     request: &mut Request,
-    auth: &str,
-    router: &Value,
     artifact_root: &Path,
     retention: store::retention::Policy,
 ) -> Result<(u16, Value)> {
@@ -558,56 +1060,6 @@ fn handle(
     };
     if path == "/health" && request.method() == &Method::Get {
         return Ok((200, json!({ "status": "ok" })));
-    }
-    if let Some(issue) = path
-        .strip_prefix("/api/v1/issues/")
-        .and_then(|p| p.strip_suffix("/feishu-group"))
-        .filter(|id| protocol::valid_id(id))
-    {
-        let issue = issue.to_owned();
-        return match request.method() {
-            Method::Get => Ok(match store.group_status(&issue)? {
-                Some(status) => (200, status),
-                None => api_error(404, "Issue not found"),
-            }),
-            Method::Post => {
-                let Some(bytes) = request_bytes(request)? else {
-                    return Ok(api_error(413, "request too large"));
-                };
-                let Ok(command) =
-                    serde_json::from_slice::<protocol::ChangeIssueFeishuGroup>(&bytes)
-                else {
-                    return Ok(api_error(400, "invalid Feishu group command"));
-                };
-                if !protocol::valid_id(&command.operation_id) || !command.change.valid() {
-                    return Ok(api_error(400, "invalid Feishu group action or chat ID"));
-                }
-                let result = if web_session::bearer(request, auth) == Some(true) {
-                    store.change_group(
-                        &issue,
-                        &command.operation_id,
-                        command.change.action.as_str(),
-                        command.change.chat_id.as_deref(),
-                    )?
-                } else if command.change.action == protocol::FeishuGroupAction::Create {
-                    store.create_group_from_web(&issue, &command.operation_id)?
-                } else {
-                    return Ok(api_error(
-                        403,
-                        "binding or stopping a group requires a Tend token",
-                    ));
-                };
-                Ok((
-                    if result.get("error").is_some() {
-                        409
-                    } else {
-                        200
-                    },
-                    result,
-                ))
-            }
-            _ => Ok(api_error(405, "method not allowed")),
-        };
     }
     if path == "/api/v1/chats/main/channels" && request.method() == &Method::Get {
         return Ok((200, store.main_channel_status()?));
@@ -731,31 +1183,6 @@ fn handle(
         }
         return control_response(store.reclaim_workspace(&issue, &input.operation_id)?);
     }
-    if path == protocol::EXECUTION_HOSTS_PATH && request.method() == &Method::Get {
-        return Ok((200, serde_json::to_value(store.execution_hosts()?)?));
-    }
-    if path == protocol::IMPLEMENTATION_USAGE_PATH {
-        return implementation_usage_api::read(store, request.method(), query);
-    }
-    if path == protocol::TOKEN_OVERVIEW_PATH {
-        return token_usage_api::overview(store, request.method(), query);
-    }
-    if path == "/api/v1/runners" && request.method() == &Method::Get {
-        return Ok((200, serde_json::to_value(store.runner_instances()?)?));
-    }
-    if path == "/api/v1/agents" && request.method() == &Method::Get {
-        let assignment = if query.is_empty() {
-            None
-        } else if let Some(id) = query
-            .strip_prefix("assignment=")
-            .filter(|id| protocol::valid_id(id))
-        {
-            Some(id)
-        } else {
-            return Ok(api_error(400, "invalid agent source assignment"));
-        };
-        return Ok((200, store.agent_directory(router, assignment)?));
-    }
     if let Some(version) = path
         .strip_prefix("/api/v1/upgrade-check/")
         .and_then(|version| version.parse::<u32>().ok())
@@ -868,22 +1295,6 @@ fn handle(
     }
     if let Some(issue) = path
         .strip_prefix("/api/v1/issues/")
-        .and_then(|path| path.strip_suffix("/title-history"))
-        .filter(|id| protocol::valid_id(id))
-    {
-        if request.method() != &Method::Get {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        let Some(before) = page_cursor(query) else {
-            return Ok(api_error(400, "invalid Issue title history cursor"));
-        };
-        return Ok(match store.issue_title_history(issue, before)? {
-            Some(history) => (200, serde_json::to_value(history)?),
-            None => api_error(404, "Issue not found"),
-        });
-    }
-    if let Some(issue) = path
-        .strip_prefix("/api/v1/issues/")
         .and_then(|path| path.strip_suffix("/title"))
         .filter(|id| protocol::valid_id(id))
     {
@@ -921,73 +1332,6 @@ fn handle(
     }
     if let Some(issue) = path
         .strip_prefix("/api/v1/issues/")
-        .and_then(|path| path.strip_suffix("/state"))
-        .filter(|id| protocol::valid_id(id))
-    {
-        let issue = issue.to_owned();
-        if request.method() != &Method::Post {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        let Some(bytes) = request_bytes(request)? else {
-            return Ok(api_error(413, "request too large"));
-        };
-        let Ok(input) = serde_json::from_slice::<protocol::IssueTransition>(&bytes) else {
-            return Ok(api_error(400, "expected operation_id, state and reason"));
-        };
-        if !protocol::valid_id(&input.operation_id)
-            || !matches!(input.state.as_str(), "open" | "cancelled")
-            || input.reason.trim().is_empty()
-        {
-            return Ok(api_error(
-                400,
-                "a valid issue transition and reason are required",
-            ));
-        }
-        return control_response(match store.transition_issue(&issue, &input)? {
-            store::control::ResultState::Found(()) => store::control::ResultState::Found(input),
-            store::control::ResultState::Conflict => store::control::ResultState::Conflict,
-            store::control::ResultState::Missing => store::control::ResultState::Missing,
-        });
-    }
-    if path == protocol::ISSUE_BOARD_VIEW_PATH {
-        if request.method() != &Method::Get {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        return Ok(match store.issue_board_view(query)? {
-            Some(view) => (200, view),
-            None => api_error(400, "invalid Issue board view parameters"),
-        });
-    }
-    let issue_chat = path
-        .strip_prefix("/api/v1/chats/")
-        .and_then(|path| path.strip_suffix("/issues"))
-        .filter(|id| protocol::valid_id(id));
-    let roots_only = path == protocol::TOP_LEVEL_BOARD_PATH;
-    if roots_only || path == protocol::ISSUE_BOARD_PATH || issue_chat.is_some() {
-        if request.method() != &Method::Get {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        let before = if query.is_empty() {
-            None
-        } else {
-            let Some(cursor) = query
-                .strip_prefix("before=")
-                .and_then(protocol::IssueBoardCursor::decode)
-            else {
-                return Ok(api_error(
-                    400,
-                    "invalid Issue board cursor; restart at the first page",
-                ));
-            };
-            Some(cursor)
-        };
-        return Ok((
-            200,
-            serde_json::to_value(store.issue_board(issue_chat, before.as_ref(), roots_only)?)?,
-        ));
-    }
-    if let Some(issue) = path
-        .strip_prefix("/api/v1/issues/")
         .and_then(|path| path.strip_suffix("/watches"))
         .filter(|id| protocol::valid_id(id))
     {
@@ -1021,91 +1365,6 @@ fn handle(
     }
     if let Some(issue_id) = path
         .strip_prefix("/api/v1/issues/")
-        .and_then(|path| path.strip_suffix("/token-usage"))
-        .filter(|id| protocol::valid_id(id))
-    {
-        if request.method() != &Method::Get {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        return Ok(match store.issue_token_usage(issue_id)? {
-            Some(usage) => (200, serde_json::to_value(usage)?),
-            None => api_error(404, "Issue not found"),
-        });
-    }
-    if let Some(issue_id) = path
-        .strip_prefix("/api/v1/issues/")
-        .and_then(|path| path.strip_suffix("/overview"))
-        .filter(|id| protocol::valid_id(id))
-    {
-        if request.method() != &Method::Get {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        return Ok(match store.issue_overview(issue_id)? {
-            Some(issue) => {
-                let mut value = serde_json::to_value(issue)?;
-                value["feishu_group"] = store.issue_group_view(issue_id)?;
-                if query == "agent_roster=1" {
-                    value["agent_roster"] = json!({
-                        "runners": store.agent_preview_roster()?,
-                        "router": router_agent_preview(router),
-                    });
-                }
-                (200, value)
-            }
-            None => api_error(404, "Issue not found"),
-        });
-    }
-    if let Some((issue, attention)) = path
-        .strip_prefix("/api/v1/issues/")
-        .and_then(|path| path.strip_suffix("/answer"))
-        .and_then(|path| path.split_once("/attentions/"))
-        .filter(|(issue, attention)| protocol::valid_id(issue) && protocol::valid_id(attention))
-    {
-        if request.method() != &Method::Post {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        let (issue, attention) = (issue.to_owned(), attention.to_owned());
-        let Some(bytes) = request_bytes(request)? else {
-            return Ok(api_error(413, "Attention reply is too large"));
-        };
-        let Ok(input) = serde_json::from_slice::<protocol::AnswerIssueAttention>(&bytes) else {
-            return Ok(api_error(400, "expected operation_id and text"));
-        };
-        if !protocol::valid_id(&input.operation_id) || input.text.trim().is_empty() {
-            return Ok(api_error(
-                400,
-                "a valid operation ID and non-empty reply are required",
-            ));
-        }
-        use store::attention::IssueReply;
-        return Ok(
-            match store.answer_issue_attention(&issue, &attention, &input)? {
-                IssueReply::Recorded(receipt) => (200, serde_json::to_value(receipt)?),
-                IssueReply::NotFound => {
-                    api_error(404, "ordinary Attention not found on this Issue")
-                }
-                IssueReply::Conflict(message) => api_error(409, message),
-            },
-        );
-    }
-    if let Some(issue) = path
-        .strip_prefix("/api/v1/issues/")
-        .and_then(|path| path.strip_suffix("/attention-replies"))
-        .filter(|id| protocol::valid_id(id))
-    {
-        if request.method() != &Method::Get {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        let Some(before) = page_cursor(query) else {
-            return Ok(api_error(400, "invalid Attention reply cursor"));
-        };
-        return Ok(match store.issue_attention_history(issue, before)? {
-            Some(page) => (200, serde_json::to_value(page)?),
-            None => api_error(404, "Issue not found"),
-        });
-    }
-    if let Some(issue_id) = path
-        .strip_prefix("/api/v1/issues/")
         .and_then(|path| path.strip_suffix("/pulls"))
         .filter(|id| protocol::valid_id(id))
     {
@@ -1117,328 +1376,13 @@ fn handle(
             _ => Ok(api_error(405, "method not allowed")),
         };
     }
-    if let Some((issue_id, action)) = path
-        .strip_prefix("/api/v1/issues/")
-        .and_then(|path| path.split_once('/'))
-        .filter(|(id, action)| protocol::valid_id(id) && matches!(*action, "start" | "backlog"))
-    {
-        if request.method() != &Method::Post {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        let (issue_id, action) = (issue_id.to_owned(), action.to_owned());
-        let Some(bytes) = request_bytes(request)? else {
-            return Ok(api_error(413, "request too large"));
-        };
-        let input = if bytes.is_empty() {
-            protocol::IssueAdmission::default()
-        } else if let Ok(input) = serde_json::from_slice::<protocol::IssueAdmission>(&bytes) {
-            input
-        } else {
-            return Ok(api_error(400, "expected an operation ID"));
-        };
-        if input
-            .operation_id
-            .as_deref()
-            .is_some_and(|id| !protocol::valid_id(id))
-        {
-            return Ok(api_error(400, "invalid operation ID"));
-        }
-        let result = if action == "backlog" {
-            let Some(operation) = &input.operation_id else {
-                return Ok(api_error(400, "a valid operation ID is required"));
-            };
-            store.return_to_backlog(&issue_id, None, operation)?
-        } else {
-            match store.start_issue(&issue_id, None, input.operation_id.as_deref()) {
-                Ok(result) => result,
-                Err(error) => match error.downcast::<store::categories::Unavailable>() {
-                    Ok(error) => return Ok(api_error(409, &error.0)),
-                    Err(error) => return Err(error),
-                },
-            }
-        };
-        use store::control::ResultState;
-        return Ok(match result {
-            ResultState::Found(receipt) => (200, receipt),
-            ResultState::Missing => api_error(404, "Issue not found"),
-            ResultState::Conflict => api_error(
-                409,
-                "Issue admission conflict: verify its state, subtree stop receipts and operation ID",
-            ),
-        });
-    }
-    if let Some(issue_id) = path
-        .strip_prefix("/api/v1/issues/")
-        .filter(|id| protocol::valid_id(id))
-    {
-        if request.method() != &Method::Get {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        if query == "include=reports" {
-            return Ok(match store.issue_with_reports(issue_id)? {
-                Some(issue) => (200, issue),
-                None => api_error(404, "issue not found"),
-            });
-        }
-        return Ok(match store.issue(issue_id)? {
-            Some(issue) => (200, serde_json::to_value(issue)?),
-            None => api_error(404, "issue not found"),
-        });
-    }
-    if let Some((chat, attention)) = path
-        .strip_prefix("/api/v1/chats/")
-        .and_then(|path| path.strip_suffix("/approve"))
-        .and_then(|path| path.split_once("/attentions/"))
-        .filter(|(chat, id)| protocol::valid_id(chat) && protocol::valid_id(id))
-    {
-        if request.method() != &Method::Post {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        let (chat, attention) = (chat.to_owned(), attention.to_owned());
-        let Ok(input) =
-            serde_json::from_reader::<_, protocol::ApproveProposal>(request.as_reader())
-        else {
-            return Ok(api_error(400, "expected a proposal version"));
-        };
-        if input.version == 0 {
-            return Ok(api_error(400, "invalid proposal version"));
-        }
-        use store::proposals::Approval;
-        return Ok(match store.approve_proposal(&chat, &attention, &input)? {
-            Approval::Recorded(decision) => (200, serde_json::to_value(decision)?),
-            Approval::NotFound => api_error(404, "structured proposal not found in this Chat"),
-            Approval::ArchivedChat => archived_chat_error(),
-            Approval::Conflict => api_error(
-                409,
-                "proposal changed or is not available for approval; reload it before deciding",
-            ),
-        });
-    }
-    if let Some((chat, attention)) = path
-        .strip_prefix("/api/v1/chats/")
-        .and_then(|path| path.split_once("/attentions/"))
-        .filter(|(chat, id)| protocol::valid_id(chat) && protocol::valid_id(id))
-    {
-        if request.method() != &Method::Get {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        return Ok(match store.attention(chat, attention)? {
-            Some(attention) => (200, serde_json::to_value(attention)?),
-            None => api_error(404, "Attention not found in this Chat"),
-        });
-    }
-    if let Some(chat_id) = path
-        .strip_prefix("/api/v1/chats/")
-        .and_then(|path| path.strip_suffix("/attentions"))
-        .filter(|id| protocol::valid_id(id))
-    {
-        if request.method() != &Method::Get {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        return Ok((
-            200,
-            serde_json::to_value(store.attentions(chat_id, false)?)?,
-        ));
-    }
-    if let Some(chat_id) = path
-        .strip_prefix("/api/v1/chats/")
-        .and_then(|path| path.strip_suffix("/notifications"))
-        .filter(|id| protocol::valid_id(id))
-    {
-        if request.method() != &Method::Get {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        let Some(before) = page_cursor(query) else {
-            return Ok(api_error(400, "invalid notification cursor"));
-        };
-        return Ok((
-            200,
-            serde_json::to_value(store.notifications(chat_id, before)?)?,
-        ));
-    }
     if path == protocol::ARCHIVED_CHATS_PATH {
         if request.method() != &Method::Get {
             return Ok(api_error(405, "method not allowed"));
         }
         return Ok((200, json!({"chat_ids": store.archived_chats()?})));
     }
-    if let Some((issue, rest)) = path
-        .strip_prefix("/api/v1/issues/")
-        .and_then(|tail| tail.split_once("/deliveries/"))
-        .filter(|(issue, _)| protocol::valid_id(issue))
-    {
-        if request.method() != &Method::Get {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        let after = if query.is_empty() {
-            Some(0)
-        } else {
-            query
-                .strip_prefix("after=")
-                .and_then(|value| value.parse::<i64>().ok())
-                .filter(|n| *n >= 0)
-        };
-        let Some(after) = after else {
-            return Ok(api_error(400, "invalid delivery evidence cursor"));
-        };
-        if let Some(id) = rest.strip_prefix("message/").filter(|id| {
-            protocol::valid_id(id)
-                || id
-                    .strip_prefix("title-change-")
-                    .and_then(|v| v.split_once("%3A").or_else(|| v.split_once(':')))
-                    .is_some_and(|(actor, op)| {
-                        matches!(actor, "owner" | "user") && protocol::valid_id(op)
-                    })
-        }) {
-            if !query.is_empty() {
-                return Ok(api_error(400, "invalid message anchor"));
-            }
-            let id = id.replace("%3A", ":");
-            let resolved = store.issue_delivery_anchor(issue, &id)?;
-            let before = store.activity_anchor_cursor(issue, resolved.as_deref().unwrap_or(&id))?;
-            return Ok((200, json!({"message_id":resolved,"before":before})));
-        }
-        let cohort = rest
-            .strip_prefix("batch/")
-            .map(|seed| (seed, false))
-            .or_else(|| rest.strip_prefix("flush/").map(|seed| (seed, true)));
-        let evidence =
-            if let Some((seed, flush)) = cohort.filter(|(seed, _)| protocol::valid_id(seed)) {
-                store.issue_delivery_batch(issue, seed, after, flush)?
-            } else if let Ok(entry) = rest.parse::<i64>() {
-                store.issue_delivery_evidence(issue, entry, after)?
-            } else {
-                None
-            };
-        return Ok(match evidence {
-            Some(evidence) => (200, serde_json::to_value(evidence)?),
-            None => api_error(404, "Issue delivery not found"),
-        });
-    }
-    let target = path
-        .strip_suffix("/messages")
-        .and_then(|path| {
-            path.strip_prefix("/api/v1/chats/")
-                .map(|id| (id, false))
-                .or_else(|| path.strip_prefix("/api/v1/issues/").map(|id| (id, true)))
-        })
-        .filter(|(id, _)| protocol::valid_id(id));
-    let Some((id, issue)) = target else {
-        return Ok(api_error(404, "endpoint not found"));
-    };
-
-    match request.method() {
-        Method::Get => {
-            let activity =
-                issue && (query == "timeline=activity" || query.starts_with("timeline=activity&"));
-            let delivery_cursor = issue
-                .then(|| {
-                    if activity {
-                        Some(query.strip_prefix("timeline=activity&").unwrap_or(""))
-                    } else if query == "timeline=deliveries" {
-                        Some("")
-                    } else {
-                        query.strip_prefix("timeline=deliveries&")
-                    }
-                })
-                .flatten();
-            let Some(before) = page_cursor(delivery_cursor.unwrap_or(query)) else {
-                return Ok(api_error(400, "invalid message cursor"));
-            };
-            if issue {
-                let page = if activity {
-                    store.activity_page(id, before)?
-                } else if delivery_cursor.is_some() {
-                    store.issue_delivery_page(id, before)?
-                } else {
-                    store.issue_messages(id, before)?
-                };
-                return Ok(match page {
-                    Some(mut page) => {
-                        if let Some(preview) = router_agent_preview(router) {
-                            let name = preview.name();
-                            for message in &mut page.messages {
-                                if let Some(protocol::DispatchProvenance::MainChat {
-                                    agent_name: Some(original),
-                                }) = &message.dispatch_provenance
-                                    && original == name
-                                {
-                                    message.agent_link =
-                                        Some(protocol::AgentDefinitionLink::Router {
-                                            name: name.to_owned(),
-                                        });
-                                    message.agent_preview = Some(Box::new(preview.clone()));
-                                }
-                            }
-                        }
-                        (200, serde_json::to_value(page)?)
-                    }
-                    None => api_error(404, "Issue not found"),
-                });
-            }
-            Ok(match store.messages(id, before)? {
-                Some(page) => (200, serde_json::to_value(page)?),
-                None => unknown_chat_error(),
-            })
-        }
-        Method::Post => {
-            let id = id.to_owned();
-            let Some(bytes) = request_bytes(request)? else {
-                return Ok(api_error(413, "message request too large"));
-            };
-            let Ok(message) = serde_json::from_slice::<SendMessage>(&bytes) else {
-                return Ok(api_error(400, "expected operation_id and text"));
-            };
-            if !protocol::valid_id(&message.operation_id)
-                || (message.text.trim().is_empty() && message.attachment_ids.is_empty())
-            {
-                return Ok(api_error(
-                    400,
-                    "valid operation ID and message text required",
-                ));
-            }
-            if message
-                .reply_to
-                .as_ref()
-                .is_some_and(|id| !protocol::valid_id(id))
-            {
-                return Ok(api_error(400, "valid reply message ID required"));
-            }
-            if !message.attachment_ids.is_empty() && (issue || id != "main") {
-                return Ok(api_error(400, "File uploads require the main Chat"));
-            }
-            let accepted = if issue {
-                let Some(accepted) = store.post_issue_message(&id, &message)? else {
-                    return Ok(api_error(404, "Issue or assigned Task not found"));
-                };
-                accepted
-            } else {
-                let client = request
-                    .headers()
-                    .iter()
-                    .find(|h| h.field.equiv("X-Tend-Chat-Client"))
-                    .map(|h| h.value.as_str());
-                store.accept_from_client(&id, &message, client)?
-            };
-            match accepted {
-                Accepted::Received(receipt) => Ok((200, serde_json::to_value(receipt)?)),
-                Accepted::Conflict => Ok(api_error(
-                    409,
-                    "operation ID is already used for a different message",
-                )),
-                Accepted::InvalidAttachment => {
-                    Ok(api_error(400, "Unknown or duplicate Chat attachment"))
-                }
-                Accepted::InvalidReply => Ok(api_error(
-                    404,
-                    "Quoted message not found in this conversation",
-                )),
-                Accepted::UnknownChat => Ok(unknown_chat_error()),
-                Accepted::ArchivedChat => Ok(archived_chat_error()),
-            }
-        }
-        _ => Ok(api_error(405, "method not allowed")),
-    }
+    Ok(api_error(404, "endpoint not found"))
 }
 
 fn unknown_chat_error() -> (u16, Value) {

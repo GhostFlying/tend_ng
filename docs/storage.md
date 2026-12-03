@@ -59,7 +59,9 @@ Runner 按自身身份读取已分配的待投递任务。建议空查询只读�
 
 用同一组 fixture 在 devcontainer 对照日常通信与多 Runner 重连补传。补传期间读取看板、提交 Chat 和 Attention 答复，并上传交付原件。再增加历史量核对本页读取的查询次数和扫描范围。分别观察用户请求延迟、写连接排队、事务执行与提交时间，同时核对原结果、工作区可释放证据及重复回执。性能验证使用预期部署的持久化配置。若持久回执承诺在断电后仍可读回，SQLite WAL 的测试基线使用 `synchronous=FULL`。 [SQLite 提交持久性](https://sqlite.org/pragma.html#pragma_synchronous)
 
-Server 的 Runner 同步由独立的有界队列处理，文件传输和 rollout 也各有处理入口。启用 `TEND_SQLITE_TIMING=1` 可以分别观察 Chat 收件、Attention 结算和 Runner 同步的写锁等待、事务体与提交耗时。前台连接在短事务争用期间按较短的间隔重试。 [一期补传负载结果](plans/phase-one-closeout.md#一期验收结果)
+Server HTTP/1 接入使用两个 I/O 线程，每个连接依次处理请求。传输层最多保留 128 个连接，头部或网络 I/O 等待上限为 30 秒。连接满时，在读取请求头前关闭新连接。识别为前台的连接（含 keep-alive）最多占用 96 个名额，普通请求有 4 个独立的 Store worker 和 8 个排队位置，超限返回 503。响应按 32 KiB 分块向容量为 1 的通道写入。有效 Bearer 的 Runner 同步绕过前台池，沿用 2 个 worker 和 8 个队列位置。Runner 可在前台读取慢请求体、等待 SQLite 或写慢响应期间接入。已发投递与无需刷新的心跳可以按原有只读快照返回，首次投递或需要刷新时间的心跳仍需取得实际写锁。 [本地隔离验收](../tests/e2e/http_dispatch.py)
+
+文件传输和 rollout 也各有处理入口。启用 `TEND_SQLITE_TIMING=1` 可以分别观察 Chat 收件、Attention 结算和 Runner 同步的写锁等待、事务体与提交耗时。前台连接在短事务争用期间按较短的间隔重试。 [一期补传负载结果](plans/phase-one-closeout.md#一期验收结果)
 
 如果批次有界、读查询有索引且事务已经足够短，预期负载下仍反复发生跨 Issue 写入排队并拖慢用户的 Chat 或 Attention 写操作，再用同一负载评估 Server 切换 PostgreSQL。PostgreSQL 可以并发更新互不冲突的行，Runner 的本地存储独立选型。 [PostgreSQL 行锁](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)
 

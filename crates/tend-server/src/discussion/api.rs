@@ -1,4 +1,5 @@
 use super::{Service, normalized_pull};
+use crate::http::Request;
 use crate::{
     api_error, json_response, request_bytes,
     store::{
@@ -8,8 +9,8 @@ use crate::{
 };
 use anyhow::Result;
 use protocol::{
-    CreateDiscussion, DISCUSSIONS_PATH, DiscussionQuickRequest, DiscussionReference,
-    DiscussionSend, DiscussionSource, UpdateDiscussion, valid_id,
+    CreateDiscussion, DiscussionQuickRequest, DiscussionReference, DiscussionSend,
+    DiscussionSource, UpdateDiscussion, valid_id,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -21,12 +22,83 @@ use std::{
     },
     thread,
 };
-use tiny_http::{Method, Request};
+use tiny_http::Method;
 
 type Reply = (u16, Value);
 
-pub(super) fn serve(service: &Arc<Service>, db: &Path) -> Result<SyncSender<Request>> {
-    let (sender, receiver) = mpsc::sync_channel::<Request>(16);
+pub(crate) enum Endpoint {
+    List,
+    Create,
+    Candidates,
+    Workspaces,
+    Chat(String, ChatAction),
+    Method,
+    Missing,
+}
+
+pub(crate) enum ChatAction {
+    Detail,
+    Update,
+    AddRef,
+    RemoveRef,
+    Draft,
+    RequestDraft,
+    Handoff,
+    RequestHandoff,
+    Send,
+    Method,
+    Missing,
+}
+
+impl Endpoint {
+    pub fn parse(method: &Method, rest: &str) -> (Self, bool) {
+        use ChatAction::{
+            AddRef, Detail, Draft, Handoff, Missing, RemoveRef, RequestDraft, RequestHandoff, Send,
+            Update,
+        };
+        match rest {
+            "" => {
+                return match method {
+                    Method::Get => (Self::List, true),
+                    Method::Post => (Self::Create, true),
+                    _ => (Self::Method, false),
+                };
+            }
+            "/candidates" | "/workspaces" => {
+                return match method {
+                    Method::Get if rest == "/candidates" => (Self::Candidates, true),
+                    Method::Get => (Self::Workspaces, true),
+                    // The original Cookie policy also accepted PATCH for these reserved chat IDs.
+                    method => (Self::Method, method == &Method::Patch),
+                };
+            }
+            _ => {}
+        }
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        let (chat, action) = rest.split_once('/').unwrap_or((rest, ""));
+        if !valid_id(chat) {
+            return (Self::Missing, false);
+        }
+        let endpoint = match (action, method) {
+            ("", Method::Get) => Detail,
+            ("", Method::Patch) => Update,
+            ("references", Method::Post) => AddRef,
+            ("references", Method::Delete) => RemoveRef,
+            ("draft", Method::Get) => Draft,
+            ("draft", Method::Post) => RequestDraft,
+            ("handoff", Method::Get) => Handoff,
+            ("handoff", Method::Post) => RequestHandoff,
+            ("handoffs", Method::Post) => Send,
+            ("" | "references" | "draft" | "handoff" | "handoffs", _) => ChatAction::Method,
+            _ => Missing,
+        };
+        let cookie = !rest.ends_with('/') && !matches!(endpoint, ChatAction::Method | Missing);
+        (Self::Chat(chat.to_owned(), endpoint), cookie)
+    }
+}
+
+pub(super) fn serve(service: &Arc<Service>, db: &Path) -> Result<SyncSender<(Request, Endpoint)>> {
+    let (sender, receiver) = mpsc::sync_channel::<(Request, Endpoint)>(16);
     let receiver = Arc::new(Mutex::new(receiver));
     for _ in 0..3 {
         let rx = Arc::clone(&receiver);
@@ -36,9 +108,11 @@ pub(super) fn serve(service: &Arc<Service>, db: &Path) -> Result<SyncSender<Requ
         thread::spawn(move || {
             loop {
                 let request = rx.lock().expect("Discussion API queue").recv();
-                let Ok(mut request) = request else { return };
-                let (status, body) =
-                    handle(&service, &mut store, &mut request).unwrap_or_else(|error| {
+                let Ok((mut request, endpoint)) = request else {
+                    return;
+                };
+                let (status, body) = handle(&service, &mut store, &mut request, endpoint)
+                    .unwrap_or_else(|error| {
                         eprintln!("Discussion API: {error:#}");
                         api_error(500, "Server could not process the Discussion request")
                     });
@@ -51,27 +125,27 @@ pub(super) fn serve(service: &Arc<Service>, db: &Path) -> Result<SyncSender<Requ
     Ok(sender)
 }
 
-fn handle(service: &Service, store: &mut Store, request: &mut Request) -> Result<Reply> {
-    let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
+fn handle(
+    service: &Service,
+    store: &mut Store,
+    request: &mut Request,
+    endpoint: Endpoint,
+) -> Result<Reply> {
+    let query = request.query();
     let values: std::collections::HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
         .into_owned()
         .collect();
-    let rest = path
-        .strip_prefix(DISCUSSIONS_PATH)
-        .unwrap_or_default()
-        .to_owned();
-    let method = request.method().clone();
-    if rest.is_empty() {
-        return match method {
-            Method::Get => {
-                let archived = match values.get("archived").map(String::as_str) {
-                    None | Some("false") => false,
-                    Some("true") => true,
-                    Some(_) => return Ok(api_error(400, "archived must be true or false")),
-                };
-                Ok(ok(json!({"discussions":store.discussion_list(archived)?})))
-            }
-            Method::Post => match input::<CreateDiscussion>(request)? {
+    let (chat, action) = match endpoint {
+        Endpoint::List => {
+            let archived = match values.get("archived").map(String::as_str) {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(_) => return Ok(api_error(400, "archived must be true or false")),
+            };
+            return Ok(ok(json!({"discussions":store.discussion_list(archived)?})));
+        }
+        Endpoint::Create => {
+            return match input::<CreateDiscussion>(request)? {
                 Ok(input)
                     if valid_id(&input.operation_id)
                         && input.title.as_deref().is_none_or(valid_title) =>
@@ -83,67 +157,57 @@ fn handle(service: &Service, store: &mut Store, request: &mut Request) -> Result
                 }
                 Ok(_) => Ok(api_error(400, "Valid operation ID and title required")),
                 Err(reply) => Ok(reply),
-            },
-            _ => Ok(method_error()),
-        };
-    }
-    if rest == "/candidates" {
-        if method != Method::Get {
-            return Ok(method_error());
+            };
         }
-        let q = values.get("q").map_or("", String::as_str);
-        let target = values.get("target").is_some_and(|v| v == "true");
-        return Ok(ok(store.discussion_candidates(q, target)?));
-    }
-    if rest == "/workspaces" {
-        if method != Method::Get {
-            return Ok(method_error());
+        Endpoint::Candidates => {
+            let q = values.get("q").map_or("", String::as_str);
+            let target = values.get("target").is_some_and(|v| v == "true");
+            return Ok(ok(store.discussion_candidates(q, target)?));
         }
-        let Some(issue) = values
-            .get("issue")
-            .map(|id| store.resolve_issue(id))
-            .transpose()?
-            .flatten()
-        else {
-            return Ok(api_error(404, "Issue not found"));
-        };
-        if store.discussion_issue_ref(&issue)?.is_none() {
-            return Ok(api_error(404, "Issue not found"));
-        }
-        let choices = store
-            .workspace_choices(&issue)?
-            .into_iter()
-            .flat_map(|choice| {
-                let status = match (&choice.runner, &choice.host, &choice.url, &service.settings) {
-                    (None, _, _, _) => "workspace_not_assigned",
-                    (_, _, _, None) => "server_host_not_configured",
-                    (_, Some(host), _, Some(settings)) if *host != settings.host_id => {
-                        "different_host"
-                    }
-                    (_, _, None, _) => "runner_inspection_not_configured",
-                    _ => "check_on_selection",
-                };
-                let entries = choice.repos.clone();
-                entries.into_iter().map(move |repo| {
-                    json!({"task_id":choice.task,"issue_id":choice.issue,
+        Endpoint::Workspaces => {
+            let Some(issue) = values
+                .get("issue")
+                .map(|id| store.resolve_issue(id))
+                .transpose()?
+                .flatten()
+            else {
+                return Ok(api_error(404, "Issue not found"));
+            };
+            if store.discussion_issue_ref(&issue)?.is_none() {
+                return Ok(api_error(404, "Issue not found"));
+            }
+            let choices = store
+                .workspace_choices(&issue)?
+                .into_iter()
+                .flat_map(|choice| {
+                    let status =
+                        match (&choice.runner, &choice.host, &choice.url, &service.settings) {
+                            (None, _, _, _) => "workspace_not_assigned",
+                            (_, _, _, None) => "server_host_not_configured",
+                            (_, Some(host), _, Some(settings)) if *host != settings.host_id => {
+                                "different_host"
+                            }
+                            (_, _, None, _) => "runner_inspection_not_configured",
+                            _ => "check_on_selection",
+                        };
+                    let entries = choice.repos.clone();
+                    entries.into_iter().map(move |repo| {
+                        json!({"task_id":choice.task,"issue_id":choice.issue,
                 "title":choice.title,"short_number":choice.number,"repo_id":repo,"status":status})
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
-        return Ok(ok(json!({"choices":choices})));
-    }
-    let Some((chat, route)) = rest
-        .strip_prefix('/')
-        .map(|rest| rest.split_once('/').unwrap_or((rest, "")))
-        .filter(|(chat, _)| valid_id(chat))
-    else {
-        return Ok(api_error(404, "Discussion not found"));
+                .collect::<Vec<_>>();
+            return Ok(ok(json!({"choices":choices})));
+        }
+        Endpoint::Missing => return Ok(api_error(404, "Discussion not found")),
+        Endpoint::Method => return Ok(method_error()),
+        Endpoint::Chat(ref chat, action) => (chat.as_str(), action),
     };
     if !store.is_discussion(chat)? {
         return Ok(api_error(404, "Discussion not found"));
     }
-    match (route, method) {
-        ("", Method::Get) => {
+    match action {
+        ChatAction::Detail => {
             let Some(mut meta) = store.discussion_detail(chat)? else {
                 return Ok(api_error(404, "Discussion not found"));
             };
@@ -157,7 +221,7 @@ fn handle(service: &Service, store: &mut Store, request: &mut Request) -> Result
             meta["execution_configured"] = json!(service.settings.is_some());
             Ok(ok(meta))
         }
-        ("", Method::Patch) => match input::<UpdateDiscussion>(request)? {
+        ChatAction::Update => match input::<UpdateDiscussion>(request)? {
             Ok(input) => match (input.title.as_deref(), input.archived) {
                 (Some(title), None) if valid_title(title) => {
                     if !store.rename_discussion(chat, title)? {
@@ -176,7 +240,7 @@ fn handle(service: &Service, store: &mut Store, request: &mut Request) -> Result
             },
             Err(reply) => Ok(reply),
         },
-        ("references", Method::Post) => match input::<DiscussionSource>(request)? {
+        ChatAction::AddRef => match input::<DiscussionSource>(request)? {
             Ok(source) => {
                 let registered = store.registered_repo_ids()?;
                 let Some(reference) = build_ref(service, store, &registered, source)? else {
@@ -190,18 +254,18 @@ fn handle(service: &Service, store: &mut Store, request: &mut Request) -> Result
             }
             Err(reply) => Ok(reply),
         },
-        ("references", Method::Delete) => {
+        ChatAction::RemoveRef => {
             let Some(id) = values.get("id") else {
                 return Ok(api_error(400, "Reference ID is required"));
             };
             store.remove_discussion_ref(chat, id)?;
             Ok(ok(json!({"id":id})))
         }
-        ("draft", Method::Get) => {
+        ChatAction::Draft => {
             let draft = store.discussion_draft(chat, values.get("id").map(String::as_str))?;
             Ok(ok(json!({"draft_request":draft})))
         }
-        ("draft", Method::Post) => match input::<Value>(request)? {
+        ChatAction::RequestDraft => match input::<Value>(request)? {
             Ok(input) => {
                 let Some(id) = input["operation_id"].as_str().filter(|id| valid_id(id)) else {
                     return Ok(api_error(400, "Valid operation ID required"));
@@ -223,14 +287,14 @@ fn handle(service: &Service, store: &mut Store, request: &mut Request) -> Result
             }
             Err(reply) => Ok(reply),
         },
-        ("handoff", Method::Get) => {
+        ChatAction::Handoff => {
             let operation = values.get("operation_id").map(String::as_str);
             if operation.is_some_and(|id| !valid_id(id)) {
                 return Ok(api_error(400, "Valid handoff operation ID required"));
             }
             Ok(ok(json!(store.quick_handoff(chat, operation)?)))
         }
-        ("handoff", Method::Post) => match input::<DiscussionQuickRequest>(request)? {
+        ChatAction::RequestHandoff => match input::<DiscussionQuickRequest>(request)? {
             Ok(input)
                 if valid_id(&input.operation_id)
                     && input.retry_generation.is_none_or(|n| n > 0) =>
@@ -249,7 +313,7 @@ fn handle(service: &Service, store: &mut Store, request: &mut Request) -> Result
             )),
             Err(reply) => Ok(reply),
         },
-        ("handoffs", Method::Post) => match input::<DiscussionSend>(request)? {
+        ChatAction::Send => match input::<DiscussionSend>(request)? {
             Ok(input)
                 if valid_id(&input.operation_id)
                     && valid_id(&input.draft_id)
@@ -266,8 +330,8 @@ fn handle(service: &Service, store: &mut Store, request: &mut Request) -> Result
             )),
             Err(reply) => Ok(reply),
         },
-        ("references" | "draft" | "handoff" | "handoffs" | "", _) => Ok(method_error()),
-        _ => Ok(api_error(404, "Discussion endpoint not found")),
+        ChatAction::Method => Ok(method_error()),
+        ChatAction::Missing => Ok(api_error(404, "Discussion endpoint not found")),
     }
 }
 

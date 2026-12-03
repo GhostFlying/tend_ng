@@ -1,12 +1,13 @@
 use super::{RuleGate, lock_rules};
+use crate::http::Request;
 use crate::{
     api_error, json_response, request_bytes,
     store::{Store, discussion::Change},
 };
 use anyhow::Result;
 use protocol::{
-    FEISHU_SUGGESTIONS_PATH, FeishuChatIgnoreRequest, FeishuDiscussionRequest,
-    FeishuHandoffRequest, FeishuIgnoreRequest, valid_feishu_chat_id, valid_id,
+    FeishuChatIgnoreRequest, FeishuDiscussionRequest, FeishuHandoffRequest, FeishuIgnoreRequest,
+    valid_feishu_chat_id, valid_id,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ use std::{
     sync::mpsc::{self, SyncSender, TrySendError},
     thread,
 };
-use tiny_http::{Method, Request};
+use tiny_http::Method;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,18 +36,127 @@ struct Settings {
 
 type Reply = (u16, Value);
 
+pub enum Endpoint {
+    Boards,
+    Sync,
+    TodoHandoff(String, String, String),
+    RouterInput(String),
+    ItemAction(String, String, &'static str),
+    Ignored,
+    Board(String),
+    Item(String, String),
+    Rules,
+    RemoveRule(Option<i64>),
+    Settings,
+    Mute(String),
+    RemoveTodo(String, String, String),
+    Ignore(String, String),
+    Legacy,
+    Missing,
+}
+impl Endpoint {
+    pub fn parse(method: &Method, rest: &str) -> (Self, bool) {
+        use Endpoint::*;
+        use Method::{Get, Post};
+        let parts: Vec<_> = rest.trim_start_matches('/').split('/').collect();
+        let (endpoint, cookie) = match (method, parts.as_slice()) {
+            (Get, _) if rest.is_empty() || rest == "/boards" => (Boards, true),
+            (Post, _) if rest == "/sync" => (Sync, true),
+            (_, ["boards", g, "items", i, "todos", t, "handoff"]) => (
+                TodoHandoff(g.to_string(), i.to_string(), t.to_string()),
+                matches!(method, Get | Post)
+                    && valid_feishu_chat_id(g)
+                    && valid_id(i)
+                    && valid_id(t),
+            ),
+            (_, ["handoff-inputs", id]) => {
+                // The legacy suggestion named "handoff-inputs" also matched these actions.
+                let cookie = match *id {
+                    "handoff" => matches!(method, Get | Post),
+                    "ignore" | "discussions" => method == &Post,
+                    _ => false,
+                };
+                (RouterInput(id.to_string()), cookie)
+            }
+            (
+                _,
+                [
+                    "boards",
+                    g,
+                    "items",
+                    i,
+                    action @ ("handoff" | "discussions"),
+                ],
+            ) => {
+                let action = if *action == "handoff" {
+                    "handoff"
+                } else {
+                    "discussions"
+                };
+                (
+                    ItemAction(g.to_string(), i.to_string(), action),
+                    (method == &Post || method == &Get && action == "handoff")
+                        && valid_feishu_chat_id(g)
+                        && valid_id(i),
+                )
+            }
+            (_, _) if rest == "/ignored-chats" => (Ignored, matches!(method, Get | Post)),
+            (Get, ["boards", g]) => {
+                if valid_feishu_chat_id(g) {
+                    (Board(g.to_string()), true)
+                } else {
+                    (Missing, false)
+                }
+            }
+            (Get, ["boards", g, "items", i]) if valid_feishu_chat_id(g) && valid_id(i) => {
+                (Item(g.to_string(), i.to_string()), true)
+            }
+            (Get | Post, ["name-rules"]) => (Rules, true),
+            (Post, ["name-rules", id, "remove"]) => {
+                let id = id.parse().ok().filter(|n| *n > 0);
+                (RemoveRule(id), id.is_some())
+            }
+            (Post, ["settings"]) => (Settings, true),
+            (Post, ["boards", g, "mute"]) if valid_feishu_chat_id(g) => (Mute(g.to_string()), true),
+            (Post, ["boards", g, "items", i, "todos", t, "remove"])
+                if valid_feishu_chat_id(g) && valid_id(i) && valid_id(t) =>
+            {
+                (
+                    RemoveTodo(g.to_string(), i.to_string(), t.to_string()),
+                    true,
+                )
+            }
+            (Post, ["boards", g, "items", i, "ignore"])
+                if valid_feishu_chat_id(g) && valid_id(i) =>
+            {
+                (Ignore(g.to_string(), i.to_string()), true)
+            }
+            (_, [id] | [id, "ignore" | "discussions" | "handoff"]) if valid_id(id) => {
+                let cookie = match parts.get(1) {
+                    None => method == &Get,
+                    Some(&"handoff") => matches!(method, Get | Post),
+                    _ => method == &Post,
+                };
+                (if *id == "boards" { Missing } else { Legacy }, cookie)
+            }
+            _ => (Missing, false),
+        };
+        (endpoint, cookie && !rest.starts_with("//"))
+    }
+}
+
 pub fn serve(
     db: &Path,
     owner: Option<String>,
     assessor: Option<String>,
     scan: Option<SyncSender<()>>,
     gate: RuleGate,
-) -> Result<SyncSender<Request>> {
-    let (tx, rx) = mpsc::sync_channel::<Request>(16);
+) -> Result<SyncSender<(Request, Endpoint)>> {
+    let (tx, rx) = mpsc::sync_channel::<(Request, Endpoint)>(16);
     let mut store = Store::open(db)?;
     store.enable_foreground_writes()?;
     thread::spawn(move || {
-        for mut request in rx {
+        for (mut request, endpoint) in rx {
             let (status, body) = handle(
                 &mut store,
                 owner.as_deref(),
@@ -54,6 +164,7 @@ pub fn serve(
                 scan.as_ref(),
                 &gate,
                 &mut request,
+                endpoint,
             )
             .unwrap_or_else(|_| {
                 eprintln!("Feishu suggestions API failed");
@@ -74,16 +185,13 @@ fn handle(
     scan: Option<&SyncSender<()>>,
     gate: &RuleGate,
     request: &mut Request,
+    endpoint: Endpoint,
 ) -> Result<Reply> {
-    let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
+    let query = request.query();
     let query: std::collections::HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
         .into_owned()
         .collect();
     let method = request.method().clone();
-    let rest = path
-        .strip_prefix(FEISHU_SUGGESTIONS_PATH)
-        .unwrap_or_default()
-        .to_owned();
     let limit = match query.get("limit") {
         None => 50,
         Some(limit) => match limit.parse::<usize>() {
@@ -91,7 +199,7 @@ fn handle(
             _ => return Ok(api_error(400, "Invalid board page size")),
         },
     };
-    if (rest == "/boards" || rest.is_empty()) && method == Method::Get {
+    if matches!(endpoint, Endpoint::Boards) {
         let before = if let Some(raw) = query.get("before") {
             let mut values = raw.splitn(3, ':');
             let (Some(priority @ 0..=2), Some(at), Some(chat)) = (
@@ -126,7 +234,7 @@ fn handle(
         );
         return Ok((200, body));
     }
-    if rest == "/sync" && method == Method::Post {
+    if matches!(endpoint, Endpoint::Sync) {
         let Some(scan) = scan else {
             return Ok(api_error(409, "Feishu scanning is not configured"));
         };
@@ -138,8 +246,7 @@ fn handle(
     let Some(owner) = owner else {
         return Ok(api_error(404, "Feishu suggestions are not configured"));
     };
-    let parts: Vec<_> = rest.trim_start_matches('/').split('/').collect();
-    if let ["boards", group, "items", item, "todos", todo, "handoff"] = parts.as_slice() {
+    if let Endpoint::TodoHandoff(ref group, ref item, ref todo) = endpoint {
         if !valid_feishu_chat_id(group) || !valid_id(item) || !valid_id(todo) {
             return Ok(invalid());
         }
@@ -179,7 +286,7 @@ fn handle(
             _ => api_error(405, "Use GET or POST"),
         });
     }
-    if let ["handoff-inputs", message] = parts.as_slice() {
+    if let Endpoint::RouterInput(ref message) = endpoint {
         if !valid_id(message) {
             return Ok(invalid());
         }
@@ -210,18 +317,11 @@ fn handle(
             _ => api_error(405, "Use GET or POST"),
         });
     }
-    if let [
-        "boards",
-        group,
-        "items",
-        item,
-        action @ ("handoff" | "discussions"),
-    ] = parts.as_slice()
-    {
+    if let Endpoint::ItemAction(ref group, ref item, action) = endpoint {
         if !valid_feishu_chat_id(group) || !valid_id(item) {
             return Ok(api_error(400, "Invalid group or board item identifier"));
         }
-        return match (*action, method) {
+        return match (action, method) {
             ("discussions", Method::Post) => {
                 let req = match input::<FeishuDiscussionRequest>(request)? {
                     Ok(req) => req,
@@ -270,7 +370,7 @@ fn handle(
             _ => Ok(api_error(405, "Method not allowed")),
         };
     }
-    if rest == "/ignored-chats" {
+    if matches!(endpoint, Endpoint::Ignored) {
         return match method {
             Method::Get => Ok((
                 200,
@@ -300,8 +400,8 @@ fn handle(
     if before.is_some_and(|id| Store::board_item_cursor(id).is_none()) {
         return Ok(api_error(400, "Invalid item page cursor"));
     }
-    match (method, parts.as_slice()) {
-        (Method::Get, ["boards", chat]) if valid_feishu_chat_id(chat) => Ok(store
+    match endpoint {
+        Endpoint::Board(ref chat) => Ok(store
             .board_detail(
                 query.get("view").is_some_and(|v| v == "personal"),
                 owner,
@@ -313,9 +413,7 @@ fn handle(
                 || api_error(404, "Feishu board not found"),
                 |board| (200, board),
             )),
-        (Method::Get, ["boards", chat, "items", id])
-            if valid_feishu_chat_id(chat) && valid_id(id) =>
-        {
+        Endpoint::Item(ref chat, ref id) => {
             let before_revision = match query.get("before_revision") {
                 None => None,
                 Some(raw) => match raw.parse::<i64>() {
@@ -330,8 +428,10 @@ fn handle(
                     |item| (200, item),
                 ))
         }
-        (Method::Get, ["name-rules"]) => Ok((200, json!({"rules":store.list_name_rules(owner)?}))),
-        (Method::Post, ["name-rules"]) => {
+        Endpoint::Rules if method == Method::Get => {
+            Ok((200, json!({"rules":store.list_name_rules(owner)?})))
+        }
+        Endpoint::Rules => {
             let rule = match input::<crate::store::feishu::name_rules::NameRule>(request)? {
                 Ok(rule) => rule,
                 Err(reply) => return Ok(reply),
@@ -342,15 +442,15 @@ fn handle(
             }
             Ok((200, json!({"rules":store.list_name_rules(owner)?})))
         }
-        (Method::Post, ["name-rules", id, "remove"]) => {
-            let Some(id) = id.parse::<i64>().ok().filter(|id| *id > 0) else {
+        Endpoint::RemoveRule(id) => {
+            let Some(id) = id else {
                 return Ok(api_error(400, "Invalid rule ID"));
             };
             let _guard = lock_rules(gate)?;
             store.remove_name_rule(owner, id)?;
             Ok((200, json!({"rules":store.list_name_rules(owner)?})))
         }
-        (Method::Post, ["settings"]) => {
+        Endpoint::Settings => {
             let req = match input::<Settings>(request)? {
                 Ok(req) => req,
                 Err(reply) => return Ok(reply),
@@ -362,7 +462,7 @@ fn handle(
             store.set_member_threshold(owner, req.member_threshold)?;
             Ok((200, json!({"member_threshold":req.member_threshold})))
         }
-        (Method::Post, ["boards", chat, "mute"]) if valid_feishu_chat_id(chat) => {
+        Endpoint::Mute(ref chat) => {
             let req = match input::<Mute>(request)? {
                 Ok(req) => req,
                 Err(reply) => return Ok(reply),
@@ -396,9 +496,7 @@ fn handle(
                 |()| json!({"mute_until_ms":until}),
             ))
         }
-        (Method::Post, ["boards", chat, "items", item, "todos", todo, "remove"])
-            if valid_feishu_chat_id(chat) && valid_id(item) && valid_id(todo) =>
-        {
+        Endpoint::RemoveTodo(ref chat, ref item, ref todo) => {
             let req = match input::<RemoveTodo>(request)? {
                 Ok(req) => req,
                 Err(reply) => return Ok(reply),
@@ -412,9 +510,7 @@ fn handle(
                 |()| json!({"removed":true}),
             ))
         }
-        (Method::Post, ["boards", chat, "items", id, "ignore"])
-            if valid_feishu_chat_id(chat) && valid_id(id) =>
-        {
+        Endpoint::Ignore(ref chat, ref id) => {
             let req = match input::<FeishuIgnoreRequest>(request)? {
                 Ok(req) => req,
                 Err(reply) => return Ok(reply),
@@ -428,14 +524,10 @@ fn handle(
                 |()| json!({"ignored":req.ignored}),
             ))
         }
-        (_, [id] | [id, "ignore" | "discussions" | "handoff"])
-            if valid_id(id) && *id != "boards" =>
-        {
-            Ok(api_error(
-                410,
-                "This legacy Feishu suggestion has been cleared. Open the group boards.",
-            ))
-        }
+        Endpoint::Legacy => Ok(api_error(
+            410,
+            "This legacy Feishu suggestion has been cleared. Open the group boards.",
+        )),
         _ => Ok(api_error(404, "Feishu board endpoint not found")),
     }
 }

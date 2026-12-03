@@ -1,6 +1,6 @@
 mod agent;
 pub(crate) use agent::{ASSESSMENT_PROMPT, assessment_input_digest};
-mod api;
+pub(crate) mod api;
 mod board_scan;
 mod context;
 pub(crate) mod evidence;
@@ -11,6 +11,7 @@ mod issue_groups;
 pub(crate) mod locator;
 pub(crate) mod provider_process;
 
+use crate::http::Request;
 use crate::store::{Store, feishu::FeishuMessage};
 use anyhow::{Context, Result, ensure};
 use protocol::{FeishuEvidence, FeishuMentionBinding, FeishuPerson, FeishuSource};
@@ -28,7 +29,6 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tiny_http::Request;
 
 const DAY: i64 = 86_400;
 const OVERLAP: i64 = 15 * 60;
@@ -99,7 +99,7 @@ pub fn serve(
     groups_config: Option<&Path>,
     db: &Path,
     web_origin: Option<&str>,
-) -> Result<SyncSender<Request>> {
+) -> Result<SyncSender<(Request, api::Endpoint)>> {
     spawn_retention(db)?;
     let gate = RuleGate::default();
     let (group_reader, group_app, cq_cli) = if let Some(path) = groups_config {

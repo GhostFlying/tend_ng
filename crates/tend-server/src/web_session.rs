@@ -1,5 +1,6 @@
+use crate::http::Request;
 use crate::{
-    api_error, artifacts, json_response, request_bytes,
+    api_error, json_response, request_bytes,
     store::{Store, web_sessions::Digest},
 };
 use anyhow::{Result, anyhow, ensure};
@@ -8,7 +9,7 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
-use tiny_http::{Header, Method, Request, Response, ResponseBox};
+use tiny_http::{Header, Method, Response, ResponseBox};
 use url::Url;
 
 pub(crate) const PATH: &str = "/api/v1/web/session";
@@ -53,7 +54,7 @@ impl Sessions {
 
     fn entry(&self, request: &Request) -> Option<Entry> {
         // A remote plaintext client cannot claim to be our TLS terminator.
-        if !request.remote_addr()?.ip().to_canonical().is_loopback() {
+        if !request.remote_addr().ip().to_canonical().is_loopback() {
             return None;
         }
         let host = single_header(request, "Host")?;
@@ -72,13 +73,14 @@ impl Sessions {
         store: &Store,
         request: &Request,
         auth: &str,
+        cookie: bool,
     ) -> Result<Option<ResponseBox>> {
         match bearer(request, auth) {
             Some(true) => return Ok(None),
             Some(false) => return Ok(Some(error(401, "valid Tend token required")?)),
             None => {}
         }
-        if !web_route(request.method(), request.url()) {
+        if !cookie {
             return Ok(Some(error(401, "valid Tend token required")?));
         }
         let Some(entry) = self.entry(request) else {
@@ -292,190 +294,6 @@ fn single_header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str
         .filter(|header| header.field.equiv(name));
     let value = values.next()?;
     values.next().is_none().then(|| value.value.as_str())
-}
-
-fn web_route(method: &Method, url: &str) -> bool {
-    let path = url.split('?').next().unwrap_or_default();
-    if method == &Method::Get {
-        if matches!(
-            path,
-            protocol::ISSUE_BOARD_PATH
-                | protocol::TOP_LEVEL_BOARD_PATH
-                | protocol::ISSUE_BOARD_VIEW_PATH
-                | protocol::EXECUTION_HOSTS_PATH
-                | protocol::TOKEN_OVERVIEW_PATH
-                | protocol::IMPLEMENTATION_USAGE_PATH
-                | "/api/v1/runners"
-                | "/api/v1/agents"
-        ) {
-            return true;
-        }
-        if protocol::rollout_id(url).is_some()
-            || matches!(
-                artifacts::Endpoint::parse(url),
-                Some(artifacts::Endpoint::Download(_))
-            )
-        {
-            return true;
-        }
-    }
-    let Some(path) = path.strip_prefix("/api/v1/") else {
-        return false;
-    };
-    let segments: Vec<_> = path.split('/').collect();
-    let valid = |id: &str| protocol::valid_id(id);
-    let issue = |id: &str| {
-        valid(id)
-            || id
-                .strip_prefix("%23")
-                .is_some_and(|n| protocol::parse_issue_number(n).is_some())
-    };
-    match (method, segments.as_slice()) {
-        (Method::Put, ["chats", "main", "uploads", key]) => valid(key),
-        (Method::Get, ["maintenance-suggestions"]) => true,
-        (Method::Get, ["maintenance-suggestions", id])
-        | (
-            Method::Post,
-            [
-                "maintenance-suggestions",
-                id,
-                "ignore" | "discussions" | "handoff",
-            ],
-        ) => valid(id),
-        (Method::Get | Method::Post, ["feishu-suggestions", "name-rules"]) => true,
-        (Method::Post, ["feishu-suggestions", "name-rules", id, "remove"]) => {
-            id.parse::<i64>().is_ok_and(|i| i > 0)
-        }
-        (Method::Get, ["feishu-suggestions"])
-        | (Method::Post, ["feishu-suggestions", "sync" | "settings"]) => true,
-        (
-            Method::Post,
-            [
-                "feishu-suggestions",
-                "boards",
-                chat,
-                "items",
-                item,
-                "todos",
-                todo,
-                "remove",
-            ],
-        )
-        | (
-            Method::Get | Method::Post,
-            [
-                "feishu-suggestions",
-                "boards",
-                chat,
-                "items",
-                item,
-                "todos",
-                todo,
-                "handoff",
-            ],
-        ) => protocol::valid_feishu_chat_id(chat) && valid(item) && valid(todo),
-        (Method::Post, ["feishu-suggestions", "boards", chat, "mute"])
-        | (Method::Get, ["feishu-suggestions", "boards", chat]) => {
-            protocol::valid_feishu_chat_id(chat)
-        }
-        (Method::Get, ["feishu-suggestions", "boards", chat, "items", item])
-        | (
-            Method::Post,
-            [
-                "feishu-suggestions",
-                "boards",
-                chat,
-                "items",
-                item,
-                "ignore",
-            ],
-        ) => protocol::valid_feishu_chat_id(chat) && valid(item),
-        (Method::Get | Method::Post, ["feishu-suggestions", "ignored-chats"]) => true,
-        (Method::Get, ["feishu-suggestions", id] | ["feishu-suggestions", id, "handoff"])
-        | (
-            Method::Post,
-            [
-                "feishu-suggestions",
-                id,
-                "ignore" | "discussions" | "handoff",
-            ],
-        ) => valid(id),
-        (
-            Method::Get,
-            [
-                "feishu-suggestions",
-                "boards",
-                group,
-                "items",
-                item,
-                "handoff",
-            ],
-        )
-        | (
-            Method::Post,
-            [
-                "feishu-suggestions",
-                "boards",
-                group,
-                "items",
-                item,
-                "discussions" | "handoff",
-            ],
-        ) => protocol::valid_feishu_chat_id(group) && valid(item),
-        (Method::Get | Method::Post, ["discussions"]) => true,
-        (Method::Get, ["discussions", "workspaces" | "candidates"]) => true,
-        (Method::Get | Method::Patch, ["discussions", id])
-        | (Method::Get | Method::Post, ["discussions", id, "draft" | "handoff"])
-        | (Method::Post | Method::Delete, ["discussions", id, "references"])
-        | (Method::Post, ["discussions", id, "handoffs"]) => valid(id),
-        (
-            Method::Get,
-            [
-                "chats",
-                id,
-                "messages" | "notifications" | "attentions" | "issues",
-            ],
-        )
-        | (Method::Post, ["chats", id, "messages"]) => valid(id),
-        (Method::Get, ["chats", id, "attentions", attention])
-        | (Method::Post, ["chats", id, "attentions", attention, "approve"]) => {
-            valid(id) && valid(attention)
-        }
-        (Method::Get, ["issues", id])
-        | (
-            Method::Get,
-            [
-                "issues",
-                id,
-                "messages" | "overview" | "attention-replies" | "token-usage" | "title-history",
-            ],
-        )
-        | (
-            Method::Post,
-            [
-                "issues",
-                id,
-                "messages" | "start" | "state" | "backlog" | "feishu-group",
-            ],
-        ) => issue(id),
-        (Method::Get, ["issues", id, "deliveries", entry]) => {
-            issue(id) && entry.parse::<i64>().is_ok_and(|seq| seq > 0)
-        }
-        (
-            Method::Get,
-            [
-                "issues",
-                id,
-                "deliveries",
-                "batch" | "flush" | "message",
-                input,
-            ],
-        ) => issue(id) && valid(input),
-        (Method::Post, ["issues", id, "attentions", attention, "answer"]) => {
-            issue(id) && valid(attention)
-        }
-        _ => false,
-    }
 }
 
 fn empty() -> Response<std::io::Empty> {

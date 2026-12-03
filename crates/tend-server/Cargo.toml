@@ -25,6 +25,12 @@ url = "2.5"
 linkify = "0.10"
 pulldown-cmark.workspace = true
 regex = "1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
+tokio-stream = "0.1"
+tokio-io-timeout = "1"
 
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["backup", "functions"] }

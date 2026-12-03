@@ -1,3 +1,4 @@
+use crate::http::Request;
 use crate::{json_response, store::Store};
 use anyhow::Result;
 use serde_json::json;
@@ -12,7 +13,7 @@ use std::{
     thread,
     time::Duration,
 };
-use tiny_http::{Header, Method, Request, Response, ResponseBox};
+use tiny_http::{Header, Method, Response, ResponseBox};
 
 pub enum Endpoint {
     Download(String),
