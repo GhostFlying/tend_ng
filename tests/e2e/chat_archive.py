@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 
 from chat import server, wait_for
+from issue_feishu_groups import fixture_process_lifetime
 
 WEB = Path(__file__).resolve().parents[2] / "web"
 ARCHIVED = ["legacy-a", "legacy-b", "legacy-c"]
@@ -74,9 +75,9 @@ def seed_archives(root):
         return db.execute("SELECT * FROM chat_messages ORDER BY seq").fetchall()
 
 
-def exercise(root, args):
+def exercise(root, args, pass_fds):
     env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": "chat-archive-fixture"}
-    with server(args.server, root, env):
+    with server(args.server, root, env, pass_fds=pass_fds):
         pass
     original_rows = seed_archives(root)
 
@@ -108,7 +109,7 @@ def exercise(root, args):
                     for table in ("archived_chats", "chat_messages", "router_inputs", "router_threads",
                                   "discussions", "issue_messages", "chat_artifacts")]
 
-    with server(args.server, root, env, web_dir=WEB / "dist" if args.web else None) as address:
+    with server(args.server, root, env, pass_fds=pass_fds, web_dir=WEB / "dist" if args.web else None) as address:
         archive_list = {"chat_ids": ARCHIVED}
         assert call("chats/archived") == cli("chat", "list", "--archived") == archive_list
         assert all(read(id)["chat_kind"] == "archived" for id in ARCHIVED)
@@ -169,7 +170,7 @@ def exercise(root, args):
             receipt = cli("chat", "send", id, "A registered Discussion still accepts input.")
             assert any(row["id"] == receipt["message_id"] for row in read(id)["messages"])
 
-    with server(args.server, root, env) as address:
+    with server(args.server, root, env, pass_fds=pass_fds) as address:
         assert call("chats/archived") == archive_list
         assert read("legacy-a")["messages"] == page and read("legacy-c")["messages"] == queued
         with closing(sqlite3.connect(root / "server.sqlite")) as db:
@@ -183,7 +184,7 @@ def exercise(root, args):
             assert db.execute("SELECT chat_id, outcome FROM router_inputs WHERE report_id='pending-report'").fetchall() == [
                 ("legacy-a", "completed")]
     snapshot = tables()
-    with server(args.server, root, env) as address:
+    with server(args.server, root, env, pass_fds=pass_fds) as address:
         assert call("chats/archived") == archive_list
         assert tables() == snapshot
 
@@ -194,8 +195,8 @@ def main():
     parser.add_argument("cli", type=lambda value: Path(value).resolve())
     parser.add_argument("--web", action="store_true")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="tend-chat-archive-") as temporary:
-        exercise(Path(temporary), args)
+    with tempfile.TemporaryDirectory(prefix="tend-chat-archive-") as temporary, fixture_process_lifetime() as pass_fds:
+        exercise(Path(temporary), args, pass_fds)
     print("PASS reopened three ordinary Chats, preserved original history and pending delivery, and rejected new sends")
 
 
