@@ -168,7 +168,11 @@ def exercise(root, args, pass_fds):
         # Archived Discussions retain their separate, list-only archive contract.
         for id in ("saved-discussion", "filed-discussion"):
             receipt = cli("chat", "send", id, "A registered Discussion still accepts input.")
-            assert any(row["id"] == receipt["message_id"] for row in read(id)["messages"])
+            # The fixture accepts Discussion input and has no Discussion App Server.
+            # Let its recorded outcome settle before taking the restart snapshot.
+            wait_for(lambda: read(id)["messages"],
+                     lambda rows: any(row["id"] == receipt["message_id"] and row.get("router_state") == "failed"
+                                      for row in rows))
 
     with server(args.server, root, env, pass_fds=pass_fds) as address:
         assert call("chats/archived") == archive_list
