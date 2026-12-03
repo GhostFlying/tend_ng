@@ -92,8 +92,9 @@ impl Store {
         } else {
             let operation_id = operation_key(binding, &input.event_id, "input");
             let feedback = match &input.kind {
+                IncomingKind::TelegramUpdate { .. } => anyhow::bail!("unresolved Telegram update"),
                 IncomingKind::Ignore => String::new(),
-                IncomingKind::Unsupported { reason } => reason.clone(),
+                IncomingKind::Unsupported { reason, .. } => reason.clone(),
                 IncomingKind::LocalNotice { text } => text.clone(),
                 IncomingKind::Message {
                     text,
@@ -133,6 +134,21 @@ impl Store {
                             "Tend 没有受理这条消息，请核对引用或附件。".to_owned()
                         }
                     }
+                }
+                IncomingKind::NewTelegramIssue(session) => {
+                    let feedback = super::telegram_topics::new_session(
+                        &tx,
+                        binding,
+                        &input.event_id,
+                        session,
+                    )?;
+                    board::refresh(&tx)?;
+                    feedback
+                }
+                IncomingKind::TelegramRoom(room) => {
+                    super::telegram_topics::intake::accept(&tx, binding, &input.event_id, room)?;
+                    board::refresh(&tx)?;
+                    String::new()
                 }
                 IncomingKind::NewIssueGroup { prompt } => {
                     match binding.split(':').collect::<Vec<_>>().as_slice() {
@@ -195,7 +211,21 @@ impl Store {
                     params![binding, input.event_id, feedback],
                 )?;
                 if !feedback.is_empty() && feedback != "已批准" {
-                    tx.execute("INSERT INTO main_channel_events(binding,kind,detail) VALUES(?1,'notice',?2)",params![binding,feedback])?;
+                    if matches!(
+                        &input.kind,
+                        IncomingKind::Unsupported {
+                            quote_original: true,
+                            ..
+                        }
+                    ) {
+                        let detail = serde_json::to_string(&QuotedNotice {
+                            text: feedback.clone(),
+                            target: input.message_id.clone(),
+                        })?;
+                        tx.execute("INSERT INTO main_channel_events(binding,kind,detail) VALUES(?1,'quoted_notice',?2)",params![binding,detail])?;
+                    } else {
+                        tx.execute("INSERT INTO main_channel_events(binding,kind,detail) VALUES(?1,'notice',?2)",params![binding,feedback])?;
+                    }
                 }
             }
             feedback
@@ -207,7 +237,10 @@ impl Store {
         tx.commit()?;
         if matches!(
             input.kind,
-            IncomingKind::NewIssueGroup { .. } | IncomingKind::Approve { .. }
+            IncomingKind::NewIssueGroup { .. }
+                | IncomingKind::NewTelegramIssue(_)
+                | IncomingKind::TelegramRoom(_)
+                | IncomingKind::Approve { .. }
         ) {
             crate::feishu::wake_issue_groups();
         }
@@ -226,8 +259,15 @@ fn mapped(db: &Connection, binding: &str, external: &str) -> Result<Option<(Stri
 }
 
 #[derive(Serialize, Deserialize)]
+struct QuotedNotice {
+    text: String,
+    target: String,
+}
+
+#[derive(Serialize, Deserialize)]
 enum Content {
     Text(String),
+    QuotedNotice(QuotedNotice),
     Edit { target: String, text: String },
     File { id: String, name: String },
 }
@@ -469,9 +509,14 @@ impl Store {
         };
         let mut parts = Vec::new();
         let mut albums = Vec::new();
-        if kind == "notice" {
+        if matches!(kind.as_str(), "notice" | "quoted_notice") {
+            let detail = detail.context("missing channel notice")?;
             parts.push(SavedPart {
-                content: Content::Text(detail.context("missing channel notice")?),
+                content: if kind == "quoted_notice" {
+                    Content::QuotedNotice(serde_json::from_str(&detail)?)
+                } else {
+                    Content::Text(detail)
+                },
                 telegram_entities: Vec::new(),
                 parent: None,
                 silent: false,
@@ -607,17 +652,20 @@ impl Store {
                 self.fail_channel_part(seq, true)?;
                 continue;
             }
-            let reply_to=match saved.parent {
-                Some(id)=>self.db.query_row("SELECT provider_id FROM main_channel_map WHERE binding=?1 AND message=?2 ORDER BY incoming DESC,rowid LIMIT 1",
+            let reply_to=match (&saved.content, saved.parent) {
+                (Content::QuotedNotice(notice), _) => Some(notice.target.clone()),
+                (_,Some(id))=>self.db.query_row("SELECT provider_id FROM main_channel_map WHERE binding=?1 AND message=?2 ORDER BY incoming DESC,rowid LIMIT 1",
                     params![binding,id],|r|r.get::<_,String>(0)).optional()?,
-                None=>None
+                (_,None)=>None
             };
             let part = match saved.content {
-                Content::Text(text) => Part::Text {
-                    text,
-                    approval_version: saved.version,
-                    telegram_entities: saved.telegram_entities,
-                },
+                Content::Text(text) | Content::QuotedNotice(QuotedNotice { text, .. }) => {
+                    Part::Text {
+                        text,
+                        approval_version: saved.version,
+                        telegram_entities: saved.telegram_entities,
+                    }
+                }
                 Content::Edit { target, text } => Part::Edit {
                     target,
                     text,
@@ -770,6 +818,14 @@ impl Store {
     pub fn skip_channel_edit(&mut self, seq: i64) -> Result<()> {
         self.db.execute("UPDATE main_channel_parts SET state='skipped',error='original message no longer editable',body='{}' WHERE seq=?1",[seq])?;
         Ok(())
+    }
+
+    pub fn skip_rejected_channel_notice(&self, seq: i64, code: i64) -> Result<bool> {
+        Ok(self.db.execute(
+            "UPDATE main_channel_parts SET state='skipped',error=?2,body='{}'
+             WHERE seq=?1 AND state='sending' AND json_type(body,'$.content.QuotedNotice')='object'",
+            params![seq, format!("Telegram rejected quoted notice ({code})")],
+        )? == 1)
     }
 
     pub fn fail_channel_part(&mut self, seq: i64, unknown: bool) -> Result<()> {

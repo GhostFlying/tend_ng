@@ -22,6 +22,7 @@ ISSUE_CHAT_REQUEST = "请整理示例仓库的快速上手指南。"
 CROSS_CHAT_LOOKUP = "Verify cross-chat Issue access "
 ISSUE_CHAT_RELAY = "请让负责指南的 Agent 补一段常见问题。"
 cases["RT create group for example repository"] = {"answer": ""}
+cases["TG create topic from Router"] = {"answer": ""}
 ROUTER_SUBSCRIBE = "Subscribe to demo CI."
 cases[ROUTER_SUBSCRIBE] = {"answer": "I will follow demo CI."}
 CHECK_ISSUE = "Check the finished fixture Issue."
@@ -564,6 +565,14 @@ for line in sys.stdin:
                 assert issue["issue_state"] == "closed" and issue["status"] == "completed"
                 assert issue["issue_id"] == root["id"]
                 answer = case["answer"]
+            elif text == "TG create topic from Router":
+                receipt = decision_tool("tend_create_issue",
+                                        {"title":"TG router","objective":"TG router","create_telegram_topic":True},
+                                        thread_id, turn_id, params["clientUserMessageId"])
+                assert receipt["telegram_topic"]["state"] in {"pending", "active"}, receipt
+                database.execute("INSERT OR REPLACE INTO dispatch_receipts VALUES(?,?)",
+                                 (text, json.dumps(receipt)))
+                database.commit()
             elif text == "RT create group for example repository":
                 receipt = decision_tool("tend_dispatch_issue",
                                         {"title":"RT router","objective":"RT router","repo_ids":["example"],

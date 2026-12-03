@@ -1,12 +1,56 @@
 use crate::store::feishu_realtime::EntryLookup;
+use crate::store::telegram_topics::{NewSession, Reaction, RoomInput};
 use anyhow::Result;
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{Condvar, Mutex},
+    time::Duration,
+};
 
 mod feishu;
 pub(crate) mod markdown;
 mod telegram;
 pub(crate) mod telegram_mirror;
 pub(crate) use telegram::{ALBUM_LIMIT, photo_compatible};
+
+static OUTBOUND: Wake = Wake::new();
+static REACTIONS: Wake = Wake::new();
+static ROOM_INTAKE: Wake = Wake::new();
+
+struct Wake(Mutex<u64>, Condvar);
+
+impl Wake {
+    const fn new() -> Self {
+        Self(Mutex::new(0), Condvar::new())
+    }
+    fn signal(&self) {
+        let mut generation = self.0.lock().unwrap();
+        *generation = generation.wrapping_add(1);
+        self.1.notify_all();
+    }
+    fn wait(&self, observed: &mut u64, timeout: Duration) {
+        let generation = self.0.lock().unwrap();
+        let (generation, _) = self
+            .1
+            .wait_timeout_while(generation, timeout, |n| *n == *observed)
+            .unwrap();
+        *observed = *generation;
+    }
+}
+
+pub(crate) fn wake() {
+    wake_outbound();
+    wake_reactions();
+}
+pub(crate) fn wake_outbound() {
+    OUTBOUND.signal();
+}
+pub(crate) fn wake_reactions() {
+    REACTIONS.signal();
+}
+pub(crate) fn wake_room_intake() {
+    ROOM_INTAKE.signal();
+}
 
 #[derive(Debug)]
 pub(crate) struct IncomingFile {
@@ -22,6 +66,13 @@ pub(crate) enum IncomingKind {
         files: Vec<IncomingFile>,
         individual_reaction: bool,
     },
+    NewTelegramIssue(NewSession),
+    TelegramRoom(RoomInput),
+    TelegramUpdate {
+        raw: serde_json::Value,
+        since_ms: i64,
+        now_ms: i64,
+    },
     NewIssueGroup {
         prompt: String,
     },
@@ -31,6 +82,7 @@ pub(crate) enum IncomingKind {
     },
     Unsupported {
         reason: String,
+        quote_original: bool,
     },
     LocalNotice {
         text: String,
@@ -83,6 +135,40 @@ pub(crate) trait Provider: Send {
     // Include bot identity + user/chat id, never the token.
     fn binding_id(&self) -> String;
     fn receive(&mut self, cursor: Option<&str>) -> Result<Vec<Incoming>>;
+    fn resolve_incoming(
+        &mut self,
+        _event: &mut Incoming,
+        _store: &crate::Store,
+        _binding: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn telegram_forum(&self) -> Option<i64> {
+        None
+    }
+    fn telegram_topics(
+        &mut self,
+        _store: &mut crate::Store,
+        _binding: &str,
+        _db: &std::path::Path,
+        _origin: Option<&str>,
+    ) -> Result<Duration> {
+        Ok(Duration::from_secs(5))
+    }
+    fn telegram_react(&mut self, _action: &Reaction) -> Result<()> {
+        anyhow::bail!("not a Telegram provider")
+    }
+    fn telegram_room_intake(
+        &mut self,
+        _store: &mut crate::Store,
+        _binding: &str,
+        _db: &std::path::Path,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    fn telegram_entries(&mut self, _store: &crate::Store, _binding: &str) -> Result<()> {
+        Ok(())
+    }
     fn send(&mut self, out: &Outgoing) -> Result<Vec<String>>;
     fn send_group_entry(
         &mut self,
@@ -176,6 +262,11 @@ pub(crate) fn prepare(
         .map(|(platform, provider)| (*platform, format!("{platform}:{}", provider.binding_id())))
         .collect();
     store.configure_main_channels(&scope)?;
+    let forum = providers
+        .iter()
+        .zip(&scope)
+        .find_map(|((_, p), (_, binding))| p.telegram_forum().map(|chat| (binding.as_str(), chat)));
+    store.configure_telegram_forum(forum)?;
     let path = path.to_owned();
     let origin = origin.map(str::to_owned);
     Ok(move || {
@@ -183,37 +274,93 @@ pub(crate) fn prepare(
             let path = path.clone();
             let origin = origin.clone();
             spawn_reactions(&path, platform, binding.clone(), provider.reaction_client())?;
-            let mut store = crate::Store::open(&path)?;
+            let mut inbox = crate::Store::open(&path)?;
+            let mut reader = provider.reaction_client();
+            let inbound_path = path.clone();
+            let inbound_binding = binding.clone();
             std::thread::Builder::new()
-                .name("main-chat-channel".to_owned())
+                .name(format!("{platform}-inbound"))
                 .spawn(move || {
                     loop {
-                        let outbound = deliver(
+                        match receive(&mut inbox, &inbound_binding, &inbound_path, reader.as_mut())
+                        {
+                            Ok(()) if platform == "telegram" => (),
+                            Ok(()) => std::thread::sleep(Duration::from_secs(2)),
+                            Err(error) => {
+                                eprintln!("main Chat {platform} inbound: {error}");
+                                std::thread::sleep(Duration::from_secs(5));
+                            }
+                        }
+                    }
+                })?;
+            if platform == "telegram" {
+                for _ in 0..3 {
+                    let mut media = provider.reaction_client();
+                    let mut intake = crate::Store::open(&path)?;
+                    let (media_db, media_binding) = (path.clone(), binding.clone());
+                    std::thread::Builder::new()
+                        .name("telegram-room-intake".into())
+                        .spawn(move || {
+                            let mut observed = 0;
+                            loop {
+                                match media.telegram_room_intake(
+                                    &mut intake,
+                                    &media_binding,
+                                    &media_db,
+                                ) {
+                                    Ok(true) => continue,
+                                    Ok(false) => (),
+                                    Err(error) => eprintln!("Telegram room intake: {error}"),
+                                }
+                                ROOM_INTAKE.wait(&mut observed, Duration::from_secs(1));
+                            }
+                        })?;
+                }
+                let mut topics = provider.reaction_client();
+                let mut store = crate::Store::open(&path)?;
+                let (db, key, origin) = (path.clone(), binding.clone(), origin.clone());
+                std::thread::Builder::new()
+                    .name("telegram-issue-topics".into())
+                    .spawn(move || {
+                        let mut observed = 0;
+                        loop {
+                            let delay = topics
+                                .telegram_topics(&mut store, &key, &db, origin.as_deref())
+                                .unwrap_or_else(|error| {
+                                    eprintln!("Telegram issue topics: {error}");
+                                    Duration::from_secs(5)
+                                });
+                            OUTBOUND.wait(&mut observed, delay);
+                        }
+                    })?;
+            }
+            let mut store = crate::Store::open(&path)?;
+            std::thread::Builder::new()
+                .name(format!("{platform}-outbound"))
+                .spawn(move || {
+                    let mut observed = 0;
+                    loop {
+                        if let Err(error) = deliver(
                             &mut store,
                             &binding,
                             &path,
                             origin.as_deref(),
                             provider.as_mut(),
-                        );
-                        if let Err(error) = &outbound {
+                        ) {
                             eprintln!("main Chat {platform} outbound: {error}");
                         }
-                        let inbound = receive(&mut store, &binding, &path, provider.as_mut());
                         if platform == "feishu"
                             && let Err(error) =
                                 deliver_group_entries(&store, &binding, provider.as_mut())
                         {
                             eprintln!("main Chat Feishu group entry: {error}");
                         }
-                        if let Err(error) = &inbound {
-                            eprintln!("main Chat {platform} inbound: {error}");
+                        if platform == "telegram"
+                            && let Err(error) = provider.telegram_entries(&store, &binding)
+                        {
+                            eprintln!("Telegram Issue entry: {error}");
                         }
-                        let delay = if outbound.is_err() || inbound.is_err() {
-                            5
-                        } else {
-                            2
-                        };
-                        std::thread::sleep(std::time::Duration::from_secs(delay));
+                        OUTBOUND.wait(&mut observed, Duration::from_secs(2));
                     }
                 })?;
         }
@@ -232,7 +379,34 @@ fn spawn_reactions(
     std::thread::Builder::new()
         .name("main-chat-reactions".to_owned())
         .spawn(move || {
+            let mut observed = 0;
             loop {
+                if platform == "telegram" {
+                    match store.next_telegram_reaction(&binding) {
+                        Ok(Some(action)) => {
+                            let result =
+                                store
+                                    .begin_telegram_reaction(&binding, &action)
+                                    .and_then(|send| {
+                                        if send {
+                                            provider.telegram_react(&action)
+                                        } else {
+                                            Ok(())
+                                        }
+                                    });
+                            if let Err(error) = &result {
+                                eprintln!("Telegram Issue reaction: {error}");
+                            }
+                            match store.finish_telegram_reaction(&binding, &action, result.is_ok())
+                            {
+                                Ok(()) => continue,
+                                Err(error) => eprintln!("Telegram Issue reaction receipt: {error}"),
+                            }
+                        }
+                        Ok(None) => (),
+                        Err(error) => eprintln!("Telegram Issue reaction lookup: {error}"),
+                    }
+                }
                 match store.next_processing_reaction(&binding) {
                     Ok(Some(action)) => {
                         let result = provider.set_processing(&action.target, action.add, &|| {
@@ -251,7 +425,7 @@ fn spawn_reactions(
                     Ok(None) => (),
                     Err(error) => eprintln!("main Chat {platform} reaction lookup: {error}"),
                 }
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                REACTIONS.wait(&mut observed, Duration::from_secs(1));
             }
         })?;
     Ok(())
@@ -265,6 +439,7 @@ fn receive(
 ) -> Result<()> {
     let cursor = store.channel_cursor(binding)?;
     for mut event in provider.receive(cursor.as_deref())? {
+        provider.resolve_incoming(&mut event, store, binding)?;
         if let IncomingKind::Message { files, .. } = &event.kind
             && files
                 .iter()
@@ -272,12 +447,14 @@ fn receive(
         {
             event.kind = IncomingKind::Unsupported {
                 reason: "附件名含有路径、控制字符或过长，请重命名并重发。".to_owned(),
+                quote_original: false,
             };
         }
         let mut files = Vec::new();
-        if let IncomingKind::Message {
-            files: incoming, ..
-        } = &event.kind
+        let incoming = match &event.kind {
+            IncomingKind::Message { files, .. } => files.as_slice(),
+            _ => &[],
+        };
         {
             for (i, file) in incoming.iter().enumerate() {
                 let id = operation_key(binding, &event.event_id, &i.to_string());
@@ -285,6 +462,10 @@ fn receive(
             }
         }
         let feedback = store.accept_channel_event(binding, &event, files)?;
+        if matches!(event.kind, IncomingKind::TelegramRoom(_)) {
+            wake_room_intake();
+        }
+        wake();
         provider.accepted(&event, &feedback);
     }
     Ok(())
@@ -348,6 +529,11 @@ fn deliver(
                 }
             }
             Err(error) => {
+                if let Some(code) = telegram::definitive_send_rejection(&error)
+                    && store.skip_rejected_channel_notice(seq, code)?
+                {
+                    continue;
+                }
                 if error.is::<AlbumRejected>() {
                     store.release_channel_album(seq)?;
                     continue;

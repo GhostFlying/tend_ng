@@ -24,19 +24,36 @@ pub(super) fn status(db: &Connection, issue: &str) -> Result<Value> {
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) fn begin_group_create(&self, key: &str, owner: &str, app: &str) -> Result<bool> {
+        Ok(self
+            .begin_group_create_with_title(key, owner, app, None)?
+            .is_some())
+    }
+
+    pub(crate) fn begin_group_create_with_title(
+        &self,
+        key: &str,
+        owner: &str,
+        app: &str,
+        title: Option<&str>,
+    ) -> Result<Option<Option<String>>> {
         let tx = self.db.unchecked_transaction()?;
-        tx.execute("INSERT OR IGNORE INTO issue_group_creation_attempts(key,owner,app,started) VALUES(?,?,?,unixepoch())",[key,owner,app])?;
-        // The provider deduplicates for ten hours. Leave two minutes for identity verification, the
-        // bounded avatar upload and request before the provider receives it.
-        let safe: bool = tx.query_row(
-            "SELECT owner IS ?2 AND app IS ?3 AND unixepoch()-started BETWEEN 0 AND 35879
-            FROM issue_group_creation_attempts WHERE key=?1",
-            [key, owner, app],
-            |r| r.get(0),
-        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO issue_group_creation_attempts(key,owner,app,started,initial_title)
+             VALUES(?,?,?,unixepoch(),?)", params![key,owner,app,title])?;
+        // The provider deduplicates for ten hours. Leave two minutes for identity verification,
+        // avatar upload and creation.
+        let attempt = tx
+            .query_row(
+                "SELECT initial_title FROM issue_group_creation_attempts WHERE key=?1
+             AND owner IS ?2 AND app IS ?3 AND unixepoch()-started BETWEEN 0 AND 35879",
+                [key, owner, app],
+                |r| r.get(0),
+            )
+            .optional()?;
         tx.commit()?;
-        Ok(safe)
+        Ok(attempt)
     }
 
     pub(crate) fn due_review_originals(
@@ -124,6 +141,18 @@ impl Store {
         url: &str,
         groups: Result<&BTreeSet<String>, &str>,
     ) -> Result<()> {
+        // CQ results arrive as a sorted set, so room fences are taken in a
+        // stable order. Wait before opening the short publication transaction.
+        let rooms: Vec<_> = groups
+            .as_ref()
+            .map(|chats| {
+                chats
+                    .iter()
+                    .map(|chat| self.group_room_fence(chat))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let _bindings: Vec<_> = rooms.iter().map(|room| room.lock().unwrap()).collect();
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -268,4 +297,25 @@ pub(crate) fn capture(
         HAVING count(r.source)>0",crate::store::coordination::CONSUMED_INPUTS),
         rusqlite::named_params! {":source":source,":run":run})?;
     Ok(())
+}
+
+/// A live Run can emit commentary before the corresponding steer receipt
+/// reaches us. Treat assigned review steers as possible inputs while it is
+/// live, without changing which inputs count as consumed for a stopped Run.
+pub(in crate::store) fn ordinary_progress(run: &str) -> String {
+    let consumed = super::super::coordination::CONSUMED_INPUTS.replace(":run", run);
+    format!(
+        "NOT EXISTS(
+            WITH candidates(id,pending) AS (
+                SELECT id,0 FROM ({consumed})
+                UNION ALL
+                SELECT s.input_id,1 FROM issue_input_steers s JOIN task_runs live ON live.id=s.run_id
+                WHERE s.run_id={run} AND s.receipt_id IS NULL
+                  AND live.observation->'phase'->>'state'='started'
+            )
+            SELECT 1 FROM candidates c
+            JOIN issue_inputs i ON i.id=c.id AND (i.run_id={run} OR (c.pending AND i.run_id IS NULL))
+            JOIN issue_review_routes origin ON origin.source=coalesce(i.payload->'message'->>'id',i.id)
+        )"
+    )
 }

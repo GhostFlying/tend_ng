@@ -107,6 +107,10 @@ pub(super) fn project_message_source(db: &Connection, message: &mut IssueMessage
     ) {
         return Ok(());
     }
+    if let Some(source) = super::telegram_topics::message_source(db, message)? {
+        message.owner_source = Some(source);
+        return Ok(());
+    }
     super::feishu_groups::project_report_quote(db, message)?;
     message.owner_source = db
         .prepare_cached(

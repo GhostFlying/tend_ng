@@ -115,6 +115,7 @@ impl Wake {
 }
 
 pub(crate) fn wake() {
+    crate::main_channels::wake();
     WAKE.notify();
 }
 
@@ -236,6 +237,9 @@ fn fast_cycle(
     let bot = OnceCell::new();
     let verification = OnceCell::new();
     let mut timeout = RECONCILE;
+    if store.drain_owner_group_commands()? {
+        timeout = timeout.min(Duration::from_secs(2));
+    }
     // Check remote identity only when there is provider work. History and all
     // its pagination run separately, so a slow room cannot occupy this loop.
     let mut groups = store.active_groups()?;
@@ -244,14 +248,29 @@ fn fast_cycle(
         if !g.active && g.review_url.is_some() {
             continue;
         }
-        let navigate = g.review_url.is_none()
-            && g.external_since_ms.is_none()
-            && (periodic
-                || !g.pinned
-                || g.nav_text.as_deref().is_none_or(|text| {
-                    !text.starts_with(&format!("Tend #{} · {}\n", g.number, g.title))
-                }));
-        if g.active && !navigate && !store.has_fast_group_work(&g.id)? {
+        let dedicated =
+            g.creation_key.is_some() && g.review_url.is_none() && g.external_since_ms.is_none();
+        let status = if g.review_url.is_none() && g.external_since_ms.is_none() {
+            Some(store.group_milestone(&g.issue)?)
+        } else {
+            None
+        };
+        let desired = dedicated.then(|| status.as_ref().unwrap().title(60));
+        let nav_text = if let Some(status) = &status {
+            let mut text = status.navigation(origin);
+            for pull in store.issue_pulls(&g.issue)?.unwrap_or_default() {
+                text.push('\n');
+                text.push_str(&pull.url);
+            }
+            Some(text)
+        } else {
+            None
+        };
+        let navigate = nav_text
+            .as_ref()
+            .is_some_and(|text| periodic || !g.pinned || g.nav_text.as_ref() != Some(text));
+        let rename = desired.is_some() && desired != g.synced_title;
+        if g.active && !navigate && !rename && !store.has_fast_group_work(&g.id)? {
             if let Some(retry) = store.group_outbox_retry_delay(&g.id)? {
                 timeout = timeout.min(retry);
             }
@@ -267,6 +286,7 @@ fn fast_cycle(
         }
         if !g.active {
             let sample = store.begin_group_membership_read(&g.id)?;
+            let mut created_title = None;
             let linked = if let Some(chat) = &g.chat {
                 reader
                     .group_check(chat)
@@ -277,23 +297,43 @@ fn fast_cycle(
                     store.group_error(&g.id, Some("bot_identity_unavailable"))?;
                     continue;
                 };
-                if !store.begin_group_create(key, &reader.owner_open_id, app)? {
+                let desired = desired
+                    .as_deref()
+                    .context("missing dedicated group title")?;
+                let Some(initial) = store.begin_group_create_with_title(
+                    key,
+                    &reader.owner_open_id,
+                    app,
+                    Some(desired),
+                )?
+                else {
                     store.group_error(&g.id, Some("creation outcome unknown outside original provider identity or ten-hour retry window; verify and bind the original group"))?;
                     continue;
-                }
+                };
+                // A pre-upgrade attempt may already have created the group
+                // under a title that this binary cannot reconstruct.
+                created_title = initial;
                 reader
-                    .group_create(key, &format!("Tend #{} · {}", g.number, g.title))
+                    .group_create(key, created_title.as_deref().unwrap_or(desired))
                     // Even a first receipt can arrive after members have joined.
-                    // Record the chat before a generation-checked membership read
-                    // in the independently woken history worker.
+                    // The independently woken history worker verifies membership.
                     .map(|chat| (chat, false))
             };
             let Ok((chat, single)) = linked else {
                 store.group_error(&g.id, Some("group_setup_failed"))?;
                 continue;
             };
-            if !store.activate_group_with_members(&g.id, &chat, single, sample)? {
+            if !store.activate_group_with_title(
+                &g.id,
+                &chat,
+                single,
+                sample,
+                created_title.as_deref(),
+            )? {
                 continue;
+            }
+            if created_title.is_some() {
+                g.synced_title = created_title;
             }
             g.chat = Some(chat);
             g.active = true;
@@ -315,13 +355,40 @@ fn fast_cycle(
         } else {
             Ok(())
         };
-        let nav = if navigate
-            || (g.nav_id.is_none() && g.review_url.is_none() && g.external_since_ms.is_none())
-        {
-            sync_navigation(store, reader, origin, &g, chat, app, navigation)
+        let nav = if navigate {
+            sync_navigation(
+                store,
+                reader,
+                nav_text.as_deref().unwrap(),
+                &g,
+                chat,
+                app,
+                navigation,
+            )
         } else {
             Ok(())
         };
+        let title = (|| -> Result<()> {
+            if let Some(title) = desired.as_deref()
+                && g.synced_title.as_deref() != Some(title)
+            {
+                let room = store.group_room_fence(chat);
+                let title_guard = room.lock().unwrap();
+                let result = (|| -> Result<()> {
+                    if store.can_update_group_title(&g.id, chat)? {
+                        reader.group_rename(chat, title)?;
+                        store.group_title_synced(&g.id, title)?;
+                    }
+                    Ok(())
+                })();
+                drop(title_guard);
+                if store.has_pending_owner_group_commands()? {
+                    wake();
+                }
+                result?;
+            }
+            Ok(())
+        })();
         let retry = store.group_outbox_retry_delay(&g.id)?;
         if let Some(retry) = retry {
             timeout = timeout.min(retry);
@@ -333,6 +400,8 @@ fn fast_cycle(
             HISTORY_WAKE.notify();
         } else if nav.is_err() {
             store.group_error(&g.id, Some("pin_navigation_failed"))?;
+        } else if title.is_err() {
+            store.group_error(&g.id, Some("update_group_title_failed"))?;
         } else if progress.is_err() || settle.is_err() {
             store.group_error(&g.id, Some("update_group_progress_failed"))?;
         } else if retry.is_none() {
@@ -471,7 +540,7 @@ fn reconcile(store: &mut Store, reader: &Reader, app: Option<&str>) -> Result<()
 fn sync_navigation(
     store: &Store,
     reader: &Reader,
-    origin: &str,
+    text: &str,
     g: &Binding,
     chat: &str,
     app: Option<&str>,
@@ -479,14 +548,6 @@ fn sync_navigation(
 ) -> Result<()> {
     if !store.group_live(&g.id)? {
         return Ok(());
-    }
-    let mut text = format!(
-        "Tend #{} · {}\n{origin}/issues/{}",
-        g.number, g.title, g.number
-    );
-    for pull in store.issue_pulls(&g.issue)?.unwrap_or_default() {
-        text.push('\n');
-        text.push_str(&pull.url);
     }
     let mut pinned = g.pinned;
     // Only the original Feishu app can edit its navigation. Check the sender once
@@ -498,15 +559,15 @@ fn sync_navigation(
         _ => false,
     };
     let id = match g.nav_id.as_ref() {
-        Some(id) if !replace && g.nav_text.as_deref() == Some(text.as_str()) => id.clone(),
-        Some(id) if !replace && reader.group_edit(id, &text)? => {
-            store.group_nav_sent(&g.id, id, &text)?;
+        Some(id) if !replace && g.nav_text.as_deref() == Some(text) => id.clone(),
+        Some(id) if !replace && reader.group_edit(id, text)? => {
+            store.group_nav_sent(&g.id, id, text)?;
             id.clone()
         }
         prior => {
             let key = prior.map_or_else(|| g.id.clone(), |id| format!("{}-{id}", g.id));
-            let id = reader.group_send(chat, None, &key, &text)?;
-            store.group_nav_sent(&g.id, &id, &text)?;
+            let id = reader.group_send(chat, None, &key, text)?;
+            store.group_nav_sent(&g.id, &id, text)?;
             pinned = false;
             id
         }

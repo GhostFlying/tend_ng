@@ -6,9 +6,45 @@ use protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, Weak},
+};
 
 pub(crate) mod report_copies;
 pub(crate) mod review;
+
+type RoomFence = Mutex<()>;
+type RoomFences = HashMap<(String, String), Weak<RoomFence>>;
+static ROOM_FENCES: LazyLock<Mutex<RoomFences>> = LazyLock::new(Mutex::default);
+
+// A Server owns its database and all its Feishu workers. Keep the fence
+// process-local, shared by those connections and scoped to the physical room.
+fn room_fence(db: &Connection, chat: &str) -> Arc<RoomFence> {
+    let mut fences = ROOM_FENCES.lock().unwrap();
+    fences.retain(|_, room| room.strong_count() != 0);
+    let database = match db.path() {
+        // SQLite gives every private in-memory or temporary connection the
+        // same empty path, but they do not share any bindings.
+        Some("") => format!(":{db:p}"),
+        path => path.unwrap_or_default().to_owned(),
+    };
+    let key = (database, chat.to_owned());
+    if let Some(room) = fences.get(&key).and_then(Weak::upgrade) {
+        return room;
+    }
+    let room = Arc::new(Mutex::new(()));
+    fences.insert(key, Arc::downgrade(&room));
+    room
+}
+
+// Only call while already inside a write transaction. Never wait there:
+// the holder checks eligibility under SQLite's writer lock before its PUT.
+pub(super) fn binding_room_busy(db: &Connection, chat: &str) -> bool {
+    room_fence(db, chat).try_lock().is_err()
+}
+
+const ROOM_BUSY: &str = "Feishu room is busy, retry the binding";
 
 pub(super) fn group_url(chat: &str) -> String {
     format!("https://applink.feishu.cn/client/chat/open?openChatId={chat}")
@@ -52,9 +88,9 @@ pub(crate) fn operate(
     chat: Option<&str>,
     policy: CreatePolicy,
 ) -> Result<Value> {
-    if let Some((saved_issue, saved_action, saved_chat, binding)) = db
+    if let Some((saved_issue, saved_action, saved_chat, binding, error)) = db
         .query_row(
-            "SELECT issue_id,action,chat,binding FROM issue_group_operations WHERE id=?",
+            "SELECT issue_id,action,chat,binding,error FROM issue_group_operations WHERE id=?",
             [operation],
             |r| {
                 Ok((
@@ -62,6 +98,7 @@ pub(crate) fn operate(
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                 ))
             },
         )
@@ -69,6 +106,9 @@ pub(crate) fn operate(
     {
         if saved_issue != issue || saved_action != action || saved_chat.as_deref() != chat {
             return Ok(json!({"error":"operation ID already used for another command"}));
+        }
+        if let Some(error) = error {
+            return Ok(json!({"error":error}));
         }
         return match binding {
             Some(binding) => status(db, issue, Some(&binding)),
@@ -115,13 +155,16 @@ pub(crate) fn operate(
                 return Ok(json!({"error":"group was associated with a different Issue"}));
             }
             let external = db.query_row(
-                "SELECT b.id FROM issue_group_bindings b JOIN issue_group_origins g ON g.binding=b.id
+                "SELECT b.id,b.chat_id FROM issue_group_bindings b JOIN issue_group_origins g ON g.binding=b.id
                  WHERE b.id=(SELECT id FROM issue_group_bindings WHERE issue_id=?1
                              AND review_url IS NULL AND state='stopped' AND (?2 IS NULL OR chat_id=?2)
                              ORDER BY rowid DESC LIMIT 1)",
-                params![issue, chat], |r| r.get::<_, String>(0),
+                params![issue, chat], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)),
             ).optional()?;
-            if let Some(id) = external {
+            if let Some((id, chat)) = external {
+                if binding_room_busy(db, &chat) {
+                    return Ok(json!({"error":ROOM_BUSY}));
+                }
                 // Re-verify membership but retain its original identity, source
                 // access, and external-room delivery behavior.
                 db.execute(
@@ -132,22 +175,30 @@ pub(crate) fn operate(
             } else {
                 let id = protocol::new_id();
                 let prior = if action == "create" {
-                    db.query_row("SELECT creation_key,chat_id FROM issue_group_bindings WHERE issue_id=? AND creation_key IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-                    [issue], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()?
+                    db.query_row("SELECT creation_key,chat_id,synced_title FROM issue_group_bindings WHERE issue_id=? AND creation_key IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+                    [issue], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?))).optional()?
                 } else {
                     None
                 };
-                let (key, known_chat) = prior.map_or_else(
+                let (key, known_chat, synced_title) = prior.map_or_else(
                     || {
                         (
                             (action == "create").then_some(id.clone()),
                             chat.map(str::to_owned),
+                            None,
                         )
                     },
-                    |(key, chat)| (Some(key), chat),
+                    |(key, chat, title)| (Some(key), chat, title),
                 );
-                db.execute("INSERT INTO issue_group_bindings(id,issue_id,chat_id,state,creation_key) VALUES(?,?,?,'pending',?)",
-                params![id,issue,known_chat,key])?;
+                if key.is_none()
+                    && known_chat
+                        .as_deref()
+                        .is_some_and(|chat| binding_room_busy(db, chat))
+                {
+                    return Ok(json!({"error":ROOM_BUSY}));
+                }
+                db.execute("INSERT INTO issue_group_bindings(id,issue_id,chat_id,state,creation_key,synced_title) VALUES(?,?,?,'pending',?,?)",
+                params![id,issue,known_chat,key,synced_title])?;
                 Some(id)
             }
         }
@@ -168,6 +219,39 @@ pub(crate) fn operate(
         coordination::flush_pending(db, &task)?;
     }
     status(db, issue, binding.as_deref())
+}
+
+// Called under the Runner sync transaction after owner authorization.
+// Acknowledgment and the deferred domain operation commit together. Runner
+// sync wakes the group worker after that commit.
+pub(super) fn operate_owner(
+    db: &Connection,
+    issue: &str,
+    operation: &str,
+    action: &str,
+    chat: Option<&str>,
+) -> Result<()> {
+    if !db
+        .prepare_cached("SELECT 1 FROM issue_group_pending_owner_commands WHERE issue_id=?")?
+        .exists([issue])?
+        && operate(
+            db,
+            issue,
+            operation,
+            action,
+            chat,
+            CreatePolicy::AllowResume,
+        )?["error"]
+            .as_str()
+            != Some(ROOM_BUSY)
+    {
+        return Ok(());
+    }
+    db.execute(
+        "INSERT INTO issue_group_pending_owner_commands(operation_id,issue_id,action,chat_id) VALUES(?,?,?,?)",
+        params![operation,issue,action,chat],
+    )?;
+    Ok(())
 }
 
 pub(super) fn enabled(db: &Connection) -> Result<bool> {
@@ -193,6 +277,7 @@ pub(crate) struct Binding {
     pub pinned: bool,
     pub review_url: Option<String>,
     pub creation_key: Option<String>,
+    pub synced_title: Option<String>,
 }
 
 pub(crate) struct Incoming<'a> {
@@ -245,6 +330,57 @@ pub(super) fn thread_work_group_reply(db: &Connection, message: &str, parent: &s
 }
 
 impl Store {
+    pub(crate) fn has_pending_owner_group_commands(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT 1 FROM issue_group_pending_owner_commands LIMIT 1")?
+            .exists([])?)
+    }
+
+    pub(crate) fn drain_owner_group_commands(&mut self) -> Result<bool> {
+        if !self.has_pending_owner_group_commands()? {
+            return Ok(false);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let commands = tx.prepare(
+            "SELECT operation_id,issue_id,action,chat_id FROM issue_group_pending_owner_commands p
+             WHERE NOT EXISTS(SELECT 1 FROM issue_group_pending_owner_commands q
+                  WHERE q.issue_id=p.issue_id AND q.rowid<p.rowid)
+             ORDER BY rowid LIMIT 16",
+        )?.query_map([], |r| Ok((
+            r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,
+        )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for (operation, issue, action, chat) in commands {
+            let result = operate(
+                &tx,
+                &issue,
+                &operation,
+                &action,
+                chat.as_deref(),
+                CreatePolicy::AllowResume,
+            )?;
+            if let Some(error) = result["error"].as_str() {
+                if error == ROOM_BUSY {
+                    continue;
+                }
+                // The live state can change while the authorized command is
+                // waiting. Record a terminal refusal under its original ID.
+                tx.execute(
+                    "INSERT OR IGNORE INTO issue_group_operations(id,issue_id,action,chat,error) VALUES(?,?,?,?,?)",
+                    params![operation,issue,action,chat,error],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM issue_group_pending_owner_commands WHERE operation_id=?",
+                [&operation],
+            )?;
+        }
+        tx.commit()?;
+        self.has_pending_owner_group_commands()
+    }
+
     pub fn issue_groups_enabled(&self) -> Result<bool> {
         enabled(&self.db)
     }
@@ -314,7 +450,7 @@ impl Store {
         Ok(result)
     }
     pub fn active_groups(&self) -> Result<Vec<Binding>> {
-        let mut stmt=self.db.prepare_cached("SELECT b.id,b.issue_id,b.chat_id,b.state,i.title,n.number,b.since_time,b.cursor,b.nav_id,b.nav_text,b.pinned,b.review_url,b.creation_key,g.first_ms
+        let mut stmt=self.db.prepare_cached("SELECT b.id,b.issue_id,b.chat_id,b.state,i.title,n.number,b.since_time,b.cursor,b.nav_id,b.nav_text,b.pinned,b.review_url,b.creation_key,g.first_ms,b.synced_title
             FROM issue_group_bindings b JOIN issues i ON i.id=b.issue_id JOIN issue_short_numbers n ON n.issue_id=i.id LEFT JOIN issue_group_origins g ON g.binding=b.id
             WHERE b.state!='stopped' ORDER BY b.rowid")?;
         Ok(stmt
@@ -334,6 +470,7 @@ impl Store {
                     review_url: r.get(11)?,
                     creation_key: r.get(12)?,
                     external_since_ms: r.get(13)?,
+                    synced_title: r.get(14)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -349,12 +486,55 @@ impl Store {
         single: bool,
         sample: (i64, i64),
     ) -> Result<bool> {
+        self.activate_group_with_title(id, chat, single, sample, None)
+    }
+    pub fn activate_group_with_title(
+        &self,
+        id: &str,
+        chat: &str,
+        single: bool,
+        sample: (i64, i64),
+        title: Option<&str>,
+    ) -> Result<bool> {
+        let room = self.group_room_fence(chat);
+        let _binding = room.lock().unwrap();
         Ok(self.db.execute(
-            "UPDATE issue_group_bindings SET chat_id=?2,state='active',
+            "UPDATE issue_group_bindings SET chat_id=?2,state='active',last_error=NULL,
+            synced_title=coalesce(?6,synced_title),
             single_human=(?3 AND membership_generation=?4),
             membership_observed_ms=?5 WHERE id=?1 AND state='pending'",
-            params![id, chat, single, sample.0, sample.1],
+            params![id, chat, single, sample.0, sample.1, title],
         )? == 1)
+    }
+    pub(crate) fn group_room_fence(&self, chat: &str) -> Arc<RoomFence> {
+        room_fence(&self.db, chat)
+    }
+    // Called with the room fence held. The immediate transaction also orders
+    // us after any binding write that passed its nonblocking fence check.
+    pub fn can_update_group_title(&mut self, id: &str, chat: &str) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let allowed = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.id=?1 AND b.chat_id=?2
+               AND b.state='active' AND b.creation_key IS NOT NULL AND b.review_url IS NULL
+               AND NOT EXISTS(SELECT 1 FROM issue_group_origins o WHERE o.binding=b.id)
+               AND NOT EXISTS(SELECT 1 FROM issue_group_bindings other WHERE other.chat_id=b.chat_id
+                   AND other.id<>b.id AND other.state<>'stopped' AND (other.review_url IS NOT NULL
+                      OR other.creation_key IS NULL
+                      OR EXISTS(SELECT 1 FROM issue_group_origins o WHERE o.binding=other.id))))",
+            params![id, chat],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(allowed)
+    }
+    pub fn group_title_synced(&self, id: &str, title: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE issue_group_bindings SET synced_title=?2 WHERE id=?1",
+            params![id, title],
+        )?;
+        Ok(())
     }
     pub fn begin_group_membership_read(&self, binding: &str) -> Result<(i64, i64)> {
         Ok(self.db.query_row(
@@ -434,14 +614,15 @@ impl Store {
     }
     pub fn group_clear_outbound_error(&self, id: &str) -> Result<()> {
         self.db.execute("UPDATE issue_group_bindings SET last_error=NULL WHERE id=? AND last_error IN (
-            'send_group_message_failed','pin_navigation_failed','update_group_progress_failed','group_setup_failed',
+            'send_group_message_failed','pin_navigation_failed','update_group_progress_failed','group_setup_failed','update_group_title_failed',
             'owner_identity_unavailable','bot_identity_unavailable')", [id])?;
         Ok(())
     }
     pub fn group_history_result(&self, id: &str, received: bool) -> Result<()> {
         self.db.execute("UPDATE issue_group_bindings SET last_error=CASE WHEN ?2 THEN NULL ELSE 'read_group_history_failed' END
             WHERE id=?1 AND state='active' AND (last_error IS NULL OR last_error='read_group_history_failed'
-                OR last_error='awaiting group owner or administrator approval')", params![id,received])?;
+                OR last_error='awaiting group owner or administrator approval'
+                OR (?2 AND last_error LIKE 'review group invitation declined (%'))", params![id,received])?;
         Ok(())
     }
     pub fn group_live(&self, id: &str) -> Result<bool> {

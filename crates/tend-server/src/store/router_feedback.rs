@@ -103,6 +103,7 @@ impl Store {
             params![seq, input],
         )?;
         tx.commit()?;
+        crate::main_channels::wake();
         Ok(Some(Receipt { message_id }))
     }
 }

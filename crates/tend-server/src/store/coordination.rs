@@ -427,13 +427,12 @@ pub fn apply(
             if super::work::accepted_owner(db, &source_issue)?
                 .is_some_and(|(id, _)| id == operation.assignment_id)
             {
-                super::feishu_groups::operate(
+                super::feishu_groups::operate_owner(
                     db,
                     &source_issue,
                     &operation.operation_id,
                     change.action.as_str(),
                     change.chat_id.as_deref(),
-                    super::feishu_groups::CreatePolicy::AllowResume,
                 )?;
             }
         }
@@ -1356,8 +1355,8 @@ pub(super) fn prefer_issue_steer(db: &Connection, task: &str, input: &str) -> Re
 }
 
 pub(super) const CONSUMED_INPUTS: &str = "
-    SELECT ids.value AS id,0 AS phase,ids.key AS seq FROM task_runs r
-    CROSS JOIN json_each(r.observation,'$.input_ids') ids WHERE r.id=:run
+    SELECT ids.value AS id,0 AS phase,ids.key AS seq FROM task_runs run_observation
+    CROSS JOIN json_each(run_observation.observation,'$.input_ids') ids WHERE run_observation.id=:run
     UNION ALL SELECT input_id,1,rowid FROM issue_input_steers
     WHERE run_id=:run AND receipt_id IS NOT NULL";
 

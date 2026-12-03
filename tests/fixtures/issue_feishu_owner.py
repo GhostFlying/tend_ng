@@ -125,6 +125,104 @@ def realtime_fixture(assignment, messages):
     return native_reply(f"RT FINAL {description}")[0]
 
 
+def telegram_fixture(assignment, inputs, messages):
+    from datetime import datetime, timedelta, timezone
+
+    issue = assignment["issue_id"]
+    objective = assignment["work"]["objective"]
+    description = messages[-1]["message"]["text"] if messages else objective
+
+    def marker(name):
+        return root / f"{issue}-{name}"
+
+    def progress(key, body):
+        item = {"id": key, "type": "agentMessage", "phase": "commentary", "text": body}
+        send(method="item/completed", params={"threadId": thread, "turnId": turn, "item": item})
+
+    def hold(name):
+        end = time.monotonic() + 30
+        while not marker(name).exists():
+            assert time.monotonic() < end, name
+            if not select.select([sys.stdin], [], [], .05)[0]:
+                continue
+            request = read()
+            if request["method"] == "thread/turns/list":
+                respond(request, read_history(request))
+            else:
+                assert request["method"] == "turn/steer", request
+                marker("steered").write_text(request["params"]["input"][0]["text"])
+                respond(request, {"turnId": turn})
+
+    if description in {"TG live", "TG steer", "TG uncertain", "TG rejected", "TG unavailable", "TG long", "TG report"}:
+        progress("first", f"TG FIRST {description}")
+        hold("advance")
+        progress("middle", f"TG LATEST {description}")
+        hold("finish")
+        if description == "TG long":
+            final = {"id":"long-final", "type":"agentMessage", "phase":"final_answer",
+                     "text":"TG LONG FINAL " + "完整 " * 1800}
+            send(method="item/completed", params={"threadId":thread,"turnId":turn,"item":final})
+            return {"itemsView":"summary","items":[final]}
+        if description == "TG report":
+            original = Path("telegram-evidence.txt")
+            original.write_text("Synthetic Telegram evidence.")
+            artifact = call("tend_submit_artifact", {"path": str(original)})["operation_id"]
+            hold("publish-report")
+            call("tend_report_result", {"summary":"TG FORMAL REPORT " + "evidence " * 1100,
+                                        "artifact_ids":[artifact]})
+            return {}
+        return native_reply(f"TG FINAL {description}")[0]
+    if not inputs and objective.startswith(("TG attention", "TG withdraw")):
+        attention = call("tend_request_attention", {"question":"TG QUOTED DECISION"})
+        marker("attention").write_text(attention.get("attention_id", attention["operation_id"]))
+        return {}
+    if objective.startswith("TG withdraw") and messages:
+        call("tend_withdraw_attention", {"attention_id":marker("attention").read_text(),
+                                         "reason":"The new owner message makes the question obsolete.",
+                                         "feedback_message_id":messages[-1]["message"]["id"]})
+        return {}
+    if objective in {"TG milestones", "TG wait CI", "TG wait CQ"} and not inputs and not marker("waited").exists():
+        marker("running").touch()
+        hold("wait")
+        due = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        condition = {
+            "TG milestones":{"event":"timer","due_at":due,"reason":"One bounded fixture check."},
+            "TG wait CI":{"event":"ci","state":"success","url":"https://github.com/example/guide/pull/83",
+                          "head_sha":"d" * 40,"check":"fixture"},
+            "TG wait CQ":{"event":"cq","state":"terminal","url":"https://code.byted.org/example/guide/merge_requests/82",
+                          "run_id":"71"},
+        }[objective]
+        call("tend_waitfor", condition)
+        marker("waited").touch()
+        return {}
+    if description == "TG close":
+        progress("first", "TG PROGRESS BEFORE CLOSE")
+        hold("close")
+        call("tend_close_issue", {"summary":"TG marked complete"})
+        hold("release-close")
+        final = {"id":"close-final", "type":"agentMessage", "phase":"final_answer",
+                 "text":"TG CLOSE FINAL " + "完整 " * 1800}
+        send(method="item/completed", params={"threadId":thread,"turnId":turn,"item":final})
+        return {"itemsView":"summary","items":[final]}
+    if description == "TG staged owner rebind":
+        marker("rebind-ready").touch()
+        hold("perform-rebind")
+        chat = marker("requested-binding").read_text()
+        receipt = call("tend_manage_feishu_group", {"action": "bind", "chat_id": chat})
+        marker("bind-operation").write_text(receipt["operation_id"])
+        hold("finish")
+        return {}
+    if description == "TG agent rename":
+        call("tend_rename_issue", {"title":"Renamed by Owner"})
+        return {}
+    if any(item["kind"] == "attention_answered" for item in inputs):
+        return native_reply("TG DECISION RECEIVED")[0]
+    if objective == "TG dm prompt" and not inputs:
+        marker("running").touch()
+        hold("finish")
+    return native_reply(f"TG FINAL {description}")[0]
+
+
 def report_fixture(case):
     def save(name, receipt):
         (root / f"{name}-receipt").write_text(receipt["operation_id"])
@@ -170,7 +268,8 @@ if start["method"] == "thread/start":
     if (root / "reject-group-start").exists():
         send(id=start["id"], error={"code": -32000, "message": "Fixture group thread rejected"})
         sys.exit(0)
-    assert "tend_manage_feishu_group" in {tool["name"] for tool in start["params"]["dynamicTools"]}
+    if not (root / "telegram-issue-mode").exists():
+        assert "tend_manage_feishu_group" in {tool["name"] for tool in start["params"]["dynamicTools"]}
     source_schema = next((tool["inputSchema"]["properties"] for tool in
                           start["params"]["dynamicTools"] if tool["name"] == "tend_read_group_source"), {})
     if (root / "report-mirror.txt").exists():
@@ -229,7 +328,10 @@ if direct_group and not (root / "owner-read-original").exists():
     (root / "owner-read-original").touch()
 terminal = {}
 native_items = []
-if (root / "realtime-group-mode").exists():
+if (root / "telegram-issue-mode").exists():
+    terminal = telegram_fixture(assignment, inputs, messages)
+    native_items = terminal.get("items", [])
+elif (root / "realtime-group-mode").exists():
     terminal = realtime_fixture(assignment, messages)
     native_items = terminal.get("items", [])
 elif direct_group:

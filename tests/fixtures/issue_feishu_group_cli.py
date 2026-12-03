@@ -41,9 +41,24 @@ else:
     _, method, path, *flags = args
 identity = flags[flags.index("--as") + 1]
 params, body = arg("--params"), arg("--data")
+if method == "PUT" and path.startswith("/open-apis/im/v1/chats/"):
+    chat = path.rsplit("/", 1)[1]
+    if (root / f"hold-title-put-{chat}").exists():
+        # Pause before the simulated provider receives the request.
+        (root / f"title-put-ready-{chat}").touch()
+        deadline = time.monotonic() + 22
+        while not (root / f"release-title-put-{chat}").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.03)
+        with sqlite3.connect(root / "server.sqlite") as ledger:
+            aliases = ledger.execute(
+                "SELECT state FROM issue_group_bindings WHERE chat_id=? AND review_url IS NOT NULL",
+                (chat,)).fetchall()
+        (root / f"review-aliases-at-title-put-{chat}").write_text(json.dumps(aliases))
 db = sqlite3.connect(root / "provider.sqlite")
 db.row_factory = sqlite3.Row
 with db:
+    db.execute("CREATE TABLE IF NOT EXISTS title_history(chat TEXT NOT NULL, method TEXT NOT NULL, name TEXT NOT NULL)")
     db.execute("INSERT INTO calls(method,path,identity) VALUES(?,?,?)", (method, path, identity))
 
 realtime = (root / "realtime-group-mode").exists()
@@ -81,12 +96,17 @@ if path == "/open-apis/im/v1/images":
 elif path == "/open-apis/im/v1/chats" and method == "POST":
     assert identity == "bot" and params["user_id_type"] == "open_id" and params["set_bot_manager"]
     assert body["owner_id"] == owner and body["chat_type"] == "private" and body["chat_mode"] == "group"
-    assert re.match(r"Tend #[1-9][0-9]* · ", body["name"]) if realtime else "Tend #1" in body["name"]
+    assert re.match(r"^(?:✓ |× |🔴 |⏸ )?#[1-9][0-9]* .+ · Tend$", body["name"]) and len(body["name"]) <= 60
     if (root / "hold-group-create").exists():
         sys.exit(1)
     with db:
         db.execute("INSERT OR IGNORE INTO creations VALUES(?,?,?,?)",
                    (params["uuid"], body["owner_id"], body["chat_type"], body.get("avatar")))
+    rowid = db.execute("SELECT rowid FROM creations WHERE key=?", (params["uuid"],)).fetchone()[0]
+    created_chat = f"oc_group{rowid + 1}"
+    with db:
+        db.execute("INSERT INTO title_history SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM title_history WHERE chat=? AND method=?)",
+                   (created_chat, method, body["name"], created_chat, method))
     if (root / "lose-create-receipt").exists():
         (root / "lose-create-receipt").unlink()
         sys.exit(1)
@@ -98,8 +118,16 @@ elif path == "/open-apis/im/v1/chats" and method == "POST":
         while not (root / "release-group-create-receipt").exists():
             assert time.monotonic() < deadline
             time.sleep(0.025)
-    rowid = db.execute("SELECT rowid FROM creations WHERE key=?", (params["uuid"],)).fetchone()[0]
-    data = {"chat_id": f"oc_group{rowid + 1}"}
+    data = {"chat_id": created_chat}
+elif path.rsplit("/", 1)[0] == "/open-apis/im/v1/chats" and method == "PUT":
+    chat = path.rsplit("/", 1)[1]
+    assert identity == "bot" and body.keys() == {"name"}
+    assert len(body["name"]) <= 60
+    # Record even an invalid attempt. The integration test asserts no calls
+    # addressed to the manually attached, external, or review rooms.
+    with db:
+        db.execute("INSERT INTO title_history VALUES(?,?,?)", (chat, method, body["name"]))
+    data = {}
 elif path.rsplit("/", 1)[0] == "/open-apis/im/v1/chats" and path.rsplit("/", 1)[1] in chats:
     assert method == "GET"
     chat = path.rsplit("/", 1)[1]

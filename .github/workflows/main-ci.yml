@@ -111,6 +111,10 @@ jobs:
         run: python3 -B tests/e2e/issue_feishu_groups.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check real-time Feishu Issue groups and one-click creation
         run: python3 -B tests/e2e/feishu_realtime_groups.py target/release/tend-server target/release/tend target/release/tend-runner
+      - name: Check Telegram Issue topic parity and dedicated room milestones
+        run: |
+          python3 -B tests/e2e/telegram_issue_topics.py target/release/tend-server target/release/tend target/release/tend-runner
+          python3 -B tests/e2e/group_status_titles.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check Feishu owner mentions, direct Issue binding and source reads
         run: python3 -B tests/e2e/feishu_group_discussion.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check bound Feishu formal reports and restart recovery

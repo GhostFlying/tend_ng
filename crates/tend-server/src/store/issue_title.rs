@@ -102,6 +102,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        crate::feishu::wake_issue_groups();
         Ok(ResultState::Found(change))
     }
 

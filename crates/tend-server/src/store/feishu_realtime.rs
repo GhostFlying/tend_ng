@@ -106,6 +106,7 @@ pub(super) fn create_entry(
             repo_ids: vec![],
             record_only: blank,
             create_feishu_group: true,
+            create_telegram_topic: false,
         },
     )?;
     if let Admission::Created(receipt) = &result {
@@ -553,12 +554,15 @@ impl Store {
     // One in-flight send per binding/Run. Preserve the exact first post across
     // lost receipts, then advance to the latest bounded commentary item.
     pub(crate) fn next_group_progress(&self, binding: &str) -> Result<Option<Progress>> {
+        let ordinary = feishu_groups::review::ordinary_progress("r.id");
         let queued = self.db.query_row(
+            &format!(
             "SELECT run_id,reply_to,pending_seq,pending_item,pending_text FROM issue_group_progress p
              JOIN task_runs r ON r.id=p.run_id
              WHERE p.binding=? AND NOT p.finished AND NOT p.fenced AND p.provider_id IS NULL
                AND r.observation->>'$.phase.state'='started'
-               AND p.first_attempt>unixepoch()-3500 ORDER BY p.first_attempt LIMIT 1",
+               AND {ordinary}
+               AND p.first_attempt>unixepoch()-3500 ORDER BY p.first_attempt LIMIT 1"),
             [binding], |r| Ok(Progress {
                 run:r.get(0)?,provider:None,reply:r.get(1)?,seq:r.get(2)?,item:r.get(3)?,text:r.get(4)?,wait_ms:0,
             }),
@@ -567,6 +571,7 @@ impl Store {
             return Ok(queued);
         }
         Ok(self.db.query_row(
+            &format!(
             "SELECT r.id,p.provider_id,c.seq,c.item_id,c.text,
                    max(0,coalesce(p.edit_after,0)-cast(unixepoch('subsec')*1000 AS INTEGER))
              FROM issue_group_bindings b JOIN tasks t ON t.issue_id=b.issue_id AND t.status='running'
@@ -576,9 +581,10 @@ impl Store {
                  WHERE last.run_id=r.id AND last.text<>'' ORDER BY last.seq DESC,last.item_id LIMIT 1)
              LEFT JOIN issue_group_progress p ON p.binding=b.id AND p.run_id=r.id
              WHERE b.id=? AND b.state='active' AND b.review_url IS NULL AND r.observation->>'$.phase.state'='started'
+             AND {ordinary}
              AND (p.run_id IS NULL OR (NOT p.finished AND NOT p.fenced AND p.provider_id IS NOT NULL
                   AND (c.seq,c.item_id) IS NOT (p.rendered_seq,p.rendered_item)))
-             ORDER BY c.seq DESC,c.item_id LIMIT 1",
+             ORDER BY c.seq DESC,c.item_id LIMIT 1"),
             [binding], |r| Ok(Progress {
                 run:r.get(0)?,provider:r.get(1)?,reply:None,seq:r.get(2)?,item:r.get(3)?,text:r.get(4)?,wait_ms:r.get(5)?,
             }),
@@ -720,7 +726,8 @@ impl Store {
         provider: &str,
     ) -> Result<()> {
         self.db.execute(
-            "UPDATE issue_group_progress SET provider_id=?3,fenced=1
+            "UPDATE issue_group_progress SET provider_id=?3,fenced=1,
+                pending_seq=NULL,pending_item=NULL,pending_text=NULL
              WHERE binding=?1 AND run_id=?2 AND NOT finished AND provider_id IS NULL",
             params![binding, run, provider],
         )?;

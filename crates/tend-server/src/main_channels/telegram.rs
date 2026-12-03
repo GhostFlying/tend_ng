@@ -2,6 +2,7 @@ use super::{
     AlbumRejected, DeliveryUncertain, DeliveryUnsupported, Incoming, IncomingFile, IncomingKind,
     Outgoing, Part, Photo, Provider,
 };
+use crate::store::telegram_topics::RoomAttachment;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -9,7 +10,7 @@ use std::{
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use url::Url;
 
@@ -17,6 +18,10 @@ const CLOUD_DOWNLOAD_LIMIT: u64 = 20 * 1024 * 1024;
 const CLOUD_UPLOAD_LIMIT: u64 = 50 * 1024 * 1024;
 const PHOTO_LIMIT: u64 = 10 * 1024 * 1024;
 pub(crate) const ALBUM_LIMIT: usize = 10;
+mod topics;
+
+const NEW_ISSUE: &str = "tend:new_issue";
+const WELCOME: &str = "已连接 Tend 主会话。在这里发消息或引用回复，即可接着聊。";
 const APPROVAL_PREFIX: &str = "tend:approve:";
 
 #[derive(Clone, Deserialize)]
@@ -28,6 +33,7 @@ pub(super) struct Config {
     #[serde(default = "default_base")]
     api_base: String,
     proxy_url: Option<String>,
+    forum_chat_id: Option<i64>,
 }
 
 fn default_base() -> String {
@@ -41,12 +47,17 @@ struct Telegram {
     http: ureq::Agent,
     bot_id: i64,
     verified_username: Option<String>,
+    forum_verified: bool,
 }
 
 pub(super) fn connect(config: Config) -> Result<Box<dyn Provider>> {
     ensure!(
         config.user_id > 0 && config.chat_id == config.user_id,
         "Telegram private chat ID must match the bound user ID"
+    );
+    ensure!(
+        config.forum_chat_id.is_none_or(|id| id < 0),
+        "Telegram forum_chat_id must be negative"
     );
     let base = Url::parse(&config.api_base).context("invalid Telegram API origin")?;
     let local = match base.host() {
@@ -86,6 +97,7 @@ pub(super) fn connect(config: Config) -> Result<Box<dyn Provider>> {
         http,
         bot_id,
         verified_username: None,
+        forum_verified: false,
     }))
 }
 
@@ -126,7 +138,7 @@ fn telegram_http(local: bool, proxy_url: Option<&str>) -> Result<ureq::Agent> {
 }
 
 impl Telegram {
-    fn verify(&mut self) -> Result<()> {
+    fn verify_bot(&mut self) -> Result<()> {
         if self.verified_username.is_none() {
             let identity = self.call("getMe", json!({}))?;
             ensure!(
@@ -146,6 +158,44 @@ impl Telegram {
                     .to_owned(),
             );
         }
+        Ok(())
+    }
+
+    fn verify_forum(&mut self) -> Result<()> {
+        let Some(chat) = self.config.forum_chat_id else {
+            return Ok(());
+        };
+        if self.forum_verified {
+            return Ok(());
+        }
+        let room = self.call("getChat", json!({"chat_id":chat}))?;
+        ensure!(
+            room["id"] == chat && room["type"] == "supergroup" && room["is_forum"] == true,
+            "Telegram forum_chat_id must identify a forum supergroup"
+        );
+        let owner = self.call(
+            "getChatMember",
+            json!({"chat_id":chat,"user_id":self.config.user_id}),
+        )?;
+        ensure!(
+            matches!(
+                owner["status"].as_str(),
+                Some("member" | "administrator" | "creator")
+            ) || (owner["status"] == "restricted"
+                && owner["is_member"] == true
+                && owner["can_send_messages"] == true),
+            "Telegram deployment owner cannot send messages in the configured forum"
+        );
+        let bot = self.call(
+            "getChatMember",
+            json!({"chat_id":chat,"user_id":self.bot_id}),
+        )?;
+        ensure!(
+            bot["status"] == "creator"
+                || (bot["status"] == "administrator" && bot["can_manage_topics"] == true),
+            "Telegram bot needs can_manage_topics in the configured forum"
+        );
+        self.forum_verified = true;
         Ok(())
     }
 
@@ -234,10 +284,34 @@ impl Telegram {
                     .context("Telegram message missing ID")?
                     .to_string();
                 event.event_id = format!("message:{}", event.message_id);
-                event.kind = self.read_message(message)?;
+                event.kind = if let Some(prompt) =
+                    message["text"].as_str().and_then(|t| self.new_prompt(t))
+                {
+                    IncomingKind::NewTelegramIssue(super::NewSession {
+                        prompt: prompt.into(),
+                        chat: self.config.chat_id,
+                        message: message["message_id"].as_i64(),
+                    })
+                } else {
+                    self.read_message(message)?
+                };
             }
         } else if let Some(callback) = raw.get("callback_query") {
             let target = &callback["message"];
+            if self.is_owner(&callback["from"], &target["chat"])
+                && target["from"]["id"].as_i64() == Some(self.bot_id)
+                && callback["data"] == NEW_ISSUE
+                && let Some(query) = callback["id"].as_str()
+            {
+                event.event_id = format!("callback:{query}");
+                event.message_id = event.event_id.clone();
+                event.kind = IncomingKind::NewTelegramIssue(super::NewSession {
+                    prompt: String::new(),
+                    chat: self.config.chat_id,
+                    message: None,
+                });
+                return Ok(event);
+            }
             if self.is_owner(&callback["from"], &target["chat"])
                 && target["from"]["id"].as_i64() == Some(self.bot_id)
                 && let Some(version) = callback["data"]
@@ -295,117 +369,29 @@ impl Telegram {
             }
         }
         Some(IncomingKind::LocalNotice {
-            text: "已连接 Tend 主会话。在这里发消息或引用回复，即可接着聊。".to_owned(),
+            text: WELCOME.to_owned(),
         })
     }
 
     fn read_message(&self, message: &Value) -> Result<IncomingKind> {
-        let text = message
-            .get("text")
-            .or_else(|| message.get("caption"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
         if let Some(control) = message["text"].as_str().and_then(|s| self.start_action(s)) {
             return Ok(control);
         }
+        let text = message_text(message).to_owned();
         let mut files = Vec::new();
-        let photo = message["photo"].as_array().and_then(|list| {
-            list.iter().max_by_key(|p| {
-                p["width"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .saturating_mul(p["height"].as_u64().unwrap_or(0))
-            })
-        });
-        let file = message.get("document").or(photo);
-        if let Some(file) = file {
-            if file["file_size"]
-                .as_u64()
-                .is_some_and(|n| n > CLOUD_DOWNLOAD_LIMIT)
-            {
-                return Ok(too_large());
+        let unsupported = |reason: &str| IncomingKind::Unsupported {
+            reason: reason.into(),
+            quote_original: true,
+        };
+        match message_attachment(message) {
+            Ok(Some(attachment)) => {
+                let Some(file) = self.read_attachment(&attachment)? else {
+                    return Ok(unsupported(TOO_LARGE));
+                };
+                files.push(file);
             }
-            let id = file["file_id"]
-                .as_str()
-                .context("Telegram attachment missing file ID")?;
-            let info = match self.call("getFile", json!({"file_id":id})) {
-                Ok(info) => info,
-                Err(e)
-                    if e.downcast_ref::<ApiRejection>()
-                        .is_some_and(|r| r.code == 400 && r.too_large) =>
-                {
-                    return Ok(too_large());
-                }
-                Err(e) => return Err(e),
-            };
-            if info["file_size"]
-                .as_u64()
-                .is_some_and(|n| n > CLOUD_DOWNLOAD_LIMIT)
-            {
-                return Ok(too_large());
-            }
-            let path = info["file_path"]
-                .as_str()
-                .context("Telegram file path unavailable")?;
-            let valid = path
-                .split('/')
-                .all(|part| !part.is_empty() && part != "." && part != "..");
-            ensure!(
-                valid && !path.contains(['?', '#', '\\']),
-                "invalid Telegram file path"
-            );
-            let response = self.download(path)?;
-            let mut bytes = Vec::new();
-            response
-                .into_reader()
-                .take(CLOUD_DOWNLOAD_LIMIT + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > CLOUD_DOWNLOAD_LIMIT {
-                return Ok(too_large());
-            }
-            if let Some(expected) = info["file_size"].as_u64() {
-                ensure!(bytes.len() as u64 == expected, "incomplete Telegram file");
-            }
-            // Unlike the provider's temporary download path, this fallback stays stable on redelivery.
-            let fallback = format!(
-                "telegram-{}.{}",
-                message["message_id"],
-                if photo.is_some() { "jpg" } else { "bin" }
-            );
-            let name = file["file_name"]
-                .as_str()
-                .and_then(|s| s.rsplit(['/', '\\']).next())
-                .filter(|name| crate::chat_uploads::valid_name(name))
-                .unwrap_or(&fallback)
-                .to_owned();
-            files.push(IncomingFile { name, bytes });
-        } else if !message["text"].is_string() {
-            // Telegram service messages never represent a user instruction.
-            if [
-                "video",
-                "audio",
-                "voice",
-                "sticker",
-                "animation",
-                "video_note",
-                "contact",
-                "location",
-                "poll",
-                "dice",
-                "story",
-                "venue",
-                "paid_media",
-            ]
-            .iter()
-            .any(|k| message.get(k).is_some())
-            {
-                return Ok(IncomingKind::Unsupported {
-                    reason: "主 Chat 支持文字、图片和普通文件。请将这个内容作为文件重新发送。"
-                        .into(),
-                });
-            }
-            return Ok(IncomingKind::Ignore);
+            Err(reason) => return Ok(unsupported(reason)),
+            Ok(None) => (),
         }
         if text.trim().is_empty() && files.is_empty() {
             return Ok(IncomingKind::Ignore);
@@ -420,19 +406,151 @@ impl Telegram {
             reply_to,
         })
     }
+
+    fn read_attachment(&self, attachment: &RoomAttachment) -> Result<Option<IncomingFile>> {
+        if attachment
+            .file_size
+            .is_some_and(|n| n > CLOUD_DOWNLOAD_LIMIT)
+        {
+            return Ok(None);
+        }
+        let info = match self.call("getFile", json!({"file_id":attachment.file_id})) {
+            Ok(info) => info,
+            Err(error)
+                if error
+                    .downcast_ref::<ApiRejection>()
+                    .is_some_and(|r| r.code == 400 && r.too_large) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if info["file_size"]
+            .as_u64()
+            .is_some_and(|n| n > CLOUD_DOWNLOAD_LIMIT)
+        {
+            return Ok(None);
+        }
+        let path = info["file_path"]
+            .as_str()
+            .context("Telegram file path unavailable")?;
+        let valid = path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+        ensure!(
+            valid && !path.contains(['?', '#', '\\']),
+            "invalid Telegram file path"
+        );
+        let mut bytes = Vec::new();
+        self.download(path)?
+            .into_reader()
+            .take(CLOUD_DOWNLOAD_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > CLOUD_DOWNLOAD_LIMIT {
+            return Ok(None);
+        }
+        if let Some(expected) = info["file_size"].as_u64() {
+            ensure!(bytes.len() as u64 == expected, "incomplete Telegram file");
+        }
+        Ok(Some(IncomingFile {
+            name: attachment.file_name.clone(),
+            bytes,
+        }))
+    }
 }
 
-fn too_large() -> IncomingKind {
-    IncomingKind::Unsupported {
-        reason: "文件超过 Telegram 机器人单次可下载的 20 MiB，请压缩或分拆后重发。".into(),
+const TOO_LARGE: &str = "文件超过 Telegram 机器人单次可下载的 20 MiB，请压缩或分拆后重发。";
+
+fn message_text(message: &Value) -> &str {
+    message
+        .get("text")
+        .or_else(|| message.get("caption"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn message_attachment(
+    message: &Value,
+) -> std::result::Result<Option<RoomAttachment>, &'static str> {
+    // Classify primary content first. Telegram also supplies a compatibility
+    // document for an animation and a static photo for a Live Photo.
+    if !message["text"].is_string()
+        && [
+            "video",
+            "audio",
+            "voice",
+            "sticker",
+            "animation",
+            "live_photo",
+            "video_note",
+            "contact",
+            "location",
+            "poll",
+            "dice",
+            "story",
+            "venue",
+            "paid_media",
+            "game",
+            "checklist",
+            "widget",
+            "rich_message",
+            "invoice",
+            "giveaway",
+            "giveaway_winners",
+        ]
+        .iter()
+        .any(|key| message.get(key).is_some())
+    {
+        return Err("Tend 支持文字、图片和普通文件。请将这个内容作为文件重新发送。");
     }
+    let photo = message["photo"].as_array().and_then(|list| {
+        list.iter().max_by_key(|p| {
+            p["width"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_mul(p["height"].as_u64().unwrap_or(0))
+        })
+    });
+    if let Some(file) = message.get("document").or(photo) {
+        let file_size = file["file_size"].as_u64();
+        if file_size.is_some_and(|n| n > CLOUD_DOWNLOAD_LIMIT) {
+            return Err(TOO_LARGE);
+        }
+        let file_id = file["file_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("Telegram 未提供附件标识，请重新发送。")?
+            .to_owned();
+        let is_photo = photo.is_some();
+        let file_name = file["file_name"]
+            .as_str()
+            .and_then(|name| name.rsplit(['/', '\\']).next())
+            .filter(|name| crate::chat_uploads::valid_name(name))
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "telegram-{}.{}",
+                    message["message_id"],
+                    if is_photo { "jpg" } else { "bin" }
+                )
+            });
+        return Ok(Some(RoomAttachment {
+            file_id,
+            file_name,
+            file_size,
+            is_photo,
+        }));
+    }
+    Ok(None)
 }
 
 #[derive(Debug)]
 struct ApiRejection {
     code: i64,
+    sending: bool,
     too_large: bool,
     unmodified: bool,
+    topic_closed: bool,
     formatting_rejected: bool,
     album: AlbumError,
 }
@@ -478,6 +596,12 @@ impl std::fmt::Display for ApiRejection {
 }
 impl std::error::Error for ApiRejection {}
 
+pub(super) fn definitive_send_rejection(error: &anyhow::Error) -> Option<i64> {
+    let rejection = error.downcast_ref::<ApiRejection>()?;
+    (rejection.sending && (400..500).contains(&rejection.code) && rejection.code != 429)
+        .then_some(rejection.code)
+}
+
 fn api_response(
     response: Result<ureq::Response, ureq::Error>,
     method: &str,
@@ -508,19 +632,34 @@ fn api_response(
     let http_status = response.status();
     let json: Value = response.into_json().map_err(|_| uncertain())?;
     if json["ok"] == false {
+        if sending
+            && (http_status >= 500 || json["error_code"].as_i64().is_some_and(|code| code >= 500))
+        {
+            return Err(uncertain());
+        }
         return Err(ApiRejection {
             code: json["error_code"]
                 .as_i64()
                 .unwrap_or(i64::from(http_status)),
+            sending,
             formatting_rejected: json["description"].as_str().is_some_and(|s| {
                 let s = s.to_ascii_lowercase();
                 s.contains("can't parse")
                     || s.contains("rich message")
                     || s.contains("rich_message")
             }),
-            unmodified: json["description"]
-                .as_str()
-                .is_some_and(|s| s.contains("message is not modified")),
+            unmodified: json["description"].as_str().is_some_and(|s| {
+                let s = s.to_ascii_lowercase();
+                s.contains("message is not modified")
+                    || s.contains("topic_not_modified")
+                    || s.contains("chat not modified")
+                    || s.contains("chat is not modified")
+                    || s.contains("topic is not modified")
+            }),
+            topic_closed: json["description"].as_str().is_some_and(|s| {
+                let s = s.to_ascii_lowercase();
+                s.contains("topic_closed") || s.contains("topic is closed")
+            }),
             too_large: json["description"]
                 .as_str()
                 .is_some_and(|s| s.contains("file is too big")),
@@ -585,26 +724,13 @@ impl Provider for Telegram {
         add: bool,
         still_wants_add: &dyn Fn() -> Result<bool>,
     ) -> Result<()> {
-        self.verify()?;
+        self.verify_bot()?;
         let message: i64 = target.parse().context("invalid Telegram reaction target")?;
         ensure!(message > 0, "invalid Telegram message ID");
         if add && !still_wants_add()? {
             return Ok(());
         }
-        let reaction = if add {
-            json!([{"type":"emoji","emoji":"👀"}])
-        } else {
-            json!([])
-        };
-        ensure!(
-            self.call(
-                "setMessageReaction",
-                json!({"chat_id":self.config.chat_id,
-            "message_id":message,"reaction":reaction})
-            )? == true,
-            "missing Telegram reaction receipt"
-        );
-        Ok(())
+        self.react(self.config.chat_id, message, add)
     }
 
     fn binding_id(&self) -> String {
@@ -619,25 +745,52 @@ impl Provider for Telegram {
     }
 
     fn receive(&mut self, cursor: Option<&str>) -> Result<Vec<Incoming>> {
-        self.verify()?;
-        let now_ms = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
-        let cursor = Cursor::read(cursor, now_ms)?;
-        let mut params =
-            json!({"limit":1,"timeout":1,"allowed_updates":["message","callback_query"]});
-        if let Some(offset) = cursor.offset {
-            params["offset"] = json!(offset);
-        }
-        let response = self.call("getUpdates", params)?;
-        response
-            .as_array()
-            .context("Telegram updates missing")?
-            .iter()
-            .map(|item| self.parse(item, cursor.since_ms, now_ms))
-            .collect()
+        self.poll_updates(cursor)
+    }
+
+    fn resolve_incoming(
+        &mut self,
+        event: &mut Incoming,
+        store: &crate::Store,
+        binding: &str,
+    ) -> Result<()> {
+        self.resolve_update(event, store, binding)
+    }
+
+    fn telegram_forum(&self) -> Option<i64> {
+        self.config.forum_chat_id
+    }
+
+    fn telegram_topics(
+        &mut self,
+        store: &mut crate::Store,
+        binding: &str,
+        db: &Path,
+        origin: Option<&str>,
+    ) -> Result<Duration> {
+        self.sync_topics(store, binding, db, origin)
+    }
+
+    fn telegram_react(&mut self, action: &super::Reaction) -> Result<()> {
+        self.verify_bot()?;
+        self.react(action.chat, action.message, action.add)
+    }
+
+    fn telegram_room_intake(
+        &mut self,
+        store: &mut crate::Store,
+        binding: &str,
+        db: &Path,
+    ) -> Result<bool> {
+        self.hydrate_room(store, binding, db)
+    }
+
+    fn telegram_entries(&mut self, store: &crate::Store, binding: &str) -> Result<()> {
+        self.sync_entries(store, binding)
     }
 
     fn send(&mut self, out: &Outgoing) -> Result<Vec<String>> {
-        self.verify()?;
+        self.verify_bot()?;
         let mut args = json!({"chat_id":self.config.chat_id,"disable_notification":out.silent});
         if let Some(target) = &out.reply_to {
             args["reply_parameters"] =
@@ -685,6 +838,8 @@ impl Provider for Telegram {
             } => {
                 if approval_version.is_some() {
                     args["reply_markup"] = approval_keyboard(*approval_version);
+                } else if text == WELCOME {
+                    args["reply_markup"] = topics::entry_keyboard(None);
                 }
                 self.deliver_text(args, text, telegram_entities, false)?
             }
@@ -885,11 +1040,13 @@ mod tests {
                 chat_id: 7,
                 api_base: "http://127.0.0.1".into(),
                 proxy_url: None,
+                forum_chat_id: None,
             },
             token: "12:fixture".into(),
             http: ureq::AgentBuilder::new().build(),
             bot_id: 12,
             verified_username: Some("fixture_bot".into()),
+            forum_verified: false,
         }
     }
 
@@ -1019,6 +1176,51 @@ mod tests {
     }
 
     #[test]
+    fn native_animation_is_rejected_before_its_compatibility_document() {
+        let file = json!({"file_id":"gif","file_name":"loop.gif","file_size":10});
+        let message = json!({"animation":file,"document":file,"caption":"Native GIF"});
+        assert!(matches!(
+            client().read_message(&message).unwrap(),
+            IncomingKind::Unsupported {
+                quote_original: true,
+                ..
+            }
+        ));
+        let attached = message_attachment(&json!({"document":file}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(attached.file_id, "gif");
+        assert_eq!(attached.file_name, "loop.gif");
+    }
+
+    #[test]
+    fn live_photo_is_rejected_before_its_compatibility_still() {
+        let still = json!({"file_id":"still","width":32,"height":32,"file_size":6});
+        let message = json!({
+            "live_photo":{"file_id":"motion","photo":[still]},
+            "photo":[still],
+            "caption":"Native Live Photo"
+        });
+        assert!(matches!(
+            client().read_message(&message).unwrap(),
+            IncomingKind::Unsupported {
+                quote_original: true,
+                ..
+            }
+        ));
+        let photo = message_attachment(&json!({"message_id":4,"photo":[still]}))
+            .unwrap()
+            .unwrap();
+        assert!(photo.is_photo);
+        assert_eq!(photo.file_id, "still");
+        for kind in ["game", "checklist"] {
+            let mut message = json!({"caption":"Not a text request"});
+            message[kind] = json!({});
+            assert!(message_attachment(&message).is_err(), "{kind}");
+        }
+    }
+
+    #[test]
     fn stale_offset_expires_when_telegram_may_reuse_update_numbers() {
         assert_eq!(
             Cursor::read(Some("since:12000:14:27000"), 30_000)
@@ -1030,6 +1232,26 @@ mod tests {
             Cursor::read(Some("since:12000:14:27000"), 8 * 86_400_000)
                 .unwrap()
                 .offset,
+            None
+        );
+    }
+
+    #[test]
+    fn only_definitive_send_rejections_are_terminal_for_automatic_notices() {
+        for (code, sending, expected) in [
+            (400, true, Some(400)),
+            (403, true, Some(403)),
+            (400, false, None),
+            (429, true, None),
+            (500, true, None),
+        ] {
+            let body = json!({"ok":false,"error_code":code}).to_string();
+            let response = ureq::Response::new(code, "fixture", &body).unwrap();
+            let error = api_response(Ok(response), "fixture", sending).unwrap_err();
+            assert_eq!(definitive_send_rejection(&error), expected);
+        }
+        assert_eq!(
+            definitive_send_rejection(&anyhow!("connection unavailable")),
             None
         );
     }

@@ -176,7 +176,7 @@ impl Reader {
 
     pub(super) fn group_create(&self, key: &str, title: &str) -> Result<String> {
         self.group_identity()?;
-        let mut body = json!({"name": title.chars().take(60).collect::<String>(), "owner_id": self.owner_open_id,
+        let mut body = json!({"name": title, "owner_id": self.owner_open_id,
                               "chat_mode": "group", "chat_type": "private"});
         match self.upload_group_avatar() {
             Ok(image_key) => body["avatar"] = json!(image_key),
@@ -192,6 +192,18 @@ impl Reader {
         Ok(id_field(&data, "chat_id", "oc_")
             .context("Feishu returned no group ID")?
             .into())
+    }
+
+    pub(super) fn group_rename(&self, chat: &str, title: &str) -> Result<()> {
+        ensure!(provider_id(chat, "oc_"), "invalid Feishu group ID");
+        self.group_bot_api(
+            "PUT",
+            &format!("/open-apis/im/v1/chats/{chat}"),
+            None,
+            Some(json!({"name": title})),
+            false,
+        )?;
+        Ok(())
     }
 
     fn group_details(&self, chat: &str) -> Result<Value> {
