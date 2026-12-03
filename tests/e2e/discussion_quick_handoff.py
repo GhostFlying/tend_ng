@@ -373,13 +373,14 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
                 # actual worker is needed for this Router boundary fixture.
                 ledger.execute("INSERT INTO runners(id,host_id,profile,last_seen) VALUES ('fixture-runner','fixture-host','{}',0)")
 
+            ordinary_thread = main_thread
             for warm in (True, False):
                 for kind in ("report", "attention"):
                     mode = "warm" if warm else "cold"
                     operation, content = f"handoff-{kind}-{mode}", f"Synthetic publication from handoff: {mode} {kind}"
                     with sqlite3.connect(db) as ledger:
                         if not warm:
-                            ledger.execute("DELETE FROM router_threads WHERE chat_id='main'")
+                            ledger.execute("DELETE FROM restricted_router_threads WHERE chat_id='main'")
                         ledger.execute("INSERT INTO runner_operations VALUES (?, 'fixture-runner', '{}')", (operation,))
                         if kind == "report":
                             ledger.execute("INSERT INTO issue_reports VALUES (?,?,?)", (operation, issue, content))
@@ -397,6 +398,11 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
                     if kind == "attention":
                         assert sql(db, "SELECT question_seq,answer_seq FROM attentions WHERE id=?", operation)[0][1] is None
                         assert sql(db, "SELECT id FROM chat_messages WHERE seq=(SELECT question_seq FROM attentions WHERE id=?)", operation) == [(publication,)]
+                    if warm and kind == "report":
+                        check = "Storage measurement after the background report"
+                        check_id = cli("chat", "send", "main", check)["message_id"]
+                        wait_for(lambda: sql(db, "SELECT id FROM chat_messages WHERE reply_to=?", check_id), bool)
+                        assert sql(root/"app.sqlite", "SELECT thread_id FROM start_requests WHERE input=?", check) == [(ordinary_thread,)]
                     main_thread = thread
             assert sql(db, "SELECT count(*) FROM router_dispatches") == [(1,)]
             print("PASS handoff-origin reports and Attention publish on warm and rebuilt Router threads without admitting, changing or answering work")

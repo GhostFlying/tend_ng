@@ -629,12 +629,31 @@ impl Store {
         Ok(Some(input))
     }
 
-    pub fn router_thread(&self, chat: &str, fingerprint: &str) -> Result<Option<String>> {
+    pub fn router_thread(
+        &self,
+        chat: &str,
+        fingerprint: &str,
+        restricted: bool,
+    ) -> Result<Option<String>> {
+        let pointers = if restricted {
+            "restricted_router_threads"
+        } else {
+            "router_threads"
+        };
         Ok(self.db.query_row(
-            "SELECT t.thread_id FROM router_threads t JOIN router_session_bindings b USING(thread_id)
-             WHERE t.chat_id=?1 AND b.fingerprint=?2",
+            &format!("SELECT t.thread_id FROM {pointers} t JOIN router_session_bindings b USING(thread_id)
+             WHERE t.chat_id=?1 AND b.fingerprint=?2"),
             params![chat,fingerprint], |r| r.get(0),
         ).optional()?)
+    }
+
+    pub fn router_thread_in_flight(&self, thread: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM router_attempts a
+            JOIN router_inputs i ON i.seq=a.seq WHERE i.chat_id='main' AND a.thread_id=?1 AND i.outcome IS NULL)",
+            [thread],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn bind_router_session(
@@ -645,13 +664,22 @@ impl Store {
         home: &protocol::WorkspaceStamp,
         backend: &str,
         model: Option<&str>,
+        restricted: bool,
     ) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO router_session_bindings VALUES (?1,?2,?3,?4)",
             params![thread, fingerprint, serde_json::to_string(home)?, backend],
         )?;
-        self.save_thread(chat, thread, 0, model)?;
+        if restricted {
+            tx.execute(
+                "INSERT INTO restricted_router_threads VALUES (?1,?2)
+                ON CONFLICT(chat_id) DO UPDATE SET thread_id=excluded.thread_id",
+                params![chat, thread],
+            )?;
+        } else {
+            self.save_thread(chat, thread, 0, model)?;
+        }
         Ok(tx.commit()?)
     }
 
@@ -712,6 +740,10 @@ impl Store {
     }
 
     pub fn clear_thread(&self, chat_id: &str, thread_id: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM restricted_router_threads WHERE chat_id=?1 AND thread_id=?2",
+            [chat_id, thread_id],
+        )?;
         self.db.execute(
             "DELETE FROM router_threads WHERE chat_id = ?1 AND thread_id = ?2",
             [chat_id, thread_id],

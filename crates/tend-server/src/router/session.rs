@@ -1,4 +1,4 @@
-use super::{Config, ROUTER_INSTRUCTIONS, open_router_app, router_tools};
+use super::{Config, ROUTER_INSTRUCTIONS, Store, open_router_app, router_tools};
 use anyhow::{Context, Result, ensure};
 use codex_app::{Client, router_session::RouterSession};
 use serde_json::{Value, json};
@@ -17,6 +17,8 @@ pub(super) struct RouterApp {
     pub session: Arc<RouterSession>,
     pub fingerprint: String,
     pub loaded_thread: Option<String>,
+    prepared_new: Option<String>,
+    missing_thread: Option<String>,
     pub restricted: bool,
 }
 
@@ -81,7 +83,21 @@ pub fn digest(identity: &Value) -> String {
 impl RouterApp {
     pub fn open(config: &Config, chat: &str, restricted: bool) -> Result<Self> {
         let mut client = open_router_app(config, restricted)?;
-        let session = client.prepare_router_session(
+        let session = Self::capture(&mut client, config, chat)?;
+        let fingerprint = digest(&session.identity);
+        Ok(Self {
+            client,
+            session: Arc::new(session),
+            fingerprint,
+            loaded_thread: None,
+            prepared_new: None,
+            missing_thread: None,
+            restricted,
+        })
+    }
+
+    fn capture(client: &mut Client, config: &Config, chat: &str) -> Result<RouterSession> {
+        client.prepare_router_session(
             &config.cwd,
             &config.codex_home,
             &launcher_identity(config)?,
@@ -89,15 +105,67 @@ impl RouterApp {
             &router_tools(chat),
             config.model.as_deref(),
             config.effort.as_deref(),
-        )?;
-        let fingerprint = digest(&session.identity);
-        Ok(Self {
-            client,
-            session: Arc::new(session),
-            fingerprint,
-            loaded_thread: None,
-            restricted,
-        })
+        )
+    }
+
+    // Codex parses disk configuration again on thread/start and thread/resume.
+    // Finish that native operation before publishing a successful configuration
+    // load. An unused fresh thread has no turn, receipt or dispatch.
+    fn prepare_main(&mut self, config: &Config, store: &Store, resume: bool) -> Result<()> {
+        let previous = store.router_thread("main", &self.fingerprint, false)?;
+        if resume
+            && let Some(id) = previous
+            && !store.router_thread_in_flight(&id)?
+        {
+            if self.client.resume_router_session(&id, &self.session)? {
+                self.loaded_thread = Some(id);
+            } else {
+                self.missing_thread = Some(id);
+            }
+        }
+        if self.loaded_thread.is_none() {
+            self.prepared_new = Some(self.client.start_router_session(&self.session)?);
+        }
+        self.check_main_config(config)
+    }
+
+    pub fn select_thread(
+        &mut self,
+        config: &Config,
+        chat: &str,
+        previous: Option<String>,
+    ) -> Result<(String, bool)> {
+        let main = chat == "main" && !self.restricted;
+        if let Some(id) = previous {
+            if self.loaded_thread.as_ref() == Some(&id) {
+                return Ok((id, false));
+            }
+            if self.missing_thread.as_ref() != Some(&id)
+                && self.client.resume_router_session(&id, &self.session)?
+            {
+                if main {
+                    self.check_main_config(config)?;
+                }
+                return Ok((id, false));
+            }
+        }
+        if let Some(id) = self.prepared_new.take() {
+            return Ok((id, true));
+        }
+        let id = self.client.start_router_session(&self.session)?;
+        if main {
+            self.check_main_config(config)?;
+        }
+        Ok((id, true))
+    }
+
+    fn check_main_config(&mut self, config: &Config) -> Result<()> {
+        let current = Self::capture(&mut self.client, config, "main")?;
+        ensure!(
+            self.session.same_launch(&current),
+            "Router configuration changed during native thread setup"
+        );
+        Ok(())
     }
 }
 
@@ -146,7 +214,7 @@ impl MainSession {
         }
     }
 
-    pub fn reopen(&self, config: &Config) -> Result<RouterApp> {
+    pub fn reopen(&self, config: &Config, store: &Store) -> Result<RouterApp> {
         let mut app = RouterApp::open(config, "main", false)?;
         let mut state = self.0.lock().expect("main Router session");
         if let Some(ready) = state.idle.take() {
@@ -157,34 +225,51 @@ impl MainSession {
             // Keep the last accepted snapshot until its environment is available
             // again or a successful reload explicitly installs another one.
             ensure!(
-                app.session.environment == active.environment,
+                app.session.same_launch(active),
                 "replacement Router process does not match the active configuration; reload the effective configuration"
             );
             app.session = Arc::clone(active);
             app.fingerprint = digest(&active.identity);
-        } else {
-            state.snapshot = Some(app.session.clone());
         }
+        app.prepare_main(config, store, true)?;
+        state.snapshot = Some(app.session.clone());
         Ok(app)
     }
 
-    pub fn reload_if_requested(&self, config: &Config) {
+    pub fn reload_if_requested(&self, config: &Config, store: &Store) {
         if RELOAD.swap(false, Ordering::Relaxed) {
-            self.load(config);
+            self.load(config, store);
         }
     }
 
-    pub fn load(&self, config: &Config) {
-        match RouterApp::open(config, "main", false) {
-            Ok(next) => {
-                let previous = {
-                    let mut state = self.0.lock().expect("main Router session");
-                    state.snapshot = Some(next.session.clone());
-                    state.idle.replace(next)
-                };
-                drop(previous);
-                eprintln!("Main Router configuration reloaded");
+    pub fn load(&self, config: &Config, store: &Store) {
+        let install = || -> Result<()> {
+            let mut next = RouterApp::open(config, "main", false)?;
+            let mut state = self.0.lock().expect("main Router session");
+            // One Arc is retained by Active. A second owner means an ordinary
+            // worker still holds this generation, even between queued turns.
+            let checked_out = state.idle.is_none()
+                && state
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| Arc::strong_count(s) > 1);
+            if checked_out
+                && state
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.same_launch(&next.session))
+            {
+                return Ok(());
             }
+            next.prepare_main(config, store, !checked_out)?;
+            state.snapshot = Some(next.session.clone());
+            let previous = state.idle.replace(next);
+            drop(state);
+            drop(previous);
+            Ok(())
+        };
+        match install() {
+            Ok(()) => eprintln!("Main Router configuration reloaded"),
             Err(e) => eprintln!(
                 "Main Router reload failed: {}",
                 codex_app::failure_reason(&e)

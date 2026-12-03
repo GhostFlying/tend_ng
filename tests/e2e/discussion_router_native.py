@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import signal
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -66,6 +67,9 @@ def provider():
                 kind, answer = "discussion", "Let's compare two options."
             elif last == WARM:
                 kind, answer = "ordinary_before", "I remembered BLUE RIVER."
+            elif last == "Read the route after reload.":
+                kind, answer = "reloaded", "Using the red deployment."
+                assert self.headers.get("X-Review-Deployment") == "red"
             elif last == FOLLOW:
                 kind, answer = "ordinary_after", "BLUE RIVER."
                 assert WARM in prompts and any(SUMMARY in prompt for prompt in prompts)
@@ -73,6 +77,7 @@ def provider():
                 raise AssertionError(f"unexpected synthetic model prompt {last!r}")
             if kind in ("ordinary_before", "ordinary_after", "handoff"):
                 assert self.path.startswith("/frozen?transport=fixture"), self.path
+                assert self.headers.get("X-Review-Deployment") == "blue", self.headers.get("X-Review-Deployment")
             requests.setdefault(kind, []).append([t.get("name", t["type"]) for t in data.get("tools", [])])
             item = tool_call or {"type": "message", "role": "assistant", "phase": "final_answer",
                     "content": [{"type": "output_text", "text": answer, "annotations": []}]}
@@ -140,7 +145,9 @@ enabled = true
 '''
             for home in (router_home, discussion_home):
                 (home / "config.toml").write_text(config)
-            router_config = config.replace("/v1", "/frozen?transport=fixture") + "\n[agents]\nenabled = true\n"
+            router_config = (config.replace("/v1", "/frozen?transport=fixture")
+                             .replace("shell_tool = true\n", "")
+                             .replace("[features]", 'http_headers = { X-Review-Deployment = "blue" }\n[features]'))
             (router_home / "config.toml").write_text(router_config)
             (discussion_home / "key").write_text("fixture-only")
             launches = root / "router-launches.jsonl"
@@ -162,7 +169,7 @@ enabled = true
             env = {**os.environ, "TEND_TOKEN": "test-only-native-router", "FIXTURE_API_KEY": "fixture-only",
                    "CODEX_HOME": str(router_home)}
             with server(args.server, root, env, router_launcher=launcher, router_model=MODEL,
-                        discussion_config=discussion_config, github_cli=github, log_file=root/"server.log") as address:
+                        discussion_config=discussion_config, github_cli=github, log_file=root/"server.log", pid_file=root/"server.pid") as address:
                 def cli(*words, at=address):
                     result = subprocess.run([args.cli, *words], env=dict(env, TEND_URL=f"http://{at}"),
                                             capture_output=True, text=True, timeout=10)
@@ -178,12 +185,18 @@ enabled = true
                 source = cli("chat", "send", chat, DISCUSS)["message_id"]
                 reply(chat, source)
                 wait_for(lambda: "Main Router configuration reloaded" in (root/"server.log").read_text(), bool)
-                # The process has loaded its snapshot. Replace the file before its first thread/start.
-                (router_home/"config.toml").write_text(router_config.replace("/frozen?", "/unloaded?")
-                                                       .replace("[agents]\nenabled = true", "[agents]\nenabled = false"))
+                # Start the first turn after a rejected load, with the bad TOML still on disk.
+                config_file = router_home/"config.toml"
+                config_file.write_text("model = [invalid")
+                os.kill(int((root/"server.pid").read_text()), signal.SIGHUP)
+                wait_for(lambda: "Main Router reload failed" in (root/"server.log").read_text(), bool)
                 warm = cli("chat", "send", "main", WARM)["message_id"]
                 try:
                     assert warm_waiting.wait(12), "first turn did not reach the local provider"
+                    # The remaining queued turns also keep the accepted defaults and route.
+                    config_file.write_text(router_config.replace("/frozen?", "/unloaded?")
+                                           .replace('"blue"', '"red"').replace("[features]", "[features]\nshell_tool = false")
+                                           + "\n[agents]\nenabled = false\n")
                     with lose_first_response(address) as (proxy, posts):
                         queued = cli("discussion", "handoff-now", chat, at=proxy)
                         assert len(posts) == 2 and posts[0][0] == posts[1][0]
@@ -240,7 +253,8 @@ enabled = true
                 [(thread, pid, started)] = identities
                 turns = [r[4] for r in attempts]
                 assert all(turns) and len(set(turns)) == 3 and started, attempts
-                [[launcher_pid, flags]] = [json.loads(line) for line in launches.read_text().splitlines()]
+                [[launcher_pid, flags]] = [entry for line in launches.read_text().splitlines()
+                                           if (entry := json.loads(line))[0] == pid]
                 assert launcher_pid == pid and "--strict-config" not in flags, (launcher_pid, flags)
                 [rollout] = (router_home / "sessions").rglob(f"*{thread}*.jsonl")
                 assert "transport=fixture" not in rollout.read_text()
@@ -250,6 +264,20 @@ enabled = true
                 assert [r["turn_id"] for r in contexts] == turns, contexts
                 for key in ("active_permission_profile", "permission_profile", "approval_policy"):
                     assert len({json.dumps(r.get(key), sort_keys=True) for r in contexts}) == 1, key
+                # Change just a non-secret routing header. Its actual destination and
+                # the Server's compatibility decision must change together.
+                config_file.write_text(router_config.replace('"blue"', '"red"'))
+                offset = (root/"server.log").stat().st_size
+                os.kill(int((root/"server.pid").read_text()), signal.SIGHUP)
+                wait_for(lambda: b"Main Router configuration reloaded" in (root/"server.log").read_bytes()[offset:], bool)
+                routed = cli("chat", "send", "main", "Read the route after reload.")["message_id"]
+                assert "red" in reply("main", routed)["text"]
+                with sqlite3.connect(root/"server.sqlite") as db:
+                    [(updated,)] = db.execute("""SELECT a.thread_id FROM router_attempts a
+                        JOIN router_inputs i ON i.seq=a.seq JOIN chat_messages m ON m.seq=i.message_seq
+                        WHERE m.id=?""", (routed,)).fetchall()
+                assert updated != thread
+                print("PASS rejected malformed reload retains the loaded native defaults and provider; routing-header-only reload takes effect")
                 print("PASS FIFO ordinary -> Discussion handoff -> ordinary, exactly one normal App Server process and one thread")
                 print(json.dumps({"router_pid": pid, "process_start": started, "thread_id": thread,
                                   "turn_ids": turns, "input_message_ids": [warm, delivery, follow],

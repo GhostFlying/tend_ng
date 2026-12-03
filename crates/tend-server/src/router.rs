@@ -227,10 +227,10 @@ pub fn spawn(config: Config) -> Result<()> {
 fn dispatch(config: Config, main_session: MainSession) -> Result<()> {
     let store = Store::open(&config.db)?;
     // Accept and serve the public API independently of native Router availability.
-    main_session.load(&config);
+    main_session.load(&config, &store);
     let mut workers: HashMap<String, JoinHandle<()>> = HashMap::new();
     loop {
-        main_session.reload_if_requested(&config);
+        main_session.reload_if_requested(&config, &store);
         workers.retain(|_, worker| !worker.is_finished());
         match store.pending_chats() {
             Ok(chats) => {
@@ -443,7 +443,7 @@ fn consume_inputs(
             }
             stop_router_app(app, chat);
             let next = if chat == "main" && !routing_only {
-                main.reopen(config)
+                main.reopen(config, &store)
             } else {
                 RouterApp::open(config, chat, routing_only)
             };
@@ -466,13 +466,9 @@ fn consume_inputs(
                 Err(error) => return Err(error),
             }
         }
-        let RouterApp {
-            client,
-            session,
-            fingerprint,
-            loaded_thread,
-            ..
-        } = app.as_mut().expect("initialized Router App Server");
+        let app = app.as_mut().expect("initialized Router App Server");
+        let client = &mut app.client;
+        let session = &app.session;
         let process = client.process_identity()?;
         let number = if let Some(attempt) = attempt {
             let (original_home, backend) = store.attempt_storage(attempt)?;
@@ -520,7 +516,7 @@ fn consume_inputs(
         };
 
         let previous_thread = if number == after_attempt + 1 {
-            store.router_thread(chat, fingerprint)?
+            store.router_thread(chat, &app.fingerprint, routing_only)?
         } else {
             None
         };
@@ -533,15 +529,14 @@ fn consume_inputs(
         } else {
             i64::MAX
         };
-        let thread = (|| -> Result<_> {
-            if let Some(id) = previous_thread
-                && (loaded_thread.as_ref() == Some(&id)
-                    || client.resume_router_session(&id, session)?)
-            {
-                return Ok((id, false));
-            }
-            Ok((client.start_router_session(session)?, true))
-        })();
+        let thread = app.select_thread(config, chat, previous_thread);
+        let RouterApp {
+            client,
+            session,
+            fingerprint,
+            loaded_thread,
+            ..
+        } = app;
         let (thread_id, new_thread) = match thread {
             Ok(thread) => thread,
             Err(error) if routing_only => {
@@ -564,6 +559,7 @@ fn consume_inputs(
                 &session.home,
                 &session::digest(&session.store_identity),
                 session.model(),
+                routing_only,
             )?;
             if chat != "main" {
                 context.extend(store.recent_context(chat, before)?);
