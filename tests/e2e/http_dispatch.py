@@ -73,6 +73,20 @@ def exercise(root, addr, pid):
     def resources():
         return len(list((proc / "task").iterdir())), len(list((proc / "fd").iterdir()))
 
+    def wait_for_disconnects():
+        # The fixture owns this IPv4 loopback listener. A closed TCP entry can
+        # remain in TIME_WAIT with inode zero after its socket has been released.
+        port = int(addr.rsplit(":", 1)[1])
+        deadline = time.monotonic() + 2
+        while True:
+            rows = [line.split() for line in (proc / "net/tcp").read_text().splitlines()[1:]]
+            accepted = [row for row in rows if int(row[1].split(":")[1], 16) == port
+                        and row[3] != "0A" and row[9] != "0"]
+            if not accepted:
+                return
+            assert time.monotonic() < deadline, accepted
+            time.sleep(.01)
+
     # Absent, Cookie and Bearer exercise the original negative routes and action-level checks.
     call("GET", "/health", headers={}, status=401)
     call("GET", "/unknown", headers=web, status=401)
@@ -93,17 +107,18 @@ def exercise(root, addr, pid):
     call("POST", chat, {}, {**web, "Authorization": "invalid"}, 401)
     call("GET", "/health")
 
+    wait_for_disconnects()
     before_threads, before_fds = resources()
-    with ExitStack() as stack:
+    with ExitStack() as stack, ExitStack() as blockers:
         # Keep a file writer blocked at the socket and a login blocked reading its body.
-        slow = open_socket(stack)
+        slow = open_socket(blockers)
         slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
         slow.sendall(f"GET /assets/slow.js HTTP/1.1\r\nHost: {addr}\r\n\r\n".encode())
         assert slow.recv(256).startswith(b"HTTP/1.1 200")
-        incomplete(stack, "/api/v1/web/session", {**auth, **origin})
+        incomplete(blockers, "/api/v1/web/session", {**auth, **origin})
         call("GET", chat, headers=web)
-        incomplete(stack, chat, web)
-        incomplete(stack, chat, auth)
+        incomplete(blockers, chat, web)
+        incomplete(blockers, chat, auth)
 
         # Four workers are occupied. Exactly eight of the next 32 wait for a worker.
         pending = []
@@ -129,6 +144,36 @@ def exercise(root, addr, pid):
         print(f"PASS four active, eight queued, 24 HTTP 503; Runner heartbeat and delivery {elapsed:.3f}s; "
               f"threads {before_threads}->{threads}, descriptors {before_fds}->{fds}")
 
+        # Keep queued clients alive while releasing the blocked workers. A 200
+        # on every pending request proves the queue has actually drained.
+        blockers.close()
+        for client in pending:
+            with client.makefile("rb") as reader:
+                assert reader.readline().startswith(b"HTTP/1.1 200")
+    wait_for_disconnects()
+
+    with ExitStack() as stack:
+        for i in range(104):
+            client = stack.enter_context(closing(HTTPConnection(addr, timeout=2)))
+            client.request("GET", "/health", headers=auth)
+            reply = client.getresponse()
+            assert reply.status == (200 if i < 96 else 503), (i, reply.status)
+            reply.read()
+        assert sync(running_slots=1)["assignments"][0]["task_id"] == "task"
+    print("PASS 96 foreground keep-alives, eight excess rejected, Runner delivery available")
+
+    wait_for_disconnects()
+    # Before HTTP headers there is no route identity. Accept only a bounded number of sockets.
+    with ExitStack() as stack:
+        idle = [open_socket(stack) for _ in range(144)]
+        for sock in idle[128:]:
+            assert sock.recv(1) == b""
+        threads, fds = resources()
+        assert threads == before_threads and before_fds + 126 <= fds <= before_fds + 130, (threads, fds)
+        print(f"PASS 128 pre-header slots, 16 excess closed; threads {threads}, descriptors {fds}")
+    wait_for_disconnects()
+    call("GET", "/health")
+
     # Hold the actual SQLite write lock. Independent reads and an unchanged heartbeat can finish.
     with ThreadPoolExecutor(1) as pool, closing(sqlite3.connect(root / "server.sqlite")) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -147,31 +192,6 @@ def exercise(root, addr, pid):
             receipt = duplicate.result()
             assert db.execute("SELECT id FROM chat_messages WHERE operation_id='lock-boundary'").fetchall() == [(receipt["message_id"],)]
     print("PASS reads and issued Runner delivery during BEGIN IMMEDIATE; one committed Chat operation after release")
-
-    with ExitStack() as stack:
-        for i in range(104):
-            client = stack.enter_context(closing(HTTPConnection(addr, timeout=2)))
-            client.request("GET", "/health", headers=auth)
-            reply = client.getresponse()
-            assert reply.status == (200 if i < 96 else 503), (i, reply.status)
-            reply.read()
-        assert sync(running_slots=1)["assignments"][0]["task_id"] == "task"
-    print("PASS 96 foreground keep-alives, eight excess rejected, Runner delivery available")
-
-    # Wait for the previous keep-alives to leave the transport before counting new slots.
-    deadline = time.monotonic() + 2
-    while resources()[1] > before_fds + 1:
-        assert time.monotonic() < deadline
-        time.sleep(.01)
-    # Before HTTP headers there is no route identity. Accept only a bounded number of sockets.
-    with ExitStack() as stack:
-        idle = [open_socket(stack) for _ in range(144)]
-        for sock in idle[128:]:
-            assert sock.recv(1) == b""
-        threads, fds = resources()
-        assert threads == before_threads and before_fds + 126 <= fds <= before_fds + 130, (threads, fds)
-        print(f"PASS 128 pre-header slots, 16 excess closed; threads {threads}, descriptors {fds}")
-    call("GET", "/health")
 
 
 def main():
