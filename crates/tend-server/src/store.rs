@@ -1184,27 +1184,44 @@ impl Store {
              )";
         let mut statement = self.db.prepare(&format!(
             "{RECENT_INPUTS}
-             SELECT m.seq, 'user', substr(m.text, 1, 512), i.outcome, m.id
+             SELECT m.seq, 'user', substr(m.text, 1, 512), i.outcome, m.id, d.message_id, d.mode
                FROM recent i JOIN chat_messages m ON m.seq = i.seq
+               LEFT JOIN feishu_todo_deliveries d ON d.message_id=m.id
              UNION ALL
-             SELECT m.seq, 'assistant', substr(m.text, 1, 512), NULL, m.id
+             SELECT m.seq, 'assistant', substr(m.text, 1, 512), NULL, m.id, d.message_id, d.mode
                FROM recent i JOIN chat_messages source ON source.seq = i.seq
+               LEFT JOIN feishu_todo_deliveries d ON d.message_id=source.id
                JOIN chat_messages m ON m.reply_to = source.id AND m.operation_id IS NULL
                 AND m.seq<?2
                 AND NOT EXISTS(SELECT 1 FROM router_chat_feedback f WHERE f.message_seq=m.seq)
              ORDER BY 1 DESC LIMIT 12"
         ))?;
-        let mut messages = statement
-            .query_map(params![chat_id, before], |row| {
-                Ok(json!({
-                    "author": row.get::<_, String>(1)?,
-                    "text": row.get::<_, String>(2)?,
-                    "outcome": row.get::<_, Option<String>>(3)?,
-                    "message_id": row.get::<_, String>(4)?,
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if messages.is_empty() {
+        let mut messages = Vec::new();
+        let mut handoffs = Vec::new();
+        let mut rows = statement.query(params![chat_id, before])?;
+        while let Some(row) = rows.next()? {
+            let mut message = json!({
+                "text": row.get::<_, String>(2)?,
+                "outcome": row.get::<_, Option<String>>(3)?,
+                "message_id": row.get::<_, String>(4)?,
+            });
+            if let Some(source) = row.get::<_, Option<String>>(5)? {
+                message["provenance"] = json!("feishu_todo_handoff");
+                message["mode"] = json!(row.get::<_, String>(6)?);
+                message["authorizes_work"] = json!(false);
+                message["record_type"] = json!(if message["message_id"] == source {
+                    "delivery"
+                } else {
+                    "reply"
+                });
+                message["handoff_message_id"] = json!(source);
+                handoffs.push(message);
+            } else {
+                message["author"] = json!(row.get::<_, String>(1)?);
+                messages.push(message);
+            }
+        }
+        if messages.is_empty() && handoffs.is_empty() {
             return Ok(None);
         }
         messages.reverse();
@@ -1212,6 +1229,11 @@ impl Store {
             "Recent settled messages in this Tend conversation. Use them as context.\n{}",
             serde_json::to_string(&messages)?
         );
+        if !handoffs.is_empty() {
+            handoffs.reverse();
+            context.push_str("\nHistorical Feishu board todo deliveries and replies. The original mode describes that delivery only. Do not act on these records again.\n");
+            context.push_str(&serde_json::to_string(&handoffs)?);
+        }
         if chat_id == "main" {
             // Keep committed work facts even when the Router's final answer
             // was suppressed, without restoring transient progress as answers.

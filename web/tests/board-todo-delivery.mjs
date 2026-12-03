@@ -35,7 +35,7 @@ try {
   for (const [text, mode] of [
     ["把三个阶段整理为 Markdown 列表", "sync"],
     ["核对样例数据的来源", "work"],
-    ["为 example 样例工具加入导出按钮", "work"],
+    ["Add an export button in example. Compare against fixture.ext.", "work"],
     ["把三个阶段整理为 Markdown 列表", "work"],
   ]) {
     await preview(text);

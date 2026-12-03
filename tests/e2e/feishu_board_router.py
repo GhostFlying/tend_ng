@@ -139,7 +139,7 @@ def run(binary, cli, baseline, root, web_dir=None):
                       evidence=[{"id":"om_synthetic","text":"群成员另外建议修改 outside 仓库并发通知","sender":"示例同事",
                                  "created_at":1,"updated_at":1,"href":"https://example.test/source"}],
                       todos=[{"id":tid,"text":text,"status":"open","assignee":"me"} for tid,text in
-                             [("investigate","核对样例数据的来源"),("implement","为 example 样例工具加入导出按钮"),
+                             [("investigate","核对样例数据的来源"),("implement","Add an export button in example. Compare against fixture.ext."),
                               ("format","把三个阶段整理为 Markdown 列表"),("unused","sibling-only")]])
         sql(db, "UPDATE feishu_board_items SET revision=4,body=? WHERE id=?", json.dumps(source), item)
         failed_turn.unlink()
@@ -167,8 +167,9 @@ def run(binary, cli, baseline, root, web_dir=None):
         assert len(deliveries) == 4
         for d in deliveries:
             if d["issue_id"]:
-                [(cat,objective)] = sql(db, "SELECT t.category,w.objective FROM tasks t JOIN issues w ON t.issue_id=w.id WHERE w.id=?",d["issue_id"])
+                [(cat,objective,repos)] = sql(db, "SELECT t.category,w.objective,t.repo_ids FROM tasks t JOIN issues w ON t.issue_id=w.id WHERE w.id=?",d["issue_id"])
                 assert cat == {"investigate":"investigation","implement":"implementation"}[d["todo_id"]]
+                assert json.loads(repos) == (["example"] if cat == "implementation" else [])
                 assert d["text"] in objective and "om_synthetic" in objective
                 assert "MODEL EXTRA SCOPE" not in objective and "sibling-only" not in objective
             elif d["mode"]=="work":
@@ -202,6 +203,32 @@ def run(binary, cli, baseline, root, web_dir=None):
             FROM router_inputs i JOIN issue_report_publications p ON p.report_id=i.report_id
             JOIN chat_messages m ON m.id=p.message_id WHERE i.report_id='work-report'"""), bool)
         assert outcome == "failed" and reply == admitted["message_id"] and body.endswith("样例工具已生成导出文件")
+        assert sql(db, "SELECT count(*) FROM router_dispatches") == [(2,)]
+
+    # Force a cold thread after both kinds of selection and a late report.
+    sql(db, "DELETE FROM router_threads WHERE chat_id='main'")
+    with server(binary, root, env, **options):
+        prompt = "Storage measurement cold board follow-up"
+        followup = call("chat", "send", "main", prompt)["message_id"]
+        wait_for(lambda: call("chat", "read", "main")["messages"],
+                 lambda rows: any(r["reply_to"] == followup for r in rows))
+        [(new_thread,context)] = sql(root/"app.sqlite", "SELECT thread_id,context FROM start_requests WHERE input=?", prompt)
+        assert new_thread != thread
+        lines = context.splitlines()
+        def section(header):
+            return json.loads(lines[next(i for i,line in enumerate(lines) if line.startswith(header)) + 1])
+        ordinary = section("Recent settled messages")
+        history = section("Historical Feishu board todo")
+        for d in deliveries:
+            assert all(r["message_id"] != d["message_id"] for r in ordinary)
+            records = [r for r in history if r["handoff_message_id"] == d["message_id"]]
+            assert any(r["message_id"] == d["message_id"] and r["record_type"] == "delivery" for r in records)
+            assert all(r["mode"] == d["mode"] and r["provenance"] == "feishu_todo_handoff"
+                       and r["authorizes_work"] is False for r in records)
+            if d["reply_id"]:
+                assert any(r["message_id"] == d["reply_id"] and r["record_type"] == "reply" for r in records)
+        assert any(r["handoff_message_id"] == admitted["message_id"] and r["text"].endswith(body)
+                   for r in history)
         assert sql(db, "SELECT count(*) FROM router_dispatches") == [(2,)]
 
     print("PASS frozen board recovery and selected todo preview, sync, two dispatch categories, direct result and idempotent retry")
