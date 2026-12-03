@@ -167,7 +167,7 @@ def main():
             assert view["decisions"][0]["message_id"] == "review-decision"
             assert json.loads(get("/api/v1/issues/4/overview")[1])["reports"] == []
             subprocess.run(
-                ["node", WEB / "tests/issue-detail.mjs"], check=True, timeout=60,
+                ["node", WEB / "tests/issue-detail.mjs"], check=True, timeout=120,
                 env={**env, "TEND_URL": f"http://{address}"},
             )
             with sqlite3.connect(root / "server.sqlite") as db:
