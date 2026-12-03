@@ -86,7 +86,7 @@ def seed(db):
     db.execute("INSERT INTO router_inputs(chat_id,message_seq,external_batch) VALUES('main',1,'external-batch')")
 
     db.execute("INSERT INTO codebase_comment_polls(url,due_at) VALUES(?,9999999999)",(MR,))
-    db.execute("INSERT INTO codebase_comment_links(issue_id,url) VALUES('case-92',?)",(MR,))
+    db.execute("INSERT INTO codebase_comment_links(issue_id,url,linked_at_ms) VALUES('case-92',?,1795700000123)",(MR,))
     # Six sightings, three delivered originals. Public text and identifiers are synthetic.
     for idx in range(6):
         iid = f"review-input-{idx}" if idx>=3 else None
@@ -221,6 +221,8 @@ def exercise(binary, screenshots):
             assert any(f.get("type")=="received" and f.get("route")=="main-route" and f["watch"]=="routed-watch" and f.get("watch_anchor") for f in facts)
             assert {f.get("type") for f in facts if f.get("batch")=="external-batch"}=={"router_queue","router_handoff"}
             assert {f["state"] for f in facts if f.get("type")=="steer_result" and f["original_anchor"]}=={"delivered","undelivered","unknown","queued"}
+            assert any(r["event"] and r["event"]["fact"].get("type")=="pull_link" and
+                       r["recorded_ms"]==1795700000123 for r in rows(92))
             comments=[r for r in rows(92) if r["event"] and r["event"]["kind"]=="codebase_review_comment"]
             assert len(comments)==6
             assert sum(any(x["state"]=="received" for x in r["receipts"]["receipts"]) for r in comments)==3
