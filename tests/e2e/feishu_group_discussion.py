@@ -147,8 +147,19 @@ def run(args, root, pass_fds):
             concurrent = message("om_concurrent", "@_user_1 Assign the fixture with the second sample")
             with ThreadPoolExecutor(max_workers=5) as pool:
                 list(pool.map(post, [first, concurrent, first, concurrent, concurrent]))
-            (root/"app-home/release-assignment").touch()
+            home = root / "app-home"
+            (home / "hold-assignment-ack").touch()
+            (home / "release-assignment").touch()
+            wait_for((home / "assignment-ack-ready").exists, bool)
+            with sqlite3.connect(db) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                (home / "release-assignment-ack").touch()
+                native_ack = home / "assignment-ack-sent"
+                first_ack = wait_for(lambda: native_ack.read_text() if native_ack.exists() else "", bool, timeout=2)
+                time.sleep(0.3)  # Keep the unrelated write lock across native receipt handling.
             wait_for(lambda: sql(db, "SELECT id FROM issues"), bool)
+            assert sql(db, "SELECT verifier_thread,verifier_turn FROM feishu_discussion_decisions WHERE authorized=1") == [
+                tuple(json.loads(first_ack))]
             post(message("om_participant", "Please expand scope", sender="ou_other", mention=False))
             wait_for(lambda: sql(provider, "SELECT * FROM attempts WHERE text LIKE '已建立 Issue #%'"), bool, timeout=45)
             wait_for(lambda: (root / "owner-read-original").exists(), bool, timeout=45)

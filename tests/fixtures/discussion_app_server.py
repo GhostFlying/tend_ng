@@ -240,9 +240,16 @@ for line in sys.stdin:
                 sys.exit(0)
             answer = "可以。先区分要讨论的想法与之后可能交给 Router 的工作。"
             progress_history = []
+            candidate = json.loads(text) if receiver and text.startswith('{"current":') else None
+            hold_ack = (candidate and candidate["current"]["id"] == "om_assign"
+                        and (home / "hold-assignment-ack").exists())
+            if hold_ack:
+                (home / "assignment-ack-ready").touch()
+                wait_for_gate("release-assignment-ack")
             respond(request, {"turn": {"id": turn, "status": "inProgress", "items": []}})
-            if text.startswith('{"current":') and receiver:
-                candidate = json.loads(text)
+            if hold_ack:
+                (home / "assignment-ack-sent").write_text(json.dumps([thread, turn]))
+            if candidate:
                 message = candidate["current"]
                 refs = candidate["referenced_originals"]
                 if message.get("parent") == "om_reply":

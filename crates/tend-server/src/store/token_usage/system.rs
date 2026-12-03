@@ -106,7 +106,7 @@ impl Store {
     }
 
     pub(crate) fn bind_agent_metering(&self, id: &str, turn: &str) -> Result<()> {
-        let tx = self.db.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         bind(&tx, id, turn)?;
         tx.commit()?;
         Ok(())
