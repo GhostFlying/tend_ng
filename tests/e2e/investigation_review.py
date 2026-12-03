@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import sqlite3
+import time
 import subprocess
 from contextlib import nullcontext
 from pathlib import Path
@@ -80,14 +82,24 @@ def exercise(args, root):
             source = f.send(case.REQUEST)
             issue = f.read(case.REQUEST + ".json")["issue_id"]
             f.cli("issue", "feishu-group", issue, "bind", "oc_group", "fixture-bind")
-            f.gate("bound")
+            state(issue, "running")
+            assert f.read("initial-ready.json")["issue"] == issue
+            early = f.send(case.EARLY)
+            wait_for(lambda: f.sql("SELECT id FROM issue_messages WHERE source_message_id=? AND kind='relay'", early), bool)
+            f.gate("initial-ended")
+            [(early_reply,)] = wait_for(lambda: f.sql(
+                "SELECT a.id FROM issue_messages a JOIN issue_messages q ON q.id=a.reply_to "
+                "WHERE q.source_message_id=? AND a.text=?", early, case.EARLY_ANSWER), bool)
+            assert f.sql("SELECT message_id FROM investigation_conclusions WHERE issue_id=?", issue) == []
+            f.gate("publish-now")
             first = f.read("v1.json")
             state(issue, "running")
             wait_for(lambda: f.sql("SELECT id FROM issue_reports WHERE id=?", first["report"]), bool)
             during = f.cli("issue", "message", issue, case.DURATION)["message_id"]
             q = delivery(source, first, case.V1)
+            assert f.sql("SELECT id FROM chat_messages WHERE reply_to=? AND text=?", early, case.EARLY_ANSWER) == [(early_reply,)]
             other = attention(first["other"], "awaiting_user")
-            initial = state(issue, "waiting", runs=1)
+            initial = state(issue, "waiting", runs=2)
             assert initial["issue_state"] == "open" and initial["objective"] == case.GOAL
             assert initial["run"]["phase"]["waiting_for_attention"]
             assert lost.is_set()
@@ -117,8 +129,9 @@ def exercise(args, root):
         with f.run():
             # A replacement native session recovers the review and its report from the Runner ledger.
             clarification = f.send(case.QUERY)
-            state(issue, "waiting", runs=2)
+            state(issue, "waiting", runs=3)
             answers = f.cli("issue", "messages", issue)["messages"]
+            assert [m["id"] for m in answers if case.V1 in m["text"]] == [first["report"]]
             [relay] = [m for m in answers if m.get("source_message_id") == clarification]
             assert any(m.get("reply_to") == relay["id"] and m["text"] == case.QUERY_ANSWER for m in answers)
             assert f.sql("SELECT text FROM chat_messages WHERE reply_to=? AND text=?", clarification,
@@ -127,7 +140,7 @@ def exercise(args, root):
             assert f.sql("SELECT id FROM artifacts WHERE issue_id=?", issue) == []
             assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", issue)) == 2
             f.send(case.DOCUMENT)
-            state(issue, "waiting", runs=3)
+            state(issue, "waiting", runs=4)
             [(document,)] = f.sql("SELECT id FROM artifacts WHERE issue_id=? AND name='evidence.md'", issue)
             wait_for(lambda: f.sql("SELECT m.text FROM chat_artifacts a JOIN chat_messages m ON m.id=a.message_id"
                                    " WHERE a.artifact_id=?", document), bool)
@@ -138,7 +151,7 @@ def exercise(args, root):
             f.send(case.MORE)
             revised = f.read("v2.json")
             delivery(first["report"], revised, case.V2)
-            state(issue, "waiting", runs=4)
+            state(issue, "waiting", runs=5)
             assert f.sql("SELECT reply_to FROM issue_messages WHERE id=?", revised["report"]) == [(first["report"],)]
             assert f.sql("SELECT previous_report_id FROM report_revisions WHERE report_id=?",
                          revised["report"]) == [(first["report"],)]
@@ -149,11 +162,11 @@ def exercise(args, root):
             assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", issue)) == 3
             assert revised["report"] != first["report"] and revised["review"] != first["review"]
             formal = f.send(case.FORMAL_QUERY)
-            state(issue, "waiting", runs=5)
+            state(issue, "waiting", runs=6)
             assert f.sql("SELECT text FROM chat_messages WHERE reply_to=?", formal) == [(case.FORMAL_ANSWER,)]
             assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", issue)) == 3
             f.send(case.ACCEPT)
-            closed = state(issue, "completed", runs=6)
+            closed = state(issue, "completed", runs=7)
             assert closed["issue_state"] == "closed" and closed["task_id"] == task
             assert closed["placement"]["agent"] == initial["placement"]["agent"]
             assert f.sql("SELECT id FROM tasks WHERE issue_id=?", issue) == [(task,)]
@@ -173,6 +186,24 @@ def exercise(args, root):
                          "旋转后尺寸晚了一帧", database="provider") == [(1,)]
             assert f.sql("SELECT count(*),count(DISTINCT key) FROM attempts WHERE instr(text,?)>0",
                          "旋转后尺寸晚了一帧", database="provider") == [(2, 1)]
+            f.send(case.GROUP)
+            group_issue = f.read(case.GROUP + ".json")["issue_id"]
+            f.cli("issue", "feishu-group", group_issue, "bind", "oc_group2", "bind-second")
+            f.gate("group-bound")
+            group_review = f.read("group-review.json")["id"]
+            [(card_id,)] = wait_for(lambda: f.sql(
+                "SELECT provider_id FROM issue_group_outbox WHERE kind='attention' AND source=? AND provider_id IS NOT NULL",
+                group_review), bool, timeout=90)
+            incoming = "om_formal_followup"
+            with sqlite3.connect(root / "provider.sqlite") as db:
+                db.execute("INSERT INTO messages VALUES(?,?,'user','ou_owner','Owner',?,?,'oc_group2')",
+                           (incoming, int(time.time() * 1000), case.GROUP_QUERY, card_id))
+            delivered = wait_for(lambda: f.sql("SELECT parent,chat FROM messages WHERE author_type='app' AND instr(text,?)>0",
+                                              case.GROUP_ANSWER, database="provider"), bool, timeout=90)
+            assert delivered == [(incoming, "oc_group2")]
+            assert f.sql("SELECT f.provider_id FROM issue_messages m JOIN issue_group_inbox f ON f.local_id=m.reply_to "
+                         "WHERE m.text=?", case.GROUP_ANSWER) == [(incoming,)]
+            assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", group_issue)) == 1
 
 
 if __name__ == "__main__":

@@ -78,6 +78,21 @@ pub(super) fn record(db: &Connection, run: &RunObservation) -> Result<()> {
     if !completed(run) {
         return Ok(());
     }
+    // A later Run (including a replacement Runner) may quote a saved
+    // conclusion without replaying the publication tool.
+    let mut history = db.prepare_cached(
+        "SELECT m.text FROM tasks t
+        JOIN investigation_conclusions c ON c.issue_id=t.issue_id
+        JOIN issue_messages m ON m.id=c.message_id WHERE t.id=?
+        ORDER BY length(m.text) DESC",
+    )?;
+    let mut text = text.clone();
+    for body in history.query_map([&run.task_id], |r| r.get::<_, String>(0))? {
+        protocol::remove_conclusion_echo(&mut text, &body?);
+    }
+    if text.trim().is_empty() {
+        return Ok(());
+    }
     super::feishu_groups::review::capture(db, "", &run.event_id, &run.run_id, None, false)?;
     // Use the exact consumed inputs; several questions may be batched in a turn.
     let user_messages: String = db.query_row(

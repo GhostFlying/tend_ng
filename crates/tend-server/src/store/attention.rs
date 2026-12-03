@@ -199,6 +199,7 @@ pub fn apply_parent(
 pub(super) struct DiscussionReply {
     pub issue_message: Option<String>,
     pub chat_message: Option<String>,
+    pub feishu_message: Option<String>,
 }
 
 // Use the answer's persisted origin. Web/CLI Issue answers can lack a
@@ -208,13 +209,13 @@ pub(super) fn discussion_reply(
     issue: &str,
     input: &str,
 ) -> Result<Option<DiscussionReply>> {
-    Ok(db.query_row("SELECT coalesce(r.feishu_local_id,c.message_id),source.id
+    Ok(db.query_row("SELECT coalesce(r.feishu_local_id,c.message_id),source.id,r.feishu_local_id
         FROM issue_inputs i JOIN attentions a ON a.id=i.payload->>'attention_id' AND a.answer_input_id=i.id
         LEFT JOIN issue_attention_replies r ON r.input_id=i.id
         LEFT JOIN investigation_conclusions c ON c.review_attention_id=a.id
         LEFT JOIN chat_messages source ON source.seq=a.answer_seq
         WHERE i.id=? AND a.issue_id=? AND i.payload->>'kind'='attention_answered'",
-        params![input,issue], |r| Ok(DiscussionReply {issue_message:r.get(0)?,chat_message:r.get(1)?})).optional()?)
+        params![input,issue], |r| Ok(DiscussionReply {issue_message:r.get(0)?,chat_message:r.get(1)?,feishu_message:r.get(2)?})).optional()?)
 }
 
 pub(super) fn answer_task(

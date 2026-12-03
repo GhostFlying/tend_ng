@@ -293,7 +293,13 @@ pub fn apply(
                 .or_else(|| proposal.as_ref().map(|p| p.report_id.as_str())),
             request.reply_to.is_some(),
         )),
-        WorkAction::PostIssueMessage { reply_to, .. } => Some((reply_to.as_deref(), false)),
+        WorkAction::PostIssueMessage { reply_to, .. } => Some((
+            attention_reply
+                .as_ref()
+                .and_then(|r| r.feishu_message.as_deref())
+                .or(reply_to.as_deref()),
+            false,
+        )),
         WorkAction::WithdrawAttention { request } => {
             Some((Some(request.attention_id.as_str()), false))
         }
@@ -504,6 +510,11 @@ pub fn apply(
                 "INSERT INTO investigation_conclusions(message_id,issue_id,corrects) VALUES(?,?,?)",
                 params![id, source_issue, corrects],
             )?;
+            if corrects.is_none() {
+                // Replies can precede the first publication. Project only explicit
+                // answers to genuine Chat relays in this investigation.
+                super::reports::project_investigation_answers(db, &source_issue, None)?;
+            }
             // The ordinary message and report triggers run in this transaction.
             // Only multipart report delivery owns the body, even for a deferred review thread.
             db.execute(
@@ -736,6 +747,12 @@ pub fn apply(
                 text,
                 local_reply.as_deref(),
             )?;
+            if let Some(local) = attention_reply
+                .as_ref()
+                .and_then(|r| r.feishu_message.as_deref())
+            {
+                super::feishu_groups::thread_work_group_reply(db, &operation.operation_id, local)?;
+            }
             if let Some(chat_message) = attention_reply.and_then(|reply| reply.chat_message) {
                 db.execute(
                     "INSERT INTO chat_messages(id,chat_id,text,reply_to)
@@ -745,13 +762,11 @@ pub fn apply(
             } else if owns_root && local_reply.is_some() {
                 // A question relayed from Chat keeps that original destination. Issue-only
                 // questions and work-group posts have no such Chat message to answer.
-                db.execute("INSERT INTO chat_messages(id,chat_id,text,reply_to)
-                    SELECT answer.id,source.chat_id,answer.text,source.id FROM issue_messages answer
-                    JOIN issue_messages question ON question.id=answer.reply_to AND question.kind='relay'
-                    JOIN chat_messages source ON source.id=question.source_message_id
-                    WHERE answer.id=? AND question.issue_id=answer.issue_id
-                    AND EXISTS(SELECT 1 FROM investigation_conclusions c WHERE c.issue_id=answer.issue_id)",
-                    [&operation.operation_id])?;
+                super::reports::project_investigation_answers(
+                    db,
+                    &source_issue,
+                    Some(&operation.operation_id),
+                )?;
             }
             if owns_root && !independent {
                 super::feishu_groups::report_copies::stage_post(

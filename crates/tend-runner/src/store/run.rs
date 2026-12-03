@@ -921,16 +921,7 @@ fn discussion_final(
     // Remove a repeated conclusion block, preserving its words when they
     // occur within a new answer (for example a one-word conclusion).
     for body in conclusions {
-        let body = body.trim();
-        if let Some(rest) = text.trim_start().strip_prefix(body)
-            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-        {
-            text = rest.trim_start().to_owned();
-        }
-        text = format!("\n{text}\n")
-            .replace(&format!("\n{body}\n"), "\n")
-            .trim()
-            .to_owned();
+        protocol::remove_conclusion_echo(&mut text, &body);
     }
     Ok((!text.is_empty()).then_some(text))
 }

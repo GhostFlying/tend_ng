@@ -38,6 +38,30 @@ pub(super) fn latest_investigation(
         .optional()?)
 }
 
+pub(super) fn project_investigation_answers(
+    db: &Connection,
+    issue: &str,
+    answer: Option<&str>,
+) -> Result<()> {
+    // Select by primary key for the common single reply and by Issue only
+    // once, when its first conclusion identifies the preceding discussion.
+    let filter = if answer.is_some() {
+        "answer.id=?1"
+    } else {
+        "answer.issue_id=?1"
+    };
+    let sql = format!("INSERT INTO chat_messages(id,chat_id,text,reply_to)
+        SELECT answer.id,source.chat_id,answer.text,source.id FROM issue_messages answer
+        JOIN runner_operations op ON op.id=answer.id AND op.operation->'action'->>'kind'='post_issue_message'
+        JOIN issue_messages question ON question.id=answer.reply_to AND question.kind='relay'
+        JOIN chat_messages source ON source.id=question.source_message_id
+        WHERE {filter} AND question.issue_id=answer.issue_id
+        AND EXISTS(SELECT 1 FROM investigation_conclusions WHERE issue_id=answer.issue_id)
+        ORDER BY answer.seq ON CONFLICT(id) DO NOTHING");
+    db.execute(&sql, [answer.unwrap_or(issue)])?;
+    Ok(())
+}
+
 impl super::Store {
     // The same saved ID is the authored message, its registered report and
     // its projection in the original Chat. The ordinary Router queue handles
