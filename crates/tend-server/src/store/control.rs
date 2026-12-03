@@ -330,7 +330,7 @@ pub fn transition(
     )?;
     if let Some(task) = db
         .query_row(
-            "SELECT id FROM tasks WHERE issue_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            "SELECT id FROM admitted_tasks WHERE issue_id = ?1 ORDER BY rowid DESC LIMIT 1",
             [issue],
             |row| row.get::<_, String>(0),
         )

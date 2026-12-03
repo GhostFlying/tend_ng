@@ -158,6 +158,99 @@ fn direct_turn_authorization_and_idempotence() -> Result<()> {
 }
 
 #[test]
+fn reschedule_and_notification_preferences_apply_to_future_occurrences() -> Result<()> {
+    let mut s = Store::test_fixture(std::path::Path::new(":memory:"))?;
+    seed(&s)?;
+    let start = ms("2026-12-04T07:00:00Z");
+    let mut each = create("each", "daily");
+    if let ScheduleChange::Create { notify, .. } = &mut each {
+        *notify = ScheduleNotify::Each;
+    }
+    manage(&s.db, "ci", "router", "source", "each", &each, start)?;
+    manage(
+        &s.db,
+        "ci",
+        "router",
+        "source",
+        "quiet",
+        &create("quiet", "daily"),
+        start,
+    )?;
+    for name in ["each", "quiet"] {
+        let rule = ScheduleChange::Reschedule {
+            schedule_id: name.into(),
+            timezone: "UTC".into(),
+            rule: "0 8 * * *".into(),
+        };
+        manage(
+            &s.db,
+            "ci",
+            "router",
+            "source",
+            &format!("change-{name}"),
+            &rule,
+            start,
+        )?;
+    }
+    let due = ms("2026-12-04T08:00:00Z");
+    s.release_schedules_at(due)?;
+    for name in ["each", "quiet"] {
+        s.release_schedules_at(due)?;
+        let row = &s.schedule_history("ci", name, i64::MAX)?["items"][0];
+        assert_eq!(row["planned_ms"], due);
+        assert_eq!(row["result"], "awaiting_assignment");
+        s.db.execute(
+            "UPDATE tasks SET status='completed' WHERE id=?",
+            [row["task_id"].as_str()],
+        )?;
+    }
+    let page = s.notifications("main", i64::MAX)?;
+    let ids: Vec<_> = page
+        .activities
+        .iter()
+        .filter(|a| a.current == "completed")
+        .map(|a| a.task_id.as_deref())
+        .collect();
+    let expected = s.schedule_history("ci", "each", i64::MAX)?;
+    assert_eq!(ids, [expected["items"][0]["task_id"].as_str()]);
+    Ok(())
+}
+
+#[test]
+fn schedule_cannot_start_a_candidate_bound_review() -> Result<()> {
+    let s = Store::test_fixture(std::path::Path::new(":memory:"))?;
+    seed(&s)?;
+    s.db.execute_batch(r#"
+        INSERT INTO issues(id,source_seq,title,objective,parent_issue_id)
+            VALUES('review',1,'Review','Check the pinned candidate','ci');
+        INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities) VALUES
+            ('author','ci','implementation','running','[]','[]'),
+            ('reviewer','review','review','completed','[]','[]');
+        INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
+        INSERT INTO runner_operations(id,runner_id,operation) VALUES('op','runner','{}');
+        INSERT INTO tend_reviews(request_id,author_issue_id,author_task_id,review_issue_id,review_task_id,candidate,scope)
+            VALUES('op','ci','author','review','reviewer','candidate','scope');
+    "#)?;
+    let result = manage(
+        &s.db,
+        "review",
+        "router",
+        "source",
+        "create",
+        &create("round", "daily"),
+        0,
+    )?;
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("bound Review Issue")
+    );
+    assert_eq!(count(&s.db, "issue_schedules"), 0);
+    Ok(())
+}
+
+#[test]
 fn ownership_moves_without_transferring_creator_or_prior_authority() -> Result<()> {
     let s = Store::test_fixture(std::path::Path::new(":memory:"))?;
     seed(&s)?;
@@ -173,6 +266,14 @@ fn ownership_moves_without_transferring_creator_or_prior_authority() -> Result<(
         [],
     )?;
     owner(&s.db, "ci", "old", "late", &ScheduleChange::PauseAll {})?;
+    assert!(
+        s.db.query_row(
+            "SELECT result->>'error' FROM schedule_operations WHERE id='late'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?
+        .contains("current Issue Owner")
+    );
     let definitions = s.schedules(Some("ci"))?;
     assert_eq!(definitions[0]["state"], "active");
     assert_eq!(definitions[0]["creator"], "old-owner");

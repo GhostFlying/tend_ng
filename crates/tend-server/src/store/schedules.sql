@@ -9,13 +9,19 @@ CREATE TABLE issue_schedules (
 CREATE INDEX schedule_due ON issue_schedules(next_ms) WHERE state='active';
 CREATE TABLE schedule_occurrences (
     seq INTEGER PRIMARY KEY, schedule INTEGER NOT NULL REFERENCES issue_schedules(seq),
-    planned_ms INTEGER NOT NULL, manual INTEGER NOT NULL, task_id TEXT UNIQUE,
-    objective TEXT NOT NULL, state TEXT NOT NULL, notify TEXT NOT NULL
+    planned_ms INTEGER NOT NULL, manual INTEGER NOT NULL,
+    task_id TEXT UNIQUE REFERENCES tasks(id) DEFERRABLE INITIALLY DEFERRED,
+    objective TEXT NOT NULL, state TEXT NOT NULL, notify TEXT NOT NULL,
+    admitted INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX schedule_planned ON schedule_occurrences(schedule,planned_ms) WHERE manual=0;
 CREATE INDEX schedule_history ON schedule_occurrences(schedule,seq DESC);
 CREATE INDEX schedule_unfinished ON schedule_occurrences(schedule) WHERE state IN ('queued','admitted');
 CREATE INDEX schedule_queue ON schedule_occurrences(seq) WHERE state='queued';
+-- Inbox and latest-Owner queries must ignore a Task which has never been admitted,
+-- including a queued Task stopped before it could claim the Issue.
+CREATE VIEW admitted_tasks AS SELECT t.rowid AS rowid,t.* FROM tasks t
+    WHERE NOT EXISTS(SELECT 1 FROM schedule_occurrences o WHERE o.task_id=t.id AND o.admitted=0);
 CREATE TABLE schedule_operations (
     id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), actor TEXT NOT NULL,
     request TEXT NOT NULL, result TEXT NOT NULL
@@ -23,8 +29,7 @@ CREATE TABLE schedule_operations (
 CREATE TRIGGER schedule_issue_terminal AFTER UPDATE OF state ON issues
 WHEN NEW.state!=OLD.state AND NEW.state!='open' BEGIN
     UPDATE issue_schedules SET state='paused',next_ms=NULL WHERE issue_id=NEW.id AND state='active';
-    UPDATE schedule_occurrences SET state='cancelled' WHERE state='queued'
-        AND schedule IN (SELECT seq FROM issue_schedules WHERE issue_id=NEW.id);
+    UPDATE tasks SET status='cancelled' WHERE issue_id=NEW.id AND status='schedule_queued';
     -- A delivered claim can already be durable on an offline Runner. Reconcile
     -- it through the ordinary stop protocol instead of revoking its identity.
     INSERT INTO task_controls(id,task_id,assignment_id,action,state)
@@ -39,13 +44,7 @@ WHEN NEW.state!=OLD.state AND NEW.state!='open' BEGIN
 END;
 CREATE TRIGGER schedule_task_finished AFTER UPDATE OF status ON tasks
 WHEN NEW.status!=OLD.status AND NEW.status IN ('completed','failed','cancelled') BEGIN
-    UPDATE schedule_occurrences SET state=NEW.status WHERE task_id=NEW.id AND state='admitted';
-END;
-CREATE TRIGGER schedule_queued_failure AFTER UPDATE OF state ON schedule_occurrences
-WHEN OLD.state='queued' AND NEW.state IN ('failed','cancelled') BEGIN
-    INSERT INTO issue_activity(chat_id,issue_id,previous,current)
-    SELECT m.chat_id,i.id,'scheduled','schedule_'||NEW.state FROM issue_schedules s
-    JOIN issues i ON i.id=s.issue_id JOIN chat_messages m ON m.seq=i.source_seq WHERE s.seq=NEW.schedule;
+    UPDATE schedule_occurrences SET state=NEW.status WHERE task_id=NEW.id AND state IN ('queued','admitted');
 END;
 CREATE TRIGGER schedule_overlap_notice AFTER INSERT ON schedule_occurrences WHEN NEW.state='overlap' BEGIN
     INSERT INTO issue_activity(chat_id,issue_id,previous,current)

@@ -35,6 +35,15 @@ SELECT 'activity',json_array('transition',s.seq),s.issue_id,'issue_activity',
 FROM issue_activity s
 WHERE $row;
 
+-- source schedule_operations schedule_operation
+SELECT 'activity',json_array('schedule_operation',s.id),s.issue_id,'schedule_operations',
+    $now,1,json_object('type','schedule_operation','operation',s.id,'actor',s.actor,
+        'action',s.request->>'action','schedule',s.request->>'schedule_id',
+        'state',CASE WHEN s.result->>'error' IS NULL THEN 'applied' ELSE 'rejected' END,
+        'reason',s.result->>'error')
+FROM schedule_operations s
+WHERE $row AND s.id NOT LIKE 'router:%';
+
 -- source issue_transitions state_request
 SELECT 'activity',json_array('state_request',s.id),s.issue_id,'issue_transitions',
     $now,1,

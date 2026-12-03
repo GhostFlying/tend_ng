@@ -259,7 +259,11 @@ impl Store {
         let issue = self
             .db
             .query_row(
-                &format!("{DISPATCH_QUERY} WHERE i.id = ?1 ORDER BY t.rowid DESC LIMIT 1"),
+                &format!(
+                    "{DISPATCH_QUERY} WHERE t.id=coalesce(
+                    (SELECT id FROM admitted_tasks WHERE issue_id=?1 ORDER BY rowid DESC LIMIT 1),
+                    (SELECT id FROM tasks WHERE issue_id=?1 ORDER BY rowid DESC LIMIT 1))"
+                ),
                 [id],
                 read_dispatch,
             )
@@ -368,15 +372,40 @@ pub(super) fn start_first_task(
     dispatch: &DispatchRequest,
     task: &str,
 ) -> Result<()> {
+    insert_first_task(db, issue, operation, dispatch, task, false)?;
+    // The first Task becomes a Queue target at commit, even without a
+    // Runner. Attach earlier group inputs before later inputs can flush it.
+    super::feishu_groups::deliver_unassigned(db, task)?;
+    super::runner::freeze_task_agents(db, task)?;
+    let issue = db.query_row(
+        &format!("{DISPATCH_QUERY} WHERE t.id = ?1"),
+        [&task],
+        read_dispatch,
+    )?;
+    super::runner::assign(db, issue)
+}
+
+pub(super) fn insert_first_task(
+    db: &Connection,
+    issue: &str,
+    operation: &str,
+    dispatch: &DispatchRequest,
+    task: &str,
+    queued: bool,
+) -> Result<()> {
     let work = &dispatch.work;
     let catalogue = super::categories::read(db)?;
-    let category = protocol::check_agent_category(&catalogue, dispatch.category(), Some(true))
-        .map_err(super::categories::Unavailable)?;
+    let category = if queued {
+        protocol::admitted_agent_category(&catalogue, dispatch.category(), Some(true))
+    } else {
+        protocol::check_agent_category(&catalogue, dispatch.category(), Some(true))
+    }
+    .map_err(super::categories::Unavailable)?;
     let workspace = (category.role == protocol::AgentRole::Work).then_some(issue);
     db.execute(
         "INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities, base_refs,
                             requested_agent, pinned_runner_id, pinned_agent_id, workspace_key)
-         VALUES (?1, ?2, ?9, 'awaiting_assignment', ?3, ?4, ?5, ?6, ?7, ?8, ?10)",
+         VALUES (?1, ?2, ?9, ?11, ?3, ?4, ?5, ?6, ?7, ?8, ?10)",
         params![
             task, issue,
             serde_json::to_string(&work.repo_ids)?,
@@ -387,22 +416,14 @@ pub(super) fn start_first_task(
             work.agent.as_ref().map(|agent| &agent.id),
             dispatch.category(),
             workspace,
+            if queued {"schedule_queued"} else {"awaiting_assignment"},
         ],
     )?;
     db.execute(
-        "UPDATE router_dispatches SET task_id = ?2 WHERE operation_id = ?1",
+        "UPDATE router_dispatches SET task_id = ?2 WHERE operation_id = ?1 AND task_id IS NULL",
         params![operation, task],
     )?;
-    // The first Task becomes a Queue target at commit, even without a
-    // Runner. Attach earlier group inputs before later inputs can flush it.
-    super::feishu_groups::deliver_unassigned(db, &task)?;
-    super::runner::freeze_task_agents(db, &task)?;
-    let issue = db.query_row(
-        &format!("{DISPATCH_QUERY} WHERE t.id = ?1"),
-        [&task],
-        read_dispatch,
-    )?;
-    super::runner::assign(db, issue)
+    Ok(())
 }
 
 pub(super) fn accepted_owner(

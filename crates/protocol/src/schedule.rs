@@ -80,6 +80,6 @@ pub fn schedule_tool(router: bool) -> Value {
     json!({"type":"function","name":SCHEDULE_TOOL,"description":if router {
         "Manage a schedule on the specified existing Issue only on the deployer's direct instruction. Record a long-lived Issue first only when commissioned. Read the Issue to inspect definitions. Time grants no new authority."
     } else {
-        "Manage a schedule on your own Issue within its fixed authorization. Each occurrence creates an independent Task. For a one-time check within this Task use tend_waitfor. The receipt is Runner-local acceptance."
+        "Manage a schedule on your own Issue within its fixed authorization. Each occurrence creates an independent Task. For a one-time check within this Task use tend_waitfor. The receipt confirms Runner-local acceptance. Issue activity records the Server outcome and rejection reason under that operation ID."
     }, "inputSchema":schema})
 }
