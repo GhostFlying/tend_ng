@@ -12,7 +12,7 @@ CREATE TABLE schedule_occurrences (
     planned_ms INTEGER NOT NULL, manual INTEGER NOT NULL,
     task_id TEXT UNIQUE REFERENCES tasks(id) DEFERRABLE INITIALLY DEFERRED,
     objective TEXT NOT NULL, state TEXT NOT NULL, notify TEXT NOT NULL,
-    admitted INTEGER NOT NULL DEFAULT 0
+    admitted INTEGER NOT NULL DEFAULT 0, reason TEXT
 );
 CREATE UNIQUE INDEX schedule_planned ON schedule_occurrences(schedule,planned_ms) WHERE manual=0;
 CREATE INDEX schedule_history ON schedule_occurrences(schedule,seq DESC);

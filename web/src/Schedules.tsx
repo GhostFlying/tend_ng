@@ -99,6 +99,7 @@ function History({ item }: { item: Schedule }) {
                 {row.manual ? "立即运行" : "定时"} ·{" "}
                 {states[row.result] ?? row.result}
               </span>
+              {row.reason && <small>{row.reason}</small>}
               {row.task_id && <small>Task {row.task_id}</small>}
             </li>
           ))}

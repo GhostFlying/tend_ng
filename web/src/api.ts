@@ -160,6 +160,7 @@ export type ScheduleHistoryItem = {
   manual: boolean;
   task_id: string | null;
   result: string;
+  reason: string | null;
   objective: string;
 };
 export async function readSchedules(signal: AbortSignal): Promise<Schedule[]> {

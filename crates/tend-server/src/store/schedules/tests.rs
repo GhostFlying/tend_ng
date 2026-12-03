@@ -217,6 +217,60 @@ fn reschedule_and_notification_preferences_apply_to_future_occurrences() -> Resu
 }
 
 #[test]
+fn first_admission_checks_live_catalogue_and_other_schedules_keep_advancing() -> Result<()> {
+    let mut s = Store::test_fixture(std::path::Path::new(":memory:"))?;
+    seed(&s)?;
+    s.db.execute_batch(r#"
+        INSERT INTO issues(id,source_seq,title,objective) VALUES('other',1,'Other','Open');
+        INSERT INTO router_dispatches(operation_id,issue_id,attempt_id,call_id,request,recorded) VALUES
+        ('other','other','attempt','other','{"title":"Other","objective":"Open","category":"issue-router"}',1);
+    "#)?;
+    let start = ms("2026-12-04T08:59:59+08:00");
+    for issue in ["ci", "other"] {
+        manage(
+            &s.db,
+            issue,
+            "router",
+            "source",
+            issue,
+            &create("digest", "daily"),
+            start,
+        )?;
+    }
+    let mut catalogue = s.agent_categories()?;
+    catalogue
+        .iter_mut()
+        .find(|c| c.id == "implementation")
+        .unwrap()
+        .enabled = false;
+    s.db.execute(
+        "INSERT OR REPLACE INTO agent_category_snapshot(singleton,catalogue) VALUES(1,?)",
+        [serde_json::to_string(&catalogue)?],
+    )?;
+    s.release_schedules_at(start + 1000)?;
+    let history = s.schedule_history("ci", "digest", i64::MAX)?;
+    let failed = &history["items"][0];
+    assert_eq!(failed["result"], "failed");
+    assert!(failed["reason"].as_str().unwrap().contains("disabled"));
+    assert_eq!(count(&s.db, "task_runs"), 0);
+    assert_eq!(
+        s.schedule_history("other", "digest", i64::MAX)?["items"][0]["result"],
+        "awaiting_assignment"
+    );
+    assert!(s.db.query_row(
+        "SELECT task_id IS NULL FROM router_dispatches WHERE issue_id='ci'",
+        [],
+        |r| r.get::<_, bool>(0)
+    )?);
+    s.db.execute("DELETE FROM agent_category_snapshot", [])?;
+    s.release_schedules_at(start + 1000 + 86_400_000)?;
+    let history = s.schedule_history("ci", "digest", i64::MAX)?;
+    assert_eq!(history["items"][0]["result"], "awaiting_assignment");
+    assert_ne!(history["items"][0]["task_id"], failed["task_id"]);
+    Ok(())
+}
+
+#[test]
 fn schedule_cannot_start_a_candidate_bound_review() -> Result<()> {
     let s = Store::test_fixture(std::path::Path::new(":memory:"))?;
     seed(&s)?;

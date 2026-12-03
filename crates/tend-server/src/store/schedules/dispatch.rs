@@ -101,13 +101,13 @@ fn queue_task(db: &Connection, task: &str, issue: &str) -> Result<()> {
             params![task,previous],
         )?;
     } else {
-        let (op, raw): (String, String) = db.query_row(
-            "SELECT operation_id,request FROM router_dispatches WHERE issue_id=?",
+        let raw: String = db.query_row(
+            "SELECT request FROM router_dispatches WHERE issue_id=?",
             [issue],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )?;
         let dispatch = work::DispatchRequest::parse(serde_json::from_str(&raw)?)?;
-        work::insert_first_task(db, issue, &op, &dispatch, task, true)?;
+        work::insert_first_task(db, issue, &dispatch, task, true)?;
     }
     Ok(())
 }
@@ -126,6 +126,26 @@ fn admit(db: &Connection, task: &str, issue: &str) -> Result<()> {
               WHERE prior.id=?2) WHERE id=?1", params![task,previous],
         )?;
         super::super::coordination::move_pending(db, &previous, task)?;
+    } else {
+        // A recorded Issue has no admitted Owner yet. Its first start follows
+        // the same live category check as an explicit start from Backlog.
+        let category: String =
+            db.query_row("SELECT category FROM tasks WHERE id=?", [task], |r| {
+                r.get(0)
+            })?;
+        let catalogue = super::super::categories::read(db)?;
+        if let Err(reason) = protocol::check_agent_category(&catalogue, &category, Some(true)) {
+            db.execute(
+                "UPDATE schedule_occurrences SET reason=? WHERE task_id=?",
+                params![reason, task],
+            )?;
+            db.execute("UPDATE tasks SET status='failed' WHERE id=?", [task])?;
+            return Ok(());
+        }
+        db.execute(
+            "UPDATE router_dispatches SET task_id=? WHERE issue_id=? AND task_id IS NULL",
+            params![task, issue],
+        )?;
     }
     // Existing Owner routing orders Tasks by their insertion rowid. Join that order
     // at admission; all durable relationships, controls and receipts use the stable text ID.
