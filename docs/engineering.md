@@ -108,6 +108,8 @@ Runner 发起定期同步。外置 tsnet、LAN 和宿主机 `tailscaled` 共用�
 
 ## 主干 PR 与发布
 
-所有 Tend NG 主干变更通过面向 `main` 的 PR。GitHub 的 `Tend NG CI gate` 检查要求 Rust、Go、Web 作业全部成功。该规则对管理员和 Agent 同样生效，允许通过检查的分支在主干向前推进后合入；出现冲突时再更新分支并重新验证。工作分支只用 Rebase and merge 合入，主干保留线性历史。
+所有 Tend NG 主干变更通过面向 `main` 的 PR。GitHub 的 `Tend NG CI gate` 检查要求 Rust、Go、Web 作业全部成功。该规则对管理员和 Agent 同样生效，不要求分支更新到最新 `main`。`main` 前移且 PR 仍可合时，保留原 PR head，待该候选的必需 CI 通过后使用 GitHub Rebase and merge，并确认合入的是预期 head。仅在真实冲突、该改动确实依赖新基线或目标仓库硬性要求时手工 rebase。工作分支只用 Rebase and merge 合入，主干保留线性历史。
+
+这是 Tend NG 自己的 GitHub 策略，不套用到其他仓库；其他仓库按各自的目标分支、更新要求和审批规则交付。
 
 PR 验证使用只读仓库权限。合入后 Main CI 在实际主干 SHA 上重新运行检查、打包并发布对应 SHA 的 main-build 归档。部署控制器继续选取有成功主干 CI 和可用对应归档的版本。 [Main CI 工作流](../.github/workflows/main-ci.yml)

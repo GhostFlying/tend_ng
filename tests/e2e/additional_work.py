@@ -86,11 +86,11 @@ def exercise(args, root, verify_browser=None):
         f.owners_ready()
         empty = overview()
         assert empty["additional_delegations"] == {"count": 0, "through": 0}
-        # Simulate an upgrade with a v25 Router thread that the App Server
+        # Simulate an upgrade with a v27 Router thread that the App Server
         # would successfully resume if Tend selected it. Its persisted Chat
         # transcript remains available to the new version.
         (root / f"tools-{sample.LEGACY_ROUTER}.json").write_text("{}")
-        f.sql("INSERT INTO router_threads (chat_id,thread_id,tool_revision,model) VALUES ('main',?,25,NULL)",
+        f.sql("INSERT INTO router_threads (chat_id,thread_id,tool_revision,model) VALUES ('main',?,27,NULL)",
               sample.LEGACY_ROUTER)
         f.sql("INSERT INTO chat_messages (id,chat_id,text) VALUES ('prior-message','main',?)", sample.PRIOR_MESSAGE)
         f.sql("INSERT INTO router_inputs (seq,message_seq,chat_id,outcome) "
@@ -105,11 +105,15 @@ def exercise(args, root, verify_browser=None):
         launch = f.read("router-launch.json")
         instructions = launch["developerInstructions"]
         assert "Use the category decision context for this input and its stable IDs" in instructions
+        assert "After any rebase or conflict resolution" in instructions
+        assert "that review's conclusion" in instructions
         assert "For a deployment-specific category, use tend_agent_candidates" not in instructions
         assert OLD_ONLY not in instructions and OLD_ONLY not in json.dumps(launch["dynamicTools"])
         [(migrated, revision)] = f.sql("SELECT thread_id,tool_revision FROM router_threads WHERE chat_id='main'")
         assert migrated == first_router["thread"] and revision == 0
         assert f.sql("SELECT length(fingerprint) FROM router_session_bindings WHERE thread_id=?", migrated) == [(64,)]
+        assert f.sql("SELECT text FROM chat_messages WHERE id='prior-message'") == [(sample.PRIOR_MESSAGE,)]
+        assert any(tool["name"] == "tend_read_chat_history" for tool in launch["dynamicTools"])
         assert {OLD_ONLY, TOP_ONLY, ECONOMY, "issue-router"} <= ids(first_router["choices"])
         assert {DISABLED, "review", sample.COMPLEX, "router"}.isdisjoint(ids(first_router["choices"]))
         assert "location, approach and acceptance" in first_router["guidance"]

@@ -29,6 +29,8 @@ Owner 的 `tend_waitfor` / `tend_subscribe` 也支持已协商的 Codebase `cq`�
 
 收到结果后如需复审，作者提交新候选并传入结果的 `child_task_id` 作为 `review_task_id`，不传 `agent_id`。该输入进入原 Review Issue、Task 和 Reviewer。Reviewer 用 `tend_deliver_review` 回传结论和证据，Runner 从当前 Run 填入确切的请求身份。重复调用沿原回执对账，只有本轮第一条结果产生作者输入。普通讨论或结案不替代结构化证据，用户授权也不走该工具。
 
+rebase 或冲突解决后，保留最近受审的候选、该轮审阅结论及依据，先比较实际补丁或 range-diff、冲突解决及新基线对受审行为的影响，必要时比较合并树或做定向验证；不能只凭 SHA 或 patch-id 判断语义相同。无实质变化且该轮审阅仍适用时，记录旧/新候选和沿用理由，不重复例行复审；最近一轮要求修改时不得退回较早的通过结论；有实质变化时请原 reviewer 复审增量和影响。首次独立审阅、当前候选的必需 CI 和目标仓库硬性审批仍照常执行。 [复审判断](roles/rebase-review.md)
+
 经过同机 Runner 接替的 Assignment 可附 `review_history`，供新原生会话识别先前候选和结果。历史不是新的审阅结果或本轮输入。接替不授权跳过原审阅停妥检查，也不自动发起复审。
 
 派发方可以直接提交工作要求，也可以用本机工具查询合格候选再指名。候选信息来自已同步的清单，Server 应用时按当前事实确认。 [具名 Agent 与任务分配](agent-selection.md)

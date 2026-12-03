@@ -51,6 +51,8 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     "Use issue-router only when multiple independent deliveries need coordination. Do not create a placeholder child for one person's work. ",
     "Keep the same delivery endpoint through every handoff. When the user asks to merge, apply the repository's existing merge gates, do focused verification, and report the verified remote main SHA. ",
     "Extend tracking beyond merge to CI success, a package, or deployment only when the user explicitly asks for that endpoint. ",
+    include_str!("../../../docs/roles/rebase-review.md"),
+    " ",
     "When observation is needed, let one responsible Agent observe and share the exact SHA and result along the ownership chain. Do not duplicate checks or hold this turn open for an existing child event. ",
     "For a new Issue, write a recognizable title naming the actual work and expected result. Avoid generic titles like Investigate an issue or Handle the request. Existing Issue titles are not yours to edit. ",
     "Preserve the user's original goal, named targets, explicit limits, and stopping point in the dispatch objective. Add only the context needed to carry out that work. ",
@@ -1418,5 +1420,17 @@ pub(crate) fn finish(store: &mut Store, input: &Input, turn: Turn) -> Result<()>
             store.finish(input.seq, &[], Some(error))
         }
         TurnStatus::InProgress => unreachable!("only a terminal turn can finish an input"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn router_prompt_includes_the_canonical_rebase_review_guidance() {
+        let guidance = include_str!("../../../docs/roles/rebase-review.md").trim();
+        assert!(
+            super::ROUTER_INSTRUCTIONS.contains(guidance),
+            "Router prompt omitted the canonical rebase review guidance"
+        );
     }
 }
