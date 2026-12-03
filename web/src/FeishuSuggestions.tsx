@@ -99,6 +99,7 @@ const gaps: Record<string, string> = {
   catching_up: "正在分段追赶停扫期间的消息，列表可能尚不完整。",
   interrupted: "上次扫描中断，将从最近成功的位置继续。",
   identity: "本机飞书身份不可用或与配置不符，停扫期间的消息尚未补齐。",
+  permission_denied: "当前飞书身份无权读取这部分内容。",
   provider_unavailable: "飞书来源暂时不可读，停扫期间的消息尚未补齐。",
   incomplete_search: "飞书未返回完整搜索结果，存在未补齐的来源缺口。",
   storage: "扫描结果尚未保存，将从原检查点重试。",

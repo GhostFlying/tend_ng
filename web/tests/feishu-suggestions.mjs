@@ -221,6 +221,7 @@ try {
             "page_incomplete",
             "message_unavailable:om_missing",
             "storage_unavailable",
+            "permission_denied",
           ],
           assessment_usage: {
             input: "8440",
@@ -374,6 +375,7 @@ try {
       "飞书返回的消息页不完整",
       "无法读取原文 om_missing",
       "本轮读取结果尚未保存",
+      "当前飞书身份无权读取这部分内容。",
     ]) {
       await readGaps.getByText(reason, { exact: true }).waitFor();
     }
