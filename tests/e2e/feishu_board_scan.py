@@ -9,15 +9,21 @@ import time
 
 from chat import server, wait_for
 from discussions import sql
+from issue_feishu_groups import fixture_process_lifetime
 
 
 def run(binary, root):
+    with fixture_process_lifetime() as pass_fds:
+        scan_group(binary, root, pass_fds)
+
+
+def scan_group(binary, root, pass_fds):
     env = {**os.environ, "TEND_TOKEN": "fixture-board", "CODEX_HOME": str(root / "codex")}
     (root / "codex").mkdir()
     db = root / "server.sqlite"
-    options = {}
+    options = {"pass_fds": pass_fds}
     owner = "ou_inbox_user"
-    with server(binary, root, env):
+    with server(binary, root, env, **options):
         sql(db, "INSERT INTO feishu_chat_rules(owner,chat_id,ignored_at_ms,version) VALUES(?,?,?,1)",
             owner, "oc_ignored", int(time.time() * 1000))
     provider = root / "provider"
