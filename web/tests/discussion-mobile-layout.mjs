@@ -347,6 +347,10 @@ async function verify(browser, url, before) {
     const more = page.getByRole("button", { name: "更多讨论操作" });
     await more.focus();
     await more.press("Enter");
+    assert.equal(
+      await page.getByRole("link", { name: "查看原对话" }).getAttribute("href"),
+      "/#message-origin",
+    );
     await page.getByRole("button", { name: "改标题" }).press("Enter");
     assert.ok(
       await page
