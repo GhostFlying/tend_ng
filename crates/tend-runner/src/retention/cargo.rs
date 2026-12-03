@@ -9,17 +9,16 @@ use std::{
     ffi::OsString,
     fs::{self, Metadata},
     io::{ErrorKind, Read},
-    os::unix::{ffi::OsStringExt, fs::MetadataExt},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+    },
     path::{Component, Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
 
-const CACHE_TAG: &str = concat!(
-    "Signature: 8a477f597d28d172789f06886806bc55\n",
-    "# This file is a cache directory tag created by cargo.\n",
-    "# For information about cache directory tags see https://bford.info/cachedir/\n"
-);
+const CACHE_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 const WALK_LIMIT: usize = 200_000;
 const MAX_TARGETS: usize = 64;
 
@@ -105,12 +104,13 @@ pub(super) fn probe(
                 continue;
             }
         };
-        for path in [repo.join("target"), normalize(&meta.target_directory)] {
+        let current = normalize(&meta.target_directory);
+        for path in [repo.join("target"), current.clone()] {
             if !seen.insert(path.clone()) {
                 continue;
             }
             let label = display(&path);
-            let inspected = safe_target(stage, &repo, &path);
+            let inspected = safe_target(stage, &repo, &path, path == current);
             match inspected {
                 Ok(tree) => match workspace::stamp(&path) {
                     Ok(stamp) => {
@@ -167,7 +167,7 @@ fn normalize(path: &Path) -> PathBuf {
     result
 }
 
-fn safe_target(stage: &Path, repo: &Path, target: &Path) -> Result<String> {
+fn safe_target(stage: &Path, repo: &Path, target: &Path, current: bool) -> Result<String> {
     let rel = target
         .strip_prefix(stage)
         .context("target_outside_workspace")?;
@@ -208,6 +208,22 @@ fn safe_target(stage: &Path, repo: &Path, target: &Path) -> Result<String> {
     );
     check_mounts(stage, target)?;
     git_scope(stage, repo, target)?;
+    if !current {
+        // Cargo can be reconfigured after a build. A generic cache tag at
+        // the old default path alone cannot attribute that tree to Cargo.
+        let rustc = target.join(".rustc_info.json");
+        ensure!(
+            rustc
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() < 1024 * 1024),
+            "no_cargo_compiler_cache"
+        );
+        let info: serde_json::Value = serde_json::from_slice(&fs::read(rustc)?)?;
+        ensure!(
+            info["rustc_fingerprint"].is_number() && info["outputs"].is_object(),
+            "invalid_cargo_compiler_cache"
+        );
+    }
     tree_evidence(target)
 }
 
@@ -223,22 +239,18 @@ pub(super) fn git_scope(stage: &Path, repo: &Path, target: &Path) -> Result<()> 
         }
         let is_unclaimed = |args: &[&str]| -> Result<bool> {
             let mut git = Command::new("git");
-            git.current_dir(repo).args(args).arg(relative);
+            git.current_dir(repo)
+                .arg("--literal-pathspecs")
+                .args(args)
+                .arg(relative);
             Ok(output(git)
                 .context("git_path_check_failed")?
                 .stdout
                 .is_empty())
         };
         ensure!(
-            is_unclaimed(&[
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                "--"
-            ])?,
-            "tracked_or_unignored_files"
+            is_unclaimed(&["ls-files", "-z", "--cached", "--"])?,
+            "tracked_in_index"
         );
         ensure!(
             is_unclaimed(&["ls-tree", "-z", "HEAD", "--"])?,
@@ -270,30 +282,21 @@ pub(super) fn tree_evidence(target: &Path) -> Result<String> {
     let meta = target.symlink_metadata()?;
     ensure!(meta.is_dir(), "cargo_target_directory_changed");
     let tag = target.join("CACHEDIR.TAG");
-    let rustc = target.join(".rustc_info.json");
     ensure!(
-        tag.symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() < 4096)
-            && rustc
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() && m.len() < 1024 * 1024),
+        tag.symlink_metadata().is_ok_and(|m| m.is_file()),
         "no_cargo_cache_markers"
     );
-    ensure!(
-        fs::read_to_string(tag)? == CACHE_TAG,
-        "invalid_cargo_cache_tag"
-    );
-    let info: serde_json::Value = serde_json::from_slice(&fs::read(rustc)?)?;
-    ensure!(
-        info["rustc_fingerprint"].is_number() && info["outputs"].is_object(),
-        "invalid_cargo_compiler_cache"
-    );
+    let mut signature = [0; CACHE_SIGNATURE.len()];
+    fs::File::open(tag)?
+        .read_exact(&mut signature)
+        .context("invalid_cargo_cache_tag")?;
+    ensure!(&signature == CACHE_SIGNATURE, "invalid_cargo_cache_tag");
     let mut walk = TreeWalk {
         dev: meta.dev(),
         remaining: WALK_LIMIT,
         digest: Sha256::new(),
     };
-    walk.inspect(target, Layout::Root, 0)?;
+    walk.inspect(target, 0)?;
     Ok(format!("{:x}", walk.digest.finalize()))
 }
 
@@ -368,20 +371,6 @@ pub(super) fn check_managed_mounts(root: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Copy, Clone)]
-enum Layout {
-    Root,
-    Triple,
-    Profile,
-    Artifact,
-    Fingerprint,
-    FingerprintUnit,
-    Build,
-    Incremental,
-    IncrementalUnit,
-    IncrementalState,
-}
-
 struct TreeWalk {
     dev: u64,
     remaining: usize,
@@ -389,7 +378,7 @@ struct TreeWalk {
 }
 
 impl TreeWalk {
-    fn inspect(&mut self, dir: &Path, layout: Layout, depth: usize) -> Result<()> {
+    fn inspect(&mut self, dir: &Path, depth: usize) -> Result<()> {
         ensure!(depth < 20, "cargo_output_depth_limit");
         ensure!(!repository_marker(dir)?, "nested_repository");
         let mut entries = Vec::new();
@@ -407,9 +396,8 @@ impl TreeWalk {
             ensure!(metadata.dev() == self.dev, "target_mount_boundary");
             ensure!(!metadata.is_symlink(), "symlink_in_target");
             let name = entry.file_name();
-            let name = name.to_str().context("non_utf8_cache_entry")?;
             self.digest.update((name.len() as u64).to_le_bytes());
-            self.digest.update(name.as_bytes());
+            self.digest.update(name.as_os_str().as_bytes());
             for part in [
                 metadata.mode() as u64,
                 metadata.dev(),
@@ -424,177 +412,14 @@ impl TreeWalk {
             }
 
             if metadata.is_dir() {
-                let child = match (layout, name) {
-                    (Layout::Root | Layout::Triple, "debug" | "release") => Layout::Profile,
-                    (Layout::Root, triple)
-                        if triple.contains('-')
-                            && triple
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                            && (entry.path().join("debug").is_dir()
-                                || entry.path().join("release").is_dir()) =>
-                    {
-                        Layout::Triple
-                    }
-                    (Layout::Root, "tmp") if fs::read_dir(entry.path())?.next().is_none() => {
-                        continue;
-                    }
-                    (Layout::Profile, ".fingerprint") => Layout::Fingerprint,
-                    (Layout::Profile, "build") => Layout::Build,
-                    (Layout::Profile, "deps" | "examples") => Layout::Artifact,
-                    (Layout::Profile, "incremental") => Layout::Incremental,
-                    (Layout::Fingerprint, name) if unit_hash(name) => Layout::FingerprintUnit,
-                    (Layout::Build, _) => bail!("opaque_cargo_build_script_output"),
-                    (Layout::Incremental, name) if name.contains('-') => Layout::IncrementalUnit,
-                    (Layout::IncrementalUnit, name) if name.starts_with("s-") => {
-                        Layout::IncrementalState
-                    }
-                    _ => bail!("unrecognized_directory_in_cargo_target"),
-                };
-                self.inspect(&entry.path(), child, depth + 1)?;
-                continue;
+                self.inspect(&entry.path(), depth + 1)?;
+            } else {
+                ensure!(metadata.is_file(), "non_regular_cache_entry");
             }
-            ensure!(metadata.is_file(), "non_regular_cache_entry");
-            let extension = Path::new(name).extension().and_then(|ext| ext.to_str());
-            let recognized = match layout {
-                Layout::Root => matches!(name, "CACHEDIR.TAG" | ".rustc_info.json"),
-                Layout::Triple => {
-                    name == "CACHEDIR.TAG"
-                        && prefix(&entry.path(), 4096)
-                            .is_some_and(|data| data == CACHE_TAG.as_bytes())
-                }
-                Layout::Profile | Layout::Artifact => {
-                    let artifact = entry.path();
-                    match extension {
-                        Some("d") => depfile(&artifact),
-                        Some(
-                            "a" | "dll" | "dylib" | "exe" | "lib" | "o" | "pdb" | "rlib" | "rmeta"
-                            | "so" | "wasm",
-                        ) => {
-                            let stem = artifact
-                                .file_stem()
-                                .and_then(|stem| stem.to_str())
-                                .unwrap_or("");
-                            let stem = stem.strip_prefix("lib").unwrap_or(stem);
-                            binary_artifact(&artifact) && depfile(&dir.join(format!("{stem}.d")))
-                        }
-                        None if name == ".cargo-lock" => metadata.len() == 0,
-                        None if metadata.mode() & 0o111 != 0 => {
-                            binary_artifact(&artifact) && depfile(&dir.join(format!("{name}.d")))
-                        }
-                        _ => false,
-                    }
-                }
-                Layout::FingerprintUnit => fingerprint_file(dir, name),
-                Layout::IncrementalUnit => {
-                    name.starts_with("s-") && extension == Some("lock") && metadata.len() == 0
-                }
-                Layout::IncrementalState => {
-                    (matches!(
-                        name,
-                        "dep-graph.bin" | "query-cache.bin" | "work-products.bin"
-                    ) && prefix(&entry.path(), 7)
-                        .is_some_and(|data| data.starts_with(b"RSIC\0\0")))
-                        || matches!(extension, Some("o" | "bc" | "rmeta"))
-                            && binary_artifact(&entry.path())
-                }
-                Layout::Fingerprint | Layout::Build | Layout::Incremental => false,
-            };
-            ensure!(recognized, "unrecognized_file_in_cargo_target");
         }
         self.digest.update(b"end directory");
         Ok(())
     }
-}
-
-fn prefix(path: &Path, bytes: u64) -> Option<Vec<u8>> {
-    if !path.symlink_metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut data = Vec::new();
-    fs::File::open(path)
-        .ok()?
-        .take(bytes)
-        .read_to_end(&mut data)
-        .ok()?;
-    Some(data)
-}
-
-fn depfile(path: &Path) -> bool {
-    prefix(path, 8192).is_some_and(|bytes| {
-        // rustc's make-style dependency records start with an output path.
-        let first = bytes
-            .split(|byte| *byte == b'\n')
-            .next()
-            .unwrap_or_default();
-        first.starts_with(b"/") && first.windows(2).any(|pair| pair == b": ")
-    })
-}
-
-fn binary_artifact(path: &Path) -> bool {
-    prefix(path, 32).is_some_and(|head| {
-        [
-            b"\x7fELF".as_slice(),
-            b"!<arch>\n",
-            b"\0asm",
-            b"MZ",
-            b"rust\0",
-            b"BC\xc0\xde",
-            b"\xcf\xfa\xed\xfe",
-            b"\xce\xfa\xed\xfe",
-            b"Microsoft C/C++ MSF",
-        ]
-        .iter()
-        .any(|magic| head.starts_with(magic))
-    })
-}
-
-fn fingerprint_file(dir: &Path, name: &str) -> bool {
-    if name == "invoked.timestamp" {
-        return prefix(&dir.join(name), 256)
-            .is_some_and(|data| data == b"This file has an mtime of when this was started.");
-    }
-    let unit = name.strip_prefix("dep-").unwrap_or(name);
-    let unit = unit.strip_suffix(".json").unwrap_or(unit);
-    if ![
-        "bin-",
-        "lib-",
-        "test-",
-        "example-",
-        "build-script-",
-        "run-build-script-",
-    ]
-    .iter()
-    .any(|prefix| unit.starts_with(prefix))
-        || unit.contains('.')
-    {
-        return false;
-    }
-    let fingerprint = dir.join(format!("{unit}.json"));
-    let Some(data) = prefix(&fingerprint, 1024 * 1024) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) else {
-        return false;
-    };
-    if !(value["rustc"].is_number() && value["target"].is_number() && value["profile"].is_number())
-    {
-        return false;
-    }
-    if name.ends_with(".json") {
-        true
-    } else if name.starts_with("dep-") {
-        prefix(&dir.join(name), 6).is_some_and(|data| data == [1, 0, 0, 0, 255, 1])
-    } else {
-        prefix(&dir.join(name), 17)
-            .is_some_and(|data| data.len() == 16 && data.iter().all(u8::is_ascii_hexdigit))
-    }
-}
-
-fn unit_hash(name: &str) -> bool {
-    name.rsplit_once('-').is_some_and(|(_, suffix)| {
-        suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-    })
 }
 
 pub(super) fn measure_size(root: &Path, observation: &mut RetentionObservation) {
