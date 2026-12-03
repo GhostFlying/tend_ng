@@ -1136,6 +1136,24 @@ mod tests {
     }
 
     #[test]
+    fn token_usage_rebuild_scope_is_explicit() {
+        let contract = include_str!("../../../docs/token-usage.md");
+        for rule in [
+            "可重算性是原则要求",
+            "`--all` 从 Server 已保存的请求重建 Runner 和 Issue 投影",
+            "不重建 Server Agent 来源投影",
+            "定向重建只重算选中的 Run",
+            "范围外的 `token_run_tallies`、`token_issue_rollups`",
+            "范围外直属投影不可读时可能失败",
+        ] {
+            assert!(
+                contract.contains(rule),
+                "token usage contract omitted the rebuild scope: {rule}"
+            );
+        }
+    }
+
+    #[test]
     fn rebase_review_guidance_covers_each_required_decision() {
         let guidance = include_str!("../../../docs/roles/rebase-review.md");
         for rule in [
