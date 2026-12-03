@@ -217,7 +217,6 @@ fn read_and_record(
             params["start_time"] = json!(page.start.to_string());
             params["end_time"] = json!(page.through.saturating_add(1).to_string());
             params["with_sender_name"] = json!(true);
-            params["card_msg_content_type"] = json!("raw_card_content");
             params["only_thread_root_messages"] = json!(false);
             let response = scoped.message_api("/open-apis/im/v1/messages", params)?;
             let (rows, next) = page_data(&response, &page.token)?;

@@ -71,7 +71,7 @@ pub(super) fn read_board_page(
         "container_id_type": if q.thread.is_some() { "thread" } else { "chat" },
         "container_id": q.thread.unwrap_or(q.chat), "page_size": q.size,
         "sort_type": if q.order == "desc" { "ByCreateTimeDesc" } else { "ByCreateTimeAsc" },
-        "with_sender_name": true, "card_msg_content_type": "raw_card_content",
+        "with_sender_name": true,
     });
     if q.thread.is_none() {
         params["start_time"] = json!(from.to_string());
