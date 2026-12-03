@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  artifactUnavailableText,
   chatLink,
   download,
   issueLink,
@@ -182,7 +183,8 @@ function Delivery({
             <p role="status">正在读取原件…</p>
           ) : "error" in body ? (
             <p className="error" role="alert">
-              {body.error}。可下载文件。
+              {body.error}。
+              {body.error !== artifactUnavailableText && "可下载文件。"}
             </p>
           ) : (
             <Markdown text={body.text} artifacts={referenceArtifacts} />
@@ -190,7 +192,9 @@ function Delivery({
         </details>
       )}
       {markdown && file.bytes > markdownPreviewLimit && (
-        <p className="detail-muted">文件超出页内预览大小，可下载文件阅读。</p>
+        <p className="detail-muted">
+          文件超出页内预览大小{file.available ? "，可下载文件阅读。" : "。"}
+        </p>
       )}
     </li>
   );

@@ -161,6 +161,94 @@ async function screenshotElement(page, locator, name) {
   await locator.screenshot({ path: join(TEND_SCREENSHOTS, `${name}.png`) });
 }
 
+async function verifyAvailabilityCopy(page, errors) {
+  const path = "**/api/v1/artifacts/design-copy";
+  let release;
+  const pending = new Promise((resolve) => (release = resolve));
+  const hold = async (route) => {
+    await pending;
+    await route.continue().catch(() => undefined);
+  };
+  await page.route(path, hold);
+  try {
+    await page.goto(`${url}/#message-design-report`);
+    const report = page.locator("#message-design-report");
+    const item = await waitForGalleryItem(report, "design-png");
+    await item.getByRole("button").click();
+    const viewer = page.locator("dialog.artifact-image-dialog[open]");
+    await viewer.getByRole("button", { name: "下一张图片" }).click();
+    await viewer.getByText("正在加载图片…", { exact: true }).waitFor();
+    assert.equal(await viewer.getByText("文件暂不可下载").count(), 0);
+    assert.equal(
+      await viewer
+        .getByRole("button", { name: `下载原图 ${detailName}` })
+        .isEnabled(),
+      true,
+    );
+    release();
+    await waitForImage(viewer.locator(".artifact-image-dialog-stage img"));
+    await viewer.getByRole("button", { name: "关闭图片预览" }).click();
+  } finally {
+    release();
+    await page.unroute(path, hold);
+  }
+
+  const notesPath = "**/api/v1/artifacts/design-notes";
+  const conflict = (route) =>
+    route.fulfill({
+      status: 409,
+      json: { error: "artifact recovery required" },
+    });
+  const priorErrors = errors.length;
+  await page.route(notesPath, conflict, { times: 1 });
+  const report = page.locator("#message-design-report");
+  await report
+    .getByRole("button", { name: `下载 ${notesName}`, exact: true })
+    .click();
+  await report
+    .getByRole("alert")
+    .getByText("文件暂不可下载", { exact: true })
+    .waitFor();
+  const retried = await save(page, report, `下载 ${notesName}`, notesName);
+  assert.deepEqual(await readFile(await retried.path()), notes);
+  assert.ok(errors.slice(priorErrors).every((error) => /\b409\b/.test(error)));
+
+  const messages = "**/api/v1/chats/main/messages*";
+  const unavailable = async (route) => {
+    const response = await route.fetch();
+    if (!response.ok()) return route.fulfill({ response });
+    const json = await response.json();
+    const row = json.messages.find(({ id }) => id === "design-report");
+    for (const file of row?.artifacts ?? []) {
+      if (["design-copy", "design-notes"].includes(file.id))
+        file.available = false;
+    }
+    await route.fulfill({ response, json });
+  };
+  await page.route(messages, unavailable);
+  try {
+    await page.reload();
+    const file = report.getByRole("button", {
+      name: `${notesName} · 文件暂不可下载`,
+    });
+    await file.waitFor();
+    assert.equal(await file.isDisabled(), true);
+    const thumb = report.locator(
+      '.artifact-gallery-item[data-artifact-id="design-copy"]',
+    );
+    await thumb.getByText("文件暂不可下载", { exact: true }).waitFor();
+    assert.equal(await thumb.getByRole("button").count(), 0);
+    assert.equal(await report.getByText(/正在同步|同步中/).count(), 0);
+    await alignTop(thumb);
+    await screenshot(page, "artifact-unavailable-copy-1440");
+    console.log(
+      "PASS artifact availability, 409 retry, and loading copy for an available next image",
+    );
+  } finally {
+    await page.unroute(messages, unavailable);
+  }
+}
+
 async function waitForImages(scope) {
   await scope.locator("img").evaluateAll(async (nodes) => {
     await Promise.all(
@@ -722,6 +810,7 @@ try {
       );
       assert.deepEqual(remote, []);
       assert.deepEqual(errors, []);
+      if (!mobile) await verifyAvailabilityCopy(page, errors);
       console.log(
         `PASS gallery preview at ${width}×${height}: slots ${slotWidth}×${slotHeight}, single cap ${singleHeight}, indexed viewer, transition and stable refresh`,
       );

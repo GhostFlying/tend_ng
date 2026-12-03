@@ -174,7 +174,85 @@ async function exerciseCategories(page, width) {
 }
 
 const browser = await chromium.launch({ args: ["--no-proxy-server"] });
+
+async function verifyHistoricalConfigCopy() {
+  const page = await browser.newPage({
+    viewport: { width: 1440, height: 844 },
+  });
+  const assignment = "copy-review-fixture";
+  const target = `${url}/agents?selected=retired-runner%3Aworker&assignment=${assignment}`;
+  const removed = "该 Agent 已从当前配置中移除";
+  const unknown = "暂无法确认当前配置";
+  let variant = "retired";
+  await page.route(
+    `**/api/v1/agents?assignment=${assignment}`,
+    async (route) => {
+      if (variant === "failed") return route.fulfill({ status: 503, json: {} });
+      const response = await route.fetch();
+      const json = await response.json();
+      const runner = json.runners.find(
+        ({ profile }) => profile.runner_id === "retired-runner",
+      );
+      const agent = runner.profile.agents.find(({ id }) => id === "worker");
+      assert.ok(agent && runner.retired_at != null);
+      json.source_assignment = {
+        assignment_id: assignment,
+        runner_id: runner.profile.runner_id,
+        host_id: runner.profile.host_id,
+        agent,
+      };
+      if (variant === "mismatched") runner.profile.host_id = "other-host";
+      if (variant === "ambiguous") {
+        runner.retired_at = null;
+        json.runners.push({ ...runner });
+      }
+      if (["removed", "offline"].includes(variant)) {
+        runner.profile.agents = runner.profile.agents.filter(
+          ({ id }) => id !== "worker",
+        );
+        runner.retired_at = null;
+        runner.online = variant === "removed";
+      }
+      await route.fulfill({ response, json });
+    },
+  );
+  try {
+    await page.goto(target);
+    await page.getByLabel("访问令牌").fill(token);
+    await page.getByRole("button", { name: "连接", exact: true }).click();
+    const detail = page.getByRole("complementary", { name: "worker 详情" });
+    await detail.getByText(removed, { exact: true }).waitFor();
+    const refresh = page.getByRole("button", { name: "重新读取", exact: true });
+    for (const [next, expected] of [
+      ["failed", unknown],
+      ["removed", removed],
+      ["offline", unknown],
+      ["retired", removed],
+      ["mismatched", unknown],
+      ["retired", removed],
+      ["ambiguous", unknown],
+    ]) {
+      variant = next;
+      await refresh.click();
+      await detail.getByText(expected, { exact: true }).waitFor();
+      assert.equal(
+        await detail
+          .getByText(expected === removed ? unknown : removed, { exact: true })
+          .count(),
+        0,
+      );
+      await detail.getByRole("heading", { name: "当时分配的配置" }).waitFor();
+      assert.equal(page.url(), target);
+      if (next === "failed")
+        await capture(page, "agent-historical-config-unconfirmed-1440.png");
+    }
+  } finally {
+    await page.close();
+  }
+}
+
 try {
+  await verifyHistoricalConfigCopy();
   for (const width of [1440, 390]) {
     const page = await browser.newPage({
       viewport: { width, height: 844 },

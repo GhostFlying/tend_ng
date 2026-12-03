@@ -278,10 +278,12 @@ function AgentDetails({
   entry,
   source,
   failed,
+  removed,
 }: {
   entry?: Entry;
   source?: AgentAssignmentSnapshot;
   failed: boolean;
+  removed: boolean;
 }) {
   return (
     <>
@@ -289,7 +291,9 @@ function AgentDetails({
       {entry ? (
         <CurrentAgentDefinition entry={entry} failed={failed} />
       ) : (
-        <p role="status">该 Agent 已从当前配置中移除</p>
+        <p role="status">
+          {removed ? "该 Agent 已从当前配置中移除" : "暂无法确认当前配置"}
+        </p>
       )}
       {source && (
         <>
@@ -383,6 +387,23 @@ export function Agents(props: Props) {
     (routerName === null || (!entry.runner && entry.agent.name === routerName))
       ? entry
       : undefined;
+  const sourceRunners = source
+    ? data?.runners.filter(
+        ({ profile }) => profile.runner_id === source.runner_id,
+      )
+    : undefined;
+  const sourceRunner =
+    sourceRunners?.length === 1 ? sourceRunners[0] : undefined;
+  const removed =
+    !!source &&
+    !failed &&
+    latest?.sourceId === sourceId &&
+    sourceRunner?.profile.host_id === source.host_id &&
+    (sourceRunner.retired_at != null ||
+      (sourceRunner.online &&
+        !sourceRunner.profile.agents.some(
+          (agent) => agent.id === source.agent.id,
+        )));
   const showDetails = !!(selected || source);
   const panelKey = showDetails ? `${selectedKey}|${sourceId}` : "";
   const missingTarget =
@@ -720,7 +741,12 @@ export function Agents(props: Props) {
               className="agent-inspector"
               aria-label={`${selected ? entryName(selected) : source?.agent.id} 详情`}
             >
-              <AgentDetails entry={selected} source={source} failed={failed} />
+              <AgentDetails
+                entry={selected}
+                source={source}
+                failed={failed}
+                removed={removed}
+              />
             </aside>
           )}
         </div>
@@ -741,7 +767,12 @@ export function Agents(props: Props) {
           >
             ‹ 返回列表
           </button>
-          <AgentDetails entry={selected} source={source} failed={failed} />
+          <AgentDetails
+            entry={selected}
+            source={source}
+            failed={failed}
+            removed={removed}
+          />
         </section>
       )}
     </main>

@@ -156,7 +156,7 @@ export function IssueActivityRow({
   let heading = names[type] ?? "Issue 更新";
   if (type === "task" && f.previous_task) heading = "重试 Task";
   if (type === "state_request")
-    heading = `${label(f.actor)}请求${label(f.state)}`;
+    heading = `${f.actor === "Owner" ? "负责人" : label(f.actor)}请求${label(f.state)}`;
   if (type === "transition" || type === "task_phase")
     heading = `${f.task ? "Task" : "Issue"} · ${label(f.previous)} → ${label(f.state)}`;
   if (type === "control_result" && f.state === "stopped")
