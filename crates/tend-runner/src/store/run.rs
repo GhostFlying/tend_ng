@@ -664,6 +664,14 @@ impl Store {
             .transpose()
     }
 
+    pub fn reserve_fetch_retry(&self, run: &str, first_error: &str) -> Result<bool> {
+        Ok(self.0.execute(
+            "INSERT INTO local_fetch_retries(run_id, first_error) VALUES (?1, ?2)
+             ON CONFLICT(run_id) DO NOTHING",
+            params![run, first_error],
+        )? == 1)
+    }
+
     pub fn retry_resume(&self, run_id: &str) -> Result<()> {
         ensure!(
             self.0.execute(
@@ -997,7 +1005,30 @@ fn save_event(
             ))
         },
     )?;
+    let startup_retry = if turn_id.is_none()
+        && matches!(
+            phase,
+            RunPhase::Stopped {
+                outcome: RunOutcome::Failed,
+                ..
+            }
+        ) {
+        let first: Option<String> = db
+            .query_row(
+                "SELECT first_error FROM local_fetch_retries WHERE run_id=?1",
+                [&run.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Some(match first {
+            Some(first_error) => protocol::StartupRetry::Retried { first_error },
+            None => protocol::StartupRetry::NotRetried,
+        })
+    } else {
+        None
+    };
     let event = RunObservation {
+        startup_retry,
         event_id: protocol::new_id(),
         assignment_id: run.assignment.placement.assignment_id.clone(),
         task_id: run.assignment.task_id.clone(),

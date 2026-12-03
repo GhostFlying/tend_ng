@@ -38,7 +38,7 @@ impl Store {
                  AND reply.reply_to=original.id
                 JOIN router_chat_feedback f ON f.message_seq=reply.seq AND f.issue_id IS NOT NULL
                 WHERE i.seq=?1 AND i.chat_id='main'
-                  AND i.report_id IS NULL AND i.attention_id IS NULL AND i.external_batch IS NULL
+                  AND i.is_request
              )",
             [input],
             |row| row.get(0),
@@ -60,7 +60,7 @@ impl Store {
                  JOIN chat_messages m ON m.seq=i.message_seq
                  WHERE a.id=?1 AND a.thread_id=?2 AND a.turn_id=?3 AND i.outcome IS NULL
                    AND i.chat_id='main' AND m.chat_id=i.chat_id
-                   AND i.report_id IS NULL AND i.attention_id IS NULL AND i.external_batch IS NULL
+                   AND i.is_request
                    AND NOT EXISTS(SELECT 1 FROM discussion_handoffs h WHERE h.message_id=m.id)",
                 params![attempt, call.thread_id, call.turn_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),

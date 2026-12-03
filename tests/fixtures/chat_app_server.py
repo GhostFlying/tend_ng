@@ -36,6 +36,8 @@ PARK_ISSUE = "Park fixture Issue "
 PARK_FOREIGN_ISSUE = "Reject parking foreign fixture Issue "
 REGISTERED_REVIEW = "review Lynx MR !75573"
 DIRECT_CASES = {
+    **{f"Start the {case} fetch fixture.": ("fetch", "implementation")
+       for case in ("transient", "persistent", "cancelled")},
     **{prompt: (title, "implementation") for prompt, title in PRICING_CASES.items()},
     "Merge the example change and stop at remote main.": ("merge", "implementation"),
     "Watch the two example CQ builds.": ("cq", "implementation"),
@@ -344,6 +346,10 @@ for line in sys.stdin:
                     assert attention["request"]["options"] == ["精简版", "完整版"]
                     case = {"attention": attention, "question": ATTENTION_QUESTION,
                             "answer": "The question was published.", "drop_after_question": True}
+            elif text.startswith("Tend Runner startup failure."):
+                failure = json.loads(text.split("\n", 1)[1])
+                assert failure["stage"] == "before_model_turn" and failure["reason"]
+                case = {"answer": f"Run {failure['run_id']} stopped. {failure['reason']} {failure['issue_url']}"}
             elif text.startswith("Tend external facts collected for this Chat.\n"):
                 case = {"answer": "TEND_NO_UPDATE"}
                 facts = json.loads(text.split("\n", 1)[1])

@@ -578,6 +578,9 @@ pub struct RunObservation {
     /// Runner wall clock when it received confirmation of this native start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<i64>,
+    /// The automatic fetch retry budget used before this failed native start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_retry: Option<StartupRetry>,
     /// Final assistant text from the completed native turn, carried by its stop receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_reply: Option<String>,
@@ -585,6 +588,26 @@ pub struct RunObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_execution: Option<crate::NativeExecutionStamp>,
     pub phase: RunPhase,
+}
+
+impl RunObservation {
+    pub fn failed_before_turn(&self) -> bool {
+        self.turn_id.is_none()
+            && matches!(
+                self.phase,
+                RunPhase::Stopped {
+                    outcome: RunOutcome::Failed,
+                    ..
+                }
+            )
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum StartupRetry {
+    NotRetried,
+    Retried { first_error: String },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

@@ -429,7 +429,7 @@ fn router_input(db: &Connection, attempt: &str, call: &ToolCall) -> Result<Optio
     Ok(db
         .query_row(
             "SELECT i.chat_id, m.id, m.seq, m.reply_to,
-                i.report_id IS NULL AND i.attention_id IS NULL AND i.external_batch IS NULL
+                i.is_request
                     AND NOT EXISTS(SELECT 1 FROM discussion_handoffs h
                         JOIN discussion_quick_handoffs q ON q.draft_id=h.draft_id WHERE h.message_id=m.id), m.text
          FROM router_attempts r JOIN router_inputs i ON i.seq = r.seq
@@ -743,6 +743,7 @@ mod tests {
         )?;
         tx.execute("UPDATE attentions SET question_seq = 2", [])?;
         let mut run = RunObservation {
+            startup_retry: None,
             event_id: "started".into(),
             assignment_id: "assignment".into(),
             task_id: "original".into(),

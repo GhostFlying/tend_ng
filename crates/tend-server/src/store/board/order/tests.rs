@@ -66,6 +66,7 @@ fn child_run_reopens_only_its_own_issue_and_preserves_tree_aggregation() -> Resu
              WHERE id IN ('worker', 'cancelled-owner');"
         ))?;
         let mut run = protocol::RunObservation {
+            startup_retry: None,
             event_id: "start".into(),
             assignment_id: "a".into(),
             task_id: "worker".into(),

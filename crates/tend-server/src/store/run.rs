@@ -20,6 +20,9 @@ pub(super) fn apply_receipt(
     {
         return Ok(false);
     }
+    if observation.startup_retry.is_some() && !observation.failed_before_turn() {
+        return Ok(false);
+    }
     let original = serde_json::to_string(observation)?;
     let prior = db
         .query_row(
@@ -192,11 +195,25 @@ pub(super) fn apply_receipt(
     if matches!(status, "completed" | "failed") && observation.turn_id.is_some() {
         super::discovery::queue_automatic(db, observation)?;
     }
+    if observation.failed_before_turn() {
+        enqueue_failed_start(db, observation)?;
+    }
     super::coordination::report_task_stop(db, effective)?;
     if previous.is_some() && observation.stopped_execution.is_some() {
         newly_stopped.push(observation.run_id.clone());
     }
     Ok(true)
+}
+
+pub(super) fn enqueue_failed_start(db: &Connection, observation: &RunObservation) -> Result<()> {
+    db.execute(
+        "INSERT INTO router_inputs(chat_id, message_seq, failed_start_run)
+             SELECT 'main', i.source_seq, ?2 FROM tasks t JOIN issues i ON i.id=t.issue_id
+             WHERE t.id=?1 AND i.parent_issue_id IS NULL
+             ON CONFLICT(failed_start_run) WHERE failed_start_run IS NOT NULL DO NOTHING",
+        params![observation.task_id, observation.run_id],
+    )?;
+    Ok(())
 }
 
 // An old Server or Runner omits the optional clock evidence on replay.
@@ -259,6 +276,7 @@ mod tests {
     #[test]
     fn optional_start_clock_does_not_change_an_existing_receipt_identity() -> Result<()> {
         let mut run = RunObservation {
+            startup_retry: None,
             event_id: "event".to_owned(),
             assignment_id: "assignment".to_owned(),
             task_id: "task".to_owned(),

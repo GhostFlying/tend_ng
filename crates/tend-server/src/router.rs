@@ -526,7 +526,8 @@ fn consume_inputs(
         let mut context = Vec::new();
         let ordinary_input = input.report_id.is_none()
             && input.attention_id.is_none()
-            && input.external_batch.is_none();
+            && input.external_batch.is_none()
+            && input.failed_start_run.is_none();
         let before = if ordinary_input {
             input.message_seq
         } else {
@@ -672,6 +673,7 @@ fn consume_inputs(
                 message_id: &input.message_id,
                 handoff_source: input.handoff_source.as_ref(),
                 handoff_background: input.handoff_background,
+                startup_failure: input.failed_start_run.is_some(),
                 board_delivery: board.is_some(),
                 selected_todo: selected.map(|b| &b.snapshot),
                 committed_dispatches: &committed_dispatches,
@@ -727,6 +729,7 @@ fn replay_context(input: &Input, attempt_number: i64, committed: &[IssueDetail])
         "report_id": input.report_id,
         "attention_id": input.attention_id,
         "external_batch": input.external_batch,
+        "failed_start_run": input.failed_start_run,
         "attempt_number": attempt_number,
         "committed_dispatches": committed,
     });
@@ -734,6 +737,8 @@ fn replay_context(input: &Input, attempt_number: i64, committed: &[IssueDetail])
         "Attention"
     } else if input.report_id.is_some() {
         "Issue report"
+    } else if input.failed_start_run.is_some() {
+        "Runner startup failure"
     } else if input.external_batch.is_some() {
         "external facts batch"
     } else if input.handoff_source.is_some() {
@@ -787,6 +792,7 @@ struct DispatchHandler<'a> {
     message_id: &'a str,
     handoff_source: Option<&'a HandoffSource>,
     handoff_background: bool,
+    startup_failure: bool,
     board_delivery: bool,
     selected_todo: Option<&'a Value>,
     committed_dispatches: &'a [IssueDetail],
@@ -825,6 +831,11 @@ impl TurnHandler for DispatchHandler<'_> {
     fn tool(&mut self, mut call: ToolCall) -> Result<ToolOutput> {
         if call.namespace.is_some() {
             return Ok(tool_error("Unknown Router tool"));
+        }
+        if self.startup_failure && !HANDOFF_READS.contains(&call.tool.as_str()) {
+            return Ok(tool_error(
+                "This Runner stop is an execution fact. Continue work from the original Issue after its cause is resolved.",
+            ));
         }
         if let Some(snapshot) = self.selected_todo {
             match call.tool.as_str() {

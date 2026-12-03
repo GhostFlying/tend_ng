@@ -49,7 +49,7 @@ fn lookup(db: &Connection, message: &str, owner: Option<&str>) -> Result<Option<
             (SELECT after_attempt FROM feishu_board_router_failures WHERE input=i.seq AND NOT retried),
             (SELECT id FROM router_attempts WHERE seq=i.seq ORDER BY number DESC LIMIT 1),s.mode
          FROM source s, chat_messages m JOIN router_inputs i ON i.message_seq=m.seq AND i.chat_id='main'
-         WHERE m.id=?1 AND m.chat_id='main' AND i.report_id IS NULL AND i.attention_id IS NULL AND i.external_batch IS NULL";
+         WHERE m.id=?1 AND m.chat_id='main' AND i.is_request";
     let row = db
         .query_row(QUERY, params![message, owner], |r| {
             let snapshot: String = r.get(4)?;

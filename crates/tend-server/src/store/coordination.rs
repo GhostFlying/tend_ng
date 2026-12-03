@@ -966,7 +966,9 @@ pub(super) fn report_task_stop(db: &Connection, observation: &RunObservation) ->
     else {
         return Ok(());
     };
-    if *waiting_for_attention || *waiting_for_children || *waiting_for_external || *queued_input {
+    let waiting =
+        *waiting_for_attention || *waiting_for_children || *waiting_for_external || *queued_input;
+    if waiting && !observation.failed_before_turn() {
         return Ok(());
     }
     let child = db.query_row(
@@ -995,7 +997,7 @@ pub(super) fn report_task_stop(db: &Connection, observation: &RunObservation) ->
                 .unwrap_or("Review Task stopped without a structured conclusion."),
         )?;
     }
-    if *outcome != RunOutcome::Cancelled
+    if !waiting && *outcome != RunOutcome::Cancelled
         && db.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM issue_inputs WHERE task_id = ?1 AND run_id IS NULL
                 AND json_extract(payload, '$.kind') != 'review_finished'

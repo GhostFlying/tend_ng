@@ -65,7 +65,7 @@ pub fn serve(mut store: Store, db: PathBuf, config: Arc<Config>, runtime: Runtim
                             .transpose()?
                             .unwrap_or(true)
                     {
-                        candidates.push(run);
+                        candidates.push((run, true));
                     }
                 }
             }
@@ -73,16 +73,16 @@ pub fn serve(mut store: Store, db: PathBuf, config: Arc<Config>, runtime: Runtim
                 let Some(run) = store.next_queued_run(config.slot_limit)? else {
                     break;
                 };
-                candidates.push(run);
+                candidates.push((run, false));
             }
-            for run in candidates {
+            for (run, recovering) in candidates {
                 let local = Store::open(&db, &config)?;
                 let runtime = runtime.clone();
                 let config = config.clone();
                 workers.insert(
                     run.id.clone(),
                     thread::spawn(move || {
-                        if let Err(error) = advance(local, &runtime, &run, &config) {
+                        if let Err(error) = advance(local, &runtime, &run, &config, recovering) {
                             eprintln!("Runner execution {}: {error:#}", run.id);
                         }
                     }),
@@ -97,9 +97,15 @@ pub fn serve(mut store: Store, db: PathBuf, config: Arc<Config>, runtime: Runtim
     }
 }
 
-fn advance(mut store: Store, runtime: &Runtime, run: &LocalRun, config: &Config) -> Result<()> {
+fn advance(
+    mut store: Store,
+    runtime: &Runtime,
+    run: &LocalRun,
+    config: &Config,
+    recovering: bool,
+) -> Result<()> {
     let cwd = workspace::directory(&runtime.root, run);
-    if run.process.is_some() && !workspace::mount_command_stopped(&cwd)? {
+    if recovering && !workspace::mount_command_stopped(&cwd)? {
         // A Git supervisor can outlive a crashed Runner and its App Server.
         // Do not release this Run or start its replacement until Git exits.
         return Ok(());
@@ -534,8 +540,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
     } else {
         Vec::new()
     };
-    // A preparation error cannot establish compatibility or loss. Preserve
-    // the original Run and pending input until we can compare a launch stamp.
+    // Native continuity checks need their original evidence before changing threads.
     let has_resume_candidate = handoff.is_some() || !followup.is_empty();
     let incoming = handoff.is_some() || run.assignment.followup.is_some();
     let started = (|| {
@@ -549,7 +554,12 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         let directory = if is_review {
             workspace::verify_review(&runtime.root, run, &config.repos)
         } else {
-            workspace::prepare(&runtime.root, run)
+            workspace::prepare(&runtime.root, run, &mut || {
+                if store.has_stop(&run.assignment.placement.assignment_id)? {
+                    return Err(StopRequested(None).into());
+                }
+                Ok(())
+            })
         }
         .context("prepare Tend workspace")?;
         Ok((agent, app_server, directory))
@@ -571,7 +581,13 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             if let Some(thread) = &run.resume_guard {
                 return store.defer_active_resume(&run.id, thread);
             }
-            if has_resume_candidate {
+            if error.is::<workspace::RefValueChanged>() {
+                if store.reserve_fetch_retry(&run.id, &format!("{error:#}"))? {
+                    return Ok(());
+                }
+                return settle(store, run, &planned_cwd, Err(error), false);
+            }
+            if has_resume_candidate && is_review {
                 eprintln!(
                     "Retry workspace preparation for native Run {}: {error:#}",
                     run.id
@@ -1206,7 +1222,7 @@ impl TurnHandler for Handler<'_> {
             &self.config.repos,
             self.workspace,
             &mut |cwd, args| {
-                workspace::git_during_turn(self.workspace, cwd, args, deadline, &mut poll)
+                workspace::supervised_git(self.workspace, cwd, args, Some(deadline), &mut poll)
             },
         );
         match control_error {
