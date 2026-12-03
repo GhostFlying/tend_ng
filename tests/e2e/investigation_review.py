@@ -16,15 +16,30 @@ from issue_chat import WEB
 from web_session import tls_proxy
 from child_windows import expire_child_window
 from issue_title import Fixture, TESTS
+from runtime_agent_categories import category
 import investigation_review_app_server as case
 
 
 def exercise(args, root):
     f = Fixture(args, root, TESTS / "fixtures/investigation_review_app_server.py")
-    f.settings["agents"][1]["category"] = "investigation"
+    selected = "research-lab" if args.custom_category else "investigation"
+    f.settings["agents"][1]["category"] = selected
     (root / "runner.json").write_text(json.dumps(f.settings))
+    catalogue = None
+    if args.custom_category:
+        catalogue = root / "categories.json"
+        entries = [
+            category("research-lab", description="Read-only investigation and evidence gathering."),
+            {"id": "investigation", "display_name": "Investigation",
+             "description": "Built-in category disabled by the custom investigation fixture.",
+             "role": "work", "top_level": True, "delegated": True, "enabled": False},
+        ]
+        temporary = catalogue.with_suffix(".next")
+        temporary.write_text(json.dumps(entries))
+        temporary.replace(catalogue)
     lost = Event()
     env, _, config = setup_provider(root, f.address)
+    env["TEND_FIXTURE_CATEGORY"] = selected
     f.env = env
     (root / "lose-report-receipt").write_text("交付报告")
     (root / "group-counts.json").write_text('{"user_count":"2"}')
@@ -73,12 +88,16 @@ def exercise(args, root):
     with browser as (origin, tls), fixture_process_lifetime() as fds, server(
                 args.server, root, env, pass_fds=fds, listen=f.address, feishu_config=config, web_origin=origin,
                 web_dir=WEB / "dist" if args.screenshot else None,
-                router_fixture=f.app_fixture, github_cli="/bin/false", codebase_cli="/bin/false"), lose_first_response(
+                router_fixture=f.app_fixture, category_config=catalogue,
+                github_cli="/bin/false", codebase_cli="/bin/false"), lose_first_response(
                 f.address, drop_when=lambda _: False, hold_response=drop_review_response) as (proxy, posted):
         if tls:
             tls.upstream = f.address
         with f.run(proxy):
             f.owners_ready()
+            if args.custom_category:
+                categories = {entry["id"]: entry for entry in f.cli("agent", "categories")["categories"]}
+                assert categories["research-lab"]["enabled"] and not categories["investigation"]["enabled"]
             source = f.send(case.REQUEST)
             issue = f.read(case.REQUEST + ".json")["issue_id"]
             f.cli("issue", "feishu-group", issue, "bind", "oc_group", "fixture-bind")
@@ -222,6 +241,7 @@ if __name__ == "__main__":
     for executable in ("server", "cli", "runner"):
         parser.add_argument(executable, type=lambda p: Path(p).resolve())
     parser.add_argument("--screenshot", type=lambda path: Path(path).resolve())
+    parser.add_argument("--custom-category", action="store_true")
     with tempfile.TemporaryDirectory(prefix="tend-investigation-review-") as directory:
         exercise(parser.parse_args(), Path(directory))
     print("PASS report review publication, released slot, retry, recovery, feedback, revision and parent acceptance")

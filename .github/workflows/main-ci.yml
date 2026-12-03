@@ -68,7 +68,9 @@ jobs:
       - name: Check repository mounting during a no-repo investigation
         run: python3 -B tests/e2e/investigation_repo_mount.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Investigation report review
-        run: python3 -B tests/e2e/investigation_review.py target/release/tend-server target/release/tend target/release/tend-runner
+        run: |
+          python3 -B tests/e2e/investigation_review.py target/release/tend-server target/release/tend target/release/tend-runner
+          python3 -B tests/e2e/investigation_review.py target/release/tend-server target/release/tend target/release/tend-runner --custom-category
       - name: Check actual Owner continuation input on reused and replacement sessions
         run: python3 -B tests/e2e/owner_continuation.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check guarded Owner continuation across execution context changes

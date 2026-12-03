@@ -1,6 +1,7 @@
 """Deterministic investigation turns for the isolated report-review lifecycle."""
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -11,6 +12,7 @@ REQUEST = "请只读调查旋转后的两个现象，在讨论里给结论。"
 CLOSE = "只读调查并交报告，交完就关，不用等我。"
 PARENT = "请汇总子调查材料，汇总后就关。"
 GOAL = REQUEST + "交付报告后保持开放，等待用户评阅。"
+CATEGORY = os.environ.get("TEND_FIXTURE_CATEGORY", "investigation")
 RECORD = "> [record]:\n> https://example.invalid/a"
 STANDALONE_RECORD = "[record]: <https://example.invalid/a>"
 V1 = "旋转后尺寸晚了一帧。[录屏 A][record] 记录了这个现象。白帧的原因仍未确定。\n\n" + RECORD
@@ -48,7 +50,7 @@ def router():
         goal = GOAL if text == REQUEST else text
         args = {"title": text, "objective": goal}
         if text != PARENT:
-            args["category"] = "investigation"
+            args["category"] = CATEGORY
         app.save(text + ".json", app.call("tend_dispatch_issue", args))
     elif text.startswith("Tend Attention for"):
         fact = json.loads(text.split("\n", 1)[1])
@@ -107,7 +109,7 @@ def owner(assignment):
         app.call("tend_close_issue", {"summary": V1})
     elif goal == PARENT:
         if not inputs:
-            app.call("tend_delegate_work", {"category": "investigation", "title": "核查样本", "objective": "交给父 Owner。"})
+            app.call("tend_delegate_work", {"category": CATEGORY, "title": "核查样本", "objective": "交给父 Owner。"})
         else:
             files = [i["artifact"]["id"] for i in inputs if i["kind"] == "artifact_available"]
             if files:
