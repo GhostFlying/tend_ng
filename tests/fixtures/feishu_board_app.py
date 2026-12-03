@@ -21,6 +21,10 @@ def result(request, body):
     print(json.dumps({"id": request["id"], "result": body}), flush=True)
 
 
+def rpc_error(request, code, message):
+    print(json.dumps({"id": request["id"], "error": {"code": code, "message": message}}), flush=True)
+
+
 def path_for(thread):
     return home / "sessions" / f"rollout-2026-01-01T00-00-00-{thread}.jsonl"
 
@@ -67,6 +71,12 @@ for line in sys.stdin:
         case "thread/resume":
             thread = params["threadId"]
             rollout = path_for(thread)
+            if (root / "resume-disconnect").exists():
+                sys.exit(0)
+            if rollout.exists() and rollout.stat().st_size == 0:
+                rpc_error(request, -32603, "failed to read thread: thread-store internal error: "
+                          f"failed to read session metadata {rollout}: rollout at {rollout} is empty")
+                continue
             if not rollout.exists():
                 print(json.dumps({"id": request["id"], "error": {
                     "code": -32600, "message": f"no rollout found for thread id {thread}"}}), flush=True)
@@ -81,6 +91,11 @@ for line in sys.stdin:
             assert context["owner"]["id"] == "ou_fixture_owner"
             trigger_ids = context["trigger_ids"]
             assert trigger_ids
+            if (marker := root / "reject-first-turn").exists():
+                marker.unlink()
+                rollout.write_bytes(b"")
+                rpc_error(request, -32602, "synthetic private input")
+                continue
             turn = str(uuid.uuid4())
             user = {"id": turn + "-user", "type": "userMessage", "clientId": params["clientUserMessageId"],
                     "content": params["input"]}

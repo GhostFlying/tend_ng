@@ -46,6 +46,12 @@ WHERE a.id = :attempt_id;
 
 飞书卡的历史关联对账与请求回填是不同操作。`tend-server reconcile-feishu-usage` 检查已有计量 attempt 的原 home 和原始输入，只补 suggestion ID / revision，不修改请求证据。普通页面和启动迁移不读取原件。 [离线对账](feishu-suggestions.md#建议列表与研判用量)
 
+## 飞书群看板的恢复
+
+群看板开始下一轮研判前按该群上一次有 turn 发送能力的 App Server 的 PID 与启动时间核实退出。同绑定的只读研判优先恢复原 thread。原生报告缺失，或明确指出具体空原件时，再在原 home 的 sessions 与 archived_sessions 核对。确认缺失或唯一空原件后，同群 Task 继续处理已受理的触发版本，并从看板及可读原文恢复背景。暂时断连、原件冲突、非空原件与恢复错误不一致时保留绑定。首轮发帧、等待回执、绑定 turn 和执行分别留存故障阶段。能识别的 RPC、流、I/O 和数据库失败记录对应类别或错误码。
+
+首次失败仍按群退避重试原批次。连续两次在已取得研判 session 后失败的批次改为按输入退避，随后逐条重试。同群其他已到期的输入可以继续。原序号、消息版本、Run 错误和看板提交回执保留。群级会话恢复失败继续核对原绑定，重启由持久队列接续。
+
 ## 已结案后的跨 Task 续接
 
 同一 Issue 的 Owner 追问使用已有 Task 分配契约。Server 在新分配上附最近的原生终态候选，限定同 Issue、同具名 Owner 和同 Host，同一 thread 只考虑最新前沿。Runner 优先选择最近相容的候选，沿同机交接规则核对本次实际 workspace、专用 Codex home、具名配置签章，以及 App Server 的空闲状态和精确终态 turn。原 Run、turn、回执与原件保持归属。后继生成新 Run 和 turn，不复制 rollout、不回到个人默认 home。

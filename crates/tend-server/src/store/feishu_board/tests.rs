@@ -624,3 +624,55 @@ fn delayed_names_honor_rule_release_and_newer_samples() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn repeated_failure_retries_inputs_individually_and_keeps_success_receipts() -> Result<()> {
+    let mut store = db()?;
+    for (n, id) in ["om_bad", "om_good"].into_iter().enumerate() {
+        store.board_observe(
+            OWNER,
+            CHAT,
+            "group",
+            &message(id, 110 + n as i64),
+            true,
+            120,
+        )?;
+    }
+    let batch = store.board_claim(OWNER, 121)?.unwrap();
+    let fail = |store: &mut Store, run: &BoardRun, now| -> Result<()> {
+        store.board_session(run, "thread", Some(&run.id), "home")?;
+        store.board_fail(run, "board_answer_schema", now)
+    };
+    fail(&mut store, &batch, 122)?;
+    let later = message("om_later", 130);
+    store.board_observe(OWNER, CHAT, "group", &later, true, 135)?;
+    let retry = store.board_claim(OWNER, 422)?.unwrap();
+    assert_eq!(batch.triggers, retry.triggers);
+    fail(&mut store, &retry, 422)?;
+    let next = store.board_claim(OWNER, 423)?.unwrap();
+    assert_eq!(next.triggers, ["om_later"]);
+    assert!(next.previous_error.is_none());
+    store.board_finish(&next, &[change(&later, 0)], std::slice::from_ref(&later))?;
+    let page = store.board_detail(false, OWNER, CHAT, None, 10)?.unwrap();
+    assert_eq!(page["error"], "board_answer_schema");
+    assert!(store.board_claim(OWNER, 721)?.is_none());
+    let bad = store.board_claim(OWNER, 722)?.unwrap();
+    assert_eq!(bad.triggers, ["om_bad"]);
+    fail(&mut store, &bad, 722)?;
+    let good = store.board_claim(OWNER, 723)?.unwrap();
+    assert_eq!(good.triggers, ["om_good"]);
+    store.board_finish(&good, &[], &[])?;
+    store.board_recover(OWNER, 900)?;
+    let last = store.board_claim(OWNER, 1022)?.unwrap();
+    assert_eq!(last.task_id, batch.task_id);
+    assert_eq!(last.triggers, ["om_bad"]);
+    assert_eq!(last.previous_error.as_deref(), Some("board_answer_schema"));
+    store.board_finish(&last, &[], &[])?;
+    store.board_finish(&next, &[change(&later, 0)], &[later])?;
+    assert!(store.board_claim(OWNER, 1400)?.is_none());
+    assert_eq!(
+        store.board_detail(false, OWNER, CHAT, None, 10)?.unwrap()["error"],
+        Value::Null
+    );
+    Ok(())
+}
