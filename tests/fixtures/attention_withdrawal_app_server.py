@@ -72,6 +72,14 @@ def ask(question):
     return app.call("tend_request_attention", {"question": question})["operation_id"]
 
 
+def reject_followup_steer(request):
+    params = request["params"]
+    assert params["threadId"] == app.thread and params["expectedTurnId"] == app.turn
+    message = json.loads(params["input"][0]["text"])["message"]
+    assert message["text"] == FOLLOWUP and message["id"] == params["clientUserMessageId"]
+    app.send(id=request["id"], error={"code": -32602, "message": "Turn is closing"})
+
+
 def owner(assignment, inputs, recovery):
     assert "TEND_TOKEN" not in os.environ
     title = assignment["work"]["title"]
@@ -176,7 +184,7 @@ def owner(assignment, inputs, recovery):
         args = {"attention_id": read("stop-question.json")}
         if (app.root / "no-effect").exists():
             args["feedback_message_id"] = "feedback-not-in-this-issue"
-        app.save("stop-withdrawal.json", app.call(WITHDRAW, args))
+        app.save("stop-withdrawal.json", app.call(WITHDRAW, args, on_steer=reject_followup_steer))
         app.wait("finish-stop-withdrawal")
     elif title == STOP_RACE and text == FOLLOWUP:
         app.save("actual-followup.json", {"task_id": assignment["task_id"], "turn_id": app.turn,
