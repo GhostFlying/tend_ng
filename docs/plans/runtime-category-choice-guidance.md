@@ -16,6 +16,7 @@
 ## 验证
 
 - 使用自定义类别和停用类别的隔离目录，检查 Router 首次派发输入和 Owner 子委派输入中的实际 choices、description、`dynamicTools` 与开发者指引，确认停用项不在列表、角色范围不变、指引和工具契约都不再指向实时目录或部署专属三档假设。
+- 用停用内置 `investigation` 的自定义调查类别运行报告评阅 fixture，确认首份结论发布前对原 Chat relay 的显式答复仍按持久回复事实回到原 Chat。
 - 在后继目录变化后重读原 Router 输入及原 Owner Run 的快照，核对 description 与顺序保持原值；新的决策读取新目录。
 - 模拟旧 Owner 已持久化 active resume guard、但工具契约已随升级变化：仍 active 时继续保留 guard；按原 Run 保存的 workspace、Codex home 与 launcher 核对来源后，只有原 App Server 明确为 idle，或原 home 的 rollout 索引可靠佐证缺失时才清除 guard，并在原 Task、workspace 与 home 中开启兼容新 thread。原 home 缺失或被替换、RPC 缺失但 rollout 仍可见或索引不可读时继续保留；探测或缺失扫描期间原 home 被移走时，也在释放前复核目录身份并继续保留。
 - 验证默认类别与自定义类别路径均可用，运行受影响 Rust 定向测试和仓库格式检查，再按现有 PR、CI 与 rebase merge 门禁合入。

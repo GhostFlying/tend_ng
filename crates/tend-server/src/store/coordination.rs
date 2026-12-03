@@ -511,9 +511,9 @@ pub fn apply(
                 params![id, source_issue, corrects],
             )?;
             if corrects.is_none() {
-                // Replies can precede the first publication. Project only explicit
-                // answers to genuine Chat relays in this investigation.
-                super::reports::project_investigation_answers(db, &source_issue, None)?;
+                // Replies can precede the first publication. Project explicit
+                // answers to genuine Chat relays.
+                super::reports::project_relayed_answers(db, &source_issue, None)?;
             }
             // The ordinary message and report triggers run in this transaction.
             // Only multipart report delivery owns the body, even for a deferred review thread.
@@ -762,7 +762,7 @@ pub fn apply(
             } else if owns_root && local_reply.is_some() {
                 // A question relayed from Chat keeps that original destination. Issue-only
                 // questions and work-group posts have no such Chat message to answer.
-                super::reports::project_investigation_answers(
+                super::reports::project_relayed_answers(
                     db,
                     &source_issue,
                     Some(&operation.operation_id),
