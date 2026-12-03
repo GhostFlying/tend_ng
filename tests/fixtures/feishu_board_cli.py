@@ -26,7 +26,11 @@ def page(rows):
 
 
 def make(raw):
-    i, chat, at, text = (raw[k] for k in ("id", "chat", "at", "text"))
+    i, chat, at = (raw[k] for k in ("id", "chat", "at"))
+    if "native" in raw:
+        return {**raw["native"], "chat_id": chat, "message_id": i, "create_time": str(at * 1000),
+                "update_time": str(at * 1000)}
+    text = raw["text"]
     m = {"message_id": i, "chat_id": chat, "create_time": str(at * 1000),
          "update_time": str(at * 1000), "updated": False, "deleted": False,
          "msg_type": "text", "message_position": str(raw.get("pos", 1)),
@@ -58,6 +62,7 @@ elif args[:3] == ["im", "chats", "get"]:
     print(json.dumps({"ok": True, "identity": "user", "data": {"name": "测试协作 " + arg("--chat-id"), "user_count": str(state.get("members", 30))}}))
 elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages/mget"]:
     query = json.loads(arg("--params"))
+    assert "card_msg_content_type" not in query
     page([m for m in messages if m["message_id"] in query["message_ids"]])
 elif args[:3] == ["api", "POST", "/open-apis/im/v1/messages/search"]:
     data = json.loads(arg("--data"))
@@ -65,14 +70,15 @@ elif args[:3] == ["api", "POST", "/open-apis/im/v1/messages/search"]:
     window = f["time_range"]
     lo, hi = [datetime.fromisoformat(window[k]).timestamp() for k in ("start_time", "end_time")]
     matches = [m for m in messages if lo <= int(m["create_time"]) / 1000 < hi
-               and (not f.get("is_at_me") or m["mentions"])
+               and (not f.get("is_at_me") or any(mark["id"] in (owner, {"open_id": owner}) for mark in m["mentions"]))
                and ("chat_ids" not in f or m["chat_id"] in f["chat_ids"])
                and ("from_ids" not in f or m["sender"]["id"] in f["from_ids"])
-               and data.get("query", "") in json.loads(m["body"]["content"])["text"]]
+               and data.get("query", "") in json.dumps(json.loads(m["body"]["content"]), ensure_ascii=False)]
     page([{"meta_data": {k: m[k] for k in ("message_id", "chat_id", "create_time", "update_time")}}
           for m in matches])
 elif args[:3] == ["api", "GET", "/open-apis/im/v1/messages"]:
     q = json.loads(arg("--params"))
+    assert "card_msg_content_type" not in q
     field = "thread_id" if q["container_id_type"] == "thread" else "chat_id"
     thread_only = {r["id"] for r in rows if r.get("thread_only")}
     matches = [m for m in messages if m.get(field) == q["container_id"]

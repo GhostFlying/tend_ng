@@ -243,6 +243,22 @@ def run(binary, cli, root, screenshots):
         final=use("item",group,"quota")
         assert final["state"]=="done" and "om_verified" in final["evidence_ids"]
         assert sql(db,"SELECT count(*) FROM feishu_board_inputs WHERE message_id='om_verified'")==[(0,)]
+        # A new chat has no board history. Only the question is addressed to the owner.
+        card_group = "oc_experiment"
+        card_rows = json.loads((TESTS / "fixtures/feishu_interactive_messages.json").read_text())
+        for i, row in enumerate(card_rows):
+            source.append({**row, "chat": card_group, "at": int(time.time()) - len(card_rows) + i})
+        publish()
+        use("sync")
+        wait_for(lambda: sql(db, "SELECT state FROM feishu_board_runs WHERE chat_id=?", card_group),
+                 lambda rows: rows == [("done",)])
+        assessed = use("item", card_group, "experiment-check")
+        assert assessed["state"] == "mine" and len(assessed["todos"]) == 1
+        assert set(assessed["evidence_ids"]) == {"om_card", "om_card_question"}
+        assert {m["id"]: m["href"] for m in assessed["evidence"]} == {
+            row["id"]: f"https://applink.feishu.cn/client/chat/open?openChatId={card_group}&position={row['native']['message_position']}"
+            for row in card_rows if row["id"] in assessed["evidence_ids"]}
+    print("PASS referenced interactive evidence through exact, history and search reads")
     print("PASS personal tracking, manual removal, six completed assessments, one interrupted by mute, membership boundary and independent source history")
 
 

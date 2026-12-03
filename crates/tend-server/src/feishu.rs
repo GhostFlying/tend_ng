@@ -326,8 +326,8 @@ impl Access<'_> {
         })
     }
 
-    // Use the same native endpoints as the CLI shortcuts, without the
-    // formatter that drops parent_id when thread_id is also present.
+    // Native reads retain parent_id alongside thread_id. Use the default
+    // card representation (visible title and elements) on both mget and list.
     fn message_api(&self, path: &str, params: Value) -> ScanResult<Value> {
         self.messages(&[
             "api",
@@ -345,7 +345,6 @@ impl Access<'_> {
             "/open-apis/im/v1/messages/mget",
             json!({
                 "message_ids": ids, "with_sender_name": true,
-                "card_msg_content_type": "raw_card_content",
             }),
         )
     }
@@ -463,7 +462,11 @@ fn parse_excerpt(
         "（原消息已撤回）".into()
     } else {
         display
-            .unwrap_or("（非文本或来源未提供可显示的内容）")
+            .unwrap_or(if raw["msg_type"] == "interactive" {
+                "（来源未提供可解析的卡片内容）"
+            } else {
+                "（非文本或来源未提供可显示的内容）"
+            })
             .chars()
             .take(excerpt_limit)
             .collect()
@@ -544,7 +547,7 @@ fn parse_excerpt(
                 content_key,
                 non_text: raw["msg_type"]
                     .as_str()
-                    .is_some_and(|kind| !matches!(kind, "text" | "post"))
+                    .is_some_and(|kind| !matches!(kind, "text" | "post" | "interactive"))
                     || content.is_none(),
                 links_unread: !withdrawn && links_unread,
                 chat_link_only,
@@ -662,6 +665,9 @@ fn message_text(raw: &Value) -> Option<MessageText> {
         output.push(remaining);
         return Some(output);
     }
+    if raw["msg_type"] == "interactive" {
+        return card_text(&body, raw);
+    }
     if raw["msg_type"] != "post" {
         return None;
     }
@@ -694,39 +700,102 @@ fn message_text(raw: &Value) -> Option<MessageText> {
         for part in line {
             match part["tag"].as_str() {
                 Some("text" | "md") => output.push(part["text"].as_str().unwrap_or_default()),
-                Some("a") => {
-                    let href = part["href"].as_str().unwrap_or_default();
-                    output.push(
-                        part["text"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(href),
-                    );
-                    if !href.is_empty() {
-                        output.push(&format!(" ({href})"));
-                    }
-                }
-                Some("at") => {
-                    let target = part["user_id"].as_str().unwrap_or_default();
-                    let mark = marks
-                        .clone()
-                        .find(|m| m["key"] == target || mention_open_id(m) == Some(target));
-                    let id = mark
-                        .and_then(mention_open_id)
-                        .or_else(|| provider_id(target, "ou_").then_some(target));
-                    let name = part["user_name"]
-                        .as_str()
-                        .or_else(|| mark.and_then(|m| m["name"].as_str()))
-                        .filter(|name| !name.is_empty())
-                        .or(id)
-                        .unwrap_or("未知");
-                    output.mention(name, id);
-                }
+                Some("a") => push_link(&mut output, part),
+                Some("at") => push_at(&mut output, part, raw),
                 _ => output.push("（非文本内容）"),
             }
         }
     }
     Some(output)
+}
+
+fn push_link(output: &mut MessageText, part: &Value) {
+    let href = part["href"].as_str().unwrap_or_default();
+    output.push(
+        part["text"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(href),
+    );
+    if !href.is_empty() {
+        output.push(&format!(" ({href})"));
+    }
+}
+
+fn push_at(output: &mut MessageText, part: &Value, raw: &Value) {
+    let target = part["user_id"].as_str().unwrap_or_default();
+    let mark = raw["mentions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["key"] == target || mention_open_id(m) == Some(target));
+    let id = mark
+        .and_then(mention_open_id)
+        .or_else(|| provider_id(target, "ou_").then_some(target));
+    let name = part["user_name"]
+        .as_str()
+        .or_else(|| mark.and_then(|m| m["name"].as_str()))
+        .filter(|name| !name.is_empty())
+        .or(id)
+        .unwrap_or("未知");
+    output.mention(name, id);
+}
+
+// The provider's default card representation contains visible rows. Only
+// descend into known display containers, never into action or attachment data.
+fn card_text(body: &Value, raw: &Value) -> Option<MessageText> {
+    if !body["title"].is_string() && !body["elements"].is_array() {
+        return None;
+    }
+    let mut output = MessageText::default();
+    if let Some(title) = body["title"].as_str() {
+        output.push(title);
+    }
+    if let Some(rows) = body["elements"].as_array() {
+        for row in rows {
+            if !output.text.is_empty() {
+                output.push("\n");
+            }
+            if let Some(parts) = row.as_array() {
+                for part in parts {
+                    push_card_part(&mut output, part, raw);
+                }
+            } else {
+                output.push("（未支持的卡片行）");
+            }
+        }
+    } else {
+        output.push("（来源未提供可解析的卡片元素）");
+    }
+    Some(output)
+}
+
+fn push_card_part(output: &mut MessageText, part: &Value, raw: &Value) {
+    match part["tag"].as_str() {
+        Some("text" | "md") => output.push(part["text"].as_str().unwrap_or("（卡片文字不可读）")),
+        Some("a") => push_link(output, part),
+        Some("at") => push_at(output, part, raw),
+        Some("hr") => {}
+        Some("button") => {
+            output.push("（按钮");
+            if let Some(label) = part["text"].as_str().filter(|s| !s.is_empty()) {
+                output.push("：");
+                output.push(label);
+            }
+            output.push("）");
+        }
+        Some("img") => output.push("（图片内容未读取）"),
+        Some("note") => {
+            if let Some(children) = part["elements"].as_array() {
+                for child in children {
+                    push_card_part(output, child, raw);
+                }
+            } else {
+                output.push("（卡片备注不可读）");
+            }
+        }
+        _ => output.push("（未支持的卡片元素）"),
+    }
 }
 
 fn minute_label(value: &Value) -> bool {
@@ -742,5 +811,9 @@ fn minute_label(value: &Value) -> bool {
 
 /// The single chat bridge and group reader consume the same native message body.
 pub(crate) fn visible_message_text(raw: &Value) -> Option<String> {
+    // Interactive evidence belongs to board reads, outside the main Chat input types.
+    if !matches!(raw["msg_type"].as_str(), Some("text" | "post")) {
+        return None;
+    }
     message_text(raw).map(|message| message.text)
 }

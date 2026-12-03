@@ -1,0 +1,114 @@
+[
+  {
+    "id": "om_card",
+    "native": {
+      "msg_type": "interactive",
+      "message_position": "7",
+      "deleted": false,
+      "updated": false,
+      "body": {
+        "content": "{\"title\":\"实验指标报警\",\"elements\":[[{\"tag\":\"text\",\"text\":\"实验：\"},{\"tag\":\"a\",\"text\":\"样例实验 A\",\"href\":\"https://example.invalid/experiments/a\"}],[{\"tag\":\"hr\"}],[{\"tag\":\"text\",\"text\":\"指标下降 3%，负责人：\"},{\"tag\":\"at\",\"user_id\":\"@_user_1\",\"user_name\":\"实验负责人\"},{\"tag\":\"button\",\"text\":\"查看图表\",\"type\":\"default\"}],[{\"tag\":\"note\",\"elements\":[{\"tag\":\"img\",\"image_key\":\"image-hidden-fixture\"},{\"tag\":\"text\",\"text\":\"统计窗口为一天\"}]}],[{\"tag\":\"future_element\",\"payload\":{\"text\":\"private-hidden-fixture\"}}]]}"
+      },
+      "mentions": [
+        {
+          "key": "@_user_1",
+          "name": "实验负责人",
+          "id": "ou_experiment_lead",
+          "id_type": "open_id"
+        }
+      ],
+      "sender": {
+        "id_type": "app_id",
+        "id": "cli_alarm",
+        "sender_type": "app"
+      }
+    }
+  },
+  {
+    "id": "om_card_post",
+    "native": {
+      "msg_type": "post",
+      "message_position": "8",
+      "deleted": false,
+      "updated": false,
+      "body": {
+        "content": "{\"zh_cn\":{\"title\":\"通知\",\"content\":[[{\"tag\":\"text\",\"text\":\"参考 \"},{\"tag\":\"a\",\"text\":\"说明\",\"href\":\"https://example.invalid/note\"},{\"tag\":\"at\",\"user_id\":\"@_user_1\"}]]}}"
+      },
+      "mentions": [
+        {
+          "key": "@_user_1",
+          "name": "记录人",
+          "id": "ou_recorder",
+          "id_type": "open_id"
+        }
+      ],
+      "sender": {
+        "id_type": "open_id",
+        "id": "ou_peer",
+        "sender_type": "user"
+      }
+    }
+  },
+  {
+    "id": "om_card_unknown",
+    "native": {
+      "msg_type": "file",
+      "message_position": "9",
+      "deleted": false,
+      "updated": false,
+      "body": {
+        "content": "{\"file_key\":\"file-hidden-fixture\"}"
+      },
+      "mentions": [],
+      "sender": {
+        "id_type": "open_id",
+        "id": "ou_peer",
+        "sender_type": "user"
+      }
+    }
+  },
+  {
+    "id": "om_unread_card",
+    "native": {
+      "msg_type": "interactive",
+      "message_position": "10",
+      "deleted": false,
+      "updated": false,
+      "body": {
+        "content": "{\"json_card\":\"hidden-fixture\"}"
+      },
+      "mentions": [],
+      "sender": {
+        "id_type": "open_id",
+        "id": "ou_peer",
+        "sender_type": "user"
+      }
+    }
+  },
+  {
+    "id": "om_card_question",
+    "native": {
+      "msg_type": "text",
+      "message_position": "13",
+      "deleted": false,
+      "updated": false,
+      "body": {
+        "content": "{\"text\":\"@_user_1 这个实验有问题吧？\"}"
+      },
+      "mentions": [
+        {
+          "key": "@_user_1",
+          "name": "本人",
+          "id": "ou_fixture_owner",
+          "id_type": "open_id"
+        }
+      ],
+      "sender": {
+        "id_type": "open_id",
+        "id": "ou_questioner",
+        "sender_type": "user"
+      },
+      "parent_id": "om_card"
+    }
+  }
+]

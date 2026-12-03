@@ -41,6 +41,40 @@ def thread_result(request):
                      "activePermissionProfile": {"id": "tend-router-routing"},
                      "sandbox": {"type": "readOnly", "networkAccess": False}})
 
+
+def experiment_assessment(messages, read):
+    question, = messages["messages"]
+    assert question["source"]["author_id"] == "ou_questioner"
+    assert question["text"] == "@{ou_fixture_owner} 这个实验有问题吧？"
+    assert [m["id"] for m in question["source"]["mentions"]] == ["ou_fixture_owner"]
+    parent_id = question["source"]["reply_to"]
+    card, = read("feishu_read_messages", {"ids": [parent_id]})["messages"]
+    assert card["id"] == "om_card" and card["source"]["author_id"] == "cli_alarm"
+    assert card["source"]["links_unread"] and not card["source"]["non_text"]
+    assert [m["id"] for m in card["source"]["mentions"]] == ["ou_experiment_lead"]
+    binding, = card["source"]["mention_bindings"]
+    assert binding["id"] == "ou_experiment_lead"
+    assert card["text"][binding["start"]:binding["end"]] == "@{ou_experiment_lead}"
+    for expected in ("实验指标报警", "样例实验 A (https://example.invalid/experiments/a)",
+                     "指标下降 3%，负责人：@{ou_experiment_lead}", "按钮：查看图表",
+                     "图片内容未读取", "统计窗口为一天", "未支持的卡片元素"):
+        assert expected in card["text"]
+    assert card["text"].count("https://") == 1 and "hidden-fixture" not in card["text"]
+    history = {m["id"]: m for m in read("feishu_history", {})["messages"]}
+    found, = read("feishu_search", {"query": "样例实验 A"})["messages"]
+    assert history[parent_id] == found == card
+    assert history[question["id"]] == question
+    assert history["om_card_post"]["text"] == "通知\n参考 说明 (https://example.invalid/note)@{ou_recorder}"
+    assert history["om_card_unknown"]["source"]["non_text"]
+    assert "hidden-fixture" not in history["om_card_unknown"]["text"]
+    unread = history["om_unread_card"]
+    assert unread["source"]["non_text"] and unread["text"] == "（来源未提供可解析的卡片内容）"
+    return {"changes": [{"id": "experiment-check", "expected_revision": 0, "state": "mine",
+                 "title": "核查样例实验 A", "background": "收到实验指标报警", "progress": "有人询问指标下降原因",
+                 "todos": [{"id": "reply", "text": "核查指标并答复提问", "assignee": "me", "status": "open"}],
+                 "evidence_ids": [question["id"], parent_id]}]}
+
+
 for line in sys.stdin:
     request = json.loads(line)
     params = request.get("params", {})
@@ -150,6 +184,8 @@ for line in sys.stdin:
             response = {"changes": [{"id": "quota", "expected_revision": revisions.get("quota", 0),
                                      "title": "测试应用扩容", "background": "核对测试容量", "progress": "等待申请" if state == "waiting" else "待确认",
                                      "state": state, "todos": todos, "evidence_ids": cited}]}
+            if "om_card_question" in trigger_ids:
+                response = experiment_assessment(messages, read)
             for _ in range(2):
                 print(json.dumps({"method": "rawResponse/completed", "params": {
                     "threadId": thread, "turnId": turn, "responseId": "fixture-feishu-response",
