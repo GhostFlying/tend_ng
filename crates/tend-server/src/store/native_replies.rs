@@ -340,7 +340,39 @@ mod tests {
     #[test]
     fn startup_retry_evidence_survives_mixed_version_stop_replay() -> Result<()> {
         let store = fixture()?;
-        let db = &store.db;
+        verify_failed_start_replay(&store.db, 1)
+    }
+
+    #[test]
+    fn group_issue_startup_failure_stays_out_of_main_on_replay() -> Result<()> {
+        use crate::store::group_discussion::{Group, Mention};
+
+        let mut store = fixture()?;
+        store.feishu_discussion_event(
+            &Group {
+                chat: "group".into(),
+                app: "app".into(),
+                owner: "owner".into(),
+                bot: "bot".into(),
+            },
+            &Mention {
+                id: "group-source".into(),
+                sender: "owner".into(),
+                text: "Assign the fixture".into(),
+                created_ms: 1000,
+                parent: None,
+                root: None,
+                thread: None,
+            },
+        )?;
+        store.db.execute(
+            "UPDATE issues SET source_seq=(SELECT c.seq FROM chat_messages c
+                JOIN feishu_discussion_mentions m ON m.message=c.id WHERE m.provider_id='group-source')
+             WHERE id='root'", [])?;
+        verify_failed_start_replay(&store.db, 0)
+    }
+
+    fn verify_failed_start_replay(db: &Connection, expected_notifications: i64) -> Result<()> {
         db.execute("UPDATE tasks SET issue_id='root' WHERE id='task'", [])?;
         let mut observation = RunObservation {
             event_id: "failed-event".into(),
@@ -381,7 +413,7 @@ mod tests {
                 [],
                 |r| r.get::<_, i64>(0)
             )?,
-            1
+            expected_notifications
         );
         assert_eq!(db.query_row("SELECT observation->'startup_retry'->>'first_error' FROM task_runs WHERE id='failed-run'", [], |r| r.get::<_, String>(0))?, "first fetch error");
         Ok(())
