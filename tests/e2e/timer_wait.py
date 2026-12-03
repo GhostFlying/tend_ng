@@ -63,10 +63,17 @@ def exercise(root, server_bin, cli_bin, runner_bin):
         return [json.loads(line) for line in (root / "timer-turns").read_text().splitlines()]
 
     def waiting(count):
-        wait_for(lambda: cli("issue", "read", issue),
-                 lambda view: view["status"] == "waiting" and len(turns()) == count and
-                 view["run"]["phase"].get("waiting_for_external") and
-                 sql("server", "SELECT count(*) FROM task_runs WHERE task_id=?", task) == [(count,)])
+        def stopped_turn(view):
+            if view["status"] != "waiting" or len(turns()) != count:
+                return False
+            run = view["run"]
+            if not run["phase"].get("waiting_for_external"):
+                return False
+            # The Issue read may still describe the previous waiting Run.
+            runs = sql("server", "SELECT id FROM task_runs WHERE task_id=? ORDER BY rowid", task)
+            return len(runs) == count and runs[-1] == (run["run_id"],)
+
+        wait_for(lambda: cli("issue", "read", issue), stopped_turn)
 
     def timer_states():
         return sql("server", "SELECT state FROM owner_timers WHERE task_id=? ORDER BY rowid", task)
@@ -166,7 +173,9 @@ def exercise(root, server_bin, cli_bin, runner_bin):
         assert len({record[4] for record in turns()}) == 1
         assert sql("server", "SELECT count(*) FROM issue_inputs WHERE id=? AND task_id=? AND run_id IS NOT NULL",
                    watch, task) == [(1,)]
-        assert timer_states() == [("fired",), ("active",)]
+        rearmed = (root / "next-timer-receipt").read_text()
+        assert sql("server", "SELECT id,state FROM owner_timers WHERE task_id=? ORDER BY rowid",
+                   task) == [(watch, "fired"), (rearmed, "active")]
 
         sql("server", "UPDATE owner_timers SET deadline_ms=0 WHERE task_id=? AND state='active'", task)
         waiting(4)
