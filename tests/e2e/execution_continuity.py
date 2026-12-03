@@ -193,7 +193,7 @@ def exercise(args, root):
             if not fallback:
                 assert delayed() == before
             deliver_review(1)
-            if args.mode in {"active", "guard-drift", "guard-unverified"}:
+            if args.mode in {"active", "guard-drift", "guard-unverified", "guard-race"}:
                 def guarded():
                     return sql("runner", "SELECT r.id, r.resume_guard, r.turn_id FROM local_runs r "
                                          "JOIN received_assignments a ON a.id = r.assignment_id "
@@ -202,7 +202,7 @@ def exercise(args, root):
 
                 [blocked] = wait_for(guarded, bool)
                 assert blocked[2] is None
-                if args.mode in {"guard-drift", "guard-unverified"}:
+                if args.mode in {"guard-drift", "guard-unverified", "guard-race"}:
                     sql("runner", "UPDATE local_runs SET native_context = 'legacy-tools' "
                                   "WHERE assignment_id = (SELECT id FROM received_assignments WHERE task_id = ?) "
                                   "AND state = 'stopped'", author_task)
@@ -241,6 +241,22 @@ def exercise(args, root):
                              in (root / "runner.log").read_text(), bool)
                     assert guarded() == [blocked]
                     rollout.unlink()
+                    wait_for(lambda: guarded() == [], bool)
+                elif args.mode == "guard-race":
+                    [(saved_execution,)] = sql(
+                        "runner", "SELECT native_execution FROM local_runs "
+                                  "WHERE assignment_id = (SELECT id FROM received_assignments WHERE task_id = ?) "
+                                  "AND state = 'stopped' ORDER BY rowid DESC LIMIT 1", author_task)
+                    home = Path(json.loads(saved_execution)["codex_home"]["path"])
+                    moved = root / "guard-race-home"
+                    mark("allow-resume")
+                    gate("guard-probe-started")
+                    home.rename(moved)
+                    mark("guard-probe-release")
+                    wait_for(lambda: "lost the verified source of guarded native thread"
+                             in (root / "runner.log").read_text(), bool)
+                    assert guarded() == [blocked]
+                    moved.rename(home)
                     wait_for(lambda: guarded() == [], bool)
                 else:
                     mark("allow-unknown")
@@ -315,9 +331,9 @@ def exercise(args, root):
                                         "JOIN received_assignments a ON a.id = r.assignment_id WHERE a.task_id = ?",
                               author_task)
             assert author_runs == [(rounds + 1, 2 if args.mode in {
-                "missing", "broken", "drift", "guard-drift", "guard-unverified",
+                "missing", "broken", "drift", "guard-drift", "guard-unverified", "guard-race",
             } else 1)]
-            if args.mode in {"guard-drift", "guard-unverified"}:
+            if args.mode in {"guard-drift", "guard-unverified", "guard-race"}:
                 assert sql("runner", "SELECT resume_guard FROM local_runs WHERE assignment_id = "
                                      "(SELECT id FROM received_assignments WHERE task_id = ?)", author_task) == [(None,), (None,)]
             if fallback:
@@ -358,7 +374,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for executable in ("server", "cli", "runner"):
         parser.add_argument(executable, type=lambda value: Path(value).resolve())
-    parser.add_argument("--mode", choices=("resume", "missing", "broken", "drift", "probe", "active", "guard-drift", "guard-unverified", "fallback", "workspace-missing", "workspace-replaced", "review-missing", "review-unknown"), default="resume")
+    parser.add_argument("--mode", choices=("resume", "missing", "broken", "drift", "probe", "active", "guard-drift", "guard-unverified", "guard-race", "fallback", "workspace-missing", "workspace-replaced", "review-missing", "review-unknown"), default="resume")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tend-execution-continuity-") as directory:
         root = Path(directory)

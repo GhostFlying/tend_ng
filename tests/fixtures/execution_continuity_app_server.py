@@ -63,9 +63,12 @@ if start["method"] == "thread/resume":
             "code": -32600, "message": f"no rollout found for thread id {thread}"}
         send({"id": start["id"], "error": error})
         start = read()
-    elif mode in {"active", "guard-drift", "guard-unverified"} and thread.startswith("fixture-worker-"):
+    elif mode in {"active", "guard-drift", "guard-unverified", "guard-race"} and thread.startswith("fixture-worker-"):
         if (root / "allow-resume").is_file():
-            if mode == "guard-unverified":
+            if mode in {"guard-unverified", "guard-race"}:
+                if mode == "guard-race":
+                    (root / "guard-probe-started").touch()
+                    gate("guard-probe-release")
                 (root / "guarded-missing-checked").touch()
                 send({"id": start["id"], "error": {
                     "code": -32600, "message": f"no rollout found for thread id {thread}"}})
@@ -257,7 +260,7 @@ else:
         assert review["result"]["evidence"] == "Line one should include an example."
         guide = Path("guide.txt" if fallback else "repos/example/guide.txt")
         assert guide.read_text() == workspace_text
-        if mode in {"missing", "broken", "drift", "guard-drift", "guard-unverified"}:
+        if mode in {"missing", "broken", "drift", "guard-drift", "guard-unverified", "guard-race"}:
             assert not reused
             if mode == "drift":
                 assert model == "fixture-worker-updated"
