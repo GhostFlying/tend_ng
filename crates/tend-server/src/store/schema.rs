@@ -28,7 +28,7 @@ fn activity_order(tx: &Transaction<'_>) -> Result<()> {
 fn router_signatures(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS router_attempt_profiles (
-        attempt TEXT PRIMARY KEY REFERENCES router_attempts(id), profile TEXT NOT NULL
+        attempt TEXT PRIMARY KEY REFERENCES router_attempts(id), profile TEXT NOT NULL, launch_key TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS router_message_authors (
         message TEXT PRIMARY KEY REFERENCES chat_messages(id),
