@@ -1330,42 +1330,44 @@ function ItemCard({
           {item.todos.map((todo) => (
             <li key={todo.id} data-status={todo.status}>
               <span className="fs-todo-text">{todo.text}</span>
-              <span className="fs-todo-who">
-                {todo.removed_at_ms
-                  ? "已手动移出跟踪"
-                  : todo.tracking === "waiting"
-                    ? "我在等"
-                    : who[todo.assignee] + " · " + todoStatus[todo.status]}
-              </span>
-              {todo.status === "open" && (
-                <button
-                  type="button"
-                  className="fs-button"
-                  disabled={busy}
-                  onClick={() =>
-                    void act(async () =>
-                      setPreview(
-                        await previewTodo(chat, id, todo.id, revision),
-                      ),
-                    )
-                  }
-                >
-                  预览与转交
-                </button>
-              )}
-              {todo.tracking && (
-                <button
-                  className="fs-button"
-                  type="button"
-                  disabled={busy}
-                  aria-label={"移出跟踪 " + todo.text}
-                  onClick={() =>
-                    void act(() => removeTodo(chat, id, todo.id, revision))
-                  }
-                >
-                  移出跟踪
-                </button>
-              )}
+              <div className="fs-todo-actions">
+                <span className="fs-todo-who">
+                  {todo.removed_at_ms
+                    ? "已手动移出跟踪"
+                    : todo.tracking === "waiting"
+                      ? "我在等"
+                      : who[todo.assignee] + " · " + todoStatus[todo.status]}
+                </span>
+                {todo.status === "open" && (
+                  <button
+                    type="button"
+                    className="fs-button"
+                    disabled={busy}
+                    onClick={() =>
+                      void act(async () =>
+                        setPreview(
+                          await previewTodo(chat, id, todo.id, revision),
+                        ),
+                      )
+                    }
+                  >
+                    预览与转交
+                  </button>
+                )}
+                {todo.tracking && (
+                  <button
+                    className="fs-button"
+                    type="button"
+                    disabled={busy}
+                    aria-label={"移出跟踪 " + todo.text}
+                    onClick={() =>
+                      void act(() => removeTodo(chat, id, todo.id, revision))
+                    }
+                  >
+                    移出跟踪
+                  </button>
+                )}
+              </div>
               {todo.owner_next_step && (
                 <span className="fs-next-step">
                   到时我会{todo.owner_next_step}

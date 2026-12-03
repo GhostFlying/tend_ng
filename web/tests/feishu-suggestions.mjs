@@ -14,9 +14,9 @@ const group = {
   chat_id: "oc_apps",
   chat_name: "移动端测试协作与跨端发布验收联合沟通群",
   headline: "验证应用 B 的签名",
-  mine_count: 1,
+  mine_count: 2,
   waiting_count: 1,
-  open_count: 2,
+  open_count: 3,
   source_at: now,
   last_assessed_at: now,
 };
@@ -59,7 +59,14 @@ const firstItem = {
     {
       id: "verify",
       tracking: "mine",
-      text: "核对应用 B 的签名后回群确认",
+      text: "核对应用 B 两个测试包的签名和发布记录，确认每个渠道展示的版本与验收清单一致，并在协作群里补充设备型号、验证步骤和对应的截图，方便下一位同事复核。",
+      assignee: "me",
+      status: "open",
+    },
+    {
+      id: "recheck",
+      tracking: "mine",
+      text: "在备用设备上重新安装测试版本，逐一检查首次启动、切换账号和恢复会话后的页面状态，将观察到的差异记录到验收表，并标明需要跟进的条目和下一次复查时间。",
       assignee: "me",
       status: "open",
     },
@@ -246,7 +253,8 @@ try {
         const body = req.postDataJSON();
         assert.equal(body.revision, 2);
         item.ignored = body.ignored;
-        item.todos[0].tracking = body.ignored ? null : "mine";
+        for (const todo of item.todos)
+          todo.tracking = body.ignored ? null : "mine";
         return json({});
       }
       if (pathname === root + "/boards/oc_apps/items/confirm/handoff") {
@@ -286,6 +294,49 @@ try {
       controlBox.y >= titleBox.y + titleBox.height,
       "group actions wrap below a long title",
     );
+    const mine = detail.getByRole("region", { name: firstItem.title });
+    const rows = mine.locator(".fs-todos li");
+    assert.equal(await rows.count(), 2);
+    for (const row of await rows.all()) {
+      const layout = await row.evaluate((li) => {
+        const text = li.querySelector(".fs-todo-text");
+        const range = document.createRange();
+        range.selectNodeContents(text);
+        const lines = [...range.getClientRects()];
+        const marker = globalThis.getComputedStyle(li, "::before");
+        const markerY =
+          li.getBoundingClientRect().top +
+          parseFloat(globalThis.getComputedStyle(li).borderTopWidth) +
+          parseFloat(globalThis.getComputedStyle(li).paddingTop) +
+          parseFloat(marker.marginTop) +
+          parseFloat(marker.height) / 2;
+        const actions = [...li.querySelector(".fs-todo-actions").children];
+        return {
+          aligned:
+            lines.length > 1 &&
+            lines.every((line) => Math.abs(line.left - lines[0].left) < 1),
+          markerOnFirstLine:
+            lines[0].top <= markerY && markerY <= lines[0].bottom,
+          actionsBelow:
+            actions.length === 3 &&
+            actions.every((action) => {
+              const box = action.getBoundingClientRect();
+              return (
+                box.top >= lines.at(-1).bottom &&
+                box.left >= lines[0].left &&
+                box.right <= li.getBoundingClientRect().right + 1
+              );
+            }),
+        };
+      });
+      assert.deepEqual(layout, {
+        aligned: true,
+        markerOnFirstLine: true,
+        actionsBelow: true,
+      });
+    }
+    if (output)
+      await mine.screenshot({ path: join(output, `feishu-todos-${name}.png`) });
     const waiting = detail
       .locator(".fs-items")
       .filter({ has: page.locator("summary", { hasText: "我在等" }) });
