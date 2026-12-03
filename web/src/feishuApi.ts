@@ -76,6 +76,17 @@ export type BoardItem = {
     archived: boolean;
     attached: boolean;
   }[];
+  todo_deliveries?: {
+    todo_id: string;
+    revision: number;
+    text: string;
+    mode: "work" | "sync";
+    outcome: "completed" | "failed" | null;
+    message_id: string;
+    issue_id: string | null;
+    short_number: number | null;
+    reply_id: string | null;
+  }[];
   handoffs?: { revision: number; handoff: QuickHandoff }[];
 };
 
@@ -211,6 +222,35 @@ export const feishuHandoff = (
   request<QuickHandoff>(itemPath(chat, id) + "/handoff", {
     body: { revision, retry_generation },
   });
+
+const todoHandoffPath = (chat: string, item: string, todo: string) =>
+  itemPath(chat, item) + "/todos/" + encodeURIComponent(todo) + "/handoff";
+export type TodoPreview = {
+  chat_id: string;
+  item_id: string;
+  revision: number;
+  todo: { id: string; text: string; owner_next_step: string | null };
+  reference: {
+    title: string;
+    background: string;
+    progress: string;
+    evidence: FeishuMessage[];
+  };
+};
+export const previewTodo = (
+  chat: string,
+  item: string,
+  todo: string,
+  revision: number,
+) =>
+  request<TodoPreview>(
+    todoHandoffPath(chat, item, todo) + "?revision=" + revision,
+  );
+export const deliverTodo = (selection: TodoPreview, mode: "work" | "sync") =>
+  request<{ message_id: string }>(
+    todoHandoffPath(selection.chat_id, selection.item_id, selection.todo.id),
+    { body: { revision: selection.revision, mode } },
+  );
 
 export const removeTodo = (
   chat: string,

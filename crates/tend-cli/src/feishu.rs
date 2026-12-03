@@ -24,13 +24,15 @@ const USAGE: &str = "Usage:
   tend feishu-suggestions restore-chat <oc_chat_id>
   tend feishu-suggestions discuss <oc_chat_id> <item> <revision> [existing-chat]
   tend feishu-suggestions handoff <oc_chat_id> <item> <revision>
+  tend feishu-suggestions todo-preview|todo-work|todo-sync <oc_chat_id> <item> <revision> <todo>
   tend feishu-suggestions input-status <main-message-id>
   tend feishu-suggestions input-retry <main-message-id> <input-seq> <failed-generation>
   tend feishu-suggestions handoff-status <oc_chat_id> <item> <revision>
   tend feishu-suggestions handoff-retry <oc_chat_id> <item> <revision> <failed-generation>
 
 Discuss attaches a reference without posting a message.
-Handoff shares context with Main Chat without adding implementation authorization.
+The whole-item handoff and todo-sync share context. todo-preview reads the frozen selection.
+todo-work asks Main Chat to handle the selected todo now.
 Keep the Feishu chat ID, item ID and revision to replay or check the original transfer.";
 
 pub fn issue_group_change(args: &[String]) -> Result<protocol::ChangeIssueFeishuGroup> {
@@ -203,6 +205,13 @@ pub fn run(args: &[String]) -> Result<()> {
                         &json!({"revision":version,"chat_id":rest.first()}),
                     )
                 }
+                ("todo-preview", [todo]) if valid_id(todo) => super::checked(
+                    http.get(&format!("{path}/todos/{todo}/handoff")).set("Authorization",&auth).query("revision",revision).call()
+                ),
+                (cmd @ ("todo-work" | "todo-sync"), [todo]) if valid_id(todo) => super::send(
+                    &http, &format!("{path}/todos/{todo}/handoff"), &auth,
+                    &json!({"revision":version,"mode":if cmd=="todo-work" { "work" } else { "sync" }}),
+                ),
                 ("handoff", []) => super::send(
                     &http,
                     &format!("{path}/handoff"),

@@ -25,6 +25,8 @@ import {
   feishuDiscuss,
   feishuFeed,
   feishuHandoff,
+  previewTodo,
+  deliverTodo,
   feishuIgnore,
   feishuIgnoreChat,
   feishuSync,
@@ -32,6 +34,7 @@ import {
 import type {
   FeishuAssessmentUsage,
   BoardSummary,
+  TodoPreview,
   BoardItem,
   ItemDetail,
   FeishuFeed,
@@ -1196,6 +1199,14 @@ function ItemCard({
   const [choices, setChoices] = useState<Discussion[] | null>(null);
   const [target, setTarget] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [preview, setPreview] = useState<TodoPreview | null>(null);
+  function confirmTodo(mode: "work" | "sync") {
+    if (!preview) return;
+    return act(async () => {
+      await deliverTodo(preview, mode);
+      setPreview(null);
+    });
+  }
   const current = item.handoffs?.find((h) => h.revision === revision)?.handoff
     .request;
   async function act(fn: () => Promise<unknown>) {
@@ -1284,6 +1295,22 @@ function ItemCard({
                     ? "我在等"
                     : who[todo.assignee] + " · " + todoStatus[todo.status]}
               </span>
+              {todo.status === "open" && (
+                <button
+                  type="button"
+                  className="fs-button"
+                  disabled={busy}
+                  onClick={() =>
+                    void act(async () =>
+                      setPreview(
+                        await previewTodo(chat, id, todo.id, revision),
+                      ),
+                    )
+                  }
+                >
+                  预览与转交
+                </button>
+              )}
               {todo.tracking && (
                 <button
                   className="fs-button"
@@ -1349,7 +1376,7 @@ function ItemCard({
               ? "正在转交…"
               : current?.status === "failed"
                 ? "重试转交"
-                : "转交主 Chat"}
+                : "仅同步整项到主 Chat"}
           </button>
         )}
       </div>
@@ -1357,6 +1384,28 @@ function ItemCard({
         <p className="fs-gap">转交未送达。{current.error}</p>
       )}
       <div className="fs-links">
+        {item.todo_deliveries?.map((d) => (
+          <a
+            key={d.message_id}
+            href={
+              d.issue_id
+                ? `/issues/${d.issue_id}`
+                : `/#message-${d.reply_id || d.message_id}`
+            }
+          >
+            {d.mode === "sync"
+              ? "已同步"
+              : d.issue_id
+                ? `已受理 · Issue #${d.short_number}`
+                : d.outcome === "failed"
+                  ? "处理失败"
+                  : d.reply_id
+                    ? "查看答复"
+                    : "已送达主 Chat"}
+            {" · "}
+            {d.text}（第 {d.revision} 版）
+          </a>
+        ))}
         {item.discussions?.map((d) => (
           <a
             key={d.chat_id + ":" + d.revision}
@@ -1390,6 +1439,45 @@ function ItemCard({
             ),
           )}
       </div>
+      {preview && (
+        <Dialog title="预览待办" close={() => setPreview(null)}>
+          <div className="fs-picker">
+            <p>
+              {preview.reference.title} · 第 {preview.revision} 版
+            </p>
+            <strong>{preview.todo.text}</strong>
+            {preview.todo.owner_next_step && (
+              <p>到时我会{preview.todo.owner_next_step}</p>
+            )}
+            {preview.reference.progress && <p>{preview.reference.progress}</p>}
+            <details className="fs-sources">
+              <summary>参考原文（{preview.reference.evidence.length}）</summary>
+              <ul>
+                {preview.reference.evidence.map((e) => (
+                  <EvidenceRow key={e.id} message={e} />
+                ))}
+              </ul>
+            </details>
+            <div className="fs-actions">
+              <button
+                className="fs-button primary"
+                disabled={busy}
+                onClick={() => void confirmTodo("work")}
+              >
+                转交主 Chat 并开始工作
+              </button>
+              <button
+                className="fs-button"
+                disabled={busy}
+                onClick={() => void confirmTodo("sync")}
+              >
+                仅同步这条待办
+              </button>
+            </div>
+            {error && <p role="alert">{error}</p>}
+          </div>
+        </Dialog>
+      )}
       {choice && (
         <Dialog title="带入讨论" close={() => setChoice(null)}>
           <div className="fs-picker">

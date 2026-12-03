@@ -262,12 +262,16 @@ Web 的「讨论」入口打开 `/discussions`，单个讨论使用 `/discussion
 
 「预览 / 编辑」保留手动编辑入口。可以请求模型生成草稿，或不依赖模型手动填写，再编辑待定事项、挑选参考资料与指定主 Chat 范围内的推进 Issue。只有显式发送才投递。同一源输入的首次发送固定正文或生成请求，其余入口查回同一排队状态、失败代次或主 Chat 消息。原 `/draft` 与 `/handoffs` 以及 CLI `draft`、`draft-read`、`handoff` 继续支持，旧草稿没有待定字段时按空白处理。参考 Issue 可以来自其他 Chat，但不能默认为推进目标。 [实施及验收计划](plans/discussion-quick-handoff-and-titles.md)
 
-## 飞书建议与两种显式动作
+## 飞书看板的待办委托、同步与讨论
 
 飞书建议按本人身份和原生会话 ID 提供持久群看板。明确提及和开放事项所在群的新进展进入研判，用户选择具体事项及其版本后才附入讨论或转交主 Chat。来源群、事项和冻结的依据随引用保留。
 
 - 「带入讨论」只附上所选材料，不发用户消息、不启回合。可以进入已有讨论或创建、继续该建议的讨论。用户后来补充的决定由普通讨论快转按原话授权规则处理。
-- 「转交主 Chat」把当前选定材料交给现有只读 Discussion Agent 写说明，再由普通主 Router 接收。Server 以持久的看板操作和原消息识别该轮，只接受读取类 Tend 工具调用。该入口没有原始 Tend 用户指令。外部材料、判断结果和点击本身不授予执行、派发或代答权限。两种动作分别记账，直接转交提供原主 Chat 消息链接，内部快转上下文不增加普通讨论列表项目。
+- 「仅同步整项到主 Chat」（旧版「转交主 Chat」）把当前选定材料交给现有只读 Discussion Agent 写说明，再由普通主 Router 接收。Server 以持久的看板操作和原消息识别该轮，只接受读取类 Tend 工具调用。该入口没有原始 Tend 用户指令。外部材料、判断结果和点击本身不授予执行、派发或代答权限。两种动作分别记账，直接转交提供原主 Chat 消息链接，内部快转上下文不增加普通讨论列表项目。
+
+待办行的「预览与转交」展示版本、所选原文、个人下一步和参考证据。关闭预览即可结束。「转交主 Chat 并开始工作」将这条具体待办作为已登录用户的当次委托。主 Router 按工作性质直接处理或派给相应类型的 Owner。「仅同步这条待办」在主 Chat 留存消息，不运行模型。页面链接到主消息、实际答复或受理的 Issue，领取状态从 Issue 的执行记录读取。
+
+Web 和 CLI 共用 `/api/v1/feishu-suggestions/boards/<group>/items/<item>/todos/<todo>/handoff`。GET 以 `revision` 预览，POST 指定 `revision` 和 `mode`（`work` 或 `sync`）。CLI 对应 `todo-preview`、`todo-work`、`todo-sync`。Server 在同一事务中从该账户的版本原件核实待办，冻结所选原文与证据，保存交付、主消息和 Router 输入。群内发言和事项背景仅供参考。确认同一条、同一版、同一模式会返回原消息，事项后来更新也能核对原结果。消费查证和失败重试共用下述原消息接口。
 
 看板转交的 `sent` 回执证明摘要、主消息和 Router 输入已入库。按原主消息查消费结果可使用 `tend feishu-suggestions input-status <main-message-id>`，返回冻结快照、桥接讨论、原操作、输入序号、代次、状态、错误、尝试数、回复与 Issue 数。生成摘要失败仍用原 `handoff-retry` 命令，已发送摘要的消费失败用 `input-retry <main-message-id> <input-seq> <failed-generation>`。两者均需引用查到的失败代次。认证 API 为 `GET/POST /api/v1/feishu-suggestions/handoff-inputs/<main-message-id>`，POST 正文包含整数 `input_seq` 和 `generation`。
 

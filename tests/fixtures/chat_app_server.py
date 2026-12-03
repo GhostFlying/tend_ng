@@ -377,6 +377,14 @@ for line in sys.stdin:
                                        if report["original_request"] == WEB_REQUEST
                                        else "The guide is ready. Download the attached guide.txt."),
                             "drop_before_start": 1}
+            elif text.startswith("请现在处理这条待办"):
+                assert not routing_only and "Tend selected todo:" in context
+                line = next(line for line in context.splitlines() if line.startswith("Tend selected todo:"))
+                selection = json.loads(context.split(line + "\n", 1)[1].splitlines()[0])
+                assert selection["revision"] == 4 and selection["todo"]["text"] in text
+                assert "sibling-only" not in json.dumps(selection)
+                assert selection["reference"]["evidence"][0]["id"] == "om_synthetic"
+                case = {"selected": selection}
             elif text.startswith(("讨论转交 · 上下文摘要。", "Tend Discussion handoff summary")):
                 assert context and "Tend provenance:" in context and "not new implementation authorization" in context
                 case = {"answer": "Router 已收到核对后的转交，先确认下一步。", "discussion_handoff": True}
@@ -448,7 +456,22 @@ for line in sys.stdin:
                 assert replay["source_message_id"]
                 if not case.get("dispatch"):
                     assert replay["committed_dispatches"] == [], replay
-            if source := case.get("handoff_source"):
+            if selection := case.get("selected"):
+                token = params["clientUserMessageId"]
+                todo = selection["todo"]
+                decision_tool("tend_backlog_issue", {"issue_id": "#9876"}, thread_id, turn_id, token, success=False)
+                if todo["id"] == "format":
+                    values = selection["reference"]["progress"].split("、")
+                    answer = "\n".join(f"- {v}" for v in values)
+                else:
+                    category = {"investigate": "investigation", "implement": "implementation"}[todo["id"]]
+                    args = {"category": category, "title": "model title", "objective": "MODEL EXTRA SCOPE"}
+                    receipt = decision_tool("tend_dispatch_issue", args, thread_id, turn_id, token)
+                    assert receipt["status"] == "awaiting_assignment"
+                    assert receipt == decision_tool("tend_dispatch_issue", args, thread_id, turn_id, token,
+                                                    call_id="repeat-after-receipt-loss")
+                    answer = "TEND_NO_UPDATE"
+            elif source := case.get("handoff_source"):
                 page = source["source_history"]
                 assert source["href"] == f"/discussions?chat={source['discussion_chat_id']}"
                 assert all(m["href"] == f"{source['href']}#message-{m['id']}" for m in page["messages"])

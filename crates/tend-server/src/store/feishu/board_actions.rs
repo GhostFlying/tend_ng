@@ -146,10 +146,136 @@ pub(in crate::store) fn board_action_links(
         handoffs.push(json!({"revision":revision,"handoff":discussion::quick_status(db, &chat, &bridge_operation(&chat))?}));
     }
     body["handoffs"] = json!(handoffs);
+    let mut deliveries = db.prepare_cached(
+        "SELECT d.revision,d.todo_id,d.mode,d.message_id,i.outcome,
+                json_extract(d.snapshot,'$.todo.text'),w.id,n.number,
+                (SELECT r.id FROM chat_messages r WHERE r.reply_to=m.id AND r.operation_id IS NULL
+                  AND NOT EXISTS(SELECT 1 FROM router_chat_feedback f WHERE f.message_seq=r.seq) ORDER BY r.seq DESC LIMIT 1)
+           FROM feishu_todo_deliveries d JOIN chat_messages m ON m.id=d.message_id
+           JOIN router_inputs i ON i.message_seq=m.seq AND i.report_id IS NULL AND i.attention_id IS NULL AND i.external_batch IS NULL
+           LEFT JOIN issues w ON w.source_seq=m.seq AND w.parent_issue_id IS NULL
+           LEFT JOIN issue_short_numbers n ON n.issue_id=w.id
+           WHERE d.owner=?1 AND d.chat_id=?2 AND d.item_id=?3 ORDER BY m.seq DESC")?;
+    body["todo_deliveries"] = json!(deliveries.query_map(params![owner,group,item], |r| Ok(json!({
+        "revision":r.get::<_,i64>(0)?, "todo_id":r.get::<_,String>(1)?, "mode":r.get::<_,String>(2)?,
+        "message_id":r.get::<_,String>(3)?, "outcome":r.get::<_,Option<String>>(4)?,
+        "text":r.get::<_,String>(5)?, "issue_id":r.get::<_,Option<String>>(6)?, "short_number":r.get::<_,Option<i64>>(7)?, "reply_id":r.get::<_,Option<String>>(8)?
+    })))?.collect::<rusqlite::Result<Vec<_>>>()?);
     Ok(())
 }
 
+fn selected_todo(
+    db: &Connection,
+    owner: &str,
+    group: &str,
+    item: &str,
+    revision: i64,
+    todo: &str,
+) -> Result<Change<Value>> {
+    let source = match current_item(db, owner, group, item, revision)? {
+        Change::Ok(source) => source,
+        Change::Missing => return Ok(Change::Missing),
+        _ => return Ok(Change::Conflict),
+    };
+    let body = &source["item"];
+    let Some(selected) = body["todos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|t| t["id"] == todo)
+    else {
+        return Ok(Change::Missing);
+    };
+    if selected["status"] != "open" {
+        return Ok(Change::Conflict);
+    }
+    Ok(Change::Ok(json!({
+        "owner_identity":owner,"chat_id":group,"chat_name":source["chat_name"],"item_id":item,"revision":revision,
+        "todo":{"id":todo,"text":selected["text"],"assignee":selected["assignee"],"assignment_source":selected["assignment_source"],"owner_next_step":selected["owner_next_step"]},
+        "reference":{"title":body["title"], "background":body["background"], "progress":body["progress"], "evidence":body["evidence"]},
+        "href":item_href(group,item,revision)
+    })))
+}
+
 impl Store {
+    pub fn is_board_todo_message(&self, message: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM feishu_todo_deliveries WHERE message_id=?1)",
+            [message],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn board_todo_preview(
+        &self,
+        owner: &str,
+        group: &str,
+        item: &str,
+        revision: i64,
+        todo: &str,
+    ) -> Result<Change<Value>> {
+        selected_todo(&self.db, owner, group, item, revision, todo)
+    }
+
+    pub fn deliver_board_todo(
+        &mut self,
+        owner: &str,
+        group: &str,
+        item: &str,
+        revision: i64,
+        todo: &str,
+        mode: &str,
+    ) -> Result<Change<protocol::Receipt>> {
+        let (tx, clock) = timing::begin(&mut self.db, "feishu_todo_delivery")?;
+        if let Some(message_id) = tx.query_row(
+            "SELECT message_id FROM feishu_todo_deliveries WHERE owner=?1 AND chat_id=?2 AND item_id=?3 AND revision=?4 AND todo_id=?5 AND mode=?6",
+            params![owner,group,item,revision,todo,mode], |r|r.get(0)).optional()? {
+            return Ok(Change::Ok(protocol::Receipt { message_id }));
+        }
+        let snapshot = match selected_todo(&tx, owner, group, item, revision, todo)? {
+            Change::Ok(snapshot) => snapshot,
+            Change::Missing => return Ok(Change::Missing),
+            _ => return Ok(Change::Conflict),
+        };
+        let label = match mode {
+            "work" => "请现在处理这条待办",
+            "sync" => "仅同步这条待办",
+            _ => return Ok(Change::Conflict),
+        };
+        let text = format!(
+            "{label}（第 {revision} 版）\n\n{}\n\n[查看飞书看板事项]({})",
+            snapshot["todo"]["text"]
+                .as_str()
+                .context("todo text missing")?,
+            item_href(group, item, revision)
+        );
+        let receipt = crate::store::insert_chat_input(
+            &tx,
+            "main",
+            &protocol::SendMessage {
+                operation_id: protocol::new_id(),
+                text,
+                reply_to: None,
+                attachment_ids: Vec::new(),
+            },
+        )?;
+        tx.execute(
+            "INSERT INTO feishu_todo_deliveries VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                owner,
+                group,
+                item,
+                revision,
+                todo,
+                mode,
+                receipt.message_id,
+                snapshot.to_string()
+            ],
+        )?;
+        timing::commit(tx, clock)?;
+        Ok(Change::Ok(receipt))
+    }
+
     pub fn board_discuss(
         &mut self,
         owner: &str,

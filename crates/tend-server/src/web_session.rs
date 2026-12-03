@@ -360,6 +360,19 @@ fn web_route(method: &Method, url: &str) -> bool {
                 todo,
                 "remove",
             ],
+        )
+        | (
+            Method::Get | Method::Post,
+            [
+                "feishu-suggestions",
+                "boards",
+                chat,
+                "items",
+                item,
+                "todos",
+                todo,
+                "handoff",
+            ],
         ) => protocol::valid_feishu_chat_id(chat) && valid(item) && valid(todo),
         (Method::Post, ["feishu-suggestions", "boards", chat, "mute"])
         | (Method::Get, ["feishu-suggestions", "boards", chat]) => {
