@@ -1,16 +1,51 @@
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    Paragraph,
+    IndentedCode,
+    Definitions,
+    Other,
+}
 
 struct Block {
     span: Range<usize>,
-    paragraph: bool,
-    indented_code: bool,
+    kind: BlockKind,
 }
 
 struct MarkdownSource {
     blocks: Vec<Block>,
-    // Source offset of each reference link or image and its winning definition.
-    references: Vec<(usize, Range<usize>)>,
+    // Source offsets of reference uses and their winning definitions.
+    references: Vec<(usize, usize)>,
+    definitions: BTreeMap<usize, String>,
+}
+
+fn push_gap(blocks: &mut Vec<Block>, text: &str, gap: Range<usize>) {
+    let raw = &text[gap.clone()];
+    if !raw.trim().is_empty() {
+        let start = gap.end - raw.trim_start().len();
+        blocks.push(Block {
+            span: start..gap.start + raw.trim_end().len(),
+            kind: BlockKind::Definitions,
+        });
+    }
+}
+
+// Re-emit semantic values on a single Markdown line. Entity-encode syntax
+// delimiters and line breaks after the parser has decoded the original.
+fn definition_value(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('\\', "&#92;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\r', "&#13;")
+        .replace('\n', "&#10;")
 }
 
 impl MarkdownSource {
@@ -21,6 +56,7 @@ impl MarkdownSource {
         let mut blocks = Vec::new();
         let mut references = Vec::new();
         let mut depth = 0;
+        let mut previous = 0;
         while let Some((event, span)) = events.next() {
             if matches!(event, Event::End(_)) {
                 depth -= 1;
@@ -30,77 +66,84 @@ impl MarkdownSource {
                 && !id.is_empty()
                 && let Some(definition) = events.reference_definitions().get(id)
             {
-                references.push((span.start, definition.span.clone()));
+                references.push((span.start, definition.span.start));
             }
             if depth == 0 {
+                push_gap(&mut blocks, text, previous..span.start);
+                previous = span.end;
+                let kind = match &event {
+                    Event::Start(Tag::Paragraph) => BlockKind::Paragraph,
+                    Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => {
+                        BlockKind::IndentedCode
+                    }
+                    _ => BlockKind::Other,
+                };
                 blocks.push(Block {
                     span: span.start..span.start + text[span.clone()].trim_end().len(),
-                    paragraph: matches!(event, Event::Start(Tag::Paragraph)),
-                    indented_code: matches!(
-                        event,
-                        Event::Start(Tag::CodeBlock(CodeBlockKind::Indented))
-                    ),
+                    kind,
                 });
             }
             if matches!(event, Event::Start(_)) {
                 depth += 1;
             }
         }
-        // Definitions are source blocks without rendering events. Nested
-        // definitions stay inside their enclosing list or quotation.
-        let definitions: Vec<_> = events
+        // Invisible gaps include *all* definitions, including shadowed
+        // definitions whose spans are absent from reference_definitions().
+        push_gap(&mut blocks, text, previous..text.len());
+        let definitions = events
             .reference_definitions()
             .iter()
-            .filter_map(|(_, def)| {
-                let span = def.span.clone();
-                let next = blocks.partition_point(|b| b.span.end <= span.start);
-                if blocks.get(next).is_some_and(|b| b.span.start < span.end) {
-                    return None;
-                }
-                Some(Block {
-                    span: span.start..span.start + text[span].trim_end().len(),
-                    paragraph: false,
-                    indented_code: false,
-                })
+            .map(|(label, def)| {
+                let raw = &text[def.span.clone()];
+                let standalone = if raw.contains(['\n', '\r']) {
+                    // The source of a multiline definition can contain interior
+                    // list/quote markers while omitting its first container marker.
+                    let mut definition = format!("[{label}]: <{}>", definition_value(&def.dest));
+                    if let Some(title) = &def.title {
+                        definition.push_str(&format!(" \"{}\"", definition_value(title)));
+                    }
+                    definition
+                } else {
+                    raw.to_owned()
+                };
+                (def.span.start, standalone)
             })
             .collect();
-        blocks.extend(definitions);
-        blocks.sort_unstable_by_key(|b| b.span.start);
-        Self { blocks, references }
+        Self {
+            blocks,
+            references,
+            definitions,
+        }
     }
 
-    // A match can span several complete blocks. Gaps between events can
-    // also contain shadowed reference definitions omitted by CommonMark.
-    // Accept their boundaries only on whole source lines.
+    // Remove complete rendered blocks only. When a match touches part of
+    // an invisible gap, leave the entire gap with the surviving Markdown.
+    // Cutting it on a line boundary could expose a definition's title.
     fn echo(&self, text: &str, start: usize, end: usize) -> Option<Range<usize>> {
         let first = self.blocks.partition_point(|b| b.span.end <= start);
-        let begin = match self.blocks.get(first) {
-            Some(b) if b.span.start <= start => {
-                let prefix = &text[b.span.start..start];
-                if b.indented_code
-                    || !(prefix.is_empty() || b.paragraph && conclusion_caption(prefix))
-                {
-                    return None;
-                }
-                b.span.start
+        let last = self.blocks.partition_point(|b| b.span.end < end);
+        let opening = self.blocks.get(first)?;
+        let closing = self.blocks.get(last)?;
+        if start < opening.span.start || end <= closing.span.start {
+            return None;
+        }
+        let begin = match opening.kind {
+            BlockKind::IndentedCode => return None,
+            _ if opening.span.start == start => start,
+            BlockKind::Paragraph if conclusion_caption(&text[opening.span.start..start]) => {
+                opening.span.start
             }
-            _ if start == 0 || text[..start].ends_with('\n') => start,
+            BlockKind::Definitions => self.blocks.get(first + 1)?.span.start,
             _ => return None,
         };
-        let last = self.blocks.partition_point(|b| b.span.end < end);
-        match self.blocks.get(last) {
-            Some(b) if b.span.start < end => (b.span.end == end).then_some(begin..end),
-            _ if text[end..]
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .is_empty() =>
-            {
-                Some(begin..end)
-            }
-            _ => None,
-        }
+        let finish = if closing.span.end == end {
+            end
+        } else if closing.kind == BlockKind::Definitions {
+            self.blocks.get(last.checked_sub(1)?)?.span.end
+        } else {
+            return None;
+        };
+        (begin < finish).then_some(begin..finish)
     }
 }
 
@@ -123,23 +166,23 @@ pub fn remove_conclusion_echo(text: &mut String, body: &str) {
         let next = echoes.partition_point(|span| span.end <= offset);
         echoes.get(next).is_some_and(|span| span.contains(&offset))
     };
-    let mut needed = BTreeMap::new();
+    let mut needed = BTreeSet::new();
     for (usage, definition) in source.references {
-        if !removed(usage) && removed(definition.start) {
-            needed.insert(definition.start, definition);
+        if !removed(usage) && removed(definition) {
+            needed.insert(definition);
         }
     }
     let mut result = String::new();
     let mut copied = 0;
     for span in echoes {
         result.push_str(&text[copied..span.start]);
-        for (_, definition) in needed.range(span.clone()) {
+        for definition in needed.range(span.clone()) {
             // Keep the winning definition at its original position relative
             // to any later definition of the same label.
             if !result.is_empty() && !result.ends_with("\n\n") {
                 result.push_str("\n\n");
             }
-            result.push_str(&text[definition.clone()]);
+            result.push_str(&source.definitions[definition]);
             if !text[span.end..].starts_with("\n\n") {
                 result.push_str("\n\n");
             }
@@ -250,5 +293,43 @@ fn reference_definitions_follow_the_remaining_links() {
         destinations,
         [LinkType::Reference, LinkType::Collapsed, LinkType::Shortcut]
             .map(|kind| (kind, "https://example.invalid/a".to_owned()))
+    );
+}
+
+#[test]
+fn multiline_definitions_keep_their_destination_title_and_visibility() {
+    let url = "https://example.invalid/a?x=1&y=2";
+    let body = "See [A][record].\n\n> [record]:\n> https://example.invalid/a?x=1&amp;y=2\n> 'A &quot;title&quot;'";
+    let mut text = format!("Conclusion: {body}\n\nUse [record] again.");
+    remove_conclusion_echo(&mut text, body);
+    let links: Vec<_> = Parser::new(&text)
+        .filter_map(|e| match e {
+            Event::Start(Tag::Link {
+                dest_url, title, ..
+            }) => Some((dest_url.to_string(), title.to_string())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(links, [(url.to_owned(), "A \"title\"".to_owned())]);
+    assert!(!text.contains("See [A]"));
+
+    let shorter = "See [A][record].\n\n[record]: /a";
+    let mut shadowed = format!("[record]: /b\n\n{shorter}\n  \"旧标题\"\n\nUse [record].");
+    remove_conclusion_echo(&mut shadowed, shorter);
+    let visible: String = Parser::new(&shadowed)
+        .filter_map(|e| match e {
+            Event::Text(s) => Some(s.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(visible, "Use record.");
+    assert_eq!(
+        Parser::new(&shadowed)
+            .reference_definitions()
+            .get("record")
+            .unwrap()
+            .dest
+            .as_ref(),
+        "/b"
     );
 }
