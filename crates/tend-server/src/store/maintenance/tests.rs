@@ -275,6 +275,8 @@ fn run_evidence(store: &Store, id: &str, outcome: RunOutcome, wait: bool) -> Res
         input_ids: Vec::new(),
         branches: Vec::new(),
         started_at: Some(NOW),
+        started_ms: None,
+        stopped_ms: None,
         final_reply: None,
         stopped_execution: None,
         phase: RunPhase::Started,

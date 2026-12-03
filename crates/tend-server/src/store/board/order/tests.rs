@@ -76,6 +76,8 @@ fn child_run_reopens_only_its_own_issue_and_preserves_tree_aggregation() -> Resu
             input_ids: vec![],
             branches: vec![],
             started_at: None,
+            started_ms: None,
+            stopped_ms: None,
             final_reply: None,
             stopped_execution: None,
             phase: protocol::RunPhase::Started,

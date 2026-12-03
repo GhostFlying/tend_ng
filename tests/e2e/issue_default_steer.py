@@ -87,6 +87,7 @@ def exercise(args, mode):
                                 if record["kind"] == "issue_steered"]
                     repeated = wait_for(acks, lambda items: len(items) >= 2)
                     assert all(ack == repeated[0] for ack in repeated)
+                    assert result["received_ms"] == repeated[0]["received_ms"]
                 else:
                     assert result["mode"] is None and result["run_id"] != run, result
                 if mode == "live" and args.screenshot:
@@ -95,10 +96,32 @@ def exercise(args, mode):
                         "TEND_ISSUE": issue}, timeout=40)
                 (root / "finish").touch()
                 wait_for(view, lambda item: item["status"] == "completed")
+                with sqlite3.connect(root / "runner.sqlite") as db:
+                    (stop_ms,) = db.execute(
+                        "SELECT observation->>'stopped_ms' FROM run_outbox WHERE record_kind='run' "
+                        "AND observation->>'run_id'=? AND observation->'phase'->>'state'='stopped'", (run,)
+                    ).fetchone()
+                assert isinstance(stop_ms, int)
+                card = next(row for row in cli("issue", "activity", issue)["delivery_entries"]
+                            if row["message_id"] == run)
+                assert card["sort_ms"] == card["run_clock"]["stop_ms"] == stop_ms
+                assert card["run_clock"]["stop_server_clock"] == 0
                 idle = send("same-words-new-id")
                 assert idle != key
                 later = wait_for(lambda: receipt(idle), lambda item: item["state"] == "received")
                 assert later["mode"] is None and later["run_id"] != run
+                with sqlite3.connect(root / "runner.sqlite") as db:
+                    seconds, milliseconds = db.execute(
+                        "SELECT observation->>'started_at',observation->>'started_ms' FROM run_outbox "
+                        "WHERE record_kind='run' AND observation->>'run_id'=? "
+                        "AND observation->'phase'->>'state'='started'", (later["run_id"],)
+                    ).fetchone()
+                assert later["received_ms"] == milliseconds
+                assert milliseconds // 1000 == seconds
+                queue_facts = [row for row in cli("issue", "activity", issue)["delivery_entries"]
+                               if ((row.get("event") or {}).get("fact") or {}).get("input") == idle]
+                assert [row["event"]["fact"]["type"] for row in queue_facts] == ["message_enqueued", "received"]
+                assert queue_facts[-1]["recorded_ms"] == queue_facts[-1]["sort_ms"] == milliseconds
                 assert [value for kind, value in trace() if kind == "attempt"] == ([] if mode == "boundary" else [key])
                 assert [value for kind, value in trace() if kind == "start"] == (
                     [[], [key], [idle]] if mode in ("lost-before", "boundary", "rejected") else [[], [idle]])

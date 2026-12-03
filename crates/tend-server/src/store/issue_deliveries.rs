@@ -94,13 +94,15 @@ fn entry_query() -> String {
              ORDER BY seq DESC LIMIT ?3
          )
          SELECT e.seq,e.kind,e.source_key,e.recorded_ms,
-                EXISTS(SELECT 1 FROM issue_delivery_reviews v WHERE v.entry_seq=e.seq),NULL,e.seq
+                EXISTS(SELECT 1 FROM issue_delivery_reviews v WHERE v.entry_seq=e.seq),NULL,e.seq,e.seq,NULL
          FROM candidates c CROSS JOIN issue_delivery_entries e ON e.seq=c.seq
          ORDER BY c.seq DESC"
     )
 }
 
 struct PageKey {
+    cursor: i64,
+    run_clock: Option<String>,
     entry: i64,
     kind: String,
     source_key: String,
@@ -116,7 +118,7 @@ pub(super) fn page(
     before: i64,
     limit: usize,
 ) -> Result<(Vec<IssueDeliveryEntry>, Option<i64>)> {
-    read_page(db, issue, before, limit, false)
+    read_page(db, issue, before, limit, None, false)
 }
 
 pub(super) fn read_page(
@@ -124,16 +126,26 @@ pub(super) fn read_page(
     issue: &str,
     before: i64,
     limit: usize,
-    activity: bool,
+    version: Option<i64>,
+    delta: bool,
 ) -> Result<(Vec<IssueDeliveryEntry>, Option<i64>)> {
+    let activity = version.is_some();
     let query = if activity {
-        super::activity::entry_query()
+        super::activity::entry_query(delta)
     } else {
         entry_query()
     };
+    let mut args = vec![
+        rusqlite::types::Value::from(issue.to_owned()),
+        before.into(),
+        ((limit + 1) as i64).into(),
+    ];
+    if let Some(version) = version {
+        args.push(version.into());
+    }
     let mut entries = db
         .prepare_cached(&query)?
-        .query_map(params![issue, before, limit + 1], |r| {
+        .query_map(rusqlite::params_from_iter(args), |r| {
             Ok(PageKey {
                 entry: r.get(0)?,
                 kind: r.get(1)?,
@@ -142,12 +154,14 @@ pub(super) fn read_page(
                 review: r.get(4)?,
                 sort_ms: r.get(5)?,
                 delivery: r.get(6)?,
+                cursor: r.get(7)?,
+                run_clock: r.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let next_before = if entries.len() > limit {
         entries.pop();
-        entries.last().map(|entry| entry.entry)
+        entries.last().map(|entry| entry.cursor)
     } else {
         None
     };
@@ -158,6 +172,8 @@ pub(super) fn read_page(
     let mut result = Vec::with_capacity(entries.len());
     for PageKey {
         entry: original_seq,
+        cursor: _,
+        run_clock,
         kind,
         source_key: key,
         mut recorded_ms,
@@ -291,6 +307,7 @@ pub(super) fn read_page(
         }
         result.push(IssueDeliveryEntry {
             seq,
+            run_clock: run_clock.map(|s| serde_json::from_str(&s)).transpose()?,
             activity_seq: (seq != original_seq).then_some(original_seq),
             sort_ms,
             recorded_ms,
@@ -373,7 +390,7 @@ const RECEIPT_COLUMNS: &str = "
         ELSE coalesce(p.payload->>'run_id',p.payload->'message'->>'run_id',op.operation->>'run_id') END,
     target.id,tn.number,target.title,p.task_id,x.enqueued_task,a.id,
     a.contract->'placement'->'agent'->>'id',p.run_id,x.enqueued_ms,
-    coalesce(s.received_ms,received.recorded_ms,rm.created_at*1000),coalesce(x.due_ms,p.message_due_at),x.batch_key IS NOT NULL,
+    coalesce(s.received_ms,native.at_ms,received.recorded_ms,rm.created_at*1000),coalesce(x.due_ms,p.message_due_at),x.batch_key IS NOT NULL,
     CASE WHEN s.receipt_id IS NOT NULL AND s.run_id=p.run_id THEN 'received'
          WHEN r.task_id=p.task_id AND r.observation->>'thread_id' IS NOT NULL
             AND r.observation->>'turn_id' IS NOT NULL AND EXISTS (
@@ -397,6 +414,9 @@ const RECEIPT_JOINS: &str = "
     CROSS JOIN issues source ON source.id=x.source_issue
     CROSS JOIN issue_short_numbers sn ON sn.issue_id=source.id
     LEFT JOIN task_runs r ON r.id=p.run_id AND r.task_id=p.task_id
+    LEFT JOIN issue_delivery_entries receipt_entry ON receipt_entry.kind='activity'
+        AND receipt_entry.source_key=json_array('received',p.id,p.run_id)
+    LEFT JOIN activity_originals native ON native.entry=receipt_entry.seq AND native.issue_id=t.issue_id
     LEFT JOIN issue_messages rm ON rm.id=r.id AND rm.run_id=r.id AND rm.kind='run'
     LEFT JOIN issue_delivery_messages r_index ON r_index.message_id=rm.id
     LEFT JOIN issue_delivery_entries received ON received.seq=r_index.entry_seq

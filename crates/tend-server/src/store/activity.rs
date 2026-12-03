@@ -3,6 +3,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 
 pub(super) fn initialize(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("activity/intake.sql"))?;
     db.execute_batch(include_str!("activity/track.sql"))?;
     let sources = include_str!("activity/sources.sql");
     for source in sources.split("-- source ").skip(1) {
@@ -36,29 +37,80 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
             ))?;
         }
     }
+    let enqueue = include_str!("activity/enqueued.sql").replace("$row", "s.seq=NEW.seq");
+    db.execute_batch(&format!("CREATE TEMP TRIGGER activity_message_enqueued AFTER INSERT ON main.issue_delivery_inputs BEGIN INSERT INTO activity_intake {enqueue} END;"))?;
     Ok(())
 }
 
-pub(super) fn entry_query() -> String {
+pub(super) fn entry_query(delta: bool) -> String {
     let tree = super::issue_chat::TREE;
-    format!(
-        "{tree}, boundary(ms,id) AS (
-        SELECT coalesce((SELECT sort_ms FROM activity_clock WHERE entry=?2),9223372036854775807),?2
-    ), candidates AS (
-        SELECT DISTINCT local.value AS seq FROM tree CROSS JOIN boundary
-        CROSS JOIN json_each((SELECT json_group_array(entry) FROM (
-            SELECT entry FROM activity_scope WHERE issue_id=tree.id
-            AND (sort_ms,entry)<(boundary.ms,boundary.id)
-            ORDER BY sort_ms DESC,entry DESC LIMIT ?3
-        ))) local
+    // Each matching snapshot block supplies at most one page per subtree member.
+    // History positions survive moves; published positive cursors from v97 still resolve.
+    let candidates = if delta {
+        "WITH touched(entry) AS MATERIALIZED (
+            SELECT DISTINCT k.value FROM tree CROSS JOIN json_each((
+                SELECT json_group_array(entry) FROM activity_positions
+                WHERE issue=tree.id AND version>?2 AND version<=?4)) k
+        ) SELECT p.version FROM touched CROSS JOIN tree CROSS JOIN activity_positions p
+          WHERE p.version=(SELECT version FROM activity_positions
+            WHERE issue=tree.id AND entry=touched.entry AND version<=?4 ORDER BY version DESC LIMIT 1)
+          AND p.visible"
+    } else {
+        "SELECT local.value AS version FROM tree CROSS JOIN boundary b CROSS JOIN blocks CROSS JOIN json_each((
+            SELECT json_group_array(version) FROM (
+                SELECT version FROM activity_snapshot_blocks WHERE issue=tree.id
+                AND level=blocks.level AND block=blocks.block
+                AND (pinned,at_ms,received,entry)<(b.pin,b.ms,b.received,b.id)
+                ORDER BY pinned DESC,at_ms DESC,received DESC,entry DESC LIMIT ?3))) local"
+    };
+    format!("{tree}, path(level,node) AS (
+        SELECT 0,?4 WHERE ?4>0 UNION ALL SELECT level+1,node>>1 FROM path WHERE node>1
+    ), blocks(level,block) AS (
+        SELECT level,node FROM path UNION ALL SELECT level,0 FROM path
+    ), boundary(pin,ms,received,id) AS (
+        SELECT pinned,at_ms,received,entry FROM activity_positions WHERE version=-?2
+        UNION ALL SELECT 0,sort_ms,0,entry FROM activity_clock WHERE entry=?2
+        UNION ALL SELECT 2,0,0,0 WHERE ?2=9223372036854775807
+    ), candidates AS MATERIALIZED ({candidates}), positions AS (
+        SELECT p.entry,p.pinned,p.at_ms,p.received,p.run_clock,max(p.version) AS version FROM candidates k
+        CROSS JOIN activity_positions p ON p.version=k.version GROUP BY p.entry
     )
     SELECT e.seq,e.kind,e.source_key,e.recorded_ms,
-        EXISTS(SELECT 1 FROM issue_delivery_reviews r WHERE r.entry_seq=e.seq),c.sort_ms,coalesce(d.seq,e.seq)
-    FROM candidates k CROSS JOIN issue_delivery_entries e ON e.seq=k.seq
-    CROSS JOIN activity_clock c ON c.entry=e.seq
+        EXISTS(SELECT 1 FROM issue_delivery_reviews r WHERE r.entry_seq=e.seq),
+        p.at_ms,coalesce(d.seq,e.seq),-p.version,p.run_clock
+    FROM positions p JOIN issue_delivery_entries e ON e.seq=p.entry
     LEFT JOIN issue_delivery_entries d ON e.kind='activity_input' AND d.kind='input' AND d.source_key=e.source_key
-    ORDER BY c.sort_ms DESC,e.seq DESC LIMIT ?3"
-    )
+    ORDER BY p.pinned DESC,p.at_ms DESC,p.received DESC,e.seq DESC LIMIT ?3")
+}
+
+pub(super) fn changes(
+    db: &Connection,
+    issue: &str,
+    since: i64,
+    limit: usize,
+) -> Result<(i64, Vec<i64>, bool)> {
+    let tree = super::issue_chat::TREE;
+    let mut statement=db.prepare_cached(&format!("{tree} SELECT p.version,p.entry FROM tree
+        CROSS JOIN json_each((SELECT json_group_array(version) FROM (
+            SELECT version FROM activity_positions WHERE issue=tree.id AND version>?2 ORDER BY version LIMIT ?3))) k
+        CROSS JOIN activity_positions p ON p.version=k.value ORDER BY p.version LIMIT ?3"))?;
+    let mut rows = statement
+        .query_map(rusqlite::params![issue, since, limit + 1], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let version = if more {
+        rows.last().unwrap().0
+    } else {
+        db.query_row(
+            "SELECT coalesce(max(version),0) FROM activity_positions",
+            [],
+            |r| r.get(0),
+        )?
+    };
+    Ok((version, rows.into_iter().map(|r| r.1).collect(), more))
 }
 
 pub(super) fn original(
@@ -108,12 +160,29 @@ pub(super) fn original(
         }
     }
     if let Some(input) = fact["input"].as_str() {
-        let anchor:Option<String>=db.prepare_cached("SELECT coalesce(
+        if let Some((anchor,source,has_message))=db.prepare_cached("SELECT coalesce(
             (SELECT 'approval-'||input_id FROM proposal_decisions WHERE input_id=x.input_id),
-            p.payload->'message'->>'id',x.attention_source_message,'delivery-'||x.entry_seq)
-            FROM issue_delivery_inputs x JOIN issue_inputs p ON p.id=x.input_id WHERE x.input_id=?1")?
-            .query_row([input],|r|r.get(0)).optional()?;
-        fact["original_anchor"] = anchor.into();
+            m.id,'delivery-'||x.entry_seq),coalesce(m.issue_id,x.original_issue),m.id IS NOT NULL
+            FROM issue_delivery_inputs x JOIN issue_inputs p ON p.id=x.input_id
+            LEFT JOIN issue_messages m ON m.id=coalesce(p.payload->'message'->>'id',x.attention_source_message)
+            WHERE x.input_id=?1")?
+            .query_row([input],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?))).optional()? {
+            fact["original_anchor"] = anchor.into();
+            fact["original_issue"] = source.into();
+            fact["original_message"] = has_message.into();
+        }
+    }
+    if fact["type"] == "group_delivery"
+        && matches!(fact["action"].as_str(), Some("message" | "message_post"))
+        && let Some(original) = fact["record"].as_str()
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM issue_messages WHERE issue_id=?1 AND id=?2)",
+            params![source_issue.id, original],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        fact["original_anchor"] = original.to_owned().into();
+        fact["original_message"] = true.into();
     }
     fact["source"] = source.into();
     fact["server_clock"] = server_clock.into();
@@ -199,14 +268,14 @@ impl super::Store {
         Ok(db
             .prepare_cached(&format!(
                 "{tree}, target AS (
-            SELECT c.sort_ms,c.entry FROM activity_clock c WHERE entry=?2 AND EXISTS(
-                SELECT 1 FROM tree JOIN activity_scope s ON s.issue_id=tree.id AND s.entry=c.entry)
+            SELECT p.pinned,p.at_ms,p.received,p.entry FROM tree JOIN activity_positions p ON p.issue=tree.id
+            WHERE p.entry=?2 AND p.until_version IS NULL AND p.visible LIMIT 1
         ), neighbors AS MATERIALIZED (
-            SELECT (SELECT entry FROM activity_scope WHERE issue_id=tree.id
-                AND (sort_ms,entry)>(target.sort_ms,target.entry)
-                ORDER BY sort_ms,entry LIMIT 1) AS seq FROM tree CROSS JOIN target
-        ) SELECT c.entry FROM neighbors JOIN activity_clock c ON c.entry=neighbors.seq
-        ORDER BY c.sort_ms,c.entry LIMIT 1"
+            SELECT (SELECT version FROM activity_positions WHERE issue=tree.id AND until_version IS NULL AND visible
+                AND (pinned,at_ms,received,entry)>(target.pinned,target.at_ms,target.received,target.entry)
+                ORDER BY pinned,at_ms,received,entry LIMIT 1) AS version FROM tree CROSS JOIN target
+        ) SELECT -p.version FROM neighbors JOIN activity_positions p USING(version)
+        ORDER BY p.pinned,p.at_ms,p.received,p.entry LIMIT 1"
             ))?
             .query_row(params![issue, entry], |r| r.get(0))
             .optional()?)

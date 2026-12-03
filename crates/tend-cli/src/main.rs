@@ -260,7 +260,13 @@ fn main() -> Result<()> {
                 request = request.query("timeline", "activity");
             }
             if let Some(before) = rest.first() {
-                if issue_scope {
+                if command == "activity"
+                    && let Some((before, snapshot)) = before.split_once('@')
+                {
+                    request = request
+                        .query("before", &before.parse::<i64>()?.to_string())
+                        .query("snapshot", &snapshot.parse::<i64>()?.to_string());
+                } else if issue_scope {
                     // Also pass through legacy numeric cursors when talking to an older Server.
                     ensure!(
                         protocol::IssueBoardCursor::decode(before).is_some()

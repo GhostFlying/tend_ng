@@ -441,7 +441,16 @@ export type IssueDeliveryFact = {
   fact: Record<string, unknown>;
 };
 
+export type ActivityRunClock = {
+  run: string;
+  start_ms: number | null;
+  stop_ms: number | null;
+  outcome: string | null;
+  stop_server_clock: number;
+};
+
 export type IssueDeliveryEntry = {
+  run_clock?: ActivityRunClock;
   sort_ms?: number;
   activity_seq?: number;
   seq: number;
@@ -512,6 +521,9 @@ export type MainQueue = {
 };
 
 export type Page = {
+  activity_version?: number;
+  removed_entries?: number[];
+  more_changes?: boolean;
   main_queue?: MainQueue;
   messages: Message[];
   next_before: number | null;
@@ -658,10 +670,14 @@ export async function readMessages(
   signal?: AbortSignal,
   issue?: string,
   chat?: string,
+  activity?: { snapshot?: number; since?: number },
 ): Promise<Page> {
   const messages = messagePath(issue, chat);
   const params = new URLSearchParams();
   if (issue) params.set("timeline", "activity");
+  if (activity?.snapshot != null)
+    params.set("snapshot", String(activity.snapshot));
+  if (activity?.since != null) params.set("since", String(activity.since));
   if (before !== undefined) params.set("before", String(before));
   const path = params.size ? `${messages}?${params}` : messages;
   const response = await request(path, { signal });
@@ -1352,6 +1368,26 @@ export function mergeMainChatMessages(saved: Message[], page: Message[]) {
   return changed ? Array.from(byId.values()) : saved;
 }
 
+export function activityPosition(
+  message: Message,
+): readonly [number, number, number, number] {
+  const entry = message.delivery!;
+  return [
+    Number(entry.run_clock?.outcome === null),
+    entry.sort_ms ?? 0,
+    Number(entry.event?.fact.type === "received"),
+    entry.activity_seq ?? entry.seq,
+  ];
+}
+
+export function comparePosition(a: readonly number[], b: readonly number[]) {
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3];
+}
+
+function compareActivity(a: Message, b: Message) {
+  return comparePosition(activityPosition(a), activityPosition(b));
+}
+
 export function mergeMessages(
   saved: Message[],
   page: Message[],
@@ -1377,12 +1413,7 @@ export function mergeMessages(
   }
   const rows = Array.from(messagesById.values());
   if (rows.every((row) => row.delivery))
-    rows.sort(
-      (left, right) =>
-        (left.delivery!.sort_ms ?? 0) - (right.delivery!.sort_ms ?? 0) ||
-        (left.delivery!.activity_seq ?? left.delivery!.seq) -
-          (right.delivery!.activity_seq ?? right.delivery!.seq),
-    );
+    rows.sort((left, right) => compareActivity(left, right));
   // A delayed tool receipt can attach a previously standalone final to the
   // original message, even when we merged the two pages at different times.
   return attachedRuns.size

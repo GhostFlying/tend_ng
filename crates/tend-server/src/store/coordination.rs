@@ -1339,12 +1339,12 @@ pub(super) fn confirm_issue_steer(
     ack: &protocol::IssueSteerReceipt,
 ) -> Result<bool> {
     let changed = db.execute(
-        "UPDATE issue_input_steers SET receipt_id=?1,received_ms=coalesce(received_ms,CAST(unixepoch('subsec')*1000 AS INTEGER))
+        "UPDATE issue_input_steers SET receipt_id=?1,runner_received_ms=CASE WHEN receipt_id IS NULL THEN ?6 ELSE runner_received_ms END,received_ms=coalesce(received_ms,?6,CAST(unixepoch('subsec')*1000 AS INTEGER))
          WHERE input_id=?2 AND run_id=?3 AND (receipt_id IS NULL OR receipt_id=?1)
            AND EXISTS(SELECT 1 FROM task_runs r JOIN runner_assignments a ON a.id=r.assignment_id
                JOIN issue_inputs p ON p.id=?2 AND p.task_id=r.task_id AND (p.run_id IS NULL OR p.run_id=r.id)
                WHERE r.id=?3 AND a.id=?4 AND a.runner_id=?5)",
-        params![ack.event_id,ack.input_id,ack.run_id,ack.assignment_id,runner],
+        params![ack.event_id,ack.input_id,ack.run_id,ack.assignment_id,runner,ack.received_ms],
     )?;
     if changed != 0 {
         db.execute(

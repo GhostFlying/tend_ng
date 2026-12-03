@@ -61,6 +61,8 @@ pub(super) fn native_run(run: &str, task: &str) -> RunObservation {
         input_ids: vec![],
         branches: vec![],
         started_at: None,
+        started_ms: None,
+        stopped_ms: None,
         final_reply: None,
         stopped_execution: None,
         phase: RunPhase::Started,

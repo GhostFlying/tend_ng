@@ -2,7 +2,18 @@ use super::*;
 use std::path::Path;
 
 fn setup() -> Result<(Store, Binding)> {
+    setup_at(None)
+}
+
+pub(super) fn setup_at(now: Option<i64>) -> Result<(Store, Binding)> {
     let mut store = Store::test_fixture(Path::new(":memory:"))?;
+    if let Some(now) = now {
+        store.set_test_now(now)?;
+        store.db.execute(
+            "UPDATE sqlite_sequence SET seq=301 WHERE name='issue_short_numbers'",
+            [],
+        )?;
+    }
     store.configure_issue_groups(true)?;
     store.db.execute_batch(r#"
         INSERT INTO chat_messages(seq,id,chat_id,text) VALUES(1,'origin','main','Fixture'),(2,'question','main','Proceed?');
@@ -30,7 +41,12 @@ fn setup() -> Result<(Store, Binding)> {
     Ok((store, binding))
 }
 
-fn input<'a>(id: &'a str, owner: bool, text: &'a str, parent: Option<&'a str>) -> Incoming<'a> {
+pub(super) fn input<'a>(
+    id: &'a str,
+    owner: bool,
+    text: &'a str,
+    parent: Option<&'a str>,
+) -> Incoming<'a> {
     Incoming {
         id,
         author_id: if owner { "ou_owner" } else { "ou_member" },
@@ -1559,6 +1575,7 @@ fn steered_question_changes_reply_scope_only_after_confirmed_delivery() -> Resul
     };
     assert_eq!(destination("before")?.as_ref(), Some(&keys[0]));
     let ack = protocol::IssueSteerReceipt {
+        received_ms: None,
         event_id: "ack".into(),
         assignment_id: "assign".into(),
         input_id: keys[1].clone(),

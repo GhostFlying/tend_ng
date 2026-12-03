@@ -322,6 +322,9 @@ pub enum RunnerRecord {
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct IssueSteerReceipt {
+    /// Runner clock when native receipt was confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_ms: Option<i64>,
     pub event_id: String,
     pub input_id: String,
     pub run_id: String,
@@ -581,6 +584,12 @@ pub struct RunObservation {
     /// The automatic fetch retry budget used before this failed native start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_retry: Option<StartupRetry>,
+    /// Millisecond precision from the same sample as started_at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<i64>,
+    /// Runner clock at durable stop, including preparation failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_ms: Option<i64>,
     /// Final assistant text from the completed native turn, carried by its stop receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_reply: Option<String>,

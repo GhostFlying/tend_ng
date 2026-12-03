@@ -285,4 +285,6 @@ Web 和 CLI 共用 `/api/v1/feishu-suggestions/boards/<group>/items/<item>/todos
 
 详情页和 `tend issue activity <编号> [before]` 按同一个活动游标读取本 Issue、子树与关联对象的事实。采集到的外部变化可独立展示；登记、条件命中、入队、带输入身份的原生收件与停妥各有自己的凭证。相邻的常规执行记录可逐层展开。旧留言、改名、原评论和收件锚点保留。 [生产来源和回放](plans/issue-activity.md)
 
+飞书原文、入队和收件各占自己的时间位置，回执可沿原消息身份打开正文。执行中的 Run 按启动时刻固定在最下方，工具记录在原卡内展开。停止回执到达后，同一张卡按结束时刻归位。历史使用首次读取的快照续页，增量按变更版本补入迟到事件。CLI 续页可直接传回响应中的 `activity_cursor`。 [排序契约与隔离回放](plans/issue-activity-order.md)
+
 顶层调查通过 `tend_publish_investigation` 在 Issue 讨论中发表完整正文。原 Chat 收到同 ID 的正文，工作群按原绑定和线程收到正式报告投递。评阅引用原结论。普通追问在原渠道直接答复，追加或续跑沿用既有登记。

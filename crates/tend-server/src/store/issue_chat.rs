@@ -399,7 +399,7 @@ fn project_agent_attribution(db: &Connection, page: &mut [(i64, IssueMessage)]) 
 
 impl Store {
     pub fn issue_messages(&self, issue: &str, before: i64) -> Result<Option<IssueMessagePage>> {
-        self.issue_message_page(issue, before, false, false)
+        self.issue_message_page(issue, before, false, false, None, None)
     }
 
     pub fn issue_delivery_page(
@@ -407,11 +407,17 @@ impl Store {
         issue: &str,
         before: i64,
     ) -> Result<Option<IssueMessagePage>> {
-        self.issue_message_page(issue, before, true, false)
+        self.issue_message_page(issue, before, true, false, None, None)
     }
 
-    pub fn activity_page(&self, issue: &str, before: i64) -> Result<Option<IssueMessagePage>> {
-        self.issue_message_page(issue, before, true, true)
+    pub fn activity_page(
+        &self,
+        issue: &str,
+        before: i64,
+        snapshot: Option<i64>,
+        since: Option<i64>,
+    ) -> Result<Option<IssueMessagePage>> {
+        self.issue_message_page(issue, before, true, true, snapshot, since)
     }
 
     fn issue_message_page(
@@ -420,6 +426,8 @@ impl Store {
         before: i64,
         delivery: bool,
         activity: bool,
+        snapshot: Option<i64>,
+        since: Option<i64>,
     ) -> Result<Option<IssueMessagePage>> {
         let header = self
             .db
@@ -436,12 +444,40 @@ impl Store {
             return Ok(None);
         };
         let tx = self.db.unchecked_transaction()?;
+        let (activity_version, mut removed_entries, more_changes) = if let Some(since) = since {
+            let (version, touched, more) = super::activity::changes(&tx, issue, since, PAGE_SIZE)?;
+            (Some(version), touched, more)
+        } else if activity {
+            let version = match snapshot {
+                Some(v) => v,
+                None => tx.query_row(
+                    "SELECT coalesce(max(version),0) FROM activity_positions",
+                    [],
+                    |r| r.get(0),
+                )?,
+            };
+            (Some(version), Vec::new(), false)
+        } else {
+            (None, Vec::new(), false)
+        };
         let (mut page, next_before, delivery_entries) = if delivery {
             let (entries, next_before) = if activity {
-                super::issue_deliveries::read_page(&tx, issue, before, PAGE_SIZE, true)?
+                super::issue_deliveries::read_page(
+                    &tx,
+                    issue,
+                    since.unwrap_or(before),
+                    PAGE_SIZE,
+                    activity_version,
+                    since.is_some(),
+                )?
             } else {
                 super::issue_deliveries::page(&tx, issue, before, PAGE_SIZE)?
             };
+            removed_entries.retain(|id| {
+                !entries
+                    .iter()
+                    .any(|e| e.activity_seq.unwrap_or(e.seq) == *id)
+            });
             let ids = serde_json::to_string(
                 &entries
                     .iter()
@@ -559,6 +595,12 @@ impl Store {
             approvals,
             receipts,
             delivery_entries,
+            activity_version,
+            activity_cursor: activity_version
+                .zip(next_before)
+                .map(|(snapshot, before)| format!("{before}@{snapshot}")),
+            removed_entries,
+            more_changes,
             title_history,
         }))
     }

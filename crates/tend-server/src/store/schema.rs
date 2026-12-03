@@ -9,7 +9,18 @@ const MIGRATIONS: &[Migration] = &[
     router_session_bindings,
     restricted_router_threads,
     startup_failure_inputs,
+    activity_order,
 ];
+
+fn activity_order(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("activity/order.sql"))?;
+    tx.execute_batch(include_str!("activity/snapshot.sql"))?;
+    tx.execute_batch(include_str!("activity/intake.sql"))?;
+    let enqueue = include_str!("activity/enqueued.sql").replace("$row", "1");
+    tx.execute_batch(&format!("INSERT INTO activity_intake {enqueue}"))?;
+    tx.execute_batch("DROP VIEW activity_write; DROP VIEW activity_intake;")?;
+    Ok(())
+}
 
 fn router_session_bindings(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("CREATE TABLE router_session_bindings (
