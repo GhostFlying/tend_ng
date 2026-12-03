@@ -960,6 +960,49 @@ mod tests {
     }
 
     #[test]
+    fn router_backfill_uses_the_bound_home_after_reload_without_a_rollout_path() -> Result<()> {
+        let file = Fixture::new()?;
+        let mut store = Store::test_fixture(&file.file())?;
+        let home = file.file().with_file_name("ark");
+        std::fs::create_dir_all(home.join("sessions"))?;
+        let stamp = codex_app::router_session::directory(&home)?;
+        store.bind_router_session(
+            "main",
+            "original-thread",
+            "fp",
+            &stamp,
+            "backend",
+            None,
+            false,
+        )?;
+        store.db.execute_batch("INSERT INTO chat_messages(seq,id,chat_id,text) VALUES(1,'original','main','test');
+            INSERT INTO router_inputs(seq,message_seq,chat_id,outcome) VALUES(1,1,'main','completed');
+            INSERT INTO router_attempts(seq,number,id,thread_id) VALUES(1,1,'attempt','original-thread');")?;
+        attempt(&store, "attempt", Source::Router, "original-thread", "turn")?;
+        std::fs::write(
+            home.join("sessions/rollout-2026-01-02T03-04-05-original-thread.jsonl"),
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"original-thread"}}"#,
+                "\n",
+                r#"{"type":"turn_context","payload":{"turn_id":"turn","model":"fixture"}}"#,
+                "\n",
+                r#"{"type":"token_usage_record","payload":{"thread_id":"original-thread","turn_id":"turn","response_id":"response","usage":{"total_tokens":40}}}"#,
+                "\n"
+            ),
+        )?;
+        let job = protocol::StartTokenBackfill {
+            job_id: "router-reload".into(),
+            scope: protocol::TokenUsageScope::All,
+            policy: Default::default(),
+        };
+        store.start_token_backfill(&job)?;
+        history::drain(&mut store, Path::new("/unused-startup-home"), None)?;
+        let status = store.token_backfill_status(&job.job_id, 0)?.unwrap();
+        assert_eq!(status["server"][0]["native_keys"], 1, "{status}");
+        Ok(())
+    }
+
+    #[test]
     fn feishu_native_turn_model_supersedes_launch_selection_in_both_arrival_orders() -> Result<()> {
         for live_first in [true, false] {
             let file = Fixture::new()?;

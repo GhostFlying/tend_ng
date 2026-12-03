@@ -522,12 +522,15 @@ fn consume_inputs(
         let process = client.process_identity()?;
         let number = if let Some(attempt) = attempt {
             let (original_home, backend) = store.attempt_storage(attempt)?;
+            let compatible = backend
+                .as_deref()
+                .is_none_or(|saved| saved == session::digest(&session.store_identity));
             let prior_id = store.attempt_launcher(&attempt.id)?;
             let different_id = prior_id.as_deref().is_some_and(|id| id != config.launch.id);
             let different_home = original_home
                 .as_ref()
                 .is_some_and(|p| *p != config.launch.codex_home);
-            let recovered = if different_id || different_home {
+            let recovered = if different_home || (different_id && !compatible) {
                 let mut original = config.clone();
                 if let Some(id) = prior_id {
                     // Use the accepted registry, never an unvalidated on-disk edit.
@@ -544,8 +547,6 @@ fn consume_inputs(
                 );
                 turn
             } else {
-                let compatible =
-                    backend.is_none_or(|saved| saved == session::digest(&session.store_identity));
                 let turn =
                     recover_attempt(client, &store, attempt, board.is_some() || !compatible)?;
                 ensure!(

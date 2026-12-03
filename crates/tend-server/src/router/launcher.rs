@@ -31,7 +31,7 @@ fn service_home(selected: Option<PathBuf>) -> Result<PathBuf> {
     let home = selected
         .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
         .context("set Router CODEX_HOME to a dedicated path")?;
-    codex_app::prepare_home(&home)
+    codex_app::service_home_path(&home)
 }
 
 impl Deployment {
@@ -49,10 +49,12 @@ impl Deployment {
         Ok(deployment)
     }
 
-    pub fn homes(&self) -> impl Iterator<Item = &Path> {
+    pub fn homes(&self) -> Vec<PathBuf> {
+        let inherited = std::env::var_os("CODEX_HOME").map(PathBuf::from);
         self.app_servers
             .values()
-            .filter_map(|app| app.codex_home.as_deref())
+            .filter_map(|app| app.codex_home.as_ref().or(inherited.as_ref()).cloned())
+            .collect()
     }
 
     pub fn select(&self) -> Result<Launch> {

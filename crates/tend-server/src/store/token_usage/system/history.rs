@@ -82,19 +82,21 @@ struct Item {
     settled: bool,
     feishu_completed: bool,
     feishu_proof: Option<AssessmentRecoveryProof>,
+    router_home: Option<protocol::WorkspaceStamp>,
 }
 
 fn next(db: &Connection) -> Result<Option<Item>> {
     let mut query = db.prepare_cached(
         "SELECT j.request, a.id, a.source, a.thread, a.turn, a.rollout,
                 a.process_pid, a.process_start, i.outcome IS NOT NULL, f.codex_home,
-                COALESCE(f.turn_completed,0), COALESCE(br.recovery_proof,fa.recovery_proof)
+                COALESCE(f.turn_completed,0), COALESCE(br.recovery_proof,fa.recovery_proof), rs.home
          FROM token_agent_backfill b JOIN token_backfill_jobs j ON b.job=j.id
          JOIN token_agent_attempts a ON a.id=b.attempt
          LEFT JOIN token_feishu_attempt_launch f ON f.attempt=a.id
          LEFT JOIN feishu_assessment_attempts fa ON fa.attempt=a.id
          LEFT JOIN feishu_board_runs br ON br.id=a.id
          LEFT JOIN router_attempts ra ON ra.id=a.id LEFT JOIN router_inputs i ON ra.seq=i.seq
+         LEFT JOIN router_session_bindings rs ON rs.thread_id=ra.thread_id AND a.source='router'
          WHERE b.state='pending' ORDER BY b.job,b.attempt LIMIT 1",
     )?;
     let row = query
@@ -112,6 +114,7 @@ fn next(db: &Connection) -> Result<Option<Item>> {
                 r.get::<_, Option<String>>(9)?,
                 r.get(10)?,
                 r.get::<_, Option<String>>(11)?,
+                r.get::<_, Option<String>>(12)?,
             ))
         })
         .optional()?;
@@ -129,6 +132,7 @@ fn next(db: &Connection) -> Result<Option<Item>> {
             codex_home,
             feishu_completed,
             proof,
+            router_home,
         )| {
             Ok(Item {
                 job: serde_json::from_str(&job)?,
@@ -143,6 +147,10 @@ fn next(db: &Connection) -> Result<Option<Item>> {
                     .map(|(pid, started_at)| ProcessIdentity { pid, started_at }),
                 settled,
                 feishu_completed,
+                router_home: router_home
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
                 feishu_proof: proof
                     .as_deref()
                     .and_then(|raw| serde_json::from_str(raw).ok()),
@@ -171,16 +179,23 @@ fn original_home<'a>(
     // its config or Codex archives the file. Never rescan a different home.
     let home = match &item.rollout {
         Some(path) => rollout_home(path).ok_or(BindingMissing)?,
-        None => configured.ok_or(BindingMissing)?,
+        None => item
+            .router_home
+            .as_ref()
+            .map(|h| h.path.as_path())
+            .or(configured)
+            .ok_or(BindingMissing)?,
     };
     let info = fs::symlink_metadata(home).map_err(io_gap)?;
     if !info.is_dir()
         || validate_home(home).ok().as_deref() != Some(home)
-        || item.feishu_proof.as_ref().is_some_and(|proof| {
-            proof.home.path != home
-                || info.dev() != proof.home.device
-                || info.ino() != proof.home.inode
-        })
+        || item
+            .router_home
+            .as_ref()
+            .or_else(|| item.feishu_proof.as_ref().map(|p| &p.home))
+            .is_some_and(|stamp| {
+                stamp.path != home || info.dev() != stamp.device || info.ino() != stamp.inode
+            })
     {
         return Err(SourceUnreadable);
     }

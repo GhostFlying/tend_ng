@@ -325,6 +325,7 @@ impl MainSession {
                     "Router home overlaps Feishu assessment paths"
                 );
                 config.discussion.check_router_home(&launch.codex_home)?;
+                codex_app::prepare_home(&launch.codex_home)?;
                 Ok((deployment, launch))
             }) {
                 Ok((deployment, launch)) => {
