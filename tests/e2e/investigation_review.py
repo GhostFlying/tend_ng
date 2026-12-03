@@ -109,7 +109,7 @@ def exercise(args, root):
             task = initial["task_id"]
             answers = f.cli("issue", "messages", issue)["messages"]
             assert [m["id"] for m in answers if case.V1 in m["text"]] == [first["report"]]
-            assert any(m.get("reply_to") == during and m["text"] == case.DURATION_ANSWER for m in answers)
+            assert any(m.get("reply_to") == during and m["text"] == case.RECORD + "\n\n" + case.DURATION_ANSWER for m in answers)
             assert f.sql("SELECT run_id FROM issue_inputs WHERE id=?", during) == [(initial["run"]["run_id"],)]
             card = next(c for c in f.request("/api/v1/issue-board")["issues"] if c["id"] == issue)
             assert card["stage"] == "waiting" and card["running"] == 0, card

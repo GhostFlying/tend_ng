@@ -15,6 +15,11 @@ try {
   await message.getByRole("link", { name: "录屏 A" }).waitFor();
   assert.equal(await message.count(), 1);
   assert.equal(await page.getByRole("link", { name: "录屏 A" }).count(), 1);
+  const evidence = page.getByRole("link", { name: "同期记录" });
+  assert.equal(
+    await evidence.getAttribute("href"),
+    "https://example.invalid/a",
+  );
   await message.scrollIntoViewIfNeeded();
   await page.screenshot({ path: process.env.TEND_SCREENSHOT });
 } finally {
