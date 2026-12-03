@@ -273,7 +273,7 @@ pub fn catalogue(
                 "properties": {
                     "title": { "type": "string" },
                     "objective": { "type": "string" },
-                    "category": { "type": "string", "description": "Stable delegated category ID from tend_agent_candidates." },
+                    "category": { "type": "string", "description": "Stable delegated Work category ID from this Run's delegation_decision." },
                     "agent_id": { "type": "string" },
                     "repo_ids": { "type": "array", "items": { "type": "string" } },
                     "required_capabilities": { "type": "array", "items": { "type": "string" } },
@@ -317,9 +317,9 @@ pub fn catalogue(
         });
         let candidates = json!({
             "type":"function", "name":"tend_agent_candidates",
-            "description":"With no arguments, read live delegated category IDs, roles and purposes. With a category ID, match configurations on this Runner. Omitted repositories use the current Issue requirements.",
+            "description":"With a category ID from this Run's delegation_decision, match configurations on this Runner. With no arguments, inspect live delegated categories only for deployment changes, availability, or a named configuration; do not use it to replace this Run's selection snapshot. Omitted repositories use the current Issue requirements.",
             "inputSchema":{"type":"object","properties":{
-                "category":{"type":"string"},
+                "category":{"type":"string","description":"A category ID from this Run's delegation_decision; supply it only to check availability or a named configuration."},
                 "repo_ids":{"type":"array","items":{"type":"string"}},
                 "required_capabilities":{"type":"array","items":{"type":"string"}}
             },"additionalProperties":false}
