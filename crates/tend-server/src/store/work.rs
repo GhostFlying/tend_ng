@@ -229,6 +229,7 @@ impl Store {
             if !background && !group_assignment {
                 super::router_feedback::accept_work(
                     &tx,
+                    attempt_id,
                     &source_id,
                     &issue_id,
                     "已受理派发，等待 Agent 接手。",

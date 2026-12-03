@@ -29,6 +29,8 @@ done
 install -m 755 scripts/tend-runner-upgrade scripts/tend-runner-retire-files "$staging/bin/"
 test -x "$staging/bin/tend-runner-upgrade"
 
-tar -czf "$output/$name.tar.gz" -C "$staging" bin web REVISION
+install -Dm644 deploy/router.json "$staging/examples/router.json"
+
+tar -czf "$output/$name.tar.gz" -C "$staging" bin web examples REVISION
 cd "$output"
 sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"

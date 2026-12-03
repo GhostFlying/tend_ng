@@ -89,7 +89,15 @@ pub enum MainActivity {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+pub struct RouterSignature {
+    pub name: String,
+    pub config: AgentPreviewConfig,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_signature: Option<RouterSignature>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_queue_seq: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

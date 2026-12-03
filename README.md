@@ -22,9 +22,9 @@ Use a local state directory for the Server database and Router working directory
 
 ```sh
 mkdir -p .local/server .local/runner
-export CODEX_HOME="$PWD/.local/server/codex"
+cp deploy/router.json .local/server/router.json
 target/release/tend-server --db .local/server/tend.sqlite \
-  --router-cwd .local/server --web-dir web/dist
+  --router-config .local/server/router.json --router-cwd .local/server --web-dir web/dist
 ```
 
 To describe which components or capabilities each repository owns, place an optional JSON object beside the Server database. Replace the database extension with `repo-descriptions.json` (in this example, `.local/server/tend.repo-descriptions.json`). Key each description by the exact registered ID, for example `{"lynx": "Krypton and XElement are components of Lynx."}`. The Router's read-only directory looks up the file on demand, so an atomic file replacement takes effect on the next query. Only IDs reported by current Runner registrations appear. IDs without a description are still available. If descriptions cannot be read or an entry has an invalid type, the tool returns the registered IDs, any readable descriptions and a `description_warning`.
@@ -56,11 +56,13 @@ The main Router captures the effective native configuration at App Server startu
 
 On Linux with Bubblewrap, util-linux mount/setpriv and user namespaces available, the Router gives its writer a private, read-only view of the accepted native configuration layers at their original paths. These copies live in memory. To recover removed files while preserving writes to the original store, the Linux bundle includes the adjacent `tend-router-view` helper. This recovery path uses `/dev/fuse`. For a source build, run `go build -buildvcs=false -o /path/to/server/bin/tend-router-view .` in `crates/tend-server/config-view` with the output beside `tend-server`. Threads and original rollouts continue to use the configured session store. During a compatible credential rotation, it prepares a successor before handing over the native writer. If the native backend refuses to resume the original thread, the queued input uses the already prepared successor and can read its original Chat history. Custom provider headers select routing by default. Within each header table, names that differ only in case must specify the same value. Conflicting aliases cause the configuration load to fail. Standard Authorization, Proxy-Authorization, Cookie, Api-Key and X-Api-Key headers are credentials. List additional private header names in the comma-separated Server environment variable `TEND_ROUTER_CREDENTIAL_HEADERS` so rotating them preserves compatibility. For a custom credential-bearing URL parameter, list its name in `TEND_ROUTER_CREDENTIAL_QUERY_PARAMS`. Other query parameters participate in routing identity. On Linux, environment-backed routing headers are resolved from the native writer, including values supplied by its launcher. The loader reports failure if it cannot verify that environment. Header values stay out of stored receipts.
 
-To name the main-session Router, add `--router-name <name>` to the Tend Server startup arguments before `--app-server`. The agreed name for Tend is `--router-name Tend`. The Server records that name on new main-session dispatches after it starts with the flag. If unset, the UI shows only main-session provenance. The setting does not change Router execution, the `router` profile ID, other Chats or earlier dispatches.
+To name the main-session Router, add `--router-name <name>` to the Tend Server startup arguments alongside `--router-config`. The agreed name for Tend is `--router-name Tend`. The Server records that name on new main-session dispatches after it starts with the flag. If unset, the UI shows only main-session provenance. The setting does not change Router execution, the `router` profile ID, other Chats or earlier dispatches.
 
-To identify the main Router's launch configuration in the Agent directory and name preview, set `--router-app-server-id <id>` on the Server. Use a public ID (1–128 ASCII letters, digits, hyphens or underscores). For the deployment using the Tend-managed Ark launcher, add `--router-app-server-id ark` **before** the existing `--app-server` argument, and retain the launcher, native Codex binary, its arguments and the dedicated Router home. The ID describes that launch configuration. The launcher still selects the provider, and model and effort keep their independent settings. Omitting the ID keeps the default `Codex · app-server` label. After restarting the updated Server, check `router.app_server` in `GET /api/v1/agents`.
+Server startup requires `--router-config <json-file>`. Copy `deploy/router.json` (release archive: `examples/router.json`) to a persistent service configuration directory. Set `router.app_server` to the public ID of one Server-local `app_servers` entry. The selected entry supplies `program`, `args` (default `["app-server","--listen","stdio://"]`), and `codex_home` (defaults to the service's dedicated `CODEX_HOME`). Paths such as `./launch` and relative homes resolve against the JSON file's directory. Bare programs use the service PATH. Keep secrets in service-owned configuration. The Server and each Runner can use different files and credentials.
 
-Set an absolute, dedicated `CODEX_HOME` in the Server and default Runner launch environments. Tend does not fall back to the personal `~/.codex`. To run selected Agents with a different home, name a local launcher in `app_servers` and set `app_server` on those Agents. This Runner configuration fragment selects an Ark home for the coordinator.
+After editing the file, send SIGHUP to the Server. Check the successful native load and `router.app_server` in `GET /api/v1/agents`. The directory publishes the accepted launcher ID, model and effort. A Main Chat reply retains its own turn's public configuration across future reloads. Older messages without a recorded launcher keep their original attribution. [Ark cutover and rollback](docs/router-ark-cutover.md)
+
+Set a dedicated `CODEX_HOME` for the default Runner. To run selected Agents with a different home, name a local launcher in `app_servers` and set `app_server` on those Agents. This Runner configuration fragment selects an Ark home for the coordinator.
 
 ```json
 {
@@ -216,7 +218,7 @@ To use Web remotely or enable **Remember this browser (30 days)**, put a trusted
 
 ```sh
 target/release/tend-server --db .local/server/tend.sqlite \
-  --listen 127.0.0.1:8832 --router-cwd .local/server --web-dir web/dist \
+  --router-config .local/server/router.json --listen 127.0.0.1:8832 --router-cwd .local/server --web-dir web/dist \
   --web-origin https://tend.example.com
 ```
 
@@ -299,7 +301,7 @@ The [Server and Runner contract](docs/server-runner.md) covers reconnects, origi
 
 ### 独立讨论
 
-Web 的「讨论」与 `tend discussion --help` 使用相同用户 API。要启用讨论答复，在 Server 加 `--discussion-config /path/to/discussion.json`（放在 `--app-server` **之前**）。未配置时仍可创建讨论和整理引用，发言会显示讨论执行未配置，绝不回退到主 Router。配置示例：
+Web 的「讨论」与 `tend discussion --help` 使用相同用户 API。要启用讨论答复，在 Server 加 `--discussion-config /path/to/discussion.json`。未配置时仍可创建讨论和整理引用，发言会显示讨论执行未配置，绝不回退到主 Router。配置示例：
 
 ```json
 {

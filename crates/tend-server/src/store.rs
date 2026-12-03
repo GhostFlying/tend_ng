@@ -311,11 +311,13 @@ impl Store {
         let mut statement = self.db.prepare(
             "SELECT m.seq, m.id, m.text, m.created_at, m.reply_to, i.seq,
                     i.outcome, i.error, a.id, h.chat_id, f.issue_id, n.number,
-                    EXISTS(SELECT 1 FROM maintenance_notes note WHERE note.message_id=m.id)
+                    EXISTS(SELECT 1 FROM maintenance_notes note WHERE note.message_id=m.id), p.profile
                FROM chat_messages m
                LEFT JOIN router_inputs i ON i.message_seq = m.seq
                  AND i.is_request
                LEFT JOIN router_attempts a ON a.seq = i.seq AND a.number = 1
+               LEFT JOIN router_message_authors ma ON ma.message=m.id
+               LEFT JOIN router_attempt_profiles p ON p.attempt=ma.attempt
                LEFT JOIN discussion_handoffs h ON h.message_id = m.id
                LEFT JOIN router_chat_feedback f ON f.message_seq = m.seq
                LEFT JOIN issue_short_numbers n ON n.issue_id = f.issue_id
@@ -347,6 +349,18 @@ impl Store {
                     } else {
                         None
                     },
+                    router_signature: row
+                        .get::<_, Option<String>>(13)?
+                        .map(|raw| {
+                            serde_json::from_str(&raw).map_err(|e| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    13,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(e),
+                                )
+                            })
+                        })
+                        .transpose()?,
                     channel_origin: None,
                     id: row.get(1)?,
                     author: if row.get::<_, bool>(12)? {
@@ -709,6 +723,12 @@ impl Store {
         Ok(tx.commit()?)
     }
 
+    pub fn attempt_launcher(&self, attempt: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row(
+            "SELECT json_extract(profile,'$.config.app_server') FROM router_attempt_profiles WHERE attempt=?1",
+            [attempt], |r| r.get(0)).optional()?)
+    }
+
     pub fn attempt_storage(
         &self,
         attempt: &Attempt,
@@ -785,6 +805,7 @@ impl Store {
         process: &ProcessIdentity,
         source: agent_metering::Source,
         rollout: Option<&Path>,
+        signature: Option<&protocol::RouterSignature>,
     ) -> Result<String> {
         let id = protocol::new_id();
         let tx = self.db.unchecked_transaction()?;
@@ -793,6 +814,12 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![seq, number, id, thread_id, process.pid, process.started_at],
         )?;
+        if let Some(signature) = signature {
+            tx.execute(
+                "INSERT INTO router_attempt_profiles(attempt,profile) VALUES (?1,?2)",
+                params![id, serde_json::to_string(signature)?],
+            )?;
+        }
         agent_metering::launch(&tx, &id, source, thread_id, rollout, process)?;
         tx.commit()?;
         Ok(id)
@@ -934,6 +961,12 @@ impl Store {
                  SELECT ?2, i.chat_id, ?3, CASE WHEN m.chat_id=i.chat_id THEN m.id END, ?4 FROM router_inputs i
                  JOIN chat_messages m ON m.seq = i.message_seq WHERE i.seq = ?1",
                 params![seq, id, answer.text, answer.item_id],
+            )?;
+            tx.execute(
+                "INSERT INTO router_message_authors(message,attempt)
+                SELECT ?1,p.attempt FROM router_attempt_profiles p WHERE p.attempt=(
+                  SELECT id FROM router_attempts WHERE seq=?2 ORDER BY number DESC LIMIT 1)",
+                params![id, seq],
             )?;
             if index + 1 == answers.len() {
                 reports::attach(&tx, &id, seq)?;

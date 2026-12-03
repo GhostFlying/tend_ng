@@ -1,0 +1,6 @@
+{
+  "router": { "app_server": "default" },
+  "app_servers": {
+    "default": { "program": "codex", "codex_home": "./codex" }
+  }
+}

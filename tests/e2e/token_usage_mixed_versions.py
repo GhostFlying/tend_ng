@@ -207,7 +207,7 @@ def run(args, root, mode):
 
     if mode == "server-upgrade":
         job = "old-server-inflight"
-        with server(args.legacy_server, root, env, listen=address), first_page_only(address) as proxy:
+        with server(args.legacy_server, root, env, listen=address, legacy_server=True), first_page_only(address) as proxy:
             with runner_process([args.legacy_runner, *flags, *launcher], {**env, "TEND_URL": proxy}, root):
                 issue, run, _, _ = start()
                 dated_rollout(first_date)
@@ -245,7 +245,7 @@ def run(args, root, mode):
         print("PASS actual legacy Runner realtime, historical-key replay and rebuild retain unknown optional details")
         return
 
-    with server(args.legacy_server, root, env, listen=address), first_page_only(address) as proxy:
+    with server(args.legacy_server, root, env, listen=address, legacy_server=True), first_page_only(address) as proxy:
         with runner_process([args.legacy_runner, *flags, *launcher], {**env, "TEND_URL": proxy}, root):
             issue, run, _, _ = start()
             cli("token-usage", "backfill", "--run", run, "--job", "continue-original")

@@ -37,7 +37,7 @@ class Fixture:
         (root / "codex").mkdir()
 
     def start_server(self, binary=None, *, main_channels_config=None):
-        return server(binary or self.args.server, self.root, self.env, listen=self.address,
+        return server(binary or self.args.server, self.root, self.env, legacy_server=bool(binary), listen=self.address,
                       web_dir=WEB / "dist" if self.args.web else None,
                       router_fixture=self.app_fixture, router_name="Tend", main_channels_config=main_channels_config)
 

@@ -177,7 +177,7 @@ env_key = "TEND_FIXTURE_MODEL_KEY"
         return sql(db, "SELECT id, execution_state, retains_workspace FROM received_assignments WHERE task_id=?", task)
 
     with ExitStack() as stack:
-        stack.enter_context(server(args.legacy_server or args.server, root, env, listen=address, github_cli=TESTS / "fixtures/github_cli.py"))
+        stack.enter_context(server(args.legacy_server or args.server, root, env, legacy_server=bool(args.legacy_server), listen=address, github_cli=TESTS / "fixtures/github_cli.py"))
         old_address, posted = stack.enter_context(lose_first_response(
             address, drop_when=lambda response: bool(transfer_id and transfer_id in response.get("confirmed_operations", [])),
             block_upload=hold_upload.is_set))

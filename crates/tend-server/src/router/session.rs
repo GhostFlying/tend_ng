@@ -13,6 +13,7 @@ use std::{
 };
 
 pub(super) struct RouterApp {
+    pub config: Arc<Config>,
     pub client: Client,
     pub session: Arc<RouterSession>,
     pub fingerprint: String,
@@ -37,7 +38,7 @@ fn resolve_program(program: &OsStr, cwd: &Path) -> Result<PathBuf> {
 // DB/scratch paths, listening addresses and arbitrary trailing arguments
 // are not launcher identities. Native options are resolved by config/read.
 fn launcher_identity(config: &Config) -> Result<Value> {
-    let program = resolve_program(&config.program, &config.cwd)?;
+    let program = resolve_program(&config.launch.program, &config.cwd)?;
     let name = program
         .file_name()
         .and_then(OsStr::to_str)
@@ -49,7 +50,7 @@ fn launcher_identity(config: &Config) -> Result<Value> {
             "node" | "nodejs" | "sh" | "bash" | "dash" | "zsh" | "ruby"
         )
     {
-        let mut args = config.args.iter();
+        let mut args = config.launch.args.iter();
         while let Some(arg) = args.next() {
             if arg == "-m" {
                 entry = json!(args.next().and_then(|s| s.to_str()));
@@ -85,12 +86,23 @@ impl RouterApp {
     pub fn open(config: &Config, chat: &str, restricted: bool) -> Result<Self> {
         let mut client = open_router_app(config, restricted)?;
         let session = Self::capture(&mut client, config, chat, None)?;
-        Ok(Self::from_client(client, Arc::new(session), restricted))
+        Ok(Self::from_client(
+            config,
+            client,
+            Arc::new(session),
+            restricted,
+        ))
     }
 
-    fn from_client(client: Client, session: Arc<RouterSession>, restricted: bool) -> Self {
+    fn from_client(
+        config: &Config,
+        client: Client,
+        session: Arc<RouterSession>,
+        restricted: bool,
+    ) -> Self {
         let fingerprint = digest(&session.identity);
         Self {
+            config: Arc::new(config.clone()),
             client,
             session,
             fingerprint,
@@ -110,7 +122,7 @@ impl RouterApp {
     ) -> Result<RouterSession> {
         client.prepare_router_session(
             &config.cwd,
-            &config.codex_home,
+            &config.launch.codex_home,
             &launcher_identity(config)?,
             ROUTER_INSTRUCTIONS,
             &router_tools(chat),
@@ -123,7 +135,7 @@ impl RouterApp {
     // Codex parses disk configuration again on thread/start and thread/resume.
     // Finish that native operation before publishing a successful configuration
     // load. An unused fresh thread has no turn, receipt or dispatch.
-    fn prepare_main(&mut self, config: &Config, store: &Store, resume: bool) -> Result<()> {
+    fn prepare_main(&mut self, store: &Store, resume: bool) -> Result<()> {
         let previous = store.router_thread("main", &self.fingerprint, false)?;
         if resume
             && let Some(id) = previous
@@ -140,12 +152,11 @@ impl RouterApp {
             let rollout = self.client.work_rollout(&id).map(Path::to_owned);
             self.prepared_new = Some((id, rollout));
         }
-        self.check_main_config(config)
+        self.check_main_config()
     }
 
     pub fn select_thread(
         &mut self,
-        config: &Config,
         chat: &str,
         previous: Option<String>,
     ) -> Result<(String, bool)> {
@@ -160,7 +171,7 @@ impl RouterApp {
                     .resume_router_session(&id, &self.session)
                     .and_then(|found| {
                         if found && main {
-                            self.check_main_config(config)?;
+                            self.check_main_config()?;
                         }
                         Ok(found)
                     });
@@ -186,14 +197,14 @@ impl RouterApp {
         }
         let id = self.client.start_router_session(&self.session)?;
         if main {
-            self.check_main_config(config)?;
+            self.check_main_config()?;
         }
         Ok((id, true))
     }
 
-    fn check_main_config(&mut self, config: &Config) -> Result<()> {
+    fn check_main_config(&mut self) -> Result<()> {
         let files = self.view.is_some().then_some(&self.session.config_layers);
-        let current = Self::capture(&mut self.client, config, "main", files)?;
+        let current = Self::capture(&mut self.client, &self.config, "main", files)?;
         ensure!(
             self.session.same_launch(&current),
             "Router configuration changed during native thread setup"
@@ -209,12 +220,16 @@ extern "C" fn request_reload(_: libc::c_int) {
 
 #[derive(Default)]
 struct Active {
-    snapshot: Option<Arc<RouterSession>>,
+    snapshot: Option<(Arc<Config>, Arc<RouterSession>)>,
     idle: Option<RouterApp>,
 }
 
-#[derive(Clone, Default)]
-pub(super) struct MainSession(Arc<Mutex<Active>>);
+#[derive(Clone)]
+pub(super) struct MainSession {
+    active: Arc<Mutex<Active>>,
+    // HTTP readers never wait on native configuration or thread preparation.
+    pub profile: super::PublicProfile,
+}
 
 impl MainSession {
     pub fn new() -> Result<Self> {
@@ -227,59 +242,108 @@ impl MainSession {
             } != libc::SIG_ERR,
             "could not install Router reload handler"
         );
-        Ok(Self::default())
+        Ok(Self {
+            active: Default::default(),
+            profile: Arc::new(std::sync::RwLock::new(Value::Null)),
+        })
     }
 
     pub fn take(&self) -> Option<RouterApp> {
-        self.0.lock().expect("main Router session").idle.take()
+        self.active.lock().expect("main Router session").idle.take()
     }
 
     pub fn return_idle(&self, app: &mut Option<RouterApp>) {
         let Some(candidate) = app else { return };
-        let mut state = self.0.lock().expect("main Router session");
+        let mut state = self.active.lock().expect("main Router session");
         if state.idle.is_none()
             && state
                 .snapshot
                 .as_ref()
-                .is_some_and(|s| Arc::ptr_eq(s, &candidate.session))
+                .is_some_and(|(_, s)| Arc::ptr_eq(s, &candidate.session))
         {
             state.idle = app.take();
         }
     }
 
+    pub fn accepted_config(&self) -> Result<Config> {
+        let state = self.active.lock().expect("main Router session");
+        match &state.snapshot {
+            Some((config, _)) => Ok((**config).clone()),
+            None => anyhow::bail!("Router launcher has not been accepted"),
+        }
+    }
+
+    pub fn launch_changed(&self, prior: &Config) -> bool {
+        self.active
+            .lock()
+            .expect("main Router session")
+            .snapshot
+            .as_ref()
+            .is_some_and(|(current, _)| current.launch != prior.launch)
+    }
+
+    fn publish(&self, state: &mut Active, app: &RouterApp) {
+        state.snapshot = Some((app.config.clone(), app.session.clone()));
+        *self.profile.write().unwrap() = app.config.profile(&app.session);
+    }
+
     pub fn reopen(&self, config: &Config, store: &Store) -> Result<RouterApp> {
-        let mut state = self.0.lock().expect("main Router session");
+        let mut state = self.active.lock().expect("main Router session");
         if let Some(ready) = state.idle.take() {
             return Ok(ready);
         }
-        let mut app = if let Some(active) = &state.snapshot {
+        let mut app = if let Some((config, active)) = &state.snapshot {
             let view = super::config_view::connect(config, &active.config_layers)?;
             let (client, view) = match view {
                 Some((client, directory)) => (client, Some(directory)),
                 None => (open_router_app(config, false)?, None),
             };
-            let mut app = RouterApp::from_client(client, Arc::clone(active), false);
+            let mut app = RouterApp::from_client(config, client, Arc::clone(active), false);
             app.view = view;
-            app.check_main_config(config)?;
+            app.check_main_config()?;
             app
         } else {
             RouterApp::open(config, "main", false)?
         };
-        app.prepare_main(config, store, true)?;
-        state.snapshot = Some(app.session.clone());
+        app.prepare_main(store, true)?;
+        self.publish(&mut state, &app);
         Ok(app)
     }
 
     pub fn reload_if_requested(&self, config: &Config, store: &Store) {
         if RELOAD.swap(false, Ordering::Relaxed) {
-            self.load(config, store);
+            let mut candidate = config.clone();
+            match super::launcher::Deployment::read(&config.router_file).and_then(|deployment| {
+                let launch = deployment.select()?;
+                ensure!(
+                    config
+                        .feishu_paths
+                        .iter()
+                        .flatten()
+                        .all(|p| !p.starts_with(&launch.codex_home)
+                            && !launch.codex_home.starts_with(p)),
+                    "Router home overlaps Feishu assessment paths"
+                );
+                config.discussion.check_router_home(&launch.codex_home)?;
+                Ok((deployment, launch))
+            }) {
+                Ok((deployment, launch)) => {
+                    candidate.deployment = Arc::new(deployment);
+                    candidate.launch = launch;
+                }
+                Err(e) => {
+                    eprintln!("Main Router reload failed: {e:#}");
+                    return;
+                }
+            }
+            self.load(&candidate, store);
         }
     }
 
     pub fn load(&self, config: &Config, store: &Store) {
         let install = || -> Result<()> {
             let mut next = RouterApp::open(config, "main", false)?;
-            let mut state = self.0.lock().expect("main Router session");
+            let mut state = self.active.lock().expect("main Router session");
             // An idle worker also owns a native writer lease. Prepare on a fresh
             // thread before releasing either an idle writer or a running turn.
             let first = state.snapshot.is_none();
@@ -289,8 +353,8 @@ impl MainSession {
                 next.client = client;
                 next.view = Some(directory);
             }
-            next.prepare_main(config, store, first)?;
-            state.snapshot = Some(next.session.clone());
+            next.prepare_main(store, first)?;
+            self.publish(&mut state, &next);
             let mut previous = state.idle.replace(next);
             super::stop_router_app(&mut previous, "main");
             drop(state);

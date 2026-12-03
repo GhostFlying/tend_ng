@@ -52,7 +52,7 @@ cargo build --locked
 python3 tests/e2e/chat.py target/debug/tend-server target/debug/tend
 ```
 
-本机运行时用 `TEND_TOKEN` 配置 Server 和 CLI 的同一个预共享 token。启动 `tend-server --db <sqlite-file> --router-cwd <directory>` 后，用 `tend chat send main "Hello"` 收件，再用 `tend chat read main` 查答复。Server 默认调用本机 `codex app-server`，CLI 默认连接本机 HTTP 端口 8832。
+本机运行时用 `TEND_TOKEN` 配置 Server 和 CLI 的同一个预共享 token。启动 `tend-server --db <sqlite-file> --router-config <json-file> --router-cwd <directory>` 后，用 `tend chat send main "Hello"` 收件，再用 `tend chat read main` 查答复。Server 按配置启动本机具名 App Server，CLI 默认连接本机 HTTP 端口 8832。
 
 ## 输入到交付
 

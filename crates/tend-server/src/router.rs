@@ -7,7 +7,6 @@ use protocol::{AgentQuery, ExternalCondition, IssueDetail};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
     thread::{self, JoinHandle},
@@ -16,6 +15,7 @@ use std::{
 
 pub(crate) const MAX_ATTEMPTS: i64 = 2;
 mod config_view;
+pub mod launcher;
 mod session;
 use session::{MainSession, RouterApp};
 const HANDOFF_WRITES: &[&str] = &[
@@ -212,24 +212,54 @@ pub struct Config {
     pub db: PathBuf,
     pub feishu_reader: Option<Reader>,
     pub cwd: PathBuf,
-    pub codex_home: PathBuf,
-    pub program: OsString,
-    pub args: Vec<OsString>,
+    pub launch: launcher::Launch,
+    pub feishu_paths: Option<[PathBuf; 2]>,
+    pub router_file: PathBuf,
+    pub deployment: std::sync::Arc<launcher::Deployment>,
     pub effort: Option<String>,
     pub model: Option<String>,
     pub name: Option<String>,
     pub discussion: std::sync::Arc<crate::discussion::Service>,
 }
 
-pub fn spawn(config: Config) -> Result<()> {
+pub type PublicProfile = std::sync::Arc<std::sync::RwLock<Value>>;
+
+impl Config {
+    fn signature(
+        &self,
+        session: &codex_app::router_session::RouterSession,
+    ) -> protocol::RouterSignature {
+        protocol::RouterSignature {
+            name: self.name.clone().unwrap_or_else(|| "Tend".into()),
+            config: protocol::AgentPreviewConfig {
+                category: "router".into(),
+                app_server: Some(self.launch.id.clone()),
+                model: session.model().map(str::to_owned),
+                reasoning_effort: session.effort.clone(),
+            },
+        }
+    }
+
+    fn profile(&self, session: &codex_app::router_session::RouterSession) -> Value {
+        let config = self.signature(session).config;
+        let mut profile = json!({"id":"router", "app_server":config.app_server, "model":config.model, "reasoning_effort":config.reasoning_effort});
+        if let Some(name) = &self.name {
+            profile["name"] = json!(name);
+        }
+        profile
+    }
+}
+
+pub fn spawn(config: Config) -> Result<PublicProfile> {
     let main_session = MainSession::new()?;
+    let profile = main_session.profile.clone();
     thread::spawn(move || {
         if let Err(error) = dispatch(config, main_session) {
             eprintln!("Router scheduler failed: {error:#}");
             std::process::exit(1);
         }
     });
-    Ok(())
+    Ok(profile)
 }
 
 fn dispatch(config: Config, main_session: MainSession) -> Result<()> {
@@ -448,7 +478,9 @@ fn consume_inputs(
             *app = Some(ready);
         }
         if app.as_mut().is_some_and(|app| {
-            app.restricted != routing_only || app.client.exited().unwrap_or(true)
+            app.restricted != routing_only
+                || ((chat != "main" || routing_only) && main.launch_changed(&app.config))
+                || app.client.exited().unwrap_or(true)
         }) || app.is_none()
         {
             // Close the previous process before reopening the same persisted
@@ -460,7 +492,8 @@ fn consume_inputs(
             let next = if chat == "main" && !routing_only {
                 main.reopen(config, &store)
             } else {
-                RouterApp::open(config, chat, routing_only)
+                main.accepted_config()
+                    .and_then(|active| RouterApp::open(&active, chat, routing_only))
             };
             match next {
                 Ok(ready) => *app = Some(ready),
@@ -482,31 +515,44 @@ fn consume_inputs(
             }
         }
         let app = app.as_mut().expect("initialized Router App Server");
+        let bound_config = app.config.clone();
+        let config = bound_config.as_ref();
         let client = &mut app.client;
         let session = &app.session;
         let process = client.process_identity()?;
         let number = if let Some(attempt) = attempt {
             let (original_home, backend) = store.attempt_storage(attempt)?;
-            let recovered = if let Some(home) = original_home.filter(|p| p != &config.codex_home) {
+            let prior_id = store.attempt_launcher(&attempt.id)?;
+            let different_id = prior_id.as_deref().is_some_and(|id| id != config.launch.id);
+            let different_home = original_home
+                .as_ref()
+                .is_some_and(|p| *p != config.launch.codex_home);
+            let recovered = if different_id || different_home {
                 let mut original = config.clone();
-                original.codex_home = home;
+                if let Some(id) = prior_id {
+                    // Use the accepted registry, never an unvalidated on-disk edit.
+                    original.launch = config.deployment.resolve(&id)?;
+                }
+                if let Some(home) = original_home {
+                    original.launch.codex_home = home;
+                }
                 let mut reader = open_router_app(&original, routing_only)?;
-                let original_turn = recover_attempt(&mut reader, &store, attempt, true)?;
+                let turn = recover_attempt(&mut reader, &store, attempt, true)?;
                 ensure!(
-                    original_turn.is_some() || backend.is_none(),
-                    "the original Router backend has not confirmed the turn after a home change"
+                    turn.is_some() || backend.is_none(),
+                    "the original Router backend has not confirmed the turn after a launcher or home change"
                 );
-                original_turn
+                turn
             } else {
                 let compatible =
                     backend.is_none_or(|saved| saved == session::digest(&session.store_identity));
-                let original_turn =
+                let turn =
                     recover_attempt(client, &store, attempt, board.is_some() || !compatible)?;
                 ensure!(
-                    compatible || original_turn.is_some(),
+                    compatible || turn.is_some(),
                     "cannot reconcile this attempt on a different Router backend"
                 );
-                original_turn
+                turn
             };
             if let Some(turn) = recovered {
                 finish_main_turn(&mut store, &input, &attempt.id, turn, None)?;
@@ -545,7 +591,7 @@ fn consume_inputs(
         } else {
             i64::MAX
         };
-        let thread = app.select_thread(config, chat, previous_thread);
+        let thread = app.select_thread(chat, previous_thread);
         let RouterApp {
             client,
             session,
@@ -669,6 +715,7 @@ fn consume_inputs(
             &process,
             crate::store::agent_metering::Source::Router,
             client.work_rollout(&thread_id),
+            (chat == "main").then(|| config.signature(session)).as_ref(),
         )?;
         let turn = client.run_metered_turn(
             TurnInput {
@@ -716,14 +763,14 @@ fn consume_inputs(
 }
 
 fn open_router_app(config: &Config, routing_only: bool) -> Result<Client> {
-    connect_router_app(Command::new(&config.program), config, routing_only)
+    connect_router_app(Command::new(&config.launch.program), config, routing_only)
 }
 
 fn connect_router_app(mut command: Command, config: &Config, routing_only: bool) -> Result<Client> {
     command
-        .args(&config.args)
+        .args(&config.launch.args)
         .current_dir(&config.cwd)
-        .env("CODEX_HOME", &config.codex_home)
+        .env("CODEX_HOME", &config.launch.codex_home)
         .env_remove(protocol::TOKEN_ENV)
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN");

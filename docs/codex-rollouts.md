@@ -4,7 +4,7 @@ Tend 托管的每个新会话都向 Codex App Server 请求持久化的原生 th
 
 | 执行入口 | 原件归属 | 恢复规则 |
 | --- | --- | --- |
-| 主 Chat Router，含显式 Discussion 快转、飞书直转及转交背景事件 | Server 的绝对 `CODEX_HOME` | 按原输入和 attempt 查原 thread、turn。显式 Discussion 快转复用普通 Router 的进程、已加载的 thread、通常的工具和权限，不做快转专用原生隔离。飞书直转及转交背景事件沿用受限进程，均不换 home。 |
+| 主 Chat Router，含显式 Discussion 快转、飞书直转及转交背景事件 | Server 已接受的 `app_servers.<id>.codex_home` 或服务 `CODEX_HOME` | 按原输入和 attempt 查原 thread、turn。显式 Discussion 快转复用普通 Router 的进程、已加载的 thread、通常的工具和权限，不做快转专用原生隔离。飞书直转及转交背景事件沿用受限进程，均不换 home。 |
 | 普通讨论、草稿、快速转交总结、旧式隔离接收 | Discussion 配置的 `codex_home` | 普通讨论复用兼容 thread。总结使用登记的有界前沿或另起 thread。旧式隔离接收使用独立 thread，不写入普通 Router 的绑定。 |
 | 飞书研判 | 研判配置的 `home/.codex-ark` | 按实际建议 ID 保存兼容的隔离 thread。启动或恢复只在原绑定和只读研判 profile 下进行。本轮前沿不明时先核对原 attempt，本轮仅引用当前证据。 |
 | Runner 的 Issue、Work、Review Agent 和其原生子 Agent | 该 Run 的 launcher 使用的 `app_servers.<name>.codex_home` 或 Runner 的绝对 `CODEX_HOME` | 原 Run 恢复及按需读取使用原 launch 绑定。同 Task 的兼容且已停妥 thread 按原规则复用。同机替换继续保留原 home 与查找索引，有经验证的交接 binding 时按原 thread 续接。 |
@@ -19,7 +19,7 @@ Tend 托管的每个新会话都向 Codex App Server 请求持久化的原生 th
 
 ## 配置与保留
 
-- 使用服务专用、权限受限且可写的持久目录。Router 不配置有效 `CODEX_HOME` 时 Server 拒绝启动。Runner 没有专用启动器 home 或服务 `CODEX_HOME` 时不会启动 App Server。没有默认回退到个人 `~/.codex`。启动器必须遵守传入的 `CODEX_HOME`。支持回报 `codexHome` 的 App Server 若回报其他目录，Tend 不会提交 turn。
+- 使用服务专用、权限受限且可写的持久目录。Router 在具名定义和服务环境均缺少专用 home 时拒绝启动。Runner 没有专用启动器 home 或服务 `CODEX_HOME` 时不会启动 App Server。没有默认回退到个人 `~/.codex`。启动器必须遵守传入的 `CODEX_HOME`。支持回报 `codexHome` 的 App Server 若回报其他目录，Tend 不会提交 turn。
 - 专用 home 不能与个人 `~/.codex` 或其符号链接目标重叠。其下的 `sessions` 和 `archived_sessions` 必须是实际目录，不能是符号链接或其他文件。缺少时由 Codex 按需创建，启动与历史扫描使用同一布局。
 - Discussion 必须与 Server Router 和 Feishu 的私有目录分开。飞书仍使用独立 `HOME`、空 cwd 和无原生副作用能力的研判 profile。只给相应服务账号和经授权的本机操作者访问私有 home。原件可能包含提示、飞书片段、模型输出和工具记录。
 - 保留原 home 路径给后续查证，不把新的空目录当作原 home。配置换代、归档和清理前核对旧绑定与所需保留期限。飞书建议的七天业务保留不自动清除 Codex 原生会话。原生会话保留由所属 home 的本机运维负责。

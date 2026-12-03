@@ -1,11 +1,12 @@
 mod home;
+pub mod launcher;
 mod process;
 pub mod router_session;
 pub mod trace;
 pub mod usage;
 
 use anyhow::{Context, Result, ensure};
-pub use home::{prepare_home, rollout_home, validate_home};
+pub use home::{prepare_home, rollout_home, service_home_path, validate_home};
 pub use process::ProcessIdentity;
 #[cfg(unix)]
 pub use process::{supervise_command, supervised_capture, supervised_output};

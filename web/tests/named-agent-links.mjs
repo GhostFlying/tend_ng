@@ -377,9 +377,9 @@ try {
         page,
         "Server 本机",
         "router",
-        "Codex · app-server",
+        "Codex · default",
         "fixture-router",
-        "未指定",
+        "low",
         "现行定义",
         "历史派发配置未记录",
       );

@@ -6,6 +6,8 @@ TEND_TOKEN_USAGE_BENCH_DB=/tmp/isolated.sqlite cargo test --release --locked \
 
 This script copies the seed, verifies the fixture marker and never writes it.
 """
+from chat import router_config
+
 import argparse
 from contextlib import closing
 import json
@@ -134,7 +136,7 @@ def run(args, directory):
     with log.open("w") as stderr:
         process = subprocess.Popen([
             args.server, "--db", path, "--listen", address, "--router-cwd", directory,
-            "--app-server", sys.executable, FIXTURE, directory / "app.sqlite",
+            "--router-config", router_config(directory, sys.executable, FIXTURE, directory / "app.sqlite"),
         ], env=env, stderr=stderr)
         stop = threading.Event()
         threads = []

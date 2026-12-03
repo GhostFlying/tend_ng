@@ -42,7 +42,7 @@ use std::{
 use store::{Accepted, Store};
 use tiny_http::{Header, Method, Response};
 
-const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--router-cwd <dir>] [--router-name <name>] [--router-app-server-id <id>] [--router-model <model>] [--router-effort <effort>] [--web-dir <dist-dir>] [--web-origin <https-origin>] [--github-cli <program>] [--codebase-cli <program>] [--cq-cli <program>] [--agent-categories <json-file>] [--main-channels-config <json-file>] [--discussion-config <json-file>] [--feishu-suggestions-config <json-file>] [--feishu-issue-groups-config <json-file>] [--app-server <program> <args>...]\n       tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]\n\nTEND_TOKEN authenticates users of the API.";
+const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--router-cwd <dir>] [--router-name <name>] --router-config <json-file> [--router-model <model>] [--router-effort <effort>] [--web-dir <dist-dir>] [--web-origin <https-origin>] [--github-cli <program>] [--codebase-cli <program>] [--cq-cli <program>] [--agent-categories <json-file>] [--main-channels-config <json-file>] [--discussion-config <json-file>] [--feishu-suggestions-config <json-file>] [--feishu-issue-groups-config <json-file>]\n       tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]\n\nTEND_TOKEN authenticates users of the API.";
 const MAX_REQUEST_BYTES: u64 = protocol::MAX_REQUEST_BYTES as u64;
 
 fn main() -> Result<()> {
@@ -68,20 +68,16 @@ fn main() -> Result<()> {
     let mut web_origin = None;
     let mut router_effort = None;
     let mut router_name = None;
-    let mut router_app_server_id = None;
+    let mut router_file = None;
     let mut discussion_config = None;
     let mut category_config = None;
     let mut main_channels_config = None;
     let mut feishu_config = None;
     let mut feishu_groups_config = None;
     let mut router_model = None;
-    let mut program = OsString::from("codex");
     let mut github_cli = OsString::from("gh");
     let mut codebase_cli = OsString::from("bytedcli");
     let mut cq_cli = OsString::from("cq");
-    let mut app_args = ["app-server", "--listen", "stdio://"]
-        .map(OsString::from)
-        .to_vec();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--db") => db = Some(PathBuf::from(args.next().context("--db needs a path")?)),
@@ -113,14 +109,10 @@ fn main() -> Result<()> {
                 ensure!(!model.trim().is_empty(), "Router model must not be empty");
                 router_model = Some(model);
             }
-            Some("--router-app-server-id") => {
-                let id = args
-                    .next()
-                    .context("--router-app-server-id needs a value")?
-                    .into_string()
-                    .map_err(|_| anyhow!("invalid Router App Server ID"))?;
-                ensure!(protocol::valid_id(&id), "invalid Router App Server ID");
-                router_app_server_id = Some(id);
+            Some("--router-config") => {
+                router_file = Some(PathBuf::from(
+                    args.next().context("--router-config needs a JSON file")?,
+                ))
             }
             Some("--router-name") => {
                 let name = args
@@ -184,11 +176,6 @@ fn main() -> Result<()> {
             Some("--github-cli") => {
                 github_cli = args.next().context("--github-cli needs a program")?
             }
-            Some("--app-server") => {
-                program = args.next().context("--app-server needs a program")?;
-                app_args = args.collect();
-                break;
-            }
             Some("--help") => {
                 println!("{USAGE}");
                 return Ok(());
@@ -200,9 +187,11 @@ fn main() -> Result<()> {
     let cwd = cwd
         .canonicalize()
         .context("resolve Router working directory")?;
-    let router_home = codex_app::prepare_home(Path::new(
-        &env::var_os("CODEX_HOME").context("set Router CODEX_HOME to a dedicated path")?,
-    ))?;
+    let router_file = router_file.context("--router-config needs a Server-local JSON file")?;
+    let deployment = router::launcher::Deployment::read(&router_file)?;
+    let router_homes: Vec<_> = deployment.homes().map(Path::to_owned).collect();
+    let launch = deployment.select()?;
+    let router_home = &launch.codex_home;
     let token = env::var(TOKEN_ENV).context("set TEND_TOKEN before starting Server")?;
     ensure!(!token.is_empty(), "TEND_TOKEN is empty");
     let auth = format!("Bearer {token}");
@@ -237,15 +226,17 @@ fn main() -> Result<()> {
         github_cli.clone(),
         auth.clone(),
     )?;
+    discussion.protect_router_homes(router_home, &router_homes)?;
     let discussion_home = discussion.codex_home();
     let feishu = feishu::load(
         feishu_config.as_deref(),
-        &router_home,
+        router_home,
         discussion_home.as_deref(),
     )?;
     if let Some(home) = feishu.as_ref().and_then(feishu::Config::private_home) {
         discussion.protect_feishu_home(home.to_owned())?;
     }
+    let feishu_paths = feishu.as_ref().and_then(feishu::Config::private_paths);
     let feishu_owner = feishu.as_ref().map(|config| config.owner().to_owned());
     let rule_gate = feishu::RuleGate::default();
     let feishu_reader = feishu.as_ref().map(|c| c.reader(&rule_gate));
@@ -291,21 +282,14 @@ fn main() -> Result<()> {
         github_cli,
         codebase_cli,
     );
-    let mut router_profile =
-        json!({"id": "router", "model": &router_model, "reasoning_effort": &router_effort});
-    if let Some(id) = router_app_server_id {
-        router_profile["app_server"] = json!(id);
-    }
-    if let Some(name) = &router_name {
-        router_profile["name"] = json!(name);
-    }
-    router::spawn(router::Config {
+    let router_profile = router::spawn(router::Config {
         db: db.clone(),
         cwd,
-        codex_home: router_home,
-        program,
         feishu_reader,
-        args: app_args,
+        launch,
+        router_file,
+        deployment: Arc::new(deployment),
+        feishu_paths,
         effort: router_effort,
         model: router_model,
         name: router_name,
@@ -379,7 +363,7 @@ struct Foreground {
     auth: String,
     sessions: web_session::Sessions,
     web_dir: Option<PathBuf>,
-    router_profile: Value,
+    router_profile: router::PublicProfile,
     artifact_root: PathBuf,
     retention: store::retention::Policy,
     pull_links: SyncSender<(Request, String)>,
@@ -599,7 +583,7 @@ impl Foreground {
     ) -> Result<(u16, Value)> {
         use routes::{Issue as I, User::*};
         let query = url.split_once('?').map_or("", |(_, q)| q);
-        let router = &self.router_profile;
+        let router = &self.router_profile.read().unwrap().clone();
         let resolved;
         let number = match endpoint {
             Issue(id, _)

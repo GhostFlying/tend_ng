@@ -15,7 +15,7 @@ from threading import Event, Thread
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
-from chat import server
+from chat import server, wait_for
 from issue_chat import WEB, free_port
 
 ROUTER = "调度助手"
@@ -229,6 +229,7 @@ def main():
         with (HTTPServer(("127.0.0.1", 0), InspectFixture) as inspect,
               server(args.server, root, env, listen=listen, web_dir=WEB / "dist" if args.web else None,
                      router_name=ROUTER, router_model="fixture-router")):
+            wait_for(lambda: read("agents")["router"], bool)
             thread = Thread(target=inspect.serve_forever, daemon=True)
             thread.start()
             stop_heartbeats = Event()
@@ -271,7 +272,7 @@ def main():
                 assert timeline["final-elm"]["native_reply"]["primary"] == "review"
                 assert timeline["dispatch-root"]["agent_link"] == {"kind": "router", "name": ROUTER}
                 assert timeline["dispatch-root"]["agent_preview"] == {
-                    "kind": "router", "name": ROUTER, "current": {"category": "router", "model": "fixture-router"},
+                    "kind": "router", "name": ROUTER, "current": {"category": "router", "app_server": "default", "model": "fixture-router", "reasoning_effort": "low"},
                 }
                 for key in ("claim-old", "run-old-pine", "dispatch-old", "question", "router-relay", "old-elm", "system-note"):
                     assert "agent_link" not in timeline[key], timeline[key]

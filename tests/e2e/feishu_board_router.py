@@ -53,7 +53,7 @@ def run(binary, cli, baseline, root, web_dir=None):
     legacy_tools = home / "legacy-read-only-tools"
     if baseline:
         legacy_tools.touch()
-    with server(baseline or binary, root, env, **options):
+    with server(baseline or binary, root, env, legacy_server=bool(baseline), **options):
         call("chat", "send", "main", "Hello, Tend.")
         wait_for(lambda: call("chat", "read", "main")["messages"],
                  lambda rows: any(r["text"] == "Hello from the Router." for r in rows))
@@ -67,7 +67,7 @@ def run(binary, cli, baseline, root, web_dir=None):
     # The old binary exercises the actual restricted config/read rejection.
     # CI injects the equivalent pre-attempt failure into the current binary.
     (root / ("app.configured-mcp" if baseline else "app.startup-failure")).touch()
-    with server(baseline or binary, root, env, **options):
+    with server(baseline or binary, root, env, legacy_server=bool(baseline), **options):
         job = board("handoff", group, item, 1)["operation_id"]
         sent = wait_for(lambda: board("handoff-status", group, item, 1),
                         lambda r: r and r["request"]["status"] == "sent")

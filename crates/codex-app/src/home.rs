@@ -55,6 +55,10 @@ fn canonical_service_path(path: &Path, user_home: Option<&Path>) -> Result<PathB
     Ok(home)
 }
 
+pub fn service_home_path(path: &Path) -> Result<PathBuf> {
+    canonical_service_path(path, user_home().as_deref())
+}
+
 /// Validate an existing home before using it for App Server startup.
 pub fn validate_home(path: &Path) -> Result<PathBuf> {
     validate_service_home(path, user_home().as_deref())

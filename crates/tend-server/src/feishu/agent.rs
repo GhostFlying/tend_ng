@@ -71,6 +71,10 @@ fn default_timeout() -> u64 {
 }
 
 impl Config {
+    pub fn private_paths(&self) -> [PathBuf; 2] {
+        [self.home.clone(), self.cwd.clone()]
+    }
+
     pub fn private_home(&self) -> &Path {
         &self.home
     }
