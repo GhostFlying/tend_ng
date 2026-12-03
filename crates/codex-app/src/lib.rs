@@ -1,5 +1,6 @@
 mod home;
 mod process;
+pub mod router_session;
 pub mod trace;
 pub mod usage;
 
@@ -27,6 +28,11 @@ const RESPONSE_COMPLETED: &str = "rawResponse/completed";
 const IMAGE_GENERATION_FEATURE: &str = "image_generation";
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn persistent_params(params: &mut Value) {
+    params["ephemeral"] = json!(false);
+    params["historyMode"] = json!("legacy");
+}
 
 fn verify_persistent_thread(response: &Value) -> Result<()> {
     ensure!(
@@ -75,6 +81,7 @@ pub enum WorkThreadResume {
 
 pub struct Client {
     child: Child,
+    harness: Option<String>,
     #[cfg(unix)]
     deadline: Option<process::ProcessDeadline>,
     stdin: Option<ChildStdin>,
@@ -476,6 +483,7 @@ impl Client {
         });
         let mut client = Self {
             child,
+            harness: None,
             #[cfg(unix)]
             deadline,
             stdin: Some(stdin),
@@ -494,6 +502,7 @@ impl Client {
                     "optOutNotificationMethods": ["rawResponseItem/completed"] }
             }),
         )?;
+        client.harness = initialized["userAgent"].as_str().map(str::to_owned);
         if let Some(reported) = initialized["codexHome"].as_str() {
             ensure!(
                 Path::new(reported).canonicalize().ok().as_ref() == Some(&home),
@@ -580,6 +589,17 @@ impl Client {
         tools: &[Value],
         model: Option<&str>,
     ) -> Result<(String, Option<String>)> {
+        let params = self.thread_params(cwd, instructions, tools, model)?;
+        self.start_prepared(params)
+    }
+
+    fn thread_params(
+        &self,
+        cwd: &Path,
+        instructions: &str,
+        tools: &[Value],
+        model: Option<&str>,
+    ) -> Result<Value> {
         let mut params = json!({
                 "cwd": cwd,
                 "experimentalRawEvents": true,
@@ -593,7 +613,13 @@ impl Client {
             );
             routing_thread_scope(&mut params, verified);
         }
-        let response = self.start_persistent_thread(params)?;
+        persistent_params(&mut params);
+        Ok(params)
+    }
+
+    fn start_prepared(&mut self, params: Value) -> Result<(String, Option<String>)> {
+        let response = self.call("thread/start", params)?;
+        verify_persistent_thread(&response)?;
         if self.routing_cwd.is_some() {
             verify_routing_scope(&response)?;
         }
@@ -611,8 +637,7 @@ impl Client {
     }
 
     fn start_persistent_thread(&mut self, mut params: Value) -> Result<Value> {
-        params["ephemeral"] = json!(false);
-        params["historyMode"] = json!("legacy");
+        persistent_params(&mut params);
         let response = self.call("thread/start", params)?;
         verify_persistent_thread(&response)?;
         Ok(response)
@@ -750,31 +775,24 @@ impl Client {
         ProcessIdentity::observe(self.child.id())
     }
 
-    pub fn resume_thread(&mut self, thread_id: &str) -> Result<bool> {
-        let ordinary = json!({ "threadId": thread_id, "excludeTurns": true });
-        let mut params = ordinary.clone();
-        if let Some(cwd) = &self.routing_cwd {
-            routing_thread_scope(&mut params, cwd);
+    pub fn resume_router_session(
+        &mut self,
+        thread_id: &str,
+        session: &router_session::RouterSession,
+    ) -> Result<bool> {
+        let mut params = session.start.clone();
+        let fields = params.as_object_mut().expect("Router start parameters");
+        for start_only in [
+            "dynamicTools",
+            "ephemeral",
+            "historyMode",
+            "experimentalRawEvents",
+        ] {
+            fields.remove(start_only);
         }
-        let mut response = self.call("thread/resume", params);
-        if self.routing_cwd.is_none()
-            && response
-                .as_ref()
-                .err()
-                .and_then(|e| e.downcast_ref::<RpcError>())
-                .is_some_and(|e| {
-                    e.message.contains(&format!(
-                        "Could not load saved permission profile `{ROUTING_PROFILE}`"
-                    ))
-                })
-        {
-            // Switch back to the ordinary Router's start-thread defaults
-            // only when Codex persisted our temporary receiving profile.
-            let mut ordinary = ordinary;
-            ordinary["sandbox"] = json!("danger-full-access");
-            ordinary["approvalPolicy"] = json!("never");
-            response = self.call("thread/resume", ordinary);
-        }
+        params["threadId"] = json!(thread_id);
+        params["excludeTurns"] = json!(true);
+        let response = self.call("thread/resume", params);
         match response {
             Ok(response) => {
                 verify_persistent_thread(&response)?;

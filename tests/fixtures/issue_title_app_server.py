@@ -31,6 +31,9 @@ def receive(method=None):
     if not line:
         sys.exit(0)
     request = json.loads(line)
+    if request.get("method") == "config/read":
+        reply(request, {"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
+        return receive(method)
     assert method is None or request["method"] == method, request
     return request
 

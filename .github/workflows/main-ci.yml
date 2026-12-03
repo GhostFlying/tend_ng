@@ -84,7 +84,9 @@ jobs:
       - name: Check on-demand Router repository ownership
         run: python3 -B tests/e2e/registered_repo_dispatch.py target/release/tend-server target/release/tend
       - name: Check live main Chat routing feedback
-        run: python3 -B tests/e2e/router_feedback.py target/release/tend-server target/release/tend
+        run: |
+          python3 -B tests/e2e/router_feedback.py target/release/tend-server target/release/tend
+          python3 -B tests/e2e/router_history.py target/release/tend-server target/release/tend
       - name: Check private main Chat channels and exact approvals
         run: |
           python3 -B tests/e2e/main_chat_processing.py target/release/tend-server

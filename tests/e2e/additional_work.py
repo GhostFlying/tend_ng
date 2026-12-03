@@ -100,7 +100,7 @@ def exercise(args, root, verify_browser=None):
         issue, task = original["issue_id"], original["task_id"]
         [(first, first_run, thread, resume_key)] = work_runs(task, 1)
         first_router = f.read(f"router-{sample.OLD}.json")
-        assert first_router["thread"] != sample.LEGACY_ROUTER and first_router["prior_message"]
+        assert first_router["thread"] != sample.LEGACY_ROUTER and not first_router["prior_message"]
         assert not (root / "legacy-router-resumed.json").exists()
         launch = f.read("router-launch.json")
         instructions = launch["developerInstructions"]
@@ -108,7 +108,8 @@ def exercise(args, root, verify_browser=None):
         assert "For a deployment-specific category, use tend_agent_candidates" not in instructions
         assert OLD_ONLY not in instructions and OLD_ONLY not in json.dumps(launch["dynamicTools"])
         [(migrated, revision)] = f.sql("SELECT thread_id,tool_revision FROM router_threads WHERE chat_id='main'")
-        assert migrated == first_router["thread"] and revision > 25
+        assert migrated == first_router["thread"] and revision == 0
+        assert f.sql("SELECT length(fingerprint) FROM router_session_bindings WHERE thread_id=?", migrated) == [(64,)]
         assert {OLD_ONLY, TOP_ONLY, ECONOMY, "issue-router"} <= ids(first_router["choices"])
         assert {DISABLED, "review", sample.COMPLEX, "router"}.isdisjoint(ids(first_router["choices"]))
         assert "location, approach and acceptance" in first_router["guidance"]

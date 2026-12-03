@@ -82,6 +82,8 @@ def serve():
                 send(id=request["id"], result={})
             case "initialized":
                 pass
+            case "config/read":
+                send(id=request["id"], result={"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
             case "thread/start":
                 instructions = params["developerInstructions"]
                 rules = (("tend_submit_artifact", "tend_report_result", "after_report_id") if worker else (

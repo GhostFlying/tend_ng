@@ -7,6 +7,8 @@ import sys
 import time
 import uuid
 
+import router_history_case as router_history
+
 root = Path(sys.argv[1]).parent
 case = json.loads(Path(__file__).with_name("router_feedback.json").read_text())
 work = {
@@ -40,6 +42,11 @@ for line in sys.stdin:
             respond(request, {})
         case "initialized":
             pass
+        case "config/read":
+            settings = root / "history-settings.json"
+            config = json.loads(settings.read_text()) if settings.exists() else {
+                "model":"fixture-model", "model_provider":"fixture", "model_reasoning_effort":"low"}
+            respond(request, {"config":config})
         case "thread/start":
             instructions = params["developerInstructions"]
             for rule in (
@@ -53,6 +60,7 @@ for line in sys.stdin:
                 assert rule in instructions, rule
             assert any(t["name"] == "tend_publish_progress" for t in params["dynamicTools"])
             thread = str(uuid.uuid4())
+            (root / f"launch-{thread}.json").write_text(json.dumps(params))
             respond(request, {"thread": {"id": thread}})
         case "thread/resume":
             lost = root / "lost-native-thread"
@@ -123,6 +131,8 @@ for line in sys.stdin:
                     notify("turn/completed", turn={"id": turn, "status": "failed", "items": [],
                                                    "error": {"message": "Fixture interrupted"}})
                     continue
+            elif text in (router_history.PLAN_REQUEST, router_history.FOLLOW) or text.startswith(router_history.FILLER):
+                answer = router_history.answer(root, text, context, thread, tool, hold)
             elif text == case["dispatch_request"]:
                 saved = root / "dispatch-held"
                 if not saved.exists():
@@ -132,6 +142,7 @@ for line in sys.stdin:
                     hold("release-dispatch")
                     sys.exit(0)
                 receipt = json.loads(saved.read_text())
+                assert receipt == tool("tend_dispatch_issue", work, call_id="recovered-admission")
                 assert receipt == tool("tend_read_dispatch", {"operation_id": receipt["operation_id"]})
                 assert json.loads(context.splitlines()[-1])["committed_dispatches"] == [receipt]
                 answer = "TEND_NO_UPDATE"
@@ -144,19 +155,16 @@ for line in sys.stdin:
                 answer = "TEND_NO_UPDATE"
             elif text == case["cold_request"]:
                 replies = json.loads((root / "multi-receipts").read_text())
-                lines = context.splitlines()
-                exchange = json.loads(next(lines[i + 1] for i, line in enumerate(lines)
-                                           if line.startswith("Recent settled messages")))
-                facts = json.loads(next(lines[i + 1] for i, line in enumerate(lines)
-                                        if line.startswith("Recent work acceptances")))
+                assert case["multi_request"] not in context and case["dispatch_acceptance"] not in context
                 source = replies[0]["source_message_id"]
-                assert {"author": "user", "text": case["multi_request"], "outcome": "completed",
-                        "message_id": source} in exchange, exchange
-                assert case["progress"] not in context and case["dispatch_acceptance"] not in context
-                accepted = [fact for fact in facts if fact["source_message_id"] == source]
-                assert [(fact["issue_id"], fact["issue_number"]) for fact in accepted] == [
-                    (receipt["issue_id"], receipt["short_number"]) for receipt in replies
-                ], accepted
+                hits = tool("tend_read_chat_history", {"keyword": case["dispatch_acceptance"]})
+                accepted = []
+                for hit in reversed(hits["messages"]):
+                    if hit["reply_to"] == source:
+                        message = tool("tend_read_chat_history", {"message_id": hit["id"]})["message"]
+                        accepted.append({"receipt_message_id":message["id"], "issue_id":message["issue_ids"][0],
+                                         "issue_number":message["issue_numbers"][0]})
+                assert [fact["issue_id"] for fact in accepted] == [receipt["issue_id"] for receipt in replies]
                 mark_or_read("cold-acceptances", accepted)
                 first_num, second_num = [fact["issue_number"] for fact in accepted]
                 answer = f"已受理 #{first_num} 和 #{second_num}，单凭回执不能确认 Agent 已领取。"

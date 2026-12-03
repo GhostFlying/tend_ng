@@ -48,6 +48,8 @@ for line in sys.stdin:
             respond(call, {})
         case "initialized":
             continue
+        case "config/read":
+            respond(call, {"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
         case "thread/start":
             respond(call, {"thread": {"id": str(uuid.uuid4())}})
         case "thread/resume":

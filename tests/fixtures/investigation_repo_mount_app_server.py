@@ -231,6 +231,8 @@ for request in iter(read, None):
         respond(request, {})
     elif method == "initialized":
         pass
+    elif method == "config/read":
+        respond(request, {"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
     elif method == "thread/start":
         thread = uuid.uuid4().hex
         tools = {spec["name"] for spec in params["dynamicTools"]}
