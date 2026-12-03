@@ -132,7 +132,10 @@ pub fn catalogue(
     });
     let record_review = json!({
         "type":"function", "name":"tend_record_review",
-        "description":"Save independent review evidence from a Codex child thread already observed in this work Issue.",
+        "description": format!(
+            "Save independent review evidence from a Codex child thread already observed in this work Issue. {}",
+            include_str!("../../../docs/roles/rebase-review.md").trim()
+        ),
         "inputSchema":{"type":"object","properties":{
             "child_thread_id":{"type":"string"},"candidate":{"type":"string"},
             "scope":{"type":"string"},"conclusion":{"type":"string"}},
@@ -179,7 +182,10 @@ pub fn catalogue(
     let review_handoff = if role == Some(AgentRole::Review) {
         json!({
             "type": "function", "name": DELIVER_REVIEW,
-            "description": "Return the conclusion and evidence for this Run's bound request and candidate to the exact author Task. Retries return the original receipt.",
+            "description": format!(
+                "Return the conclusion and evidence for this Run's bound request and candidate to the exact author Task. Retries return the original receipt. {}",
+                include_str!("../../../docs/roles/rebase-review.md").trim()
+            ),
             "inputSchema": {"type":"object", "properties":{
                 "conclusion":{"type":"string"}, "evidence":{"type":"string"}
             }, "required":["conclusion","evidence"], "additionalProperties":false}
@@ -187,7 +193,10 @@ pub fn catalogue(
     } else {
         json!({
             "type": "function", "name": REQUEST_REVIEW,
-            "description": "Request independent Tend review in your existing workspace. You may finish the turn before yielding; the reviewer starts after you stop. Use artifact:<file_id> or exact Git commit base_refs. For a new candidate after a result, pass its child_task_id as review_task_id to reuse the same Review Issue, Task and Reviewer. Omit agent_id on a re-review.",
+            "description": format!(
+                "Request independent Tend review in your existing workspace. You may finish the turn before yielding; the reviewer starts after you stop. Use artifact:<file_id> or exact Git commit base_refs. For a new candidate after a result, pass its child_task_id as review_task_id to reuse the same Review Issue, Task and Reviewer. Omit agent_id on a re-review. {}",
+                include_str!("../../../docs/roles/rebase-review.md").trim()
+            ),
             "inputSchema": {"type":"object", "properties":{
                 "candidate":{"type":"string"}, "scope":{"type":"string"},
                 "agent_id":{"type":"string"},
@@ -371,7 +380,8 @@ pub fn catalogue(
         ($($role:literal),+) => {
             concat!($(include_str!($role), "\n",)+
                     include_str!("../../../docs/roles/owner-title-guidance.md"), "\n",
-                    include_str!("../../../docs/roles/owner-attention.md"))
+                    include_str!("../../../docs/roles/owner-attention.md"), "\n",
+                    include_str!("../../../docs/roles/rebase-review.md"))
         };
     }
     let instructions = match role {
@@ -943,5 +953,217 @@ pub fn action(
             })
         }
         _ => bail!("This tool is unavailable for the current Agent"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::{AgentProfile, Placement, TaskAssignment};
+
+    fn assignment(
+        category: &str,
+        role: AgentRole,
+        parent_issue_id: Option<&str>,
+    ) -> TaskAssignment {
+        TaskAssignment {
+            placement: Placement {
+                assignment_id: "assignment".into(),
+                runner_id: "runner".into(),
+                host_id: "host".into(),
+                agent: AgentProfile {
+                    id: "agent".into(),
+                    category: category.into(),
+                    revision: "one".into(),
+                    model: None,
+                    reasoning_effort: None,
+                    app_server: None,
+                    capabilities: Vec::new(),
+                    description: None,
+                },
+            },
+            issue_cancelled_at_assignment: false,
+            agent_role: Some(role),
+            task_id: "task".into(),
+            issue_id: "issue".into(),
+            source_message_id: "message".into(),
+            chat_id: "chat".into(),
+            parent_issue_id: parent_issue_id.map(str::to_owned),
+            workspace_key: None,
+            handoff: None,
+            followup: None,
+            investigation: None,
+            review: None,
+            review_history: Vec::new(),
+            owner_message_history: Vec::new(),
+            work: DispatchIssue {
+                title: "Test issue".into(),
+                objective: "Test objective".into(),
+                repo_ids: Vec::new(),
+                required_capabilities: Vec::new(),
+                base_refs: Default::default(),
+                agent: None,
+            },
+        }
+    }
+
+    fn instructions_and_tools(
+        category: &str,
+        role: AgentRole,
+        parent_issue_id: Option<&str>,
+    ) -> (&'static str, Vec<Value>) {
+        catalogue(
+            &assignment(category, role, parent_issue_id),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+    }
+
+    fn description<'a>(tools: &'a [Value], name: &str) -> &'a str {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .and_then(|tool| tool["description"].as_str())
+            .unwrap_or_else(|| panic!("missing {name} description"))
+    }
+
+    #[test]
+    fn rebase_review_guidance_reaches_every_role_and_review_tool() {
+        let guidance = include_str!("../../../docs/roles/rebase-review.md").trim();
+        let cases = [
+            ("implementation", AgentRole::Work, None),
+            ("implementation", AgentRole::Work, Some("parent")),
+            ("issue-router", AgentRole::Coordinator, None),
+            ("review", AgentRole::Review, Some("parent")),
+        ];
+        for (category, role, parent) in cases {
+            let (instructions, tools) = instructions_and_tools(category, role, parent);
+            assert!(
+                instructions.contains(guidance),
+                "{category} role prompt omitted the rebase review guidance"
+            );
+            assert!(
+                description(&tools, "tend_record_review").contains(guidance),
+                "tend_record_review omitted the rebase review guidance"
+            );
+            if role == AgentRole::Review {
+                assert!(
+                    description(&tools, DELIVER_REVIEW).contains(guidance),
+                    "tend_deliver_review omitted the rebase review guidance"
+                );
+            } else {
+                assert!(
+                    description(&tools, REQUEST_REVIEW).contains(guidance),
+                    "tend_request_review omitted the rebase review guidance"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rebase_review_guidance_covers_each_required_decision() {
+        let guidance = include_str!("../../../docs/roles/rebase-review.md");
+        for rule in [
+            "latest independently reviewed candidate",
+            "that review's conclusion",
+            "actual patch or range-diff",
+            "conflict resolution",
+            "new baseline's effect",
+            "merge trees",
+            "focused verification",
+            "matching SHA",
+            "patch-id alone",
+            "old and new candidates",
+            "carries over",
+            "routine repeat review",
+            "If the latest review required changes",
+            "do not substitute an older passed review",
+            "original reviewer",
+            "increment and its impact",
+            "first independent review",
+            "required CI on the current candidate",
+            "hard approvals",
+            "applicable completed review",
+            "not passed",
+            "present or finished does not itself mean it passed",
+        ] {
+            assert!(guidance.contains(rule), "missing review rule: {rule}");
+        }
+    }
+
+    #[test]
+    fn tend_ng_merge_convention_is_repo_specific_and_keeps_the_candidate() {
+        for convention in [
+            include_str!("../../../AGENTS.md"),
+            include_str!("../../../docs/engineering.md"),
+        ] {
+            for rule in [
+                "不要求分支更新到最新 `main`",
+                "保留原 PR head",
+                "GitHub Rebase and merge",
+                "确认合入的是预期 head",
+                "真实冲突",
+                "确实依赖新基线",
+                "目标仓库硬性要求",
+            ] {
+                assert!(
+                    convention.contains(rule),
+                    "missing merge convention: {rule}"
+                );
+            }
+        }
+        for scope in ["仅适用于 Tend NG", "其他仓库使用各自的交付约定"] {
+            assert!(
+                include_str!("../../../AGENTS.md").contains(scope),
+                "missing repo scope: {scope}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitized_rebase_scenarios_bind_each_case_to_its_full_decision() {
+        let plan = include_str!("../../../docs/plans/rebase-merge-review-guidance.md");
+        let row = |case: &str| {
+            let prefix = format!("| {case} |");
+            plan.lines()
+                .find(|line| line.starts_with(prefix.as_str()))
+                .unwrap_or_else(|| panic!("missing sanitized scenario {case}"))
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+        };
+        for (case, observation, result) in [
+            (
+                "`#285`",
+                "Rebase leaves the reviewed behavior unchanged.",
+                "Compare the actual patch or range-diff, conflict state, and baseline effect; record the old/new candidate and retain the applicable completed review instead of scheduling a routine repeat review.",
+            ),
+            (
+                "`#293`",
+                "`Cargo.toml` conflict resolution changes dependency, feature, or build behavior.",
+                "Inspect the conflict resolution and range-diff rather than trusting the new SHA; ask the original reviewer about the increment and impact, and carry over the review only when the evidence shows no substantive change.",
+            ),
+            (
+                "`#290`",
+                "SQLite behavior changes semantically.",
+                "Treat the change as substantive: recheck the affected SQL semantics and have the original reviewer review the increment and impact; do not reuse the earlier conclusion.",
+            ),
+        ] {
+            assert_eq!(
+                row(case),
+                vec![case, observation, result],
+                "{case} must keep its own observation and complete result"
+            );
+        }
     }
 }
