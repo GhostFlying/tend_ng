@@ -344,6 +344,18 @@ enabled = true
                 reload_config(second)
                 probe = cli("chat", "send", "main", "Check transport second env-reuse")["message_id"]
                 assert settled_transport(probe, "second") == env_thread
+                for header, alias in [
+                    ('X-Collision-Route = "north"', 'x-collision-route = "ambiguous"'),
+                    ('X-Collision-Route = "TEND_FIXTURE_COLLISION"', 'x-collision-route = "TEND_FIXTURE_LAUNCH_ROUTE"'),
+                ]:
+                    reload_config(second.replace(header, header + ", " + alias), success=False)
+                    probe = cli("chat", "send", "main", "Check transport second env-conflict")["message_id"]
+                    assert settled_transport(probe, "second") == env_thread
+                same_alias = second.replace('X-Collision-Route = "north"',
+                                            'X-Collision-Route = "north", x-collision-route = "north"')
+                reload_config(same_alias)
+                probe = cli("chat", "send", "main", "Check transport second env-equivalent")["message_id"]
+                assert settled_transport(probe, "second") == env_thread
                 second = second.replace('"north"', '"south"')
                 reload_config(second)
                 probe = cli("chat", "send", "main", "Check transport second env-south")["message_id"]
