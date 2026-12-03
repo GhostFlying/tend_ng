@@ -67,9 +67,17 @@ def provider():
                 kind, answer = "discussion", "Let's compare two options."
             elif last == WARM:
                 kind, answer = "ordinary_before", "I remembered BLUE RIVER."
+            elif last.startswith("Check transport "):
+                _, _, transport, phase = last.split()
+                assert self.path.startswith(f"/frozen?transport={transport}"), self.path
+                assert self.headers.get("X-Private-Proof") == f"tend-fake-proof-{transport}"
+                kind, answer = phase, transport
+                if phase == "held":
+                    warm_waiting.set()
+                    assert release_warm.wait(45)
             elif last == "Read the route after reload.":
                 kind, answer = "reloaded", "Using the red deployment."
-                assert self.headers.get("X-Review-Deployment") == "red"
+                assert self.headers.get("X-Review-Upstream") == "red"
             elif last == FOLLOW:
                 kind, answer = "ordinary_after", "BLUE RIVER."
                 assert WARM in prompts and any(SUMMARY in prompt for prompt in prompts)
@@ -77,7 +85,7 @@ def provider():
                 raise AssertionError(f"unexpected synthetic model prompt {last!r}")
             if kind in ("ordinary_before", "ordinary_after", "handoff"):
                 assert self.path.startswith("/frozen?transport=fixture"), self.path
-                assert self.headers.get("X-Review-Deployment") == "blue", self.headers.get("X-Review-Deployment")
+                assert self.headers.get("X-Review-Upstream") == "blue", self.headers.get("X-Review-Upstream")
             requests.setdefault(kind, []).append([t.get("name", t["type"]) for t in data.get("tools", [])])
             item = tool_call or {"type": "message", "role": "assistant", "phase": "final_answer",
                     "content": [{"type": "output_text", "text": answer, "annotations": []}]}
@@ -147,7 +155,7 @@ enabled = true
                 (home / "config.toml").write_text(config)
             router_config = (config.replace("/v1", "/frozen?transport=fixture")
                              .replace("shell_tool = true\n", "")
-                             .replace("[features]", 'http_headers = { X-Review-Deployment = "blue" }\n[features]'))
+                             .replace("[features]", 'http_headers = { X-Review-Upstream = "blue", X-Private-Proof = "tend-fake-proof-fixture" }\n[features]'))
             (router_home / "config.toml").write_text(router_config)
             (discussion_home / "key").write_text("fixture-only")
             launches = root / "router-launches.jsonl"
@@ -167,7 +175,8 @@ enabled = true
                 "model": MODEL, "codex_home": str(discussion_home), "cwd": str(discussion_cwd),
                 "model_api_keys": {"FIXTURE_API_KEY": "discussion/key"}}))
             env = {**os.environ, "TEND_TOKEN": "test-only-native-router", "FIXTURE_API_KEY": "fixture-only",
-                   "CODEX_HOME": str(router_home)}
+                   "CODEX_HOME": str(router_home), "TEND_ROUTER_CREDENTIAL_HEADERS":"X-Private-Proof",
+                   "TEND_ROUTER_CREDENTIAL_QUERY_PARAMS":"transport"}
             with server(args.server, root, env, router_launcher=launcher, router_model=MODEL,
                         discussion_config=discussion_config, github_cli=github, log_file=root/"server.log", pid_file=root/"server.pid") as address:
                 def cli(*words, at=address):
@@ -277,6 +286,43 @@ enabled = true
                         JOIN router_inputs i ON i.seq=a.seq JOIN chat_messages m ON m.seq=i.message_seq
                         WHERE m.id=?""", (routed,)).fetchall()
                 assert updated != thread
+                def reload_config(body, success=True):
+                    config_file.write_text(body)
+                    offset = (root/"server.log").stat().st_size
+                    os.kill(int((root/"server.pid").read_text()), signal.SIGHUP)
+                    marker = b"Main Router configuration reloaded" if success else b"Main Router reload failed"
+                    wait_for(lambda: marker in (root/"server.log").read_bytes()[offset:], bool)
+
+                def settled_transport(message, transport):
+                    assert reply("main", message)["text"] == transport
+                    with sqlite3.connect(root/"server.sqlite") as db:
+                        [(used, count)] = db.execute("""SELECT a.thread_id, COUNT(*) FROM router_attempts a
+                           JOIN router_inputs i ON i.seq=a.seq JOIN chat_messages m ON m.seq=i.message_seq
+                           WHERE m.id=? GROUP BY a.thread_id""",(message,)).fetchall()
+                        assert count == 1
+                    return used
+
+                red = router_config.replace('"blue"', '"red"')
+                active_transport = red.replace("transport=fixture", "transport=first").replace("tend-fake-proof-fixture","tend-fake-proof-first")
+                reload_config(active_transport)
+                idle_probe = cli("chat", "send", "main", "Check transport first idle")["message_id"]
+                assert settled_transport(idle_probe, "first") == updated
+                release_warm.clear()
+                warm_waiting.clear()
+                held = cli("chat", "send", "main", "Check transport first held")["message_id"]
+                try:
+                    assert warm_waiting.wait(12)
+                    queued = cli("chat", "send", "main", "Check transport second queued")["message_id"]
+                    reload_config(red.replace("transport=fixture", "transport=second").replace("tend-fake-proof-fixture","tend-fake-proof-second"))
+                    reload_config("model = [invalid", success=False)
+                finally:
+                    release_warm.set()
+                assert settled_transport(held, "first") == updated
+                assert settled_transport(queued, "second") == updated
+                assert all(b"tend-fake-proof-" not in file.read_bytes() for file in (router_home/"sessions").rglob("*.jsonl"))
+                with sqlite3.connect(root/"server.sqlite") as db:
+                    assert all("tend-fake-proof-" not in line for line in db.iterdump())
+                print("PASS idle and in-flight credential rotation use the original thread, including after a later rejected reload")
                 print("PASS rejected malformed reload retains the loaded native defaults and provider; routing-header-only reload takes effect")
                 print("PASS FIFO ordinary -> Discussion handoff -> ordinary, exactly one normal App Server process and one thread")
                 print(json.dumps({"router_pid": pid, "process_start": started, "thread_id": thread,

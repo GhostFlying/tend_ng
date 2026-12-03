@@ -81,6 +81,7 @@ pub enum WorkThreadResume {
 
 pub struct Client {
     child: Child,
+    writer: Option<ProcessIdentity>,
     harness: Option<String>,
     #[cfg(unix)]
     deadline: Option<process::ProcessDeadline>,
@@ -483,6 +484,7 @@ impl Client {
         });
         let mut client = Self {
             child,
+            writer: None,
             harness: None,
             #[cfg(unix)]
             deadline,
@@ -772,7 +774,16 @@ impl Client {
     }
 
     pub fn process_identity(&self) -> Result<ProcessIdentity> {
+        if let Some(writer) = &self.writer {
+            ensure!(!writer.is_stopped()?, "native Router writer exited");
+            return Ok(writer.clone());
+        }
         ProcessIdentity::observe(self.child.id())
+    }
+
+    pub fn bind_writer_process(&mut self, pid: u32) -> Result<()> {
+        self.writer = Some(ProcessIdentity::observe(pid)?);
+        Ok(())
     }
 
     pub fn resume_router_session(
@@ -1556,17 +1567,24 @@ impl Client {
         if let Some(deadline) = self.deadline.take() {
             deadline.stop();
             self.child.wait()?;
-            return Ok(());
+            return self.confirm_writer_stopped();
         }
         let deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < deadline {
             if self.child.try_wait()?.is_some() {
-                return Ok(());
+                return self.confirm_writer_stopped();
             }
             thread::sleep(Duration::from_millis(20));
         }
         self.child.kill()?;
         self.child.wait()?;
+        self.confirm_writer_stopped()
+    }
+
+    fn confirm_writer_stopped(&self) -> Result<()> {
+        if let Some(writer) = &self.writer {
+            ensure!(writer.is_stopped()?, "native writer is still stopping");
+        }
         Ok(())
     }
 }

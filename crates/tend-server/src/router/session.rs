@@ -17,9 +17,10 @@ pub(super) struct RouterApp {
     pub session: Arc<RouterSession>,
     pub fingerprint: String,
     pub loaded_thread: Option<String>,
-    prepared_new: Option<String>,
+    prepared_new: Option<(String, Option<PathBuf>)>,
     missing_thread: Option<String>,
     pub restricted: bool,
+    pinned_files: bool,
 }
 
 fn resolve_program(program: &OsStr, cwd: &Path) -> Result<PathBuf> {
@@ -83,20 +84,30 @@ pub fn digest(identity: &Value) -> String {
 impl RouterApp {
     pub fn open(config: &Config, chat: &str, restricted: bool) -> Result<Self> {
         let mut client = open_router_app(config, restricted)?;
-        let session = Self::capture(&mut client, config, chat)?;
+        let session = Self::capture(&mut client, config, chat, None)?;
+        Ok(Self::from_client(client, Arc::new(session), restricted))
+    }
+
+    fn from_client(client: Client, session: Arc<RouterSession>, restricted: bool) -> Self {
         let fingerprint = digest(&session.identity);
-        Ok(Self {
+        Self {
             client,
-            session: Arc::new(session),
+            session,
             fingerprint,
             loaded_thread: None,
             prepared_new: None,
             missing_thread: None,
             restricted,
-        })
+            pinned_files: false,
+        }
     }
 
-    fn capture(client: &mut Client, config: &Config, chat: &str) -> Result<RouterSession> {
+    fn capture(
+        client: &mut Client,
+        config: &Config,
+        chat: &str,
+        files: Option<&codex_app::router_session::ConfigFiles>,
+    ) -> Result<RouterSession> {
         client.prepare_router_session(
             &config.cwd,
             &config.codex_home,
@@ -105,6 +116,7 @@ impl RouterApp {
             &router_tools(chat),
             config.model.as_deref(),
             config.effort.as_deref(),
+            files,
         )
     }
 
@@ -124,7 +136,9 @@ impl RouterApp {
             }
         }
         if self.loaded_thread.is_none() {
-            self.prepared_new = Some(self.client.start_router_session(&self.session)?);
+            let id = self.client.start_router_session(&self.session)?;
+            let rollout = self.client.work_rollout(&id).map(Path::to_owned);
+            self.prepared_new = Some((id, rollout));
         }
         self.check_main_config(config)
     }
@@ -140,16 +154,34 @@ impl RouterApp {
             if self.loaded_thread.as_ref() == Some(&id) {
                 return Ok((id, false));
             }
-            if self.missing_thread.as_ref() != Some(&id)
-                && self.client.resume_router_session(&id, &self.session)?
-            {
-                if main {
-                    self.check_main_config(config)?;
+            if self.missing_thread.as_ref() != Some(&id) {
+                let resume = self
+                    .client
+                    .resume_router_session(&id, &self.session)
+                    .and_then(|found| {
+                        if found && main {
+                            self.check_main_config(config)?;
+                        }
+                        Ok(found)
+                    });
+                match resume {
+                    Ok(true) => return Ok((id, false)),
+                    Ok(false) => (),
+                    Err(e) if self.prepared_new.is_some() && !self.client.exited()? => {
+                        // Resume can reject changed local configuration even though
+                        // the candidate already owns a validated, unused native thread.
+                        // No turn has been submitted to either thread for this input.
+                        eprintln!(
+                            "Cannot resume original Router thread; using the prepared replacement: {}",
+                            codex_app::failure_reason(&e)
+                        );
+                    }
+                    Err(e) => return Err(e),
                 }
-                return Ok((id, false));
             }
         }
-        if let Some(id) = self.prepared_new.take() {
+        if let Some((id, rollout)) = self.prepared_new.take() {
+            self.client.select_prepared_router_thread(&id, rollout);
             return Ok((id, true));
         }
         let id = self.client.start_router_session(&self.session)?;
@@ -160,7 +192,8 @@ impl RouterApp {
     }
 
     fn check_main_config(&mut self, config: &Config) -> Result<()> {
-        let current = Self::capture(&mut self.client, config, "main")?;
+        let files = self.pinned_files.then_some(&self.session.config_layers);
+        let current = Self::capture(&mut self.client, config, "main", files)?;
         ensure!(
             self.session.same_launch(&current),
             "Router configuration changed during native thread setup"
@@ -215,22 +248,24 @@ impl MainSession {
     }
 
     pub fn reopen(&self, config: &Config, store: &Store) -> Result<RouterApp> {
-        let mut app = RouterApp::open(config, "main", false)?;
         let mut state = self.0.lock().expect("main Router session");
         if let Some(ready) = state.idle.take() {
             return Ok(ready);
         }
-        if let Some(active) = &state.snapshot {
-            // An ordinary native process can die independently of the Server.
-            // Keep the last accepted snapshot until its environment is available
-            // again or a successful reload explicitly installs another one.
-            ensure!(
-                app.session.same_launch(active),
-                "replacement Router process does not match the active configuration; reload the effective configuration"
-            );
-            app.session = Arc::clone(active);
-            app.fingerprint = digest(&active.identity);
-        }
+        let mut app = if let Some(active) = &state.snapshot {
+            let view = super::config_view::connect(config, &active.config_layers)?;
+            let pinned = view.is_some();
+            let client = match view {
+                Some(client) => client,
+                None => open_router_app(config, false)?,
+            };
+            let mut app = RouterApp::from_client(client, Arc::clone(active), false);
+            app.pinned_files = pinned;
+            app.check_main_config(config)?;
+            app
+        } else {
+            RouterApp::open(config, "main", false)?
+        };
         app.prepare_main(config, store, true)?;
         state.snapshot = Some(app.session.clone());
         Ok(app)
@@ -246,26 +281,19 @@ impl MainSession {
         let install = || -> Result<()> {
             let mut next = RouterApp::open(config, "main", false)?;
             let mut state = self.0.lock().expect("main Router session");
-            // One Arc is retained by Active. A second owner means an ordinary
-            // worker still holds this generation, even between queued turns.
-            let checked_out = state.idle.is_none()
-                && state
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|s| Arc::strong_count(s) > 1);
-            if checked_out
-                && state
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.same_launch(&next.session))
+            // An idle worker also owns a native writer lease. Prepare on a fresh
+            // thread before releasing either an idle writer or a running turn.
+            let first = state.snapshot.is_none();
+            if let Some(client) = super::config_view::connect(config, &next.session.config_layers)?
             {
-                return Ok(());
+                next.client = client;
+                next.pinned_files = true;
             }
-            next.prepare_main(config, store, !checked_out)?;
+            next.prepare_main(config, store, first)?;
             state.snapshot = Some(next.session.clone());
-            let previous = state.idle.replace(next);
+            let mut previous = state.idle.replace(next);
+            super::stop_router_app(&mut previous, "main");
             drop(state);
-            drop(previous);
             Ok(())
         };
         match install() {

@@ -2,7 +2,17 @@
 //! that identify a compatible native thread are sent when starting its replacement.
 use super::*;
 use sha2::Digest;
+use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
+
+pub type ConfigFiles = BTreeMap<PathBuf, Vec<u8>>;
+
+fn read_source(path: &Path, pinned: Option<&ConfigFiles>) -> std::io::Result<Vec<u8>> {
+    match pinned.and_then(|files| files.get(path)) {
+        Some(bytes) => Ok(bytes.clone()),
+        None => std::fs::read(path),
+    }
+}
 use url::{Host, Url};
 
 #[derive(Clone)]
@@ -11,6 +21,7 @@ pub struct RouterSession {
     pub effort: Option<String>,
     pub identity: Value,
     pub store_identity: Value,
+    pub config_layers: ConfigFiles,
     pub home: protocol::WorkspaceStamp,
 }
 
@@ -24,6 +35,17 @@ pub fn directory(path: &Path) -> Result<protocol::WorkspaceStamp> {
     })
 }
 
+fn credential_names(defaults: &[&str], setting: &str) -> BTreeSet<String> {
+    let configured = std::env::var(setting).unwrap_or_default();
+    defaults
+        .iter()
+        .copied()
+        .chain(configured.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 // Authentication fields and volatile loopback transport ports are not identities.
 fn endpoint(value: &Value) -> Option<Value> {
     let url = Url::parse(value.as_str()?).ok()?;
@@ -33,11 +55,27 @@ fn endpoint(value: &Value) -> Option<Value> {
         Host::Ipv6(ip) => ip.is_loopback(),
         Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
     };
-    // These query parameters select a provider deployment or API contract.
-    // Other values may carry transport credentials.
+    let credentials = credential_names(
+        &[
+            "key",
+            "api_key",
+            "api-key",
+            "access_token",
+            "token",
+            "signature",
+            "sig",
+            "password",
+            "x-amz-signature",
+            "x-amz-credential",
+            "x-amz-security-token",
+            "x-amz-date",
+            "x-amz-expires",
+        ],
+        "TEND_ROUTER_CREDENTIAL_QUERY_PARAMS",
+    );
     let mut routing: Vec<_> = url
         .query_pairs()
-        .filter(|(key, _)| matches!(key.as_ref(), "api-version" | "deployment" | "region"))
+        .filter(|(name, _)| !credentials.contains(&name.to_ascii_lowercase()))
         .collect();
     routing.sort();
     Some(json!([
@@ -69,13 +107,35 @@ impl Client {
         tools: &[Value],
         model: Option<&str>,
         effort: Option<&str>,
+        pinned: Option<&ConfigFiles>,
     ) -> Result<RouterSession> {
-        let response = self.call("config/read", json!({"includeLayers":false,"cwd":cwd}))?;
+        let response = self.call("config/read", json!({"includeLayers":true,"cwd":cwd}))?;
         let config = &response["config"];
         ensure!(
             config.is_object(),
             "Router App Server did not return its effective config"
         );
+        let mut config_layers = std::collections::BTreeMap::new();
+        for layer in response["layers"].as_array().into_iter().flatten() {
+            let source = &layer["name"];
+            let path = source["file"].as_str().map(PathBuf::from).or_else(|| {
+                source["dotCodexFolder"]
+                    .as_str()
+                    .map(|p| Path::new(p).join("config.toml"))
+            });
+            if let Some(path) = path
+                && path.is_absolute()
+                && layer["disabledReason"].is_null()
+            {
+                match read_source(&path, pinned) {
+                    Ok(bytes) => {
+                        config_layers.insert(path, bytes);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e).context("read native Router configuration layer"),
+                }
+            }
+        }
         let mut model = model.or(config["model"].as_str()).map(str::to_owned);
         let mut effort = effort
             .or(config["model_reasoning_effort"].as_str())
@@ -103,9 +163,10 @@ impl Client {
         // The native API overrides developer_instructions with developerInstructions.
         // Preserve the complete configured base text, including file-backed instructions.
         if let Some(path) = config["model_instructions_file"].as_str() {
-            start["baseInstructions"] = json!(
-                std::fs::read_to_string(cwd.join(path)).context("read Router base instructions")?
-            );
+            let path = cwd.join(path);
+            let bytes = read_source(&path, pinned).context("read Router base instructions")?;
+            start["baseInstructions"] = json!(std::str::from_utf8(&bytes)?);
+            config_layers.insert(path, bytes);
         } else if let Some(base) = config["instructions"].as_str() {
             start["baseInstructions"] = json!(base);
         }
@@ -141,7 +202,8 @@ impl Client {
             config["experimental_thread_store"],
             endpoint(&config["experimental_thread_store_endpoint"])
         ]);
-        let capabilities = self.router_capabilities(config, cwd)?;
+        let capabilities =
+            self.router_capabilities(config, cwd, &home.path, pinned, &mut config_layers)?;
         // Forward effective policy on both start and resume. Restricted processes
         // already have server-enforced overrides in their start parameters.
         // config/read includes null placeholders for unset native feature tables.
@@ -212,25 +274,26 @@ impl Client {
         // Keep actual transport values in memory, and only compare public routing
         // selectors. Tokens, cookies and opaque vendor credentials are never
         // included in the persistent compatibility digest.
+        let credentials = credential_names(
+            &[
+                "authorization",
+                "proxy-authorization",
+                "cookie",
+                "api-key",
+                "x-api-key",
+                "x-auth-token",
+                "x-goog-api-key",
+                "ocp-apim-subscription-key",
+            ],
+            "TEND_ROUTER_CREDENTIAL_HEADERS",
+        );
         let mut routes = std::collections::BTreeMap::new();
         for field in ["http_headers", "env_http_headers"] {
             if let Some(headers) = settings[field].as_object() {
                 start["config"]["model_providers"][provider][field] = json!(headers);
                 for (name, value) in headers {
                     let name = name.to_ascii_lowercase();
-                    if matches!(
-                        name.rsplit('-').next(),
-                        Some(
-                            "deployment"
-                                | "region"
-                                | "project"
-                                | "organization"
-                                | "tenant"
-                                | "workspace"
-                                | "route"
-                                | "version"
-                        )
-                    ) {
+                    if !credentials.contains(&name) {
                         let value = if field == "env_http_headers" {
                             value
                                 .as_str()
@@ -239,7 +302,10 @@ impl Client {
                         } else {
                             Some(value.clone())
                         };
-                        routes.insert(name, value);
+                        let digest = value.map(|v| {
+                            format!("{:x}", sha2::Sha256::digest(v.to_string().as_bytes()))
+                        });
+                        routes.insert(name, digest);
                     }
                 }
             }
@@ -273,8 +339,14 @@ impl Client {
             effort,
             identity,
             store_identity,
+            config_layers,
             home,
         })
+    }
+
+    pub fn select_prepared_router_thread(&mut self, id: &str, rollout: Option<PathBuf>) {
+        self.work_rollout = rollout.map(|p| (id.to_owned(), p));
+        self.rollout_fresh = true;
     }
 
     pub fn start_router_session(&mut self, session: &RouterSession) -> Result<String> {
@@ -309,7 +381,14 @@ impl Client {
         }
     }
 
-    fn router_capabilities(&mut self, config: &Value, cwd: &Path) -> Result<Value> {
+    fn router_capabilities(
+        &mut self,
+        config: &Value,
+        cwd: &Path,
+        home: &Path,
+        pinned: Option<&ConfigFiles>,
+        files: &mut ConfigFiles,
+    ) -> Result<Value> {
         // Query only catalogues provided by this native configuration. Capture
         // contracts and installed versions, excluding transport auth and status.
         let mut plugins = std::collections::BTreeMap::new();
@@ -352,13 +431,19 @@ impl Client {
                         let path = skill["path"]
                             .as_str()
                             .context("missing enabled skill path")?;
-                        let body = std::fs::read(path).context("read enabled Router skill")?;
+                        let path = Path::new(path);
+                        let body =
+                            read_source(path, pinned).context("read enabled Router skill")?;
+                        let hash = format!("{:x}", sha2::Sha256::digest(&body));
+                        if path.starts_with(home) || path.starts_with(cwd) {
+                            files.insert(path.to_owned(), body);
+                        }
                         let key = serde_json::to_string(&(
                             &skill["scope"],
                             &skill["pluginId"],
                             &skill["name"],
                         ))?;
-                        skills.insert(key, format!("{:x}", sha2::Sha256::digest(body)));
+                        skills.insert(key, hash);
                     }
                 }
             }

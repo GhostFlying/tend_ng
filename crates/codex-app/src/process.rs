@@ -182,7 +182,7 @@ pub fn supervise_command(command: &mut Command) -> Result<std::process::ExitStat
     Ok(status)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ProcessIdentity {
     pub pid: u32,
     pub started_at: String,
