@@ -1070,6 +1070,72 @@ mod tests {
     }
 
     #[test]
+    fn token_usage_contract_is_explicit_in_project_guidance() {
+        let convention = include_str!("../../../AGENTS.md");
+        for rule in [
+            "Token 用量是个人参考面板",
+            "保留原始用量记录",
+            "不补零",
+            "汇总必须能从原始记录重算",
+            "允许短时滞后",
+            "用户可见错误",
+            "仅靠现有原始数据重算不够",
+            "docs/token-usage.md",
+        ] {
+            assert!(
+                convention.contains(rule),
+                "project convention omitted the token usage rule: {rule}"
+            );
+        }
+
+        let contract = include_str!("../../../docs/token-usage.md");
+        for heading in [
+            "## 原始记录",
+            "## 汇总与重算",
+            "## 新增持久状态",
+            "## 评审检查",
+        ] {
+            assert!(
+                contract.contains(heading),
+                "token usage contract omitted the section: {heading}"
+            );
+        }
+        for rule in [
+            "不得用零补齐未知字段",
+            "所有用户可见汇总必须能从保留的原始记录重算",
+            "允许短时落后",
+            "新增持久汇总、物化缓存、快照、计数器或其他跨请求持久状态",
+            "用户可见错误",
+            "仅靠现有原始数据在读取时重算不够",
+            "已有持久投影不因本契约迁移、删除或重写",
+        ] {
+            assert!(
+                contract.contains(rule),
+                "token usage contract omitted the rule: {rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_usage_review_gate_reaches_the_review_prompt() {
+        let (instructions, _) = instructions_and_tools("review", AgentRole::Review, Some("parent"));
+        for rule in [
+            "personal reference panel",
+            "raw usage records",
+            "unknown or incomplete coverage",
+            "recomputable from raw records",
+            "short lag",
+            "user-visible error",
+            "recomputation from existing raw records is insufficient",
+        ] {
+            assert!(
+                instructions.contains(rule),
+                "review prompt omitted the token usage rule: {rule}"
+            );
+        }
+    }
+
+    #[test]
     fn rebase_review_guidance_covers_each_required_decision() {
         let guidance = include_str!("../../../docs/roles/rebase-review.md");
         for rule in [
