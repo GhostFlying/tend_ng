@@ -328,6 +328,7 @@ impl Store {
                     repo_ids: vec![],
                     record_only: false,
                     create_feishu_group: false,
+                    create_telegram_topic: false,
                 },
             )? {
                 Admission::Created(receipt) => (receipt.issue_id, receipt.short_number),

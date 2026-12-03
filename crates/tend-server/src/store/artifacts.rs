@@ -230,6 +230,8 @@ impl Store {
                 )?;
             }
         }
+        // Publish availability before waking the outbound workers, including
+        // Telegram report parts that were waiting for this original.
         super::board::commit(tx)?;
         Ok(())
     }

@@ -256,6 +256,8 @@ pub(super) fn answer_task(
 pub(super) fn project_owner_answer(db: &Connection, input: &mut IssueInput) -> Result<()> {
     let IssueInputCause::AttentionAnswered {
         user_source,
+        user_message_id,
+        user_text,
         approval,
         ..
     } = &mut input.cause
@@ -290,6 +292,25 @@ pub(super) fn project_owner_answer(db: &Connection, input: &mut IssueInput) -> R
             })
         })
         .optional()?;
+    if user_source.is_none()
+        && let Some((local, text)) = db
+            .query_row(
+                "SELECT f.local_id,m.text FROM telegram_issue_reactions x
+             JOIN telegram_issue_inbox f ON f.issue=x.issue AND f.provider_id=x.message AND f.owner
+             JOIN issue_attention_replies r ON r.input_id=x.input_id AND r.operation_id=f.local_id
+             JOIN issue_messages m ON m.id=f.local_id AND m.issue_id=r.scope_issue_id
+             JOIN attentions a ON a.answer_input_id=r.input_id AND a.answer=m.text
+             WHERE x.input_id=?",
+                [&input.input_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+    {
+        let mut message = super::issue_chat::message(db, &local)?;
+        *user_source = super::telegram_topics::message_source(db, &mut message)?;
+        *user_message_id = Some(local);
+        *user_text = Some(text);
+    }
     if user_source.is_none() {
         // Legacy Feishu answers shared the local message ID as operation ID.
         // Require the original owner's message, exact quote and scope, not a

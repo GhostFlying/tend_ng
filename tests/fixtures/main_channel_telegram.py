@@ -4,19 +4,41 @@ from email.parser import BytesParser
 from email.policy import default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from threading import Event, Thread
+from threading import Condition, Event, Thread
 import time
 
 
 class Telegram:
     def __init__(self):
         self.updates = []
+        self.updated = Condition()
+        self.forum = -1001234567890
+        self.topics = {}
+        self.topic_calls = []
+        self.topic_create_gate = None
+        self.topic_state_errors = {}
+        self.room_reactions = []
+        self.edits = []
+        self.polling = 0
+        self.max_polling = 0
+        self.drop_text_once = set()
+        self.reject_text_once = set()
+        self.reply_failures = {}
+        self.reject_edits = set()
+        self.hold_settlement = set()
+        self.settlement_attempts = []
+
         self.sent = []
         self.requests = []
         self.album_outcomes = {}
         self.rejected_photos = set()
         self.initial_text = {}
         self.resources = {}
+        self.file_failures = {}
+        self.file_requests = []
+        self.file_gates = {}
+        self.reported_file_sizes = {}
+        self.forum_owner = {"status": "member"}
         self.reactions = []
         self.hold_reaction_on = None
         self.reaction_started = Event()
@@ -26,12 +48,27 @@ class Telegram:
     def input(self, message_id, **fields):
         message = {"message_id": message_id, "date": int(time.time()), "chat": {"type": "private", "id": 42},
                    "from": {"id": 42, "is_bot": False}, **fields}
-        self.updates.append({"update_id": len(self.updates) + 1, "message": message})
+        self.update(message=message)
+
+    def update(self, **fields):
+        with self.updated:
+            self.updates.append({"update_id": len(self.updates) + 1, **fields})
+            self.updated.notify_all()
+
+    def room_input(self, chat, message_id, *, thread=None, owner=True, **fields):
+        self.input(message_id, chat={"id": chat, "type": "supergroup"},
+                   **{"from": {"id": 42 if owner else 56, "is_bot": False, "first_name": "Fixture"}},
+                   **({"message_thread_id": thread, "is_topic_message": True} if thread else {}), **fields)
 
     def approve(self, message, version):
+        self.click(message, f"tend:approve:{version}")
+
+    def click(self, message, data="tend:new_issue", query=None):
         event = {"id": str(len(self.updates) + 1), "from": {"id": 42, "is_bot": False},
-                 "message": message, "data": f"tend:approve:{version}"}
-        self.updates.append({"update_id": len(self.updates) + 1, "callback_query": event})
+                 "message": message, "data": data}
+        if query is not None:
+            event["id"] = query
+        self.update(callback_query=event)
 
 
 @contextmanager
@@ -57,11 +94,19 @@ def telegram():
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def published(self, fields, group=None):
             result = {"message_id": 1000 + len(state.sent), "date": int(time.time()),
-                      "chat": {"id": 42, "type": "private"}, "from": {"id": 123, "is_bot": True}}
+                      "chat": {"id": int(fields.get("chat_id", 42)), "type": "private"},
+                      "from": {"id": 123, "is_bot": True}}
+            if result["chat"]["id"] < 0:
+                result["chat"]["type"] = "supergroup"
+            if "message_thread_id" in fields:
+                result["message_thread_id"] = int(fields["message_thread_id"])
             if group is not None:
                 result["media_group_id"] = group
             state.initial_text[result["message_id"]] = fields.get("text") or fields.get("rich_message", {}).get("markdown")
@@ -85,27 +130,92 @@ def telegram():
                 result = {"id": 123, "username": "fixture_bot", "is_bot": True}
             elif method == "getWebhookInfo":
                 result = {"url": "", "pending_update_count": 0, "has_custom_certificate": False}
+            elif method == "getChat":
+                assert fields["chat_id"] == state.forum
+                result = {"id": state.forum, "type": "supergroup", "is_forum": True}
+            elif method == "getChatMember":
+                assert fields["chat_id"] == state.forum
+                result = state.forum_owner if fields["user_id"] == 42 else {
+                    "status": "administrator", "can_manage_topics": True}
             elif method == "getUpdates":
                 offset = int(fields.get("offset", 0))
-                result = [r for r in state.updates if r["update_id"] >= offset][:int(fields.get("limit", 100))]
+                with state.updated:
+                    state.polling += 1
+                    state.max_polling = max(state.max_polling, state.polling)
+                    try:
+                        state.updated.wait_for(lambda: any(r["update_id"] >= offset for r in state.updates),
+                                               timeout=fields.get("timeout", 0))
+                        result = [r for r in state.updates if r["update_id"] >= offset][:int(fields.get("limit", 100))]
+                    finally:
+                        state.polling -= 1
+            elif method == "createForumTopic":
+                assert fields["chat_id"] == state.forum
+                name = fields["name"]
+                assert 0 < len(name) <= 128
+                thread = 10 + len(state.topics)
+                state.topics[thread] = {"name": name, "closed": False}
+                state.topic_calls.append((method, thread, name))
+                if state.topic_create_gate is not None:
+                    assert state.topic_create_gate.wait(20), "test did not release the create receipt"
+                result = {"message_thread_id": thread, "name": name}
+            elif method in {"editForumTopic", "closeForumTopic", "reopenForumTopic"}:
+                assert fields["chat_id"] == state.forum
+                thread = fields["message_thread_id"]
+                topic = state.topics[thread]
+                value = fields.get("name")
+                state.topic_calls.append((method, thread, value))
+                if method == "editForumTopic":
+                    assert 0 < len(value) <= 128
+                    topic["name"] = value
+                else:
+                    topic["closed"] = method == "closeForumTopic"
+                result = True
+                if (error := state.topic_state_errors.pop((method,thread),None)):
+                    self.response(400, {"ok":False,"error_code":400,"description":error})
+                    return
+            elif method == "pinChatMessage":
+                assert fields["chat_id"] == state.forum and fields["disable_notification"] is True
+                assert any(m["message_id"] == fields["message_id"] for m, _ in state.sent)
+                state.topic_calls.append((method, fields["message_id"], None))
+                result = True
             elif method == "setMessageReaction":
-                assert fields["chat_id"] == 42
+                assert fields["chat_id"] == 42 or fields["chat_id"] < 0
                 reaction = fields["reaction"]
                 assert reaction in ([], [{"type": "emoji", "emoji": "👀"}])
                 target = fields["message_id"]
                 if target == state.hold_reaction_on and reaction:
                     state.reaction_started.set()
                     assert state.release_reaction.wait(timeout=45)
-                state.reactions.append((target, bool(reaction)))
+                if fields["chat_id"] == 42:
+                    state.reactions.append((target, bool(reaction)))
+                state.room_reactions.append((fields["chat_id"], target, bool(reaction)))
                 result = True
             elif method == "getFile":
                 key = fields["file_id"]
-                result = {"file_id": key, "file_path": key, "file_size": len(state.resources[key])}
+                state.file_requests.append(key)
+                if gate := state.file_gates.get(key):
+                    assert gate.wait(timeout=15), key
+                if key not in state.resources and key in state.file_failures:
+                    code = state.file_failures[key]
+                    self.response(code, {"ok":False,"error_code":code,
+                                         "description":"wrong file_id or the file is temporarily unavailable"})
+                    return
+                result = {"file_id": key, "file_path": key,
+                          "file_size": state.reported_file_sizes.get(key, len(state.resources[key]))}
             elif method == "answerCallbackQuery":
                 result = True
             elif method == "editMessageText":
-                assert int(fields["chat_id"]) == 42
+                if fields.get("text") in {"本轮已结束", "已更新报告"}:
+                    state.settlement_attempts.append(fields["message_id"])
+                    if fields["message_id"] in state.hold_settlement:
+                        self.response(429, {"ok":False,"error_code":429,"description":"Too Many Requests"})
+                        return
+                if fields["message_id"] in state.reject_edits:
+                    self.response(400, {"ok":False,"error_code":400,"description":"message to edit not found"})
+                    return
+                state.edits.append(fields.copy())
                 [(result, previous)] = [(m, f) for m, f in state.sent if m["message_id"] == fields["message_id"]]
+                assert result["chat"]["id"] == int(fields["chat_id"])
                 previous.pop("rich_message", None)
                 previous.pop("text", None)
                 previous.update(fields)
@@ -117,7 +227,26 @@ def telegram():
                     self.response(429, {"ok": False, "error_code": 429, "description": "Too Many Requests",
                                         "parameters": {"retry_after": 1}})
                     return
-                assert int(fields["chat_id"]) == 42, fields
+                assert int(fields["chat_id"]) == 42 or int(fields["chat_id"]) < 0, fields
+                reply_parameters = fields.get("reply_parameters", {})
+                if isinstance(reply_parameters, str):
+                    reply_parameters = json.loads(reply_parameters)
+                reply = reply_parameters.get("message_id")
+                if code := state.reply_failures.get((int(fields["chat_id"]), reply)):
+                    self.response(code, {"ok":False,"error_code":code,
+                                         "description":"message to reply not found" if code == 400 else "Too Many Requests"})
+                    return
+                if int(fields["chat_id"]) == state.forum and "message_thread_id" in fields:
+                    topic = state.topics[int(fields["message_thread_id"])]
+                    if topic["closed"]:
+                        self.response(400, {"ok":False,"error_code":400,"description":"TOPIC_CLOSED"})
+                        return
+                text = fields.get("text") or fields.get("rich_message", {}).get("markdown", "")
+                for needle in tuple(state.reject_text_once):
+                    if needle in text:
+                        state.reject_text_once.remove(needle)
+                        self.response(400, {"ok":False,"error_code":400,"description":"fixture progress rejected"})
+                        return
                 if method == "sendMediaGroup":
                     media = json.loads(fields["media"])
                     assert 2 <= len(media) <= 10
@@ -161,6 +290,12 @@ def telegram():
                         self.response(400, {"ok": False, "error_code": 400})
                         return
                     result = self.published(fields)
+                    text = state.initial_text[result["message_id"]] or ""
+                    for needle in tuple(state.drop_text_once):
+                        if needle in text:
+                            state.drop_text_once.remove(needle)
+                            self.close_connection = True
+                            return
             else:
                 raise AssertionError(method)
             self.response(200, {"ok": True, "result": result})

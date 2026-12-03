@@ -15,6 +15,8 @@ pub(crate) struct DispatchRequest {
     pub category: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub create_feishu_group: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub create_telegram_topic: bool,
     #[serde(flatten)]
     pub work: DispatchIssue,
 }
@@ -32,8 +34,14 @@ impl DispatchRequest {
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or(false);
+        let create_telegram_topic = fields
+            .remove("create_telegram_topic")
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or(false);
         Ok(Self {
             create_feishu_group,
+            create_telegram_topic,
             category: category.filter(|value| value != "issue-router"),
             work: DispatchIssue::deserialize(serde_json::Value::Object(fields))?,
         })
@@ -184,6 +192,9 @@ impl Store {
         if dispatch.create_feishu_group && !super::feishu_groups::enabled(&tx)? {
             return Err(super::feishu_groups::Unavailable.into());
         }
+        if dispatch.create_telegram_topic && !super::telegram_topics::enabled(&tx)? {
+            return Err(super::telegram_topics::Unavailable.into());
+        }
         if record_only {
             // A backlog record has no Task yet. Check enablement on explicit start.
             protocol::admitted_agent_category(
@@ -232,6 +243,9 @@ impl Store {
         }
         if dispatch.create_feishu_group {
             super::feishu_realtime::request_group(&tx, &issue_id, &operation_id)?;
+        }
+        if dispatch.create_telegram_topic {
+            super::telegram_topics::request_topic(&tx, &issue_id)?;
         }
         let result = receipt(&tx, &operation_id)?;
         super::board::commit(tx)?;

@@ -596,6 +596,41 @@ impl Foreground {
                     }
                 })
             }
+            Issue(issue, I::TelegramTopicStatus) => {
+                Ok(match store.issue_telegram_topic(issue)? {
+                    Some(status) => (200, status),
+                    None => api_error(404, "Issue not found"),
+                })
+            }
+            Issue(issue, I::ChangeTelegramTopic) => {
+                let Some(bytes) = request_bytes(request)? else {
+                    return Ok(api_error(413, "request too large"));
+                };
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Command {
+                    operation_id: String,
+                    action: String,
+                }
+                let Ok(command) = serde_json::from_slice::<Command>(&bytes) else {
+                    return Ok(api_error(400, "invalid Telegram topic command"));
+                };
+                if !protocol::valid_id(&command.operation_id)
+                    || !matches!(command.action.as_str(), "create" | "stop")
+                {
+                    return Ok(api_error(400, "invalid Telegram topic operation or action"));
+                }
+                let result =
+                    store.change_telegram_topic(issue, &command.operation_id, &command.action)?;
+                Ok((
+                    if result.get("error").is_some() {
+                        409
+                    } else {
+                        200
+                    },
+                    result,
+                ))
+            }
             Issue(issue, I::GroupStatus) => Ok(match store.group_status(issue)? {
                 Some(status) => (200, status),
                 None => api_error(404, "Issue not found"),
@@ -708,6 +743,7 @@ impl Foreground {
                     let mut value = serde_json::to_value(issue)?;
                     value["schedules"] = json!(store.schedules(Some(issue_id))?);
                     value["feishu_group"] = store.issue_group_view(issue_id)?;
+                    store.include_telegram_topic(issue_id, &mut value)?;
                     if query == "agent_roster=1" {
                         value["agent_roster"] = json!({
                             "runners": store.agent_preview_roster()?,
@@ -863,12 +899,19 @@ impl Foreground {
             Issue(issue_id, I::Detail) => {
                 if query == "include=reports" {
                     return Ok(match store.issue_with_reports(issue_id)? {
-                        Some(issue) => (200, issue),
+                        Some(mut issue) => {
+                            store.include_telegram_topic(issue_id, &mut issue)?;
+                            (200, issue)
+                        }
                         None => api_error(404, "issue not found"),
                     });
                 }
                 Ok(match store.issue(issue_id)? {
-                    Some(issue) => (200, serde_json::to_value(issue)?),
+                    Some(issue) => {
+                        let mut body = serde_json::to_value(issue)?;
+                        store.include_telegram_topic(issue_id, &mut body)?;
+                        (200, body)
+                    }
                     None => api_error(404, "issue not found"),
                 })
             }

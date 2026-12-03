@@ -73,6 +73,78 @@ fn count(db: &Connection, sql: &str) -> Result<i64> {
     Ok(db.query_row(sql, [], |r| r.get(0))?)
 }
 
+#[test]
+fn private_in_memory_stores_do_not_share_room_fences() -> Result<()> {
+    let first = Store::test_fixture(Path::new(":memory:"))?;
+    let second = Store::test_fixture(Path::new(":memory:"))?;
+    let room = first.group_room_fence("oc_test");
+    let _title = room.lock().unwrap();
+    assert!(binding_room_busy(&first.db, "oc_test"));
+    assert!(!binding_room_busy(&second.db, "oc_test"));
+    Ok(())
+}
+
+#[test]
+fn ordinary_progress_fences_assigned_review_steers_only_during_live_runs() -> Result<()> {
+    let (store, _) = setup()?;
+    let db = &store.db;
+    db.execute_batch(
+        r#"
+        INSERT INTO task_runs(id,assignment_id,task_id,observation) VALUES
+            ('run','assign','task','{"phase":{"state":"started"}}'),('other','assign','task','{}');
+        INSERT INTO issue_inputs(id,task_id,payload,run_id) VALUES
+            ('deferred','task','{}',NULL),('ordinary','task','{}','run');
+        INSERT INTO issue_review_routes(source,native_input) VALUES('deferred','deferred');
+    "#,
+    )?;
+    let visible = || {
+        db.query_row(
+            &format!(
+                "SELECT {} FROM task_runs r WHERE r.id='run'",
+                review::ordinary_progress("r.id")
+            ),
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    assert!(visible()?); // No consumed inputs on initial runs.
+    db.execute(
+        r#"UPDATE task_runs SET observation=json_set(observation,'$.input_ids',json('["ordinary"]')) WHERE id='run'"#,
+        [],
+    )?;
+    assert!(visible()?); // A queued but unassigned review input does not restrict the Run.
+    db.execute(
+        "INSERT INTO issue_input_steers(input_id,run_id) VALUES('deferred','run')",
+        [],
+    )?;
+    assert!(!visible()?); // Commentary can arrive before the assigned steer receipt.
+    db.execute(
+        "UPDATE issue_inputs SET run_id='other' WHERE id='deferred'",
+        [],
+    )?;
+    assert!(visible()?); // The input now belongs to a different Run.
+    db.execute(
+        "UPDATE issue_inputs SET run_id=NULL WHERE id='deferred'",
+        [],
+    )?;
+    db.execute("UPDATE task_runs SET observation=json_set(observation,'$.phase.state','stopped') WHERE id='run'", [])?;
+    assert!(visible()?); // An unconsumed steer does not suppress the ordinary final.
+    db.execute_batch(
+        "UPDATE issue_input_steers SET receipt_id='ack';
+        UPDATE issue_inputs SET run_id='run' WHERE id='deferred';",
+    )?;
+    assert!(!visible()?); // A confirmed steer still scopes the stopped Run.
+    db.execute_batch(
+        r#"
+        DELETE FROM issue_input_steers;
+        UPDATE task_runs SET observation='{"input_ids":["deferred"]}' WHERE id='run';
+        INSERT INTO issue_input_steers(input_id,run_id,receipt_id) VALUES('ordinary','run','ack');
+    "#,
+    )?;
+    assert!(!visible()?); // An ordinary steer cannot un-scope a review Run.
+    Ok(())
+}
+
 fn verified_mention(store: &mut Store, chat: &str, id: &str, text: &str) -> Result<()> {
     use crate::store::group_source::{Group, Mention};
     store.accept_group_mention(
@@ -2056,6 +2128,7 @@ fn backlog_restores_provider_order_without_extending_the_fixed_batch_window() ->
         repo_ids: vec![],
         record_only: true,
         create_feishu_group: true,
+        create_telegram_topic: false,
     })?
     else {
         panic!("recorded Issue was not admitted");

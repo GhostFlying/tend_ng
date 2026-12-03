@@ -53,6 +53,8 @@ pub enum Issue<'a> {
     Detail,
     GroupStatus,
     ChangeGroup,
+    TelegramTopicStatus,
+    ChangeTelegramTopic,
     MethodNotAllowed,
     Schedules,
     ScheduleHistory(&'a str),
@@ -192,6 +194,8 @@ impl<'a> User<'a> {
                         );
                     }
                     ["messages"] => (I::MethodNotAllowed, false),
+                    ["telegram-topic"] if get => return (Issue(id, I::TelegramTopicStatus), false),
+                    ["telegram-topic"] => (I::ChangeTelegramTopic, post),
                     ["feishu-group"] if get => return (Issue(id, I::GroupStatus), false),
                     ["feishu-group"] => (I::ChangeGroup, post),
                     ["overview"] => (I::Overview, get),

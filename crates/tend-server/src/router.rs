@@ -38,6 +38,7 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     "Do not produce delivery files on the Server or substitute a description, a local path, or an inline link for the original. Ask the Owner to submit the file with tend_submit_artifact and return its file ID in tend_report_result. Only if the work actually needs native image generation, include image_gen in required_capabilities. A PNG or visual design alone can be drawn or rendered and does not require image_gen. If a required capability has no candidate in the chosen category, keep the request pending and state the constraint truthfully. ",
     "If you choose to handle time-consuming work yourself for a direct Main Chat user request, call tend_publish_progress before starting the multi-step tool work. ",
     "Publish one concise, concrete sentence in the user's language about what you will check or do. Do not rely on native commentary, publish reasoning, or send a progress message for an ordinary direct answer. ",
+    "Set create_telegram_topic=true when the user requests a dedicated Telegram topic for new work. ",
     "Use tend_dispatch_issue to assign project work. Its receipt tells you the current assignment status. ",
     "When the user asks for a new Issue with a Feishu group, set create_feishu_group=true in that dispatch. Report the pending group status or confirmed link, without asking them to choose a repository unless the work needs it. ",
     "When one person can deliver the outcome, explicitly set an appropriate Work category so the Work Agent owns the original top-level Issue and Task. Use the category decision context for this input and its stable IDs, not display names. Do not switch categories automatically when an explicitly requested category has no candidate. ",
@@ -115,6 +116,7 @@ fn dispatch_tool(name: &str, description: &str) -> Value {
                 "objective": { "type": "string" },
                 "category": { "type": "string", "description": "Stable top-level category ID from this input's category decision context." },
                 "repo_ids": { "type": "array", "items": { "type": "string" } },
+                "create_telegram_topic": { "type": "boolean", "description": "Request a dedicated Telegram forum topic in the same transaction when the user asks for one." },
                 "create_feishu_group": { "type": "boolean", "description": "Request a dedicated Feishu group in the same transaction when the user asks for one." },
                 "agent": {"type":"object","properties":{"id":{"type":"string"},"runner_id":{"type":"string"}},
                           "required":["id","runner_id"],"additionalProperties":false},
@@ -303,6 +305,10 @@ fn router_tools(chat: &str) -> Vec<Value> {
             "Queue a top-level Issue now and return its durable Issue, Task, and operation identities.",
         ),
         dispatch_tool(
+            "tend_create_issue",
+            "Create and dispatch a new Issue, optionally with a dedicated Telegram topic.",
+        ),
+        dispatch_tool(
             "tend_record_issue",
             "Record an Issue for later without creating an execution Task.",
         ),
@@ -372,7 +378,7 @@ fn router_tools(chat: &str) -> Vec<Value> {
             }
             if matches!(
                 tool["name"].as_str(),
-                Some("tend_dispatch_issue" | "tend_record_issue")
+                Some("tend_dispatch_issue" | "tend_create_issue" | "tend_record_issue")
             ) {
                 tool["inputSchema"]["properties"]["remaining_after"] = json!({
                     "type":"array", "items":{"type":"string"}, "minItems":1,
@@ -902,7 +908,9 @@ impl TurnHandler for DispatchHandler<'_> {
                     "No dispatch with that operation ID belongs to this Chat input",
                 )
             }
-            "tend_dispatch_issue" | "tend_record_issue" => self.dispatch(&call),
+            "tend_dispatch_issue" | "tend_create_issue" | "tend_record_issue" => {
+                self.dispatch(&call)
+            }
             "tend_publish_progress" => {
                 let Some(text) = call.arguments["text"]
                     .as_str()
@@ -1188,7 +1196,10 @@ impl DispatchHandler<'_> {
                 result,
                 "Dispatch call does not match its saved origin or intent",
             ),
-            Err(error) if error.is::<crate::store::feishu_groups::Unavailable>() => {
+            Err(error)
+                if error.is::<crate::store::feishu_groups::Unavailable>()
+                    || error.is::<crate::store::telegram_topics::Unavailable>() =>
+            {
                 Ok(tool_error(&error.to_string()))
             }
             Err(error) => match error.downcast::<crate::store::categories::Unavailable>() {
@@ -1211,6 +1222,7 @@ impl DispatchHandler<'_> {
         };
         let mut body = serde_json::to_value(&result)?;
         self.store.include_issue_group(issue, &mut body)?;
+        self.store.include_telegram_topic(issue, &mut body)?;
         Ok(ToolOutput {
             success: true,
             body,

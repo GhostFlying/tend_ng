@@ -35,17 +35,17 @@ impl Store {
         {
             return Ok(());
         }
-        let existing: Option<String> = tx
+        let existing: Option<(String, bool)> = tx
             .query_row(
-                "SELECT b.id FROM issue_group_bindings b
+                "SELECT b.id,b.state='pending' FROM issue_group_bindings b
              WHERE b.chat_id=? AND b.review_url IS NULL
                AND (b.state='active' OR (b.state='pending' AND EXISTS(
                     SELECT 1 FROM issue_group_origins g WHERE g.binding=b.id)))",
                 [&group.chat],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(binding) = existing {
+        if let Some((binding, pending)) = existing {
             if !profile_matches(
                 &tx,
                 &binding,
@@ -58,10 +58,15 @@ impl Store {
             // Only a recorded external origin can resume here, after the same
             // application, owner and Bot have been verified. Pending manual
             // binds still require the polling worker's group_check.
-            tx.execute(
-                "UPDATE issue_group_bindings SET state='active' WHERE id=? AND state='pending'",
-                [&binding],
-            )?;
+            if pending {
+                if super::feishu_groups::binding_room_busy(&tx, &group.chat) {
+                    bail!("Feishu room is busy, retry the binding");
+                }
+                tx.execute(
+                    "UPDATE issue_group_bindings SET state='active' WHERE id=? AND state='pending'",
+                    [&binding],
+                )?;
+            }
             Self::ingest_group_in_tx(
                 &tx,
                 &binding,
@@ -95,6 +100,9 @@ impl Store {
         {
             return Ok(());
         }
+        if super::feishu_groups::binding_room_busy(&tx, &group.chat) {
+            bail!("Feishu room is busy, retry the binding");
+        }
         let title = super::interactive_title(&m.text, "飞书群对话");
         let prompt = format!(
             concat!(
@@ -123,6 +131,7 @@ impl Store {
                 repo_ids: vec![],
                 record_only: false,
                 create_feishu_group: false,
+                create_telegram_topic: false,
             },
             |receipt| {
                 let issue_id = &receipt.issue_id;

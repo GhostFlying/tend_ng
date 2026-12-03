@@ -95,6 +95,10 @@ impl Store {
                     receipt.feishu_group =
                         Some(super::feishu_groups::status(tx, &receipt.issue_id, None)?);
                 }
+                if input.create_telegram_topic {
+                    receipt.telegram_topic =
+                        Some(super::telegram_topics::status(tx, &receipt.issue_id)?);
+                }
                 Admission::Created(receipt)
             } else {
                 Admission::Conflict
@@ -104,6 +108,11 @@ impl Store {
         if input.create_feishu_group && !super::feishu_groups::enabled(tx)? {
             return Ok(Admission::Invalid(
                 super::feishu_groups::Unavailable.to_string(),
+            ));
+        }
+        if input.create_telegram_topic && !super::telegram_topics::enabled(tx)? {
+            return Ok(Admission::Invalid(
+                super::telegram_topics::UNAVAILABLE.into(),
             ));
         }
         let catalogue = super::categories::read(tx)?;
@@ -182,6 +191,7 @@ impl Store {
         )?;
         let dispatch = work::DispatchRequest {
             create_feishu_group: input.create_feishu_group,
+            create_telegram_topic: input.create_telegram_topic,
             category: input.category.clone().filter(|id| id != "issue-router"),
             work,
         };
@@ -190,7 +200,12 @@ impl Store {
             .create_feishu_group
             .then(|| super::feishu_realtime::request_group(tx, &issue_id, &input.operation_id))
             .transpose()?;
+        let telegram_topic = input
+            .create_telegram_topic
+            .then(|| super::telegram_topics::request_topic(tx, &issue_id))
+            .transpose()?;
         let receipt = CreateIssueReceipt {
+            telegram_topic,
             feishu_group,
             short_number: tx.query_row(
                 "SELECT number FROM issue_short_numbers WHERE issue_id=?1",
@@ -337,6 +352,7 @@ mod tests {
             repo_ids: vec![],
             record_only: true,
             create_feishu_group: false,
+            create_telegram_topic: false,
         };
         let Admission::Created(recorded) =
             store.create_issue(input(format!("  \n {prompt}\n  "), Some(" ".into())))?
@@ -401,6 +417,7 @@ mod tests {
                 repo_ids: vec![],
                 record_only: true,
                 create_feishu_group: false,
+                create_telegram_topic: false,
             })?
             else {
                 panic!("expected fallback");

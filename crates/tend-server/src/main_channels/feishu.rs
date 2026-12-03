@@ -167,6 +167,7 @@ impl Feishu {
             }
             return Ok(IncomingKind::Unsupported {
                 reason: "请引用待批准消息，按显示的版本回复 /approve vN。".into(),
+                quote_original: false,
             });
         }
         match ty {
@@ -176,6 +177,7 @@ impl Feishu {
                     Err(err) if err.is::<super::DeliveryUnsupported>() => {
                         return Ok(IncomingKind::Unsupported {
                             reason: err.to_string(),
+                            quote_original: false,
                         });
                     }
                     Err(err) => return Err(err),
@@ -193,6 +195,7 @@ impl Feishu {
         }
         Ok(IncomingKind::Unsupported {
             reason: "飞书主会话支持文字、图片和文件。".into(),
+            quote_original: false,
         })
     }
 

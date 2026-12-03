@@ -61,7 +61,7 @@ fn plain(source: &str, links: bool) -> String {
 
 // Native rich formats also accept raw HTML, mentions and remote media. Web skips raw
 // HTML and shows the alt text for external images; files are delivered separately.
-fn channel_source(source: &str) -> String {
+pub(crate) fn channel_source(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut copied = 0;
     for (event, range) in parse(source).into_offset_iter() {

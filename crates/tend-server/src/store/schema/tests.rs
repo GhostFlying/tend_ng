@@ -386,6 +386,8 @@ fn retirement_settles_only_unconsumable_router_inputs_and_rejects_legacy_retry()
 
 #[test]
 fn realtime_groups_upgrade_preserves_bindings_and_outbox_receipts() -> Result<()> {
+    const FEISHU_REALTIME_VERSION: i64 = 110;
+    let migrations = &MIGRATIONS[..(FEISHU_REALTIME_VERSION - BASELINE) as usize];
     let mut db = Connection::open_in_memory()?;
     db.pragma_update(None, "foreign_keys", true)?;
     migrate(&mut db, &MIGRATIONS[..(109 - BASELINE) as usize])?;
@@ -399,8 +401,8 @@ fn realtime_groups_upgrade_preserves_bindings_and_outbox_receipts() -> Result<()
     )?;
 
     for _ in 0..2 {
-        migrate(&mut db, MIGRATIONS)?;
-        assert_eq!(version(&db)?, SCHEMA_VERSION);
+        migrate(&mut db, migrations)?;
+        assert_eq!(version(&db)?, FEISHU_REALTIME_VERSION);
         assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
         assert!(db.prepare("SELECT 1 FROM issue_group_bindings b JOIN issue_group_outbox o ON o.binding=b.id
             WHERE b.id='binding' AND b.chat_id='oc_previous' AND b.state='active' AND NOT b.single_human
@@ -415,7 +417,6 @@ fn realtime_groups_upgrade_preserves_bindings_and_outbox_receipts() -> Result<()
             assert!(!db.prepare(&format!("SELECT 1 FROM {table}"))?.exists([])?);
         }
     }
-    assert_eq!(SCHEMA_VERSION, 110);
     for (table, column) in [
         ("issue_group_entries", "notice_scan"),
         ("issue_group_progress", "negative_reads"),
@@ -483,5 +484,97 @@ fn unknown_versions_and_nonempty_unversioned_databases_keep_their_data() -> Resu
         );
         assert!(!db.table_exists(None, "chat_messages")?);
     }
+    Ok(())
+}
+
+#[test]
+fn fresh_topic_schema_has_no_room_or_provider_receipts() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert_eq!(version(&db)?, SCHEMA_VERSION);
+    for table in [
+        "telegram_forum",
+        "telegram_issue_topics",
+        "telegram_issue_entries",
+        "telegram_room_pending",
+        "telegram_room_notices",
+        "telegram_issue_progress",
+        "telegram_issue_parts",
+        "telegram_issue_reactions",
+        "issue_group_pending_owner_commands",
+    ] {
+        assert!(!db.prepare(&format!("SELECT 1 FROM {table}"))?.exists([])?);
+    }
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM pragma_table_info('telegram_room_pending')
+        WHERE name='awaiting_topic_until'"
+        )?
+        .exists([])?
+    );
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    Ok(())
+}
+
+#[test]
+fn pr3_topic_upgrade_preserves_existing_room_and_channel_receipts() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    db.execute_batch(
+        "
+        INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','preserve this message');
+        INSERT INTO issues(id,source_seq,title,objective) VALUES('root',1,'Original','objective');
+        INSERT INTO issue_group_bindings(id,issue_id,chat_id,state,creation_key)
+            VALUES('group','root','oc_group','active','create-key');
+        INSERT INTO issue_group_creation_attempts(key,owner,app,started)
+            VALUES('create-key','owner','app',18001);
+        INSERT INTO issue_group_operations(id,issue_id,action,chat,binding)
+            VALUES('old-bind','root','bind','oc_group','group');
+        INSERT INTO main_channel_bindings(id,platform,enabled,cursor)
+            VALUES('telegram:bot:user:user','telegram',1,'since:1:2:3');
+    ",
+    )?;
+    migrate(&mut db, MIGRATIONS)?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert_eq!(version(&db)?, SCHEMA_VERSION);
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM chat_messages WHERE id='source' AND text='preserve this message'"
+        )?
+        .exists([])?
+    );
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM issue_group_bindings WHERE id='group' AND chat_id='oc_group'
+        AND creation_key='create-key' AND synced_title IS NULL"
+        )?
+        .exists([])?
+    );
+    assert!(db.prepare("SELECT 1 FROM issue_group_creation_attempts WHERE key='create-key' AND started=18001 AND initial_title IS NULL")?.exists([])?);
+    assert!(db.prepare("SELECT 1 FROM issue_group_operations WHERE id='old-bind' AND binding='group' AND error IS NULL")?.exists([])?);
+    assert!(
+        !db.prepare("SELECT 1 FROM issue_group_pending_owner_commands")?
+            .exists([])?
+    );
+    assert!(
+        db.prepare("SELECT 1 FROM main_channel_bindings WHERE cursor='since:1:2:3'")?
+            .exists([])?
+    );
+    assert!(
+        !db.prepare("SELECT 1 FROM telegram_room_notices")?
+            .exists([])?
+    );
+    db.execute_batch(
+        "INSERT INTO telegram_room_notices(channel,event,chat,thread,reply_to,text)
+            VALUES('telegram:bot:user:user','room:-100222:42',-100222,7,42,'original');
+         INSERT OR IGNORE INTO telegram_room_notices(channel,event,chat,thread,reply_to,text)
+            VALUES('telegram:bot:user:user','room:-100222:42',-100222,7,42,'duplicate');",
+    )?;
+    assert_eq!(
+        db.query_row("SELECT text FROM telegram_room_notices", [], |r| r
+            .get::<_, String>(0))?,
+        "original"
+    );
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
     Ok(())
 }

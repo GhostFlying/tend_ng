@@ -1,0 +1,319 @@
+"""Verify title history, navigation and lifecycle on both dedicated room providers."""
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+from urllib.request import Request, urlopen
+
+from chat import wait_for
+from fixture_sql import sql
+from issue_feishu_groups import fixture_process_lifetime
+from telegram_issue_topics import Scenario, args_for_test, mention, telegram
+
+
+def check(s, tg):
+    # Real Feishu callbacks, with no Feishu private main-chat transport needed.
+    mr, expose_review_rooms = s.mock_cq(111)
+    groups = json.loads(s.feishu.read_text())
+    groups.update(app_id="cli_group", intake={"bot_open_id":"ou_tend","verification_token":"fixture-token"})
+    s.feishu.write_text(json.dumps(groups))
+    (s.root/"realtime-group-mode").touch()
+
+    def feishu_callback(chat, text):
+        moment = int(time.time()*1000)
+        event = {"schema":"2.0","header":{"event_type":"im.message.receive_v1","app_id":"cli_group",
+                 "token":"fixture-token","event_id":"fixture-external-room"},
+                 "event":{"sender":{"sender_id":{"open_id":"ou_owner"},"sender_type":"user"},"message":{
+                     "chat_id":chat,"chat_type":"group","message_id":"om_milestone_external",
+                     "create_time":str(moment),"message_type":"text",
+                     "content":json.dumps({"text":text}),
+                     "mentions":[{"key":"@_user_1","name":"Tend","id":{"open_id":"ou_tend"}}]}}}
+        req=Request(f"http://{s.address}/api/v1/feishu/group-events",data=json.dumps(event).encode(),
+                    headers={"Content-Type":"application/json"})
+        with urlopen(req,timeout=8) as res:
+            assert json.load(res)=={}
+
+    def feishu_binding(issue):
+        return wait_for(lambda:s.cli("issue","feishu-group",issue),
+                        lambda g:g["state"]=="active",timeout=12)
+
+    def both(prompt, backlog=False):
+        receipt = s.cli("issue","create",prompt,"--feishu-group","--telegram-topic","--category","implementation",
+                        *(["--backlog"] if backlog else []))
+        issue = receipt["issue_id"]
+        f,t = feishu_binding(issue),s.topic(issue)
+        return receipt,f["chat_id"],t["message_thread_id"]
+
+    def titles(chat, thread):
+        f = [(method, title) for method,title in sql(s.provider,
+             "SELECT method,name FROM title_history WHERE chat=? ORDER BY rowid",chat)]
+        t = [(method, title) for method, tid, title in tg.topic_calls if tid==thread
+             and method in {"createForumTopic","editForumTopic"}]
+        return f,t
+
+    def last(chat, thread, left, right=None):
+        right=left if right is None else right
+        return wait_for(lambda:titles(chat,thread),
+            lambda pair:all(rows and rows[-1][1]==want for rows,want in zip(pair,(left,right))),
+            timeout=12)
+
+    with s.start(feishu=True,github_cli="/bin/false",codebase_cli="/bin/false"):
+        task,chat,thread=both("TG milestones",backlog=True)
+        n,issue=task["short_number"],task["issue_id"]
+        prefix=f"#{n} "
+        plain=f"{prefix}TG milestones · Tend"
+        assert last(chat,thread,plain)==([("POST",plain)],[("createForumTopic",plain)])
+        wait_for(lambda:s.cli("issue","telegram-topic",issue)["navigation_pinned"],bool)
+        _, nav=wait_for(lambda:s.find(f"Tend #{n} · TG milestones",thread=thread),bool)
+        assert nav["disable_notification"] is True
+        assert "https://tend.example/issues/"+str(n) in (nav.get("text") or nav["rich_message"]["markdown"])
+        s.cli("issue","start",issue)
+        wait_for(lambda:sql(s.db,"SELECT 1 FROM tasks WHERE issue_id=? AND status='awaiting_assignment'",issue),bool)
+        assert titles(chat,thread)==([("POST",plain)],[("createForumTopic",plain)])
+
+        with s.runner():
+            wait_for(s.marker(issue,"running").exists,bool,timeout=15)
+            wait_for(lambda:s.find("进行中",thread=thread),bool)
+            s.marker(issue,"wait").touch()
+            wait_for(lambda:sql(s.db,"SELECT 1 FROM tasks WHERE issue_id=? AND status='waiting'",issue),bool)
+            wait_for(lambda:s.find("等待中",thread=thread),bool)
+            assert titles(chat,thread)==([("POST",plain)],[("createForumTopic",plain)])
+
+            parked=s.cli("issue","backlog",issue)
+            last(chat,thread,"⏸ "+plain)
+            for control in parked["stop_control_ids"]:
+                wait_for(lambda:sql(s.db,"SELECT state FROM task_controls WHERE id=? AND state NOT IN ('pending','accepted')",control),bool)
+            s.cli("issue","start",issue)
+            last(chat,thread,plain)
+
+            very_long="头部 " + "长度" * 115 + " 尾部"
+            s.cli("issue","rename",issue,very_long)
+            expected=[]
+            for limit in (60,128):
+                remaining=limit-len(prefix)-len(" · Tend")
+                left=remaining//2
+                right=remaining-left-1
+                expected.append(prefix+very_long[:left]+"…"+very_long[-right:]+" · Tend")
+            last(chat,thread,*expected)
+            assert len(expected[0])==60 and len(expected[1])==128
+            assert all(title.endswith("尾部 · Tend") for title in expected)
+
+            # Agent rename travels through the Runner operation ledger.
+            def stopped(iid):
+                return not sql(s.db,"SELECT 1 FROM tasks WHERE issue_id=? AND status IN ('running','awaiting_assignment','reserved','awaiting_receipt','accepted')",iid)
+
+            wait_for(lambda:stopped(issue),bool)
+            s.cli("issue","message",issue,"TG agent rename")
+            renamed=prefix+"Renamed by Owner · Tend"
+            last(chat,thread,renamed)
+            wait_for(lambda:stopped(issue),bool)
+
+            # This Run closes both physical status bars. Explicit reopen again
+            # uses the previous Telegram topic, not a new room.
+            tg.topic_state_errors[("closeForumTopic",thread)] = "TOPIC_CLOSED"
+            s.cli("issue","message",issue,"TG close")
+            bubble,_=wait_for(lambda:s.find("TG PROGRESS BEFORE CLOSE",thread=thread),bool)
+            bubble_id=bubble["message_id"]
+            tg.hold_settlement.add(bubble_id)
+            s.marker(issue,"close").touch()
+            wait_for(lambda:sql(s.db,"SELECT state FROM issues WHERE id=? AND state='closed'",issue),bool)
+            last(chat,thread,"✓ "+renamed)
+            assert not tg.topics[thread]["closed"]
+            s.marker(issue,"release-close").touch()
+            wait_for(lambda:s.find("TG CLOSE FINAL",thread=thread),bool)
+            wait_for(lambda:bubble_id in tg.settlement_attempts,bool)
+            assert not tg.topics[thread]["closed"]
+            tg.hold_settlement.remove(bubble_id)
+            wait_for(lambda:s.find("本轮已结束",thread=thread),bool)
+            wait_for(lambda:tg.topics[thread]["closed"],bool)
+            assert ("closeForumTopic",thread,None) in tg.topic_calls
+
+            # Replay a late report arrival at the Server ledger boundary,
+            # after the original Run and the first provider close receipt.
+            with sqlite3.connect(s.db) as db:
+                db.execute("INSERT INTO runner_operations(id,runner_id,operation) VALUES('late-fixture-report','demo-runner','{}')")
+                db.execute("INSERT INTO issue_reports(id,issue_id,summary) VALUES('late-fixture-report',?,'TG LATE REPORT')",(issue,))
+            wait_for(lambda:s.find("TG LATE REPORT",thread=thread),bool)
+            wait_for(lambda:tg.topics[thread]["closed"],bool)
+            assert [method for method,tid,_ in tg.topic_calls if tid==thread and method in {"closeForumTopic","reopenForumTopic"}]==[
+                "closeForumTopic","reopenForumTopic","closeForumTopic"]
+            assert sql(s.db,"SELECT state FROM issues WHERE id=?",issue)==[("closed",)]
+            tg.topic_state_errors[("reopenForumTopic",thread)] = "TOPIC_NOT_MODIFIED"
+            s.cli("issue","reopen",issue,"Reopen isolated fixture")
+            last(chat,thread,renamed)
+            wait_for(lambda:not tg.topics[thread]["closed"],bool)
+            assert ("reopenForumTopic",thread,None) in tg.topic_calls
+            s.cli("issue","cancel",issue,"Finish isolated fixture")
+            last(chat,thread,"× "+renamed)
+            wait_for(lambda:tg.topics[thread]["closed"],bool)
+
+            for condition in ("CI", "CQ"):
+                receipt,fc,tt=both(f"TG wait {condition}",backlog=True)
+                iid=receipt["issue_id"]
+                expected=f"#{receipt['short_number']} TG wait {condition} · Tend"
+                s.cli("issue","start",iid)
+                wait_for(s.marker(iid,"running").exists,bool)
+                s.marker(iid,"wait").touch()
+                wait_for(lambda:sql(s.db,"SELECT 1 FROM tasks WHERE issue_id=? AND status='waiting'",iid),bool)
+                assert titles(fc,tt)==([("POST",expected)],[("createForumTopic",expected)])
+                s.cli("issue","cancel",iid,f"Finish {condition} fixture")
+
+            for decision in ("attention","withdraw"):
+                prompt=f"TG {decision} milestone"
+                receipt, fc, tt=both(prompt,backlog=True)
+                num,iid=receipt["short_number"],receipt["issue_id"]
+                normal=f"#{num} {prompt} · Tend"
+                last(fc,tt,normal)
+                s.cli("issue","start",iid)
+                last(fc,tt,"🔴 "+normal)
+                [(aid,)]=sql(s.db,"SELECT id FROM attentions WHERE issue_id=?",iid)
+                if decision=="attention":
+                    s.cli("issue","answer",iid,aid,"Resolve the fixture question")
+                else:
+                    s.cli("issue","message",iid,"This fixture no longer needs a decision.")
+                    wait_for(lambda:sql(s.db,"SELECT withdrawal_operation_id FROM attentions WHERE id=? AND withdrawal_operation_id IS NOT NULL",aid),bool)
+                last(fc,tt,normal)
+
+            manual=s.cli("issue","create","Manually bound fixture","--backlog")
+            mid=manual["issue_id"]
+            s.cli("issue","feishu-group",mid,"bind","oc_rebind")
+            feishu_binding(mid)
+            feishu_callback("oc_multi","@_user_1 External Feishu milestone")
+            _,external_f=s.number("External Feishu milestone")
+            feishu_binding(external_f)
+            external_room=-1009876
+            title="@fixture_bot External Telegram milestone"
+            tg.room_input(external_room,81,text=title,entities=mention(title))
+            _,external_t=s.number(title)
+            assert not s.topic(external_t)["dedicated"]
+
+            retired=s.cli("issue","create","Retired work group","--backlog","--feishu-group")["issue_id"]
+            retired_chat=feishu_binding(retired)["chat_id"]
+            assert s.cli("issue","feishu-group",retired,"stop")["state"]=="stopped"
+            # CQ discovery admits both live and historical dedicated rooms
+            # for review. The live alias fences title writes at the physical room.
+            prior_titles=titles(chat,thread)[0]
+            rooms={chat,retired_chat,"oc_review"}
+            (s.root/"review-members.json").write_text(json.dumps(dict.fromkeys(rooms,"joined")))
+            expose_review_rooms(*sorted(rooms))
+            s.cli("pr","link",mid,mr,"physical-review-alias")
+            wait_for(lambda:s.cli("issue","feishu-group",mid)["review_groups"],
+                     lambda rows:{r["chat_id"] for r in rows if r["state"]=="active" and r["mr_url"]==mr}==rooms,
+                     timeout=32)
+            assert s.cli("issue","feishu-group",retired)["state"]=="stopped"
+            s.cli("issue","rename",issue,"Do not rename physical review alias")
+            last(chat,thread,prior_titles[-1][1],f"× #{n} Do not rename physical review alias · Tend")
+            for i, channel_issue in enumerate((mid,external_f,external_t)):
+                s.cli("issue","rename",channel_issue,f"External title {i}")
+                s.cli("issue","cancel",channel_issue,"External room must not change")
+            # Another dedicated edit proves the same workers have observed the mutations.
+            receipt,fc,tt=both("Dedicated sentinel",backlog=True)
+            s.cli("issue","rename",receipt["issue_id"],"Updated sentinel")
+            last(fc,tt,f"#{receipt['short_number']} Updated sentinel · Tend")
+            assert not sql(s.provider,"SELECT chat,name FROM title_history WHERE method='PUT' AND chat IN ('oc_multi','oc_rebind','oc_review',?)",retired_chat)
+            assert titles(chat,thread)[0]==prior_titles
+            assert all(fields.get("chat_id") != external_room or not fields.get("disable_notification")
+                       for _,fields in tg.requests)
+            assert all(fields.get("chat_id") != external_room for fields in tg.edits)
+            print("PASS dedicated titles, silent navigation, wait/park/decision milestones, rename, closure and external scope")
+
+
+def rename_ordered_with_review_discovery(s):
+    mr, expose = s.mock_cq(313)
+    with s.start(feishu=True, github_cli="/bin/false", codebase_cli="/bin/false"):
+        def dedicated(title):
+            issue = s.cli("issue", "create", title, "--backlog", "--feishu-group")["issue_id"]
+            group = wait_for(lambda: s.cli("issue", "feishu-group", issue), lambda row: row["state"] == "active")
+            return issue, group["chat_id"]
+
+        work, chat = dedicated("Dedicated before review")
+        control, control_chat = dedicated("Unrelated dedicated room")
+        review = s.cli("issue", "create", "MR under concurrent review", "--backlog")["issue_id"]
+        (s.root / "review-members.json").write_text(json.dumps({chat: "joined"}))
+        expose(chat)
+        (s.root / f"hold-title-put-{chat}").touch()
+        release = s.root / f"release-title-put-{chat}"
+        try:
+            s.cli("issue", "rename", work, "Concurrent review rename")
+            wait_for((s.root / f"title-put-ready-{chat}").exists, bool)
+            s.cli("pr", "link", review, mr, "review-title-race")
+            wait_for((s.root / "cq-observed").exists, bool, timeout=14)
+            # Other SQLite writes can complete while the provider CLI is held.
+            s.cli("issue", "rename", control, "Independent edit during held PUT")
+            assert s.cli("issue", "read", control)["title"] == "Independent edit during held PUT"
+            time.sleep(1)
+            assert not sql(s.db, "SELECT 1 FROM issue_group_bindings WHERE chat_id=? AND review_url=?", chat, mr)
+            assert not sql(s.provider, "SELECT 1 FROM title_history WHERE chat=? AND method='PUT'", chat)
+        finally:
+            release.touch()
+        at_request = s.root / f"review-aliases-at-title-put-{chat}"
+        wait_for(at_request.exists, bool)
+        assert json.loads(at_request.read_text()) == []
+        wait_for(lambda: s.cli("issue", "feishu-group", review)["review_groups"],
+                 lambda rows: len(rows) == 1 and rows[0]["state"] == "active" and rows[0]["chat_id"] == chat,
+                 timeout=40)
+        before = sql(s.provider, "SELECT name FROM title_history WHERE chat=? AND method='PUT'", chat)
+        assert len(before) == 1 and "Concurrent review rename" in before[0][0]
+        s.cli("issue", "rename", work, "Forbidden rename after review publication")
+        s.cli("issue", "rename", control, "Control title still syncs")
+        wait_for(lambda: sql(s.provider, "SELECT name FROM title_history WHERE chat=? AND method='PUT'", control_chat),
+                 lambda rows: any("Control title still syncs" in title for title, in rows))
+        assert sql(s.provider, "SELECT name FROM title_history WHERE chat=? AND method='PUT'", chat) == before
+    print("PASS an in-flight title PUT precedes CQ publication without holding a SQLite write transaction")
+
+
+def owner_rebind_waits_for_title(s):
+    _, expose = s.mock_cq(333)
+    expose()
+    with s.start(feishu=True, github_cli="/bin/false", codebase_cli="/bin/false"), s.runner():
+        wait_for(lambda: s.cli("runner", "list"), bool)
+        issue = s.cli("issue", "create", "TG staged owner rebind", "--feishu-group")["issue_id"]
+        wait_for(s.marker(issue, "rebind-ready").exists, bool)
+        original = wait_for(lambda: s.cli("issue", "feishu-group", issue), lambda row: row["state"] == "active")
+        chat = original["chat_id"]
+        s.marker(issue, "requested-binding").write_text(chat)
+        (s.root / f"hold-title-put-{chat}").touch()
+        release = s.root / f"release-title-put-{chat}"
+        try:
+            s.cli("issue", "rename", issue, "Hold title during Owner bind")
+            wait_for((s.root / f"title-put-ready-{chat}").exists, bool)
+            assert s.cli("issue", "feishu-group", issue, "stop")["state"] == "stopped"
+            manual = [s.args.cli, "issue", "feishu-group", issue, "bind", chat, "manual-bind-retry"]
+            rejected = subprocess.run(manual, env=s.env, text=True, capture_output=True, timeout=8)
+            assert rejected.returncode and "Feishu room is busy, retry the binding" in rejected.stderr
+            assert not sql(s.db, "SELECT 1 FROM issue_group_operations WHERE id='manual-bind-retry'")
+            s.marker(issue, "perform-rebind").touch()
+            pending = s.marker(issue, "bind-operation")
+            wait_for(pending.exists, bool)
+            operation = pending.read_text()
+            wait_for(lambda: sql(s.root / "runner.sqlite", "SELECT acknowledged FROM run_outbox WHERE id=?", operation),
+                     lambda rows: rows == [(1,)])
+            assert sql(s.db, """SELECT issue_id,action,chat_id FROM issue_group_pending_owner_commands
+                                WHERE operation_id=?""", operation) == [(issue, "bind", chat)]
+            assert not sql(s.db, "SELECT 1 FROM issue_group_operations WHERE id=?", operation)
+        finally:
+            release.touch()
+        result = wait_for(lambda: s.cli("issue", "feishu-group", issue), lambda row: row["state"] == "active")
+        assert result["chat_id"] == chat and result["binding_id"] != original["binding_id"]
+        assert sql(s.db, "SELECT action,binding,error FROM issue_group_operations WHERE id=?", operation) == [
+            ("bind", result["binding_id"], None)]
+        assert not sql(s.db, "SELECT 1 FROM issue_group_pending_owner_commands WHERE operation_id=?", operation)
+        assert s.cli(*manual[1:])["binding_id"] == result["binding_id"]
+        s.marker(issue, "finish").touch()
+    print("PASS acknowledged Owner bind resumes under its original ID, and a contended CLI bind can retry")
+
+
+def main():
+    args=args_for_test(__doc__)
+    with TemporaryDirectory(prefix="tend-room-milestones-") as path, telegram() as tg, fixture_process_lifetime() as fds:
+        check(Scenario(args,Path(path),tg,fds),tg)
+    with TemporaryDirectory(prefix="tend-feishu-title-race-") as path, telegram() as tg, fixture_process_lifetime() as fds:
+        rename_ordered_with_review_discovery(Scenario(args,Path(path),tg,fds,forum=False))
+    with TemporaryDirectory(prefix="tend-feishu-owner-bind-") as path, telegram() as tg, fixture_process_lifetime() as fds:
+        owner_rebind_waits_for_title(Scenario(args,Path(path),tg,fds,forum=False))
+
+
+if __name__ == "__main__":
+    main()

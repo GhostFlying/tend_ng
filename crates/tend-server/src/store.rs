@@ -45,11 +45,13 @@ mod review;
 mod router_feedback;
 mod router_history;
 pub(crate) use router_history::HistoryQuery;
+mod group_milestone;
 mod run;
 mod run_commentary;
 mod runner;
 mod schedules;
 mod schema;
+pub(crate) mod telegram_topics;
 pub(crate) use schema::SCHEMA_VERSION;
 mod short_numbers;
 mod tend_review;
@@ -244,6 +246,9 @@ impl Store {
             )?;
         }
         timing::commit(tx, timing)?;
+        if chat_id == "main" {
+            crate::main_channels::wake();
+        }
         Ok(accepted)
     }
 
@@ -890,7 +895,9 @@ impl Store {
         if live_main_router {
             main_processing::started(&tx, attempt)?;
         }
-        Ok(tx.commit()?)
+        tx.commit()?;
+        crate::main_channels::wake_reactions();
+        Ok(())
     }
 
     pub fn finish(&mut self, seq: i64, answers: &[Answer<'_>], error: Option<&str>) -> Result<()> {
@@ -951,6 +958,7 @@ impl Store {
         attention::publish_board_review_fallback(&tx, seq)?;
         main_processing::finished(&tx, seq, &final_replies, error.is_some())?;
         tx.commit()?;
+        crate::feishu::wake_issue_groups();
         Ok(())
     }
 }
