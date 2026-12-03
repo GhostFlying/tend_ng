@@ -3,6 +3,8 @@ pub use feishu::*;
 use serde::{Deserialize, Serialize};
 
 mod categories;
+mod investigation_echo;
+pub use investigation_echo::remove_conclusion_echo;
 mod runner;
 pub use categories::*;
 pub use runner::*;
