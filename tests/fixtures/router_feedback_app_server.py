@@ -53,7 +53,7 @@ for line in sys.stdin:
         case "thread/start":
             instructions = params["developerInstructions"]
             for rule in (
-                "prefer routing it to an investigation Agent",
+                "prefer routing it to a Work category whose description covers investigation",
                 "not keywords",
                 "Reuse a matching Issue",
                 "call tend_publish_progress before starting the multi-step tool work",

@@ -10,11 +10,11 @@
 ## 实施
 
 1. 将公共选档常量改为通用指引，明确从原始委托和本次提供的 ID/description 选择，不提示 economy、regular 或 complex 一定存在。
-2. 把默认实施类别的适用范围移入默认 description；Router 和 Owner 分别注入当前范围的 choices 快照和同一通用指引。
-3. 更新选档契约说明，并用固定 App Server 输入核对实际构造出的 Router 首派与 Owner 委派内容，而不只检查目录展示。
+2. 把默认实施类别的适用范围移入默认 description；Router 和 Owner 分别注入当前范围的 choices 快照和同一通用指引。派发、委派与候选工具 schema 都只把选择来源指向本次快照，候选查询只用于实时可用性。
+3. 更新选档契约说明，并用固定 App Server 输入核对实际构造出的 Router 首派与 Owner 委派内容及 `dynamicTools`，而不只检查目录展示。
 
 ## 验证
 
-- 使用自定义类别和停用类别的隔离目录，检查 Router 首次派发输入和 Owner 子委派输入中的实际 choices 与 description，确认停用项不在列表、角色范围不变、指引不再包含部署专属三档假设。
+- 使用自定义类别和停用类别的隔离目录，检查 Router 首次派发输入和 Owner 子委派输入中的实际 choices、description、`dynamicTools` 与开发者指引，确认停用项不在列表、角色范围不变、指引和工具契约都不再指向实时目录或部署专属三档假设。
 - 在后继目录变化后重读原 Router 输入及原 Owner Run 的快照，核对 description 与顺序保持原值；新的决策读取新目录。
 - 验证默认类别与自定义类别路径均可用，运行受影响 Rust 定向测试和仓库格式检查，再按现有 PR、CI 与 rebase merge 门禁合入。

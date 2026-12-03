@@ -79,6 +79,10 @@ def exercise(args, root, verify_browser=None):
         lowered = guidance.lower()
         assert "economy" not in lowered and "complex" not in lowered and "regular implementation" not in lowered
 
+    def schema_property(tools, tool_name, property_name):
+        tool = next(entry for entry in tools if entry["name"] == tool_name)
+        return tool["inputSchema"]["properties"][property_name]
+
     def work_runs(task, minimum):
         rows = wait_for(lambda: f.sql(
             "SELECT r.id,r.thread_id,r.native_context FROM local_runs r JOIN received_assignments a "
@@ -119,12 +123,19 @@ def exercise(args, root, verify_browser=None):
         assert "After any rebase or conflict resolution" in instructions
         assert "that review's conclusion" in instructions
         assert "For a deployment-specific category, use tend_agent_candidates" not in instructions
+        assert "issue-router" not in instructions
+        assert "top-level coordination category from the category decision context" in instructions
         assert OLD_ONLY not in instructions and OLD_ONLY not in json.dumps(launch["dynamicTools"])
         [(migrated, revision)] = f.sql("SELECT thread_id,tool_revision FROM router_threads WHERE chat_id='main'")
         assert migrated == first_router["thread"] and revision == 0
         assert f.sql("SELECT length(fingerprint) FROM router_session_bindings WHERE thread_id=?", migrated) == [(64,)]
         assert f.sql("SELECT text FROM chat_messages WHERE id='prior-message'") == [(sample.PRIOR_MESSAGE,)]
         assert any(tool["name"] == "tend_read_chat_history" for tool in launch["dynamicTools"])
+        router_category = schema_property(launch["dynamicTools"], "tend_dispatch_issue", "category")
+        assert "this input's category decision context" in router_category["description"]
+        assert "candidate directory" not in router_category["description"]
+        router_candidates = schema_property(launch["dynamicTools"], "tend_agent_candidates", "category")
+        assert "check availability or a named configuration" in router_candidates["description"]
         assert {OLD_ONLY, TOP_ONLY, ECONOMY, "issue-router"} <= ids(first_router["choices"])
         assert {DISABLED, "review", sample.COMPLEX, "router"}.isdisjoint(ids(first_router["choices"]))
         generic_guidance(first_router["guidance"])
@@ -147,6 +158,11 @@ def exercise(args, root, verify_browser=None):
         start = f.read(f"start-{thread}.json")
         assert OLD_ONLY not in start["developerInstructions"]
         assert OLD_ONLY not in json.dumps(start["dynamicTools"])
+        owner_category = schema_property(start["dynamicTools"], "tend_delegate_work", "category")
+        assert "Run's delegation_decision" in owner_category["description"]
+        assert "tend_agent_candidates" not in owner_category["description"]
+        owner_candidates = schema_property(start["dynamicTools"], "tend_agent_candidates", "category")
+        assert "check availability or a named configuration" in owner_candidates["description"]
         old_choices = f.sql("SELECT choices FROM router_category_choices c JOIN router_inputs r "
                             "ON r.seq=c.input_seq JOIN chat_messages m ON m.seq=r.message_seq WHERE m.id=?",
                             original_msg)
