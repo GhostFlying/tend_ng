@@ -9,6 +9,7 @@ rust-version = "1.91"
 publish = false
 
 [workspace.dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }
 anyhow = "1.0"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }

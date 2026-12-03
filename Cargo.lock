@@ -501,6 +501,7 @@ name = "protocol"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "uuid",
