@@ -9,6 +9,35 @@ from issue_title import Fixture, TESTS, WEB
 import schedule_app_server as sample
 
 
+def parked_and_waiting(f, issue):
+    def card():
+        return next(c for c in f.cli("issue", "list")["issues"] if c["id"] == issue)
+
+    def history():
+        return f.cli("issue", "schedule-history", issue, "verify-once")["items"]
+
+    f.cli("issue", "backlog", issue, "park-completed-ci")
+    f.settled_router(f.send("停放后核对"))
+    first = wait_for(history, lambda rows: rows[0]["result"] == "queued")[0]["task_id"]
+    assert card()["stage"] == "backlog"
+    restart = f.cli("issue", "start", issue, "restart-ci")["task_id"]
+    question = f.read("restart-question.json")
+    wait_for(card, lambda row: row.get("waiting_for") == "reply" and row.get("attention"))
+    f.settled_router(f.send("追加核对"))
+    second = history()[0]["task_id"]
+    assert second != first and history()[0]["result"] == "queued"
+    waiting = card()
+    assert (waiting["stage"], waiting["task_state"], waiting["waiting_for"]) == ("waiting", "waiting", "reply")
+    assert not f.sql("SELECT id FROM task_runs WHERE task_id IN (?,?)", first, second)
+    f.request(f"/api/v1/issues/{issue}/attentions/{question}/answer",
+              {"operation_id": "continue-ci", "text": "继续核对。"})
+    wait_for(history, lambda rows: rows[0]["result"] == "completed")
+    assert f.sql("SELECT previous_task_id FROM tasks WHERE id=?", first) == [(restart,)]
+    assert f.sql("SELECT previous_task_id FROM tasks WHERE id=?", second) == [(first,)]
+    assert card()["stage"] == "backlog"
+    print("PASS parked due Task survives explicit start, reply wait retains its board column, queued IDs run in order")
+
+
 def exercise(f, web):
     with f.start_server(), f.run():
         f.owners_ready()
@@ -65,6 +94,7 @@ def exercise(f, web):
         print("PASS direct Chat and current Owner writes, fixed work, independent Task/Run, four board states")
         if web:
             subprocess.run(["node", WEB / "tests/issue-schedules.mjs"], check=True, env=f.env, timeout=90)
+        parked_and_waiting(f, ci)
 
 
 if __name__ == "__main__":

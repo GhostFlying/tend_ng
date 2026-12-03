@@ -335,3 +335,56 @@ fn ownership_moves_without_transferring_creator_or_prior_authority() -> Result<(
     assert_eq!(s.schedules(Some("ci"))?[0]["state"], "paused");
     Ok(())
 }
+
+#[test]
+fn queued_task_becomes_ready_after_earlier_work_and_controls_settle() -> Result<()> {
+    let mut s = Store::test_fixture(std::path::Path::new(":memory:"))?;
+    seed(&s)?;
+    s.db.execute_batch(
+        "INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+        VALUES('owner','ci','implementation','waiting','[]','[]')",
+    )?;
+    manage(
+        &s.db,
+        "ci",
+        "router",
+        "source",
+        "create",
+        &create("once", "2026-12-04T09:00:00Z"),
+        0,
+    )?;
+    let due = ms("2026-12-04T09:00:00Z");
+    s.release_schedules_at(due)?;
+    let stage =
+        |s: &Store| -> Result<_> { Ok(s.issue_board(None, None, true)?.issues.remove(0).stage) };
+    assert_eq!(stage(&s)?, protocol::BoardStage::Waiting);
+    let tx = s.db.transaction()?;
+    tx.execute_batch("INSERT INTO task_controls(id,task_id,action,state) VALUES('stop','owner','{\"kind\":\"stop\"}','pending');
+        UPDATE tasks SET status='completed' WHERE id='owner'")?;
+    board::commit(tx)?;
+    s.release_schedules_at(due)?;
+    assert_eq!(
+        s.schedule_history("ci", "once", i64::MAX)?["items"][0]["result"],
+        "queued"
+    );
+    assert_eq!(stage(&s)?, protocol::BoardStage::Backlog);
+    let tx = s.db.transaction()?;
+    tx.execute(
+        "UPDATE task_controls SET state='stopped' WHERE id='stop'",
+        [],
+    )?;
+    board::commit(tx)?;
+    assert_eq!(stage(&s)?, protocol::BoardStage::Todo);
+    assert_eq!(
+        s.db.query_row("SELECT board_stage FROM issues WHERE id='ci'", [], |r| {
+            r.get::<_, String>(0)
+        })?,
+        "todo"
+    );
+    s.release_schedules_at(due)?;
+    assert_eq!(
+        s.schedule_history("ci", "once", i64::MAX)?["items"][0]["result"],
+        "awaiting_assignment"
+    );
+    Ok(())
+}

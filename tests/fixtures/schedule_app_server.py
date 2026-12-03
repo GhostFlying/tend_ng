@@ -16,6 +16,10 @@ def create(name, rule, objective, **target):
 def router():
     import json
     assert TOOL in app.tools
+    if app.text.startswith("Tend Attention for"):
+        fact = json.loads(app.text.split("\n", 1)[1])
+        app.call("tend_publish_attention", {"attention_id": fact["attention_id"], "text": fact["request"]["question"]})
+        return
     if app.text in (CI, SELF, PAUSED, NONE):
         start = app.text == SELF
         issue = app.call("tend_dispatch_issue" if start else "tend_record_issue", {
@@ -36,11 +40,15 @@ def router():
     elif app.text == "追加核对":
         issue = json.loads((app.root / (CI + ".json")).read_text())
         app.call(TOOL, {"issue_id": issue, "schedule_id": "verify-once", "action": "run_now"})
-    elif app.text == "运行后核对":
+    elif app.text in ("运行后核对", "停放后核对"):
         from datetime import datetime, timezone, timedelta
         issue = json.loads((app.root / (CI + ".json")).read_text())
         deadline = datetime.now(timezone.utc) + timedelta(seconds=1)
-        create("verify-once", deadline.isoformat(), "核对本期简报的记录。", issue_id=issue)
+        if app.text == "运行后核对":
+            create("verify-once", deadline.isoformat(), "核对本期简报的记录。", issue_id=issue)
+        else:
+            app.call(TOOL, {"issue_id": issue, "action": "reschedule", "schedule_id": "verify-once",
+                            "timezone": "Asia/Shanghai", "rule": deadline.isoformat()})
     else:
         raise AssertionError(app.text)
 
@@ -52,6 +60,11 @@ def owner(assignment):
         receipt = create("dependency-check", "daily", "重复登记")
         app.save("duplicate.json", receipt["operation_id"])
         app.call(TOOL, {"action": "pause_all", "issue_id": "other"}, success=False)
+    elif not assignment.get("scheduled"):
+        assert assignment["work"]["title"] == CI
+        if not (app.root / "restart-question.json").exists():
+            question = app.call("tend_request_attention", {"question": "继续核对本期简报吗？"})
+            app.save("restart-question.json", question["operation_id"])
     elif assignment["scheduled"]["schedule_id"] == "weekday-ci":
         assert assignment["work_objective_kind"] == "scheduled_occurrence"
         assert "检查最近一次 CI" in assignment["work"]["objective"]
