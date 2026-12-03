@@ -165,6 +165,8 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
     if first and ("review report A" in text or "OWNER-ANSWER" in text or text.startswith("已关联 PR / MR\n")
                   or lost_report):
         # Feishu accepted the message before the CLI lost its reply.
+        if lost_report:
+            lose_report.unlink()
         quote = root / "quote-lost-report"
         if lost_report and quote.exists():
             quote.unlink()
