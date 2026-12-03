@@ -152,7 +152,7 @@ pub(in crate::store) fn board_action_links(
                 (SELECT r.id FROM chat_messages r WHERE r.reply_to=m.id AND r.operation_id IS NULL
                   AND NOT EXISTS(SELECT 1 FROM router_chat_feedback f WHERE f.message_seq=r.seq) ORDER BY r.seq DESC LIMIT 1)
            FROM feishu_todo_deliveries d JOIN chat_messages m ON m.id=d.message_id
-           JOIN router_inputs i ON i.message_seq=m.seq AND i.report_id IS NULL AND i.attention_id IS NULL AND i.external_batch IS NULL
+           JOIN router_inputs i ON i.message_seq=m.seq AND i.is_request
            LEFT JOIN issues w ON w.source_seq=m.seq AND w.parent_issue_id IS NULL
            LEFT JOIN issue_short_numbers n ON n.issue_id=w.id
            WHERE d.owner=?1 AND d.chat_id=?2 AND d.item_id=?3 ORDER BY m.seq DESC")?;

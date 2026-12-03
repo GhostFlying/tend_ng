@@ -7,7 +7,7 @@ use std::process::Command;
 #[cfg(unix)]
 pub fn supervised_output(
     mut command: Command,
-    deadline: std::time::Instant,
+    deadline: impl Into<Option<std::time::Instant>>,
     mut poll: impl FnMut() -> Result<()>,
 ) -> Result<std::process::Output> {
     use std::fs::{self, File};
@@ -28,12 +28,16 @@ pub fn supervised_output(
         Ok(file)
     }
 
-    fn check(deadline: Instant, poll: &mut impl FnMut() -> Result<()>) -> Result<()> {
+    fn check(deadline: Option<Instant>, poll: &mut impl FnMut() -> Result<()>) -> Result<()> {
         poll()?;
-        anyhow::ensure!(Instant::now() < deadline, "local command deadline exceeded");
+        anyhow::ensure!(
+            deadline.is_none_or(|end| Instant::now() < end),
+            "local command deadline exceeded"
+        );
         Ok(())
     }
 
+    let deadline = deadline.into();
     let (mut stdout, mut stderr) = (capture()?, capture()?);
     check(deadline, &mut poll)?;
     // Keep a paused supervisor alive when the owner exits. In the owner's
@@ -81,7 +85,10 @@ pub fn supervised_output(
 /// Run a command in a new group, with stdin reserved for the owner's
 /// lifetime signal. Call while holding the resource fence the command uses.
 #[cfg(unix)]
-pub fn supervise_command(command: &mut Command) -> Result<std::process::ExitStatus> {
+pub fn supervise_command(
+    command: &mut Command,
+    lock: Option<&std::fs::File>,
+) -> Result<std::process::ExitStatus> {
     use std::io;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
@@ -149,6 +156,20 @@ pub fn supervise_command(command: &mut Command) -> Result<std::process::ExitStat
         Ok(false)
     }
 
+    if let Some(lock) = lock {
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    anyhow::ensure!(
+                        !owner_gone(50)?,
+                        "supervised command owner exited waiting for lock"
+                    );
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+    }
     // Check synchronously after acquiring the fence. If recovery acquired
     // and released it before this supervisor ran, the closed pipe forbids
     // a late command from touching the recovered workspace.

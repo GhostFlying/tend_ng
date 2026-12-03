@@ -148,7 +148,11 @@ fn workspace_key(run: &LocalRun) -> Option<&str> {
         .or(run.assignment.parent_issue_id.as_deref())
 }
 
-pub fn prepare(root: &Path, run: &LocalRun) -> Result<PathBuf> {
+pub fn prepare(
+    root: &Path,
+    run: &LocalRun,
+    poll: &mut impl FnMut() -> Result<()>,
+) -> Result<PathBuf> {
     ensure!(
         run.assignment.review.is_none(),
         "bound reviews cannot prepare a new worktree"
@@ -160,6 +164,7 @@ pub fn prepare(root: &Path, run: &LocalRun) -> Result<PathBuf> {
     };
     let mut mounts = read_mounts(&path)?;
     prepare_mount_directory(&path)?;
+    let proof = stamp(&path)?;
     for repo in &run.repos {
         add_mount(
             &path,
@@ -171,7 +176,13 @@ pub fn prepare(root: &Path, run: &LocalRun) -> Result<PathBuf> {
                 .base_refs
                 .get(&repo.id)
                 .map(String::as_str),
-            &mut git,
+            &mut |cwd, args| {
+                if matches!(args.first(), Some(&"fetch" | &"worktree")) {
+                    supervised_git(&proof, cwd, args, None, poll)
+                } else {
+                    git(cwd, args)
+                }
+            },
         )?;
     }
     record_mounts(&path, &mounts)?;
@@ -524,7 +535,8 @@ fn worktree_start(
     reference: Option<&str>,
     run_git: &mut Git<'_>,
 ) -> Result<(String, bool, String)> {
-    run_git(&repo.path, &["fetch", "origin"])?;
+    run_git(&repo.path, &["fetch", "origin"])
+        .with_context(|| format!("fetch registered repository {}", repo.id))?;
     let base = if let Some(reference) = reference {
         let fetched = format!("refs/remotes/origin/{reference}^{{commit}}");
         let explicit = format!("{reference}^{{commit}}");
@@ -616,11 +628,11 @@ fn git(cwd: &Path, arguments: &[&str]) -> Result<String> {
     git_command(cwd, arguments, false)
 }
 
-pub fn git_during_turn(
+pub fn supervised_git(
     proof: &protocol::WorkspaceStamp,
     cwd: &Path,
     arguments: &[&str],
-    deadline: std::time::Instant,
+    deadline: Option<std::time::Instant>,
     poll: &mut impl FnMut() -> Result<()>,
 ) -> Result<String> {
     let mut command = Command::new(std::env::current_exe()?);
@@ -648,7 +660,14 @@ pub fn mount_command_stopped(path: &Path) -> Result<bool> {
     match path.metadata() {
         Ok(metadata) if metadata.is_dir() => Ok(try_mount_fence(path)?.is_some()),
         Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(true)
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -667,11 +686,20 @@ pub fn run_mount_git(
             && proof.path.canonicalize()? == proof.path,
         "mount workspace identity changed"
     );
-    codex_app::supervise_command(
-        Command::new("git")
-            .args(arguments)
-            .env("GIT_TERMINAL_PROMPT", "0"),
-    )
+    let mut arguments = arguments.peekable();
+    let mut command = Command::new("git");
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    let common = if arguments.peek().is_some_and(|arg| arg == "fetch") {
+        let path = git(
+            Path::new("."),
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        command.env("LC_ALL", "C");
+        Some(fs::File::open(path).context("open Git common directory for fetch")?)
+    } else {
+        None
+    };
+    codex_app::supervise_command(command.args(arguments), common.as_ref())
 }
 
 fn git_command(cwd: &Path, arguments: &[&str], review: bool) -> Result<String> {
@@ -688,13 +716,50 @@ fn git_command(cwd: &Path, arguments: &[&str], review: bool) -> Result<String> {
     git_result(arguments, output)
 }
 
+#[derive(Debug)]
+pub struct RefValueChanged(String);
+
+impl std::fmt::Display for RefValueChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "git fetch failed: {}", self.0)
+    }
+}
+impl std::error::Error for RefValueChanged {}
+
+fn ref_value_changed(stderr: &str) -> bool {
+    let oid = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|c| c.is_ascii_hexdigit());
+    let mut changed = false;
+    for line in stderr.lines() {
+        // Remote output and the generic per-ref summary are not local CAS evidence.
+        if line.starts_with("fatal:")
+            || (line.trim_start().starts_with('!')
+                && !line.ends_with("(unable to update local ref)"))
+        {
+            return false;
+        }
+        if let Some(error) = line.strip_prefix("error: ") {
+            let parsed = error
+                .strip_prefix("cannot lock ref 'refs/")
+                .and_then(|s| s.split_once("': is at "))
+                .and_then(|(_, s)| s.split_once(" but expected "));
+            if !parsed.is_some_and(|(actual, expected)| {
+                oid(actual) && oid(expected) && actual != expected
+            }) {
+                return false;
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn git_result(arguments: &[&str], output: std::process::Output) -> Result<String> {
     if !output.status.success() {
-        bail!(
-            "git {} failed: {}",
-            arguments[0],
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if arguments[0] == "fetch" && ref_value_changed(&stderr) {
+            return Err(RefValueChanged(stderr.trim().to_owned()).into());
+        }
+        bail!("git {} failed: {}", arguments[0], stderr.trim());
     }
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
@@ -970,8 +1035,28 @@ pub fn discussion_mounts(
 }
 
 #[cfg(test)]
-mod retention_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn retries_only_a_local_ref_compare_and_swap_failure() {
+        let diagnostic = format!(
+            "error: cannot lock ref 'refs/remotes/origin/main': is at {} but expected {}",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        assert!(ref_value_changed(&diagnostic));
+        for other in [
+            "error: cannot open '.git/FETCH_HEAD': Permission denied",
+            "fatal: not a git repository",
+            "error: cannot lock ref 'refs/remotes/origin/main': File exists",
+            " ! [rejected] v1 -> v1 (would clobber existing tag)",
+        ] {
+            assert!(!ref_value_changed(other));
+            assert!(!ref_value_changed(&format!("{diagnostic}\n{other}")));
+        }
+        assert!(!ref_value_changed(&format!("remote: {diagnostic}")));
+    }
 
     #[test]
     fn managed_workspace_open_rejects_namespace_and_leaf_aliases() -> Result<()> {

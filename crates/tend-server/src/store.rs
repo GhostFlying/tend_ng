@@ -95,6 +95,7 @@ pub struct Input {
     pub report_id: Option<String>,
     pub attention_id: Option<String>,
     pub external_batch: Option<String>,
+    pub failed_start_run: Option<String>,
     pub reply_context: Option<String>,
     pub attempt: Option<Attempt>,
 }
@@ -305,7 +306,7 @@ impl Store {
                     EXISTS(SELECT 1 FROM maintenance_notes note WHERE note.message_id=m.id)
                FROM chat_messages m
                LEFT JOIN router_inputs i ON i.message_seq = m.seq
-                 AND i.report_id IS NULL AND i.attention_id IS NULL AND i.external_batch IS NULL
+                 AND i.is_request
                LEFT JOIN router_attempts a ON a.seq = i.seq AND a.number = 1
                LEFT JOIN discussion_handoffs h ON h.message_id = m.id
                LEFT JOIN router_chat_feedback f ON f.message_seq = m.seq
@@ -454,7 +455,7 @@ impl Store {
                 &format!(
                     "SELECT i.seq, m.text, attempt.id, attempt.thread_id, attempt.turn_id,
                         attempt.number, attempt.process_pid, attempt.process_start, m.id, i.message_seq, i.report_id,
-                        i.attention_id, m.reply_to, i.external_batch
+                        i.attention_id, m.reply_to, i.external_batch, i.failed_start_run
                  FROM router_inputs i
                  JOIN chat_messages m ON m.seq = i.message_seq
                  LEFT JOIN attentions a ON a.id = i.attention_id
@@ -462,8 +463,7 @@ impl Store {
                      SELECT MAX(number) FROM router_attempts WHERE seq = i.seq
                  )
                  WHERE i.chat_id = ?1 AND i.outcome IS NULL AND {} AND {}
-                 ORDER BY attempt.id IS NULL, (i.report_id IS NOT NULL OR i.attention_id IS NOT NULL OR
-                                        i.external_batch IS NOT NULL), i.seq LIMIT 1",
+                 ORDER BY attempt.id IS NULL, (NOT i.is_request), i.seq LIMIT 1",
                     Self::READY_ROUTER_INPUT, attention::REPORT_DELIVERED
                 ),
                 [chat_id],
@@ -497,6 +497,7 @@ impl Store {
                             report_id: row.get(10)?,
                             attention_id: row.get(11)?,
                             external_batch: row.get(13)?,
+                            failed_start_run: row.get(14)?,
                             reply_context: None,
                             text: row.get(1)?,
                             attempt,
@@ -509,7 +510,10 @@ impl Store {
         let Some((mut input, reply_to)) = row else {
             return Ok(None);
         };
-        let provenance = if input.report_id.is_some() || input.attention_id.is_some() {
+        let provenance = if input.report_id.is_some()
+            || input.attention_id.is_some()
+            || input.failed_start_run.is_some()
+        {
             self.generated_handoff_quote(&input.message_id)?
         } else {
             None
@@ -537,6 +541,18 @@ impl Store {
             });
             label_handoff_origin(&mut payload, provenance.as_ref());
             input.text = format!("Tend Attention for the user's original topic.\n{payload}");
+        } else if let Some(run) = &input.failed_start_run {
+            let payload: String = self.db.query_row(
+                "SELECT json_object('issue_id', t.issue_id, 'task_id', t.id, 'run_id', r.id,
+                     'stage','before_model_turn', 'reason',r.observation->'phase'->>'error',
+                     'fetch_retry', json(coalesce(r.observation->'startup_retry', json_object('status','unknown'))),
+                     'issue_url','/issues/' || n.number)
+                 FROM task_runs r JOIN tasks t ON t.id=r.task_id JOIN issue_short_numbers n ON n.issue_id=t.issue_id
+                 WHERE r.id=?1", [run], |row| row.get(0),
+            )?;
+            input.text = format!(
+                "Tend Runner startup failure. The Run has stopped. Explain the cause and retry status and link the original Issue. Resume there through ordinary Issue feedback when the cause is resolved.\n{payload}"
+            );
         } else if let Some(batch) = &input.external_batch {
             (input.text, input.handoff_background) = self.external_batch_context(batch)?;
         } else if chat_id == "main" && self.is_board_todo_message(&input.message_id)? {
@@ -777,7 +793,7 @@ impl Store {
             "WITH recent AS (
                 SELECT message_seq AS seq, outcome FROM router_inputs
                  WHERE chat_id = ?1 AND message_seq < ?2 AND outcome IS NOT NULL
-                   AND report_id IS NULL AND attention_id IS NULL AND external_batch IS NULL
+                   AND is_request
                    AND NOT EXISTS(SELECT 1 FROM discussion_drafts d JOIN chat_messages m ON m.id=d.message_id
                                   WHERE m.seq=router_inputs.message_seq)
                    AND NOT EXISTS(SELECT 1 FROM chat_messages m JOIN discussion_handoffs h ON h.message_id=m.id
@@ -905,7 +921,7 @@ impl Store {
             let id = protocol::new_id();
             tx.execute(
                 "INSERT INTO chat_messages (id, chat_id, text, reply_to, native_item_id)
-                 SELECT ?2, m.chat_id, ?3, m.id, ?4 FROM router_inputs i
+                 SELECT ?2, i.chat_id, ?3, CASE WHEN m.chat_id=i.chat_id THEN m.id END, ?4 FROM router_inputs i
                  JOIN chat_messages m ON m.seq = i.message_seq WHERE i.seq = ?1",
                 params![seq, id, answer.text, answer.item_id],
             )?;

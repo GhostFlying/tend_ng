@@ -74,7 +74,7 @@ impl Store {
         let source = tx
             .query_row(
                 "SELECT i.message_seq, a.seq, a.number,
-                        i.report_id IS NOT NULL OR i.attention_id IS NOT NULL OR i.external_batch IS NOT NULL,
+                        NOT i.is_request,
                         EXISTS(SELECT 1 FROM chat_messages m JOIN discussion_handoffs h ON h.message_id=m.id
                             JOIN discussion_quick_handoffs q ON q.draft_id=h.draft_id WHERE m.seq=i.message_seq)
                  FROM router_attempts a

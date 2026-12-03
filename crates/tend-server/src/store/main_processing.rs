@@ -7,8 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub(super) fn queue(db: &Connection) -> Result<protocol::MainQueue> {
     let head = db.query_row(
         "SELECT i.seq,p.accepted FROM router_inputs i LEFT JOIN main_processing_inputs p ON p.input=i.seq
-         WHERE i.chat_id='main' AND i.outcome IS NULL AND i.report_id IS NULL
-           AND i.attention_id IS NULL AND i.external_batch IS NULL ORDER BY i.seq LIMIT 1",
+         WHERE i.chat_id='main' AND i.outcome IS NULL AND i.is_request ORDER BY i.seq LIMIT 1",
         [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<bool>>(1)?)))
         .optional()?;
     Ok(protocol::MainQueue {
@@ -30,7 +29,7 @@ pub(super) fn started(db: &Connection, attempt: &str) -> Result<()> {
          SELECT i.seq,m.id FROM router_attempts a JOIN router_inputs i ON i.seq=a.seq
          JOIN chat_messages m ON m.seq=i.message_seq
          WHERE a.id=?1 AND a.turn_id IS NOT NULL AND i.chat_id='main' AND i.outcome IS NULL
-           AND i.report_id IS NULL AND i.attention_id IS NULL AND i.external_batch IS NULL
+           AND i.is_request
            AND NOT EXISTS(SELECT 1 FROM discussion_handoffs h WHERE h.message_id=m.id)
          ON CONFLICT(input) DO NOTHING RETURNING source",
             [attempt],

@@ -146,7 +146,7 @@ Reviewer 验证作者原目录和 Git 挂载，从对象库按完整 SHA 读取�
 
 **已确认。** Runner 为每个 repo 登记一条默认主干。用户登记时未指定主干，Runner 从 fetch 得到的远端分支里依次匹配 `main`、`master`、`develop`，保存第一个匹配项作为该 repo 的默认主干。
 
-Runner 在新建 worktree 时按仓库先 fetch，再解析各自的起点。用户启动时可以为所需仓库指定分支或提交。独立的子 Issue worktree 由 Issue Agent 在派发时协调起点，可以引用前一项交付的分支或提交。未指定起点时，从该 repo 本次 fetch 后默认主干的最新提交创建。Runner 保存实际起始 SHA 和 workspace 绑定。已有绑定的续跑沿原目录及其中的工作继续。刷新或解析起点失败时，Runner 沿原 Task 报告具体 repo 和原因，由上级 Agent 决定是否重试或调整起点。 [工作委派与 Issue 结案](task-lifecycle.md#工作委派与-issue-结案)
+Runner 在新建 worktree 时按仓库先 fetch，再解析各自的起点。启动准备和回合内挂载在 fetch 期间锁住 Git 的实际 common dir，同机多个登记、worktree 和 Runner 进程共享该锁。解析起点与 checkout 可以并行。用户启动时可以为所需仓库指定分支或提交。独立的子 Issue worktree 由 Issue Agent 在派发时协调起点，可以引用前一项交付的分支或提交。未指定起点时，从该 repo 本次 fetch 后默认主干的最新提交创建。Runner 保存实际起始 SHA 和 workspace 绑定。已有绑定的续跑沿原目录及其中的工作继续。刷新或解析起点失败时，Runner 沿原 Task 报告具体 repo 和原因，由上级 Agent 决定是否重试或调整起点。 [工作委派与 Issue 结案](task-lifecycle.md#工作委派与-issue-结案)
 
 用首个产品切片的临时 Git 仓库验证默认主干的匹配顺序和显式选择。推进远端主干后新建 worktree，核对实际起始 SHA。已有 workspace 的续跑读取原目录及其中的进度。 [首个产品切片](plans/first-product-slice.md#输入到交付)
 

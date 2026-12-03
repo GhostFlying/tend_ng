@@ -31,6 +31,13 @@ pub(super) fn reconcile_stop(
         return Ok(false);
     }
     let mut comparable: RunObservation = serde_json::from_value(serde_json::to_value(supplied)?)?;
+    if comparable.startup_retry.is_none() {
+        comparable.startup_retry.clone_from(&old.startup_retry);
+    }
+    let new_retry = old.startup_retry.is_none() && comparable.startup_retry.is_some();
+    if new_retry {
+        old.startup_retry.clone_from(&comparable.startup_retry);
+    }
     if comparable.final_reply.is_none() {
         comparable.final_reply.clone_from(&old.final_reply);
     }
@@ -51,7 +58,7 @@ pub(super) fn reconcile_stop(
     if old != comparable {
         return Ok(false);
     }
-    if new_reply || new_execution {
+    if new_reply || new_execution || new_retry {
         db.execute(
             "UPDATE runner_run_events SET observation = ?2 WHERE id = ?1",
             params![old.event_id, serde_json::to_string(&old)?],
@@ -64,6 +71,18 @@ pub(super) fn reconcile_stop(
             params![old.run_id, serde_json::to_string(&old.stopped_execution)?, old.event_id],
         )?;
         newly_stopped.push(old.run_id.clone());
+    }
+    if new_retry {
+        db.execute(
+            "UPDATE task_runs SET observation=json_set(observation,'$.startup_retry',json(?2))
+             WHERE id=?1 AND observation->>'event_id'=?3",
+            params![
+                old.run_id,
+                serde_json::to_string(&old.startup_retry)?,
+                old.event_id
+            ],
+        )?;
+        super::run::enqueue_failed_start(db, &old)?;
     }
     if new_reply {
         record(db, &old)?;
@@ -284,6 +303,7 @@ mod tests {
 
     fn run_to_stop(db: &Connection, input_ids: Vec<String>) -> Result<RunObservation> {
         let mut observation = RunObservation {
+            startup_retry: None,
             event_id: "start".into(),
             assignment_id: "assign".into(),
             task_id: "task".into(),
@@ -308,6 +328,54 @@ mod tests {
             waiting_for_external: false,
         };
         Ok(observation)
+    }
+
+    #[test]
+    fn startup_retry_evidence_survives_mixed_version_stop_replay() -> Result<()> {
+        let store = fixture()?;
+        let db = &store.db;
+        db.execute("UPDATE tasks SET issue_id='root' WHERE id='task'", [])?;
+        let mut observation = RunObservation {
+            event_id: "failed-event".into(),
+            assignment_id: "assign".into(),
+            task_id: "task".into(),
+            run_id: "failed-run".into(),
+            thread_id: None,
+            turn_id: None,
+            input_ids: vec![],
+            branches: vec![],
+            started_at: None,
+            final_reply: None,
+            startup_retry: None,
+            stopped_execution: None,
+            phase: RunPhase::Stopped {
+                outcome: RunOutcome::Failed,
+                error: Some("final fetch error".into()),
+                waiting_for_children: false,
+                waiting_for_attention: false,
+                waiting_for_external: false,
+                queued_input: false,
+            },
+        };
+        let legacy = observation.clone();
+        assert!(run::apply(db, "runner", &legacy)?);
+        observation.startup_retry = Some(protocol::StartupRetry::Retried {
+            first_error: "first fetch error".into(),
+        });
+        assert!(run::apply(db, "runner", &observation)?);
+        assert!(run::apply(db, "runner", &legacy)?);
+        observation.startup_retry = Some(protocol::StartupRetry::NotRetried);
+        assert!(!run::apply(db, "runner", &observation)?);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM router_inputs WHERE failed_start_run='failed-run'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        assert_eq!(db.query_row("SELECT observation->'startup_retry'->>'first_error' FROM task_runs WHERE id='failed-run'", [], |r| r.get::<_, String>(0))?, "first fetch error");
+        Ok(())
     }
 
     #[test]

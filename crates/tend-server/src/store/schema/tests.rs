@@ -68,6 +68,20 @@ fn released_schema_and_populated_database_survive_startup() -> Result<()> {
     let tables = store.db.prepare("SELECT name,wr FROM pragma_table_list WHERE schema='released' AND type='table' AND name != 'sqlite_schema'")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, bool>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (name, without_rowid) in tables {
+        if name == "router_inputs" {
+            assert_same_rows(
+                &store.db,
+                &name,
+                "rowid, seq, chat_id, message_seq, report_id, outcome, error, attention_id, external_batch",
+            )?;
+            assert!(
+                !store
+                    .db
+                    .prepare("SELECT 1 FROM router_inputs WHERE failed_start_run IS NOT NULL")?
+                    .exists([])?
+            );
+            continue;
+        }
         assert_same_rows(
             &store.db,
             &name,

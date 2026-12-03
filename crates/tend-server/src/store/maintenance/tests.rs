@@ -265,6 +265,7 @@ fn issue(store: &Store) -> Result<()> {
 
 fn run_evidence(store: &Store, id: &str, outcome: RunOutcome, wait: bool) -> Result<()> {
     let mut run = RunObservation {
+        startup_retry: None,
         event_id: format!("{id}-start"),
         assignment_id: "claim".into(),
         task_id: "task".into(),

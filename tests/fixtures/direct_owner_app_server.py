@@ -89,7 +89,23 @@ if title != "legacy":
 if owner["category"] == "review":
     assert TITLE_GUIDANCE in work_context_text(items)
 
-if title == "cq":
+if (root / "fetch-scenario").exists():
+    if title == "multi" and not inputs:
+        (root / "fetch-mode").write_text("permission")
+        tool("tend_delegate_work", title="fetch-child", objective="Check the shared repository.",
+             category=("implementation-economy" if assignment["placement"]["runner_id"] == "second"
+                           else "implementation"), repo_ids=["example"], isolated_workspace=True)
+    elif title == "multi":
+        assert any(item["kind"] == "task_stopped" and item["outcome"] == "failed" for item in inputs), inputs
+        (root / "parent-received").write_text(json.dumps(inputs))
+    elif title in {"merge", "ci"} and not inputs and (root / "hold-turns").exists():
+        import time
+        for _ in range(600):
+            if not (root / "hold-turns").exists():
+                break
+            time.sleep(.05)
+        assert not (root / "hold-turns").exists()
+elif title == "cq":
     assert "cq" in tools["tend_waitfor"]["inputSchema"]["properties"]["event"]["enum"]
     url = "https://code.byted.org/example/guide/merge_requests/82"
     def watch(build):

@@ -8,6 +8,7 @@ const MIGRATIONS: &[Migration] = &[
     super::reports::migrate_investigations,
     router_session_bindings,
     restricted_router_threads,
+    startup_failure_inputs,
 ];
 
 fn router_session_bindings(tx: &Transaction<'_>) -> Result<()> {
@@ -20,6 +21,24 @@ fn restricted_router_threads(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("CREATE TABLE restricted_router_threads (
         chat_id TEXT PRIMARY KEY, thread_id TEXT UNIQUE NOT NULL REFERENCES router_session_bindings(thread_id)
     )")?;
+    Ok(())
+}
+
+fn startup_failure_inputs(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("ALTER TABLE router_inputs ADD COLUMN failed_start_run TEXT REFERENCES task_runs(id);
+        ALTER TABLE router_inputs ADD COLUMN is_request INTEGER GENERATED ALWAYS AS
+            (report_id IS NULL AND attention_id IS NULL AND external_batch IS NULL AND failed_start_run IS NULL) VIRTUAL;
+        CREATE UNIQUE INDEX router_failed_start ON router_inputs(failed_start_run) WHERE failed_start_run IS NOT NULL;
+        DROP INDEX router_user_input;
+        CREATE UNIQUE INDEX router_user_input ON router_inputs(message_seq) WHERE is_request;
+        DROP TRIGGER main_channel_router_failure;
+        CREATE TRIGGER main_channel_router_failure AFTER UPDATE OF outcome ON router_inputs
+        WHEN NEW.chat_id='main' AND NEW.outcome='failed' AND OLD.outcome IS NULL AND NEW.is_request
+        BEGIN
+            INSERT INTO main_channel_events(binding,message,kind,detail)
+            SELECT b.id,m.id,'failure',NEW.error FROM main_channel_bindings b
+            JOIN chat_messages m ON m.seq=NEW.message_seq WHERE b.enabled;
+        END;")?;
     Ok(())
 }
 

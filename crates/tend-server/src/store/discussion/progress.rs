@@ -38,7 +38,7 @@ impl Store {
              JOIN chat_messages m ON m.seq = i.message_seq AND m.chat_id = i.chat_id
              JOIN discussions d ON d.chat_id = i.chat_id
              WHERE a.id = ?1 AND a.thread_id = ?2 AND a.turn_id = ?3 AND i.outcome IS NULL
-               AND i.report_id IS NULL AND i.attention_id IS NULL AND i.external_batch IS NULL
+               AND i.is_request
                AND m.operation_id IS NOT NULL
                AND NOT EXISTS(SELECT 1 FROM discussion_drafts draft WHERE draft.message_id = m.id)
              ON CONFLICT(attempt_id, item_id) DO NOTHING",
@@ -56,7 +56,7 @@ impl Store {
         let mut statement = self.db.prepare_cached(
             "SELECT m.seq, a.id, p.item_id, p.text FROM chat_messages m
              JOIN router_inputs i ON i.message_seq = m.seq AND i.chat_id = m.chat_id
-               AND i.report_id IS NULL AND i.attention_id IS NULL AND i.external_batch IS NULL
+               AND i.is_request
              JOIN router_attempts a ON a.seq = i.seq
              JOIN discussion_progress p ON p.attempt_id = a.id
              WHERE m.chat_id = ?1 AND m.seq >= ?2 AND m.seq < ?3

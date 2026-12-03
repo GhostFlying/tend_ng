@@ -51,6 +51,7 @@ pub(super) fn assignment(db: &Connection, id: &str, issue: &str, runner: &str) -
 
 pub(super) fn native_run(run: &str, task: &str) -> RunObservation {
     RunObservation {
+        startup_retry: None,
         event_id: format!("start-{run}"),
         assignment_id: task.into(),
         task_id: task.into(),
