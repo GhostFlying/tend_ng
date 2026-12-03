@@ -372,7 +372,11 @@ pub(super) fn start_first_task(
     dispatch: &DispatchRequest,
     task: &str,
 ) -> Result<()> {
-    insert_first_task(db, issue, operation, dispatch, task, false)?;
+    insert_first_task(db, issue, dispatch, task, false)?;
+    db.execute(
+        "UPDATE router_dispatches SET task_id=? WHERE operation_id=? AND task_id IS NULL",
+        params![task, operation],
+    )?;
     // The first Task becomes a Queue target at commit, even without a
     // Runner. Attach earlier group inputs before later inputs can flush it.
     super::feishu_groups::deliver_unassigned(db, task)?;
@@ -388,7 +392,6 @@ pub(super) fn start_first_task(
 pub(super) fn insert_first_task(
     db: &Connection,
     issue: &str,
-    operation: &str,
     dispatch: &DispatchRequest,
     task: &str,
     queued: bool,
@@ -418,10 +421,6 @@ pub(super) fn insert_first_task(
             workspace,
             if queued {"schedule_queued"} else {"awaiting_assignment"},
         ],
-    )?;
-    db.execute(
-        "UPDATE router_dispatches SET task_id = ?2 WHERE operation_id = ?1 AND task_id IS NULL",
-        params![operation, task],
     )?;
     Ok(())
 }

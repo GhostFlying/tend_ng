@@ -44,11 +44,11 @@ impl Store {
     }
 
     pub fn schedule_history(&self, issue: &str, name: &str, before: i64) -> Result<Value> {
-        let mut rows=self.db.prepare("SELECT o.seq,o.planned_ms,o.manual,o.task_id,CASE WHEN o.state='admitted' THEN t.status ELSE o.state END,o.objective FROM issue_schedules s
+        let mut rows=self.db.prepare("SELECT o.seq,o.planned_ms,o.manual,o.task_id,CASE WHEN o.state='admitted' THEN t.status ELSE o.state END,o.objective,o.reason FROM issue_schedules s
             JOIN schedule_occurrences o ON o.schedule=s.seq LEFT JOIN tasks t ON t.id=o.task_id
             WHERE s.issue_id=? AND s.name=? AND o.seq<? ORDER BY o.seq DESC LIMIT 51")?.query_map(params![issue,name,before],|r|Ok(json!({
                 "seq":r.get::<_,i64>(0)?,"planned_ms":r.get::<_,i64>(1)?,"manual":r.get::<_,bool>(2)?,"task_id":r.get::<_,Option<String>>(3)?,
-                "result":r.get::<_,String>(4)?,"objective":r.get::<_,String>(5)?
+                "result":r.get::<_,String>(4)?,"objective":r.get::<_,String>(5)?,"reason":r.get::<_,Option<String>>(6)?
             })))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let next = if rows.len() > 50 {
             rows.pop();
