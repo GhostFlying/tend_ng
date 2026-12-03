@@ -63,13 +63,21 @@ if start["method"] == "thread/resume":
             "code": -32600, "message": f"no rollout found for thread id {thread}"}
         send({"id": start["id"], "error": error})
         start = read()
-    elif mode == "active" and thread.startswith("fixture-worker-") and not (root / "allow-resume").is_file():
-        if (root / "allow-unknown").is_file():
+    elif mode in {"active", "guard-drift"} and thread.startswith("fixture-worker-"):
+        if (root / "allow-resume").is_file():
+            model, cwd = json.loads(metadata.read_text())
+            respond(start, {"thread": {"id": thread, "status": {"type": "idle"}}, "cwd": cwd, "model": model})
+            if mode == "guard-drift":
+                (root / "guarded-idle-checked").touch()
+                sys.exit(0)
+            reused = True
+        elif (root / "allow-unknown").is_file():
             respond(start, {"thread": {"id": thread}})
             (root / "reported-unknown").touch()
+            sys.exit(0)
         else:
             respond(start, {"thread": {"id": thread, "status": {"type": "active"}}})
-        sys.exit(0)
+            sys.exit(0)
     else:
         reused = True
         model, cwd = json.loads(metadata.read_text())
@@ -244,7 +252,7 @@ else:
         assert review["result"]["evidence"] == "Line one should include an example."
         guide = Path("guide.txt" if fallback else "repos/example/guide.txt")
         assert guide.read_text() == workspace_text
-        if mode in {"missing", "broken", "drift"}:
+        if mode in {"missing", "broken", "drift", "guard-drift"}:
             assert not reused
             if mode == "drift":
                 assert model == "fixture-worker-updated"

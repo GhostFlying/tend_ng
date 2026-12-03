@@ -615,6 +615,19 @@ impl Store {
         Ok(())
     }
 
+    pub fn release_guarded_resume(&self, run_id: &str, thread: &str) -> Result<()> {
+        ensure!(
+            self.0.execute(
+                "UPDATE local_runs SET resume_guard = NULL, resume_retry_at = unixepoch() + 1
+                 WHERE id = ?1 AND state = 'prepared' AND process_pid IS NULL
+                   AND resume_guard = ?2",
+                params![run_id, thread],
+            )? == 1,
+            "cannot release the verified guarded Run"
+        );
+        Ok(())
+    }
+
     pub fn retry_resume(&self, run_id: &str) -> Result<()> {
         ensure!(
             self.0.execute(
