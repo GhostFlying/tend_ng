@@ -135,7 +135,7 @@ try {
     );
     const ownerPath = `/issues/${parentNumber}`;
     assert.equal(new URL(page.url()).pathname, ownerPath);
-    await page.getByLabel("发消息给 Issue Owner").waitFor();
+    await page.getByLabel("发消息给负责人").waitFor();
     await overview.getByRole("heading", { name: "Issue 动态" }).waitFor();
     await overview.getByRole("link", { name: "查看原消息" }).click();
     await page.waitForURL(`${url}/#message-${source}`);
@@ -259,9 +259,9 @@ try {
       .getByText("release-notes", { exact: true })
       .waitFor();
     await overview
-      .getByText("没有可追溯到原报告消息的交付。", { exact: false })
+      .getByText("暂无正式报告。下方查看留言和附件。", { exact: false })
       .waitFor();
-    await page.getByText("暂无 Issue Owner。", { exact: false }).waitFor();
+    await page.getByText("暂无负责人。", { exact: false }).waitFor();
     await page.route("**/api/v1/issue-board/view?*", (route) => {
       const view = new URL(route.request().url()).searchParams.get("view");
       return route.fulfill({

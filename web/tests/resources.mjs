@@ -23,10 +23,10 @@ const label = "Specialized build";
 
 async function exerciseCategories(page, width) {
   const categoryTab = page.getByRole("tab", {
-    name: "Categories",
+    name: "任务类别",
     exact: true,
   });
-  const agentsTab = page.getByRole("tab", { name: "Agents", exact: true });
+  const agentsTab = page.getByRole("tab", { name: "Agent 列表", exact: true });
   const category = page.getByLabel("类别筛选");
   const runnerFilter = page.getByLabel("运行位置或方式筛选");
   const selectedOption = category.locator(`option[value="${custom}"]`);
@@ -196,8 +196,10 @@ try {
       await notifications.getByRole("button", { name: "关闭" }).click();
       await page.getByRole("link", { name: "更多" }).click();
     }
-    await page.getByRole("link", { name: "Agents", exact: true }).click();
-    await page.getByRole("heading", { name: "Agents", exact: true }).waitFor();
+    await page.getByRole("link", { name: "Agent 列表", exact: true }).click();
+    await page
+      .getByRole("heading", { name: "Agent 列表", exact: true })
+      .waitFor();
     page.on("console", (message) => {
       if (message.type() === "error") errors.push(message.text());
     });
@@ -217,7 +219,7 @@ try {
       await search.fill("synthetic-filter");
       await page.waitForURL(`${url}/agents?q=synthetic-filter`);
       assert.equal(await workers.count(), 0);
-      await page.getByRole("link", { name: "Agents", exact: true }).click();
+      await page.getByRole("link", { name: "Agent 列表", exact: true }).click();
       await page.waitForURL(`${url}/agents`);
       assert.equal(await search.inputValue(), "");
       assert.equal(await workers.count(), 3);
@@ -256,9 +258,9 @@ try {
       assert.equal(await search.inputValue(), "worker");
       assert.ok(await chosen.evaluate((row) => row === document.activeElement));
     }
-    await page.getByRole("tab", { name: "Categories", exact: true }).click();
+    await page.getByRole("tab", { name: "任务类别", exact: true }).click();
     await page
-      .getByRole("tabpanel", { name: "Categories" })
+      .getByRole("tabpanel", { name: "任务类别" })
       .getByText("implementation-economy", { exact: true })
       .waitFor();
     assert.equal(

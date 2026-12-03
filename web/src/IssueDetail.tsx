@@ -97,7 +97,7 @@ function Delivery({
       await download(file);
     } catch (error) {
       setDownloadError(
-        error instanceof Error ? error.message : "暂时无法下载原件",
+        error instanceof Error ? error.message : "文件暂不可下载",
       );
     } finally {
       setDownloading(false);
@@ -117,7 +117,7 @@ function Delivery({
           </span>
         )}
         <span className="delivery-kind">
-          {image ? "图片" : html ? "HTML 原件" : markdown ? "Markdown" : "附件"}
+          {image ? "图片" : html ? "HTML 文件" : markdown ? "Markdown" : "附件"}
         </span>
       </div>
       {image && <ArtifactImage file={file} />}
@@ -129,18 +129,18 @@ function Delivery({
           onClick={() => void saveFile()}
         >
           {!file.available
-            ? "原件正在同步"
+            ? "文件暂不可下载"
             : downloading
               ? "正在下载…"
               : image
                 ? "下载原图"
                 : html
-                  ? "打开原件（下载 HTML）"
-                  : "下载原件"}
+                  ? "下载 HTML"
+                  : "下载文件"}
         </button>
         {source ? (
           <a href={issueLink(source.issue.id, source.issue.short_number)}>
-            来源 {issueTitle(source.issue.title, source.issue.short_number)}
+            查看来源 {issueTitle(source.issue.title, source.issue.short_number)}
           </a>
         ) : (
           file.issue_title
@@ -177,12 +177,12 @@ function Delivery({
             if (event.currentTarget.open) setOpened(true);
           }}
         >
-          <summary>{proposal ? "展开报告原文" : "阅读 Markdown 原件"}</summary>
+          <summary>展开预览</summary>
           {!body ? (
             <p role="status">正在读取原件…</p>
           ) : "error" in body ? (
             <p className="error" role="alert">
-              {body.error}。可下载原件。
+              {body.error}。可下载文件。
             </p>
           ) : (
             <Markdown text={body.text} artifacts={referenceArtifacts} />
@@ -190,7 +190,7 @@ function Delivery({
         </details>
       )}
       {markdown && file.bytes > markdownPreviewLimit && (
-        <p className="detail-muted">文件超出页内预览大小，可下载原件阅读。</p>
+        <p className="detail-muted">文件超出页内预览大小，可下载文件阅读。</p>
       )}
     </li>
   );
@@ -330,7 +330,7 @@ function ReportArticle({
         {inline ? (
           <a href={`#message-${report.message_id}`}>查看讨论中的调查结论</a>
         ) : (
-          <span>来自原 Chat 的交付报告</span>
+          <span>来自原对话的交付报告</span>
         )}
         <ChatLineTime timestamp={report.created_at} row={timeRowId} />
         <a href={chatLink(chat, report.message_id)}>查看原报告消息</a>
@@ -380,11 +380,7 @@ function DeliveredReports({
   chat: string;
 }) {
   if (!reports.length) {
-    return (
-      <p className="detail-empty">
-        没有可追溯到原报告消息的交付。过程留言和其他工作交付仍可在下方查看。
-      </p>
-    );
+    return <p className="detail-empty">暂无正式报告。下方查看留言和附件。</p>;
   }
   return reports.map((report) => (
     <ReportArticle key={report.message_id} report={report} chat={chat} />
@@ -433,7 +429,7 @@ function IssueSummary({
         </h1>
         <nav className="detail-jumps" aria-label="Issue 入口">
           <a href={chatLink(data.chat_id, data.source_message_id)}>
-            {proposals.length ? "查看原 Chat" : "查看原消息"}
+            {proposals.length ? "查看原对话" : "查看原消息"}
           </a>
           {proposals.length === 0 && (
             <>
@@ -461,7 +457,7 @@ function IssueSummary({
       {data.proposal_requires_chat ? (
         <div className="proposal-approval proposal-choices">
           <strong>待你决定</strong>
-          <p>这里有多个尚未处理的决定。请在原 Chat 逐项选择。</p>
+          <p>这里有多个尚未处理的决定。请在原对话逐项选择。</p>
           <ul>
             {pending.map((proposal) => (
               <li key={proposal.attention_id}>
@@ -596,7 +592,7 @@ function IssueProperties({ data }: { data: IssueOverviewData }) {
           <dd>{issueStageLabels[data.stage]}</dd>
         </div>
         <div>
-          <dt>负责 Agent</dt>
+          <dt>负责人</dt>
           <dd>
             <AgentName
               name={data.owner_agent_id ?? "未领取"}
@@ -614,7 +610,7 @@ function IssueProperties({ data }: { data: IssueOverviewData }) {
         <div>
           <dt>来源</dt>
           <dd>
-            <a href={chatLink(data.chat_id)}>原 Chat</a>
+            <a href={chatLink(data.chat_id)}>原对话</a>
           </dd>
         </div>
       </dl>

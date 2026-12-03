@@ -38,10 +38,10 @@ const ranges: [TokenRange, string][] = [
 ];
 const sources: Record<string, string> = {
   runner: "Issue Agent",
-  router: "主 Chat Router",
+  router: "主对话 Router",
   discussion: "讨论回复",
   discussion_summary: "讨论转交总结",
-  handoff_receiver: "隔离转交接收",
+  handoff_receiver: "讨论转交接收",
   feishu: "飞书研判",
 };
 
@@ -116,14 +116,14 @@ function LoadState({
   return (
     <>
       {status === "loading" && !page && (
-        <p role="status">{child ? "正在读取直接子级…" : "正在读取用量…"}</p>
+        <p role="status">{child ? "正在加载子 Issue…" : "正在读取用量…"}</p>
       )}
       {status === "error" && (
         <p role="alert">
           {paging
             ? "暂时无法读取下一页。"
             : child
-              ? "暂时无法读取直接子级。"
+              ? "暂时无法加载子 Issue。"
               : "暂时无法读取用量。"}
         </p>
       )}
@@ -138,7 +138,9 @@ function LoadState({
             ? "重试"
             : status === "loading"
               ? "正在加载…"
-              : "加载更多"}
+              : child
+                ? "加载子 Issue"
+                : "加载更多"}
         </button>
       )}
     </>
@@ -180,11 +182,11 @@ function SourceAudit({
     !!row.responses_without_usage &&
       `${row.responses_without_usage} 条请求用量未知`,
     row.attempts_without_turn > 0 &&
-      `${row.attempts_without_turn} 次尝试未核实回合`,
+      `${row.attempts_without_turn} 次启动未确认回合`,
     row.shared_turn_attempts > 0 &&
       `${row.shared_turn_attempts} 次共享回合已合并`,
     row.shared_issue_responses > 0 &&
-      `${row.shared_issue_responses} 条重叠请求归 Issue`,
+      `${row.shared_issue_responses} 条重叠请求已计入对应 Issue`,
     row.conflicts > 0 && `${row.conflicts} 条请求用量冲突`,
   ].filter(Boolean);
   return (
@@ -332,7 +334,7 @@ function IssueRow({
   const [expanded, setExpanded] = useState(false);
   const [models, setModels] = useState(false);
   const usage = issue[scope];
-  const label = `#${issue.number} 模型明细 · ${scope === "subtree" && issue.has_children ? "含后代" : "直属"}`;
+  const label = `#${issue.number} 模型明细 · ${scope === "subtree" && issue.has_children ? "含全部子 Issue" : "仅本 Issue"}`;
   return (
     <li>
       <div className="ut-issue-grid ut-issue-line">
@@ -341,7 +343,11 @@ function IssueRow({
             <button
               className="ut-branch"
               aria-expanded={expanded}
-              aria-label={`${expanded ? "收起" : "展开"} #${issue.number} 的子级`}
+              aria-label={
+                expanded
+                  ? `收起 #${issue.number} 的子级`
+                  : `加载子 Issue（#${issue.number}）`
+              }
               onClick={() => setExpanded(!expanded)}
             >
               <i className="ut-caret" />
@@ -534,7 +540,7 @@ function WindowView({
                     aria-pressed={scope === key}
                     onClick={() => setScope(key)}
                   >
-                    {key === "subtree" ? "含后代" : "仅直属"}
+                    {key === "subtree" ? "含全部子 Issue" : "仅本 Issue"}
                   </button>
                 ))}
               </div>

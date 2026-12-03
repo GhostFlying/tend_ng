@@ -15,7 +15,7 @@ import {
 import { replacePageQuery, usePageURL } from "./navigation";
 import "./implementation-usage.css";
 
-const sources = { router: "主 Chat Router", owner: "上级 Owner" } as const;
+const sources = { router: "主对话 Router", owner: "上级负责人" } as const;
 const additionalTitle = "追加后重新委派";
 type UsageSource = ImplementationSource | "additional";
 const ranges = { last_7_days: "近 7 天", all: "全部" } as const;

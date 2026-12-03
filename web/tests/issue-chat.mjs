@@ -67,7 +67,7 @@ try {
   assert.deepEqual(reads, []);
   await originalReply.locator("summary").click();
   await answerRow.getByRole("button", { name: "回复", exact: true }).click();
-  const input = desktop.getByLabel("发消息给 Issue Owner");
+  const input = desktop.getByLabel("发消息给负责人");
   const followup = "谢谢，命令适用于 macOS 吗？";
   await desktop.getByText("回复：" + answer, { exact: true }).waitFor();
 

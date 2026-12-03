@@ -139,7 +139,7 @@ function OrdinaryChatAttention({
           {state === "withdrawn"
             ? "问题已撤回"
             : state === "delivered"
-              ? "Agent 已接续"
+              ? "Agent 已继续处理"
               : state === "answered"
                 ? issueReply === undefined
                   ? "决定已转交"
@@ -157,7 +157,7 @@ function OrdinaryChatAttention({
       {withdrawal?.reason && <WithdrawalReason reason={withdrawal.reason} />}
       {issueReply !== undefined && (
         <div className="attention-recorded">
-          <span>在 Issue 页答复</span>
+          <span>你的答复</span>
           <p>{issueReply}</p>
         </div>
       )}
@@ -208,8 +208,8 @@ function setMainSendBusy(busy: boolean) {
 
 function retryMessage(outcome: FailedSend["failure"]) {
   return outcome === "retry"
-    ? "暂时无法确认收件，再次发送会沿原消息重试。"
-    : "暂时无法确认收件。浏览器未保存草稿，刷新或关闭标签前可沿原消息重试。";
+    ? "暂未确认送达，可重试。再次发送会沿原消息重试。"
+    : "暂未确认送达，可重试。浏览器未保存草稿，请在刷新或关闭标签前重试。";
 }
 
 function savedMessage(chat: string, issue?: string): PendingMessage | null {
@@ -939,7 +939,8 @@ function Composer({
     setError("");
     const href = window.location.href;
     let id: string | undefined;
-    const saveFailed = "没有刷新。暂时无法保存草稿，请稍后重试。";
+    const saveFailed =
+      "为避免丢失草稿，暂未刷新。暂时无法保存草稿，请稍后重试。";
     let failure = saveFailed;
     try {
       const record = unconfirmedSends.get(key);
@@ -967,7 +968,8 @@ function Composer({
       if (draft.text || draft.replyId || draft.files.length || draft.attempt)
         id = await saveRefreshDraft(draft);
       controller.signal.throwIfAborted();
-      failure = "没有刷新。当前无法确认新版能恢复草稿，请稍后再试。";
+      failure =
+        "为避免丢失草稿，暂未刷新。当前无法确认新版能恢复草稿，请稍后再试。";
       if (!(await update.confirm(controller.signal)))
         throw new Error("Incompatible Web version");
       if (isMainSendBusy()) {
@@ -1084,14 +1086,14 @@ function Composer({
       ref={textarea}
       aria-label={
         issue
-          ? "发消息给 Issue Owner"
+          ? "发消息给负责人"
           : standalone
             ? "在讨论中发消息"
             : "发消息给 Tend"
       }
       placeholder={
         issue
-          ? "发消息给 Issue Owner…"
+          ? "发消息给负责人…"
           : standalone
             ? "发消息，或输入 @ 附加资料…"
             : "发消息给 Tend…"
@@ -2264,7 +2266,7 @@ export function Chat({
       ) : awaitingStart ? (
         <footer className="dock">
           <p className="lane board-empty">
-            暂无 Issue Owner。可在<a href={chatLink(sourceChat)}>原对话</a>
+            暂无负责人。可在<a href={chatLink(sourceChat)}>原对话</a>
             中安排工作。
           </p>
         </footer>

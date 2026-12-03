@@ -43,7 +43,7 @@ function previewFacts(preview: AgentNamePreview) {
   if (!current) {
     return {
       location,
-      sections: [["历史分配快照", historical]] as const,
+      sections: [["当时分配的配置", historical]] as const,
       note: "无可确认的现行定义",
     };
   }
@@ -55,14 +55,14 @@ function previewFacts(preview: AgentNamePreview) {
   ) {
     return {
       location,
-      sections: [["历史分配快照", historical]] as const,
+      sections: [["当时分配的配置", historical]] as const,
       note: "所示字段与现行定义一致",
     };
   }
   return {
     location,
     sections: [
-      ["历史分配快照", historical],
+      ["当时分配的配置", historical],
       ["现行定义", configFacts(current, false)],
     ] as const,
     note: "",

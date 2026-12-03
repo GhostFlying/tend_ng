@@ -13,7 +13,8 @@ const {
 } = process.env;
 assert(url && token && issue && webInput);
 const issueUrl = `${url}/issues/${issue}`;
-const delayedText = /^已收到 3 条消息 · 预计 (\d+):(\d\d) 后一起交给 Laurel$/;
+const delayedText =
+  /^已收到 3 条消息 · 等待合并发送（窗口剩余 (\d+):(\d\d)） · Laurel$/;
 const queuedText = "已收到 1 条消息 · 已排队等待接手（Laurel）";
 const browser = await chromium.launch({ args: ["--no-proxy-server"] });
 const errors = [];
@@ -75,7 +76,9 @@ try {
     ["desktop", desktop],
     ["mobile", mobile],
   ]) {
-    await page.getByText(/^已收到 3 条消息 · 预计 4:\d\d 后/).waitFor();
+    await page
+      .getByText(/^已收到 3 条消息 · 等待合并发送（窗口剩余 4:\d\d）/)
+      .waitFor();
     const before = await verifyCountdown(page);
     assert.equal(page.url(), issueUrl);
     assert.equal(await page.title(), "Tend");
@@ -148,7 +151,9 @@ try {
   await mobile.clock.fastForward(301_000);
   const timedOut = mobile.locator("#message-sample-2 .issue-input-receipt");
   await timedOut
-    .getByText("已收到 3 条消息 · 已排队等待接手（Laurel）", { exact: true })
+    .getByText("已收到 3 条消息 · 合并窗口已结束，送达未确认（Laurel）", {
+      exact: true,
+    })
     .waitFor();
   assert.equal(followupReads, 1);
   assert.equal(
@@ -164,7 +169,7 @@ try {
   await mobile.unrouteAll({ behavior: "wait" });
   await mobile.close();
 
-  const editor = desktop.getByRole("textbox", { name: "发消息给 Issue Owner" });
+  const editor = desktop.getByRole("textbox", { name: "发消息给负责人" });
   await editor.fill(webInput);
   const response = desktop.waitForResponse(
     (response) =>

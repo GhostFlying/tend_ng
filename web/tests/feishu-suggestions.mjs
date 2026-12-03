@@ -217,6 +217,11 @@ try {
               ],
           status: ignored.has(group.chat_id) ? "ignored" : "idle",
           next_before: next ? null : "after-items",
+          gaps: [
+            "page_incomplete",
+            "message_unavailable:om_missing",
+            "storage_unavailable",
+          ],
           assessment_usage: {
             input: "8440",
             cached: "6100",
@@ -362,6 +367,18 @@ try {
       "the final action keeps an 18px gap above usage",
     );
     await shot("board");
+    const readGaps = detail.locator(".fs-read-gaps");
+    const gapsSummary = readGaps.getByText("部分内容未读全", { exact: true });
+    await gapsSummary.click();
+    for (const reason of [
+      "飞书返回的消息页不完整",
+      "无法读取原文 om_missing",
+      "本轮读取结果尚未保存",
+    ]) {
+      await readGaps.getByText(reason, { exact: true }).waitFor();
+    }
+    await shot("read-gaps");
+    await gapsSummary.click();
     if (output) {
       await detail.locator(".fs-usage").scrollIntoViewIfNeeded();
       await shot("board-bottom");
@@ -395,7 +412,7 @@ try {
       evidence[0].href,
     );
     await detail
-      .getByRole("button", { name: "仅同步整项到主 Chat" })
+      .getByRole("button", { name: "仅同步整项到主对话" })
       .first()
       .click();
     await detail.getByRole("link", { name: "查看转交 ↗" }).waitFor();

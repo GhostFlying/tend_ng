@@ -87,7 +87,7 @@ async function verifyOwner(page, expected, size, capture = false) {
   await owner.waitFor();
   assert.deepEqual((await labels.allTextContents()).slice(0, 2), [
     "阶段",
-    "负责 Agent",
+    "负责人",
   ]);
   assert.equal(await properties.locator("dl dd").nth(1).innerText(), expected);
   assert(
@@ -142,7 +142,7 @@ try {
     await openIssue(page, parent, "示例仓库上手指南");
     const dispatch = dispatchRow(page, objective);
     await dispatch.getByText("Tend", { exact: true }).waitFor();
-    await dispatch.getByText("来自主会话", { exact: true }).waitFor();
+    await dispatch.getByText("来自主对话", { exact: true }).waitFor();
     assert.equal(
       await dispatch.getByRole("link", { name: "原对话" }).getAttribute("href"),
       `/#message-${source}`,
@@ -161,10 +161,10 @@ try {
       await openIssue(page, legacy, "稍后整理发布说明");
       await verifyOwner(page, "未领取", size);
       const unnamed = dispatchRow(page, legacyObjective);
-      await unnamed.getByText("来自主会话", { exact: true }).waitFor();
+      await unnamed.getByText("来自主对话", { exact: true }).waitFor();
       assert.equal(
         await unnamed.locator(".author").textContent(),
-        "来自主会话",
+        "来自主对话",
       );
       assert.equal(
         await unnamed
@@ -178,7 +178,7 @@ try {
       const otherDispatch = dispatchRow(page, otherObjective);
       await otherDispatch.getByText("来自其他会话", { exact: true }).waitFor();
       assert.equal(
-        await otherDispatch.getByText("来自主会话", { exact: true }).count(),
+        await otherDispatch.getByText("来自主对话", { exact: true }).count(),
         0,
       );
       const otherLink = otherDispatch.getByRole("link", { name: "原对话" });
@@ -197,7 +197,7 @@ try {
       const childDispatch = dispatchRow(page, childObjective);
       await childDispatch.getByText("coordinator", { exact: true }).waitFor();
       assert.equal(
-        await childDispatch.getByText("来自主会话", { exact: true }).count(),
+        await childDispatch.getByText("来自主对话", { exact: true }).count(),
         0,
       );
       assert.deepEqual(await claims.locator(":scope > span").allInnerTexts(), [

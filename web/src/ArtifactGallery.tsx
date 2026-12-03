@@ -274,7 +274,7 @@ function GalleryViewer({
     const selected = currentFile.current;
     if (!selected?.available) {
       setSource(undefined);
-      setPreviewError(selected ? "图片正在同步" : "");
+      setPreviewError(selected ? "文件暂不可下载" : "");
       return;
     }
     let active = true;
@@ -465,7 +465,7 @@ function GalleryViewer({
             className={previewError ? "error" : undefined}
             role={previewError ? "alert" : "status"}
           >
-            {previewError || "图片正在同步"}
+            {previewError || "文件暂不可下载"}
           </span>
         )}
       </div>

@@ -45,11 +45,14 @@ export function reconcileReceipts(
 function receiptText(receipt: IssueInputReceipt, seconds: number) {
   const name = receipt.recipient_name;
   const received = `已收到 ${receipt.message_count} 条消息`;
-  if (receipt.state === "queued" || seconds <= 0) {
+  if (receipt.state === "queued") {
     return `${received} · 已排队等待接手${name ? `（${name}）` : ""}`;
   }
+  if (seconds <= 0) {
+    return `${received} · 合并窗口已结束，送达未确认${name ? `（${name}）` : ""}`;
+  }
   const time = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-  return `${received} · 预计 ${time} 后${name ? `一起交给 ${name}` : "一起交接"}`;
+  return `${received} · 等待合并发送（窗口剩余 ${time}）${name ? ` · ${name}` : ""}`;
 }
 
 function ReceiptLine({

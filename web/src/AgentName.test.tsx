@@ -36,7 +36,7 @@ it("describes the original assignment on a focusable name without a link", () =>
   );
   expect(html).toContain('tabindex="0"');
   expect(html).toContain("aria-describedby");
-  expect(html).toContain("历史分配快照");
+  expect(html).toContain("当时分配的配置");
   expect(html).toContain("fixture-original");
   expect(html).toContain("无可确认的现行定义");
   expect(html).not.toContain("href");

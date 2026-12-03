@@ -90,9 +90,7 @@ try {
     await old.getByText("初版导出说明", { exact: true }).waitFor();
     assert.equal(await history.evaluate((node) => node.open), true);
     assert.equal(
-      await old
-        .getByText("来自原 Chat 的交付报告", { exact: true })
-        .isVisible(),
+      await old.getByText("来自原对话的交付报告", { exact: true }).isVisible(),
       true,
     );
     assert.equal(
@@ -100,7 +98,7 @@ try {
       true,
     );
     assert.equal(
-      await old.getByText("HTML 原件", { exact: true }).isVisible(),
+      await old.getByText("HTML 文件", { exact: true }).isVisible(),
       true,
     );
     assert.equal(
@@ -108,7 +106,7 @@ try {
       true,
     );
 
-    const markdown = old.getByText("阅读 Markdown 原件", { exact: true });
+    const markdown = old.getByText("展开预览", { exact: true });
     await markdown.click();
     const heading = old.getByRole("heading", { name: "初版｜导出格式与边界" });
     await heading.waitFor();
@@ -149,7 +147,7 @@ try {
     await capture(page, `${device}-expanded`);
 
     const download = page.waitForEvent("download");
-    await old.getByRole("button", { name: "打开原件（下载 HTML）" }).click();
+    await old.getByRole("button", { name: "下载 HTML" }).click();
     const html = await download;
     assert.equal(html.suggestedFilename(), "export-sketch-v1.html");
     assert.match(

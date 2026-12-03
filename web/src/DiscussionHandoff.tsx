@@ -210,7 +210,7 @@ export function QuickHandoffControl({
         disabled={!current || !!busy || Boolean(current.request)}
         onClick={() => current && void submit(current)}
       >
-        转交主 Chat
+        转交主对话
       </button>
     ),
     status: (
@@ -230,16 +230,16 @@ export function QuickHandoffControl({
                 <span role="status">正在生成摘要并转交…</span>
               ) : request?.message_id ? (
                 <span role="status">
-                  已转交主 Chat ·{" "}
+                  已转交主对话 ·{" "}
                   <a href={chatLink("main", request.message_id)}>
-                    查看主 Chat 消息 ↗
+                    查看主对话消息 ↗
                   </a>
                 </span>
               ) : (
                 <>
                   <span className="error" role="alert">
                     {request?.status === "failed"
-                      ? `${previous ? "先前" : ""}转交失败，未发送到主 Chat。${request.error ?? ""}`
+                      ? `${previous ? "先前" : ""}转交失败，未发送到主对话。${request.error ?? ""}`
                       : "暂时未查到转交请求。可用同一操作重试。"}
                   </span>
                   <button
@@ -372,7 +372,7 @@ export function HandoffDialog({
       <div className="discussion-dialog-inner">
         <header>
           <div>
-            <p className="discussion-mode">独立讨论 → 主 Chat</p>
+            <p className="discussion-mode">独立讨论 → 主对话</p>
             <h2 id="handoff-title">预览 / 编辑转交</h2>
           </div>
           <button
@@ -395,7 +395,7 @@ export function HandoffDialog({
         )}
         {message ? (
           <div className="discussion-sent">
-            <p role="status">已发送到主 Chat</p>
+            <p role="status">已发送到主对话</p>
             <a className="primary" href={chatLink("main", message)}>
               查看消息和 Router 回执 ↗
             </a>
@@ -423,7 +423,7 @@ export function HandoffDialog({
             </button>
           </>
         ) : record?.handoff?.request ? (
-          <p role="status">转交已排队，正在等待主 Chat 消息回执。</p>
+          <p role="status">转交已排队，正在等待主对话消息回执。</p>
         ) : record?.draft ? (
           <HandoffFields
             key={record.id}
@@ -630,7 +630,7 @@ function HandoffFields({
       >
         <legend>指定要推进的 Issue（可选）</legend>
         <p className="discussion-muted">
-          参考 Issue 不会自动成为执行目标。这里只列出主 Chat 能推进的 Issue。
+          参考 Issue 不会自动成为执行目标。这里只列出主对话能推进的 Issue。
         </p>
         {edit.target ? (
           <div className="discussion-target-value">
@@ -694,8 +694,8 @@ function HandoffFields({
           {sending
             ? "正在发送…"
             : pending
-              ? "重试发送到主 Chat"
-              : "发送到主 Chat"}
+              ? "重试发送到主对话"
+              : "发送到主对话"}
         </button>
       </footer>
     </form>

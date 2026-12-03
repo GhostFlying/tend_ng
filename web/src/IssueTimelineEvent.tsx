@@ -23,10 +23,10 @@ export function DispatchAuthor({
             preview={preview}
           />
         </span>
-        <span className="message-state">来自主会话</span>
+        <span className="message-state">来自主对话</span>
       </>
     ) : (
-      <span className="author">来自主会话</span>
+      <span className="author">来自主对话</span>
     );
   }
   if (provenance?.origin === "other_chat") {

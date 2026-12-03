@@ -1016,7 +1016,7 @@ function GroupDetail({
       )}
       {!!board.gaps?.length && (
         <details className="fs-read-gaps">
-          <summary>有 {board.gaps.length} 项来源缺口</summary>
+          <summary>部分内容未读全</summary>
           <ul>
             {board.gaps.map((gap) => (
               <li key={gap}>{sourceGap(gap)}</li>
@@ -1420,7 +1420,7 @@ function ItemCard({
               ? "正在转交…"
               : current?.status === "failed"
                 ? "重试转交"
-                : "仅同步整项到主 Chat"}
+                : "仅同步整项到主对话"}
           </button>
         )}
       </div>
@@ -1445,7 +1445,7 @@ function ItemCard({
                   ? "处理失败"
                   : d.reply_id
                     ? "查看答复"
-                    : "已送达主 Chat"}
+                    : "已送达主对话"}
             {" · "}
             {d.text}（第 {d.revision} 版）
           </a>
@@ -1508,7 +1508,7 @@ function ItemCard({
                 disabled={busy}
                 onClick={() => void confirmTodo("work")}
               >
-                转交主 Chat 并开始工作
+                转交主对话并开始工作
               </button>
               <button
                 className="fs-button"

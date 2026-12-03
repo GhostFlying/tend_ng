@@ -83,14 +83,14 @@ async function waitForOverviewPolls(page, count) {
 
 async function fillReply(question, value) {
   await question.getByText("回答此问题", { exact: true }).click();
-  const field = question.getByLabel("答复原文");
+  const field = question.getByLabel("你的答复");
   await field.fill(value);
   assert.equal(await field.inputValue(), value);
   return question.getByRole("button", { name: "提交答复", exact: true });
 }
 
 async function answerShown(row, answer) {
-  await row.getByText("已记录答复", { exact: true }).waitFor();
+  await row.getByText("你的答复", { exact: true }).waitFor();
   assert.equal(
     await row.locator(".attention-recorded p").textContent(),
     answer,
@@ -158,7 +158,7 @@ async function historicalFlow() {
   // The Chat stays mounted on the old page. It may first see the saved
   // receipt or go straight to the native takeover observed by the Server.
   await oldQuestion
-    .getByText("Agent 已接续", { exact: true })
+    .getByText("Agent 已继续处理", { exact: true })
     .waitFor({ timeout: 20_000 });
   assert.equal(
     await oldQuestion.locator(".attention-recorded p").textContent(),
@@ -253,7 +253,7 @@ async function directFlow() {
   const two = questionRow(page, second);
   await two.getByText("回答此问题", { exact: true }).waitFor();
   const submit = await fillReply(one, firstAnswer);
-  assert.equal(await two.getByLabel("答复原文").isVisible(), false);
+  assert.equal(await two.getByLabel("你的答复").isVisible(), false);
   await submit.scrollIntoViewIfNeeded();
   await screenshot(page, "issue-attention-desktop-form.png");
 
@@ -262,7 +262,7 @@ async function directFlow() {
   assert.equal(await page.locator(".issue-decisions").count(), 1);
   assert.equal(await page.locator(".token-section").count(), 1);
   assert.equal(await page.locator(".issue-decisions > li").count(), 2);
-  assert.equal(await one.getByLabel("答复原文").inputValue(), firstAnswer);
+  assert.equal(await one.getByLabel("你的答复").inputValue(), firstAnswer);
   assert.equal(await one.getByRole("button", { name: "提交答复" }).count(), 1);
   assert.equal(await two.getByRole("button", { name: "提交答复" }).count(), 0);
   const rowIds = await page
@@ -303,7 +303,7 @@ async function directFlow() {
   await one.getByRole("link", { name: "查看原提问" }).click();
   assert.equal(new URL(page.url()).hash, `#message-${firstId}`);
   const firstMessage = page.locator(`#message-${firstId}`);
-  await firstMessage.getByText("Agent 已接续", { exact: true }).waitFor();
+  await firstMessage.getByText("Agent 已继续处理", { exact: true }).waitFor();
   assert.equal(
     await firstMessage.locator(".attention-recorded p").textContent(),
     firstAnswer,
