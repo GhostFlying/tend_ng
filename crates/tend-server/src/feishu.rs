@@ -456,7 +456,12 @@ fn parse_excerpt(
                 .zip(timestamp_ms(&raw["update_time"]))
                 .is_some_and(|(created, edited)| edited <= created));
     let withdrawn = raw["deleted"] == true;
-    let content = message_text(raw).filter(|body| !body.text.trim().is_empty());
+    let content = if raw["msg_type"] == "interactive" {
+        card_text(raw)
+    } else {
+        message_text(raw)
+    }
+    .filter(|body| !body.text.trim().is_empty());
     let display = content.as_ref().map(|body| body.text.as_str());
     let text = if withdrawn {
         "（原消息已撤回）".into()
@@ -665,9 +670,6 @@ fn message_text(raw: &Value) -> Option<MessageText> {
         output.push(remaining);
         return Some(output);
     }
-    if raw["msg_type"] == "interactive" {
-        return card_text(&body, raw);
-    }
     if raw["msg_type"] != "post" {
         return None;
     }
@@ -743,7 +745,8 @@ fn push_at(output: &mut MessageText, part: &Value, raw: &Value) {
 
 // The provider's default card representation contains visible rows. Only
 // descend into known display containers, never into action or attachment data.
-fn card_text(body: &Value, raw: &Value) -> Option<MessageText> {
+fn card_text(raw: &Value) -> Option<MessageText> {
+    let body: Value = serde_json::from_str(raw["body"]["content"].as_str()?).ok()?;
     if !body["title"].is_string() && !body["elements"].is_array() {
         return None;
     }
@@ -811,9 +814,5 @@ fn minute_label(value: &Value) -> bool {
 
 /// The single chat bridge and group reader consume the same native message body.
 pub(crate) fn visible_message_text(raw: &Value) -> Option<String> {
-    // Interactive evidence belongs to board reads, outside the main Chat input types.
-    if !matches!(raw["msg_type"].as_str(), Some("text" | "post")) {
-        return None;
-    }
     message_text(raw).map(|message| message.text)
 }

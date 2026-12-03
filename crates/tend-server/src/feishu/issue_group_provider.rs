@@ -777,6 +777,22 @@ mod tests {
         assert!(parse_group_message("oc_other", &raw).is_err());
     }
     #[test]
+    fn issue_group_card_keeps_its_own_source_link() {
+        let raw = json!({
+            "message_id":"om_card","msg_type":"interactive","message_position":"7",
+            "create_time":"1700000000","body":{"content":json!({
+                "title":"实验通知","elements":[[{"tag":"a","text":"实验","href":"https://example.invalid/a"}]]
+            }).to_string()}
+        });
+        let message = parse_group_message("oc_group", &raw).unwrap();
+        assert_eq!(
+            message.text,
+            "[实验通知] https://applink.feishu.cn/client/chat/open?openChatId=oc_group&position=7 (om_card)"
+        );
+        assert!(super::super::visible_message_text(&raw).is_none());
+    }
+
+    #[test]
     fn files_remain_identifiable_and_pagination_requires_progress() {
         let raw = json!({"chat_id":"oc_group","message_id":"om_file","msg_type":"file","create_time":"1700000000","body":{"content":"{\"file_name\":\"evidence.pdf\"}"}});
         let text = parse_group_message("oc_group", &raw).unwrap().text;
