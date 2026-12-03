@@ -290,6 +290,21 @@
   align-items: center;
   gap: 12px;
 }
+.fs-board > .fs-detail-head {
+  flex-wrap: wrap;
+}
+.fs-board > .fs-detail-head h2 {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.fs-board > .fs-detail-head.fs-board-head-stacked > h2 {
+  flex-basis: 100%;
+}
+.fs-board-controls {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+}
 .fs-detail h2 {
   margin: 10px 0 7px;
   font-size: clamp(24px, 2.05vw, 32px);
@@ -648,6 +663,9 @@
     font-size: 25px;
     margin: 7px 0;
   }
+  .fs-board > .fs-detail-head h2 {
+    flex-basis: 100%;
+  }
   .fs-byline {
     font-size: 12px;
   }
@@ -670,6 +688,9 @@
 }
 .fs-board .fs-byline {
   margin: 0 0 22px;
+}
+.fs-board > .fs-button:last-of-type {
+  margin-bottom: 18px;
 }
 .fs-row-pending {
   font-size: 12px;
