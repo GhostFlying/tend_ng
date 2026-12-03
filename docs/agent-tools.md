@@ -8,6 +8,8 @@ Owner 的 `tend_waitfor` / `tend_subscribe` 也支持已协商的 Codebase `cq`�
 
 ## 调用接口
 
+顶层调查 Owner 用 `tend_request_attention(after_report_id, report_review=true)` 登记该版报告的收件验收。Runner 在同一 Task、报告和回复来源上复用首次验收回执，其他问题沿各自的调用身份受理。修订版上报并登记新验收后，Owner 通过 `tend_withdraw_attention` 撤回过时的待答验收；其余问题继续等待。
+
 - **调用和身份。** 注入工具声明可执行的业务动作与参数。运行 Agent 的实例根据原生调用和持久化的执行关联确认角色及责任归属，Server 应用时校验实际来源及目标。用户 CLI 提供帮助和结构化输出。
 - **短 Skill。** Router 读取相关工作、派发顶层 Issue，并代理主 Chat 的答复、回报和 Attention。Issue Agent 委派工作子 Issue，转交原输入、跟进交付和结案，并向 Router 上报。Work Agent 记录工作事实、提交产物、结算自己的 Issue，对 PR / CI 使用带明确条件的 `subscribe` 或 `waitfor`。顶层直接 Owner 同时可上报本 Issue 和直接子项交付、提出 Attention 和按需协调子项。 [直接 Owner](roles/direct-owner.md)Review Agent 提交所审范围和发现。Skill 讲清怎样操作及怎样拿到回执。Runner 随原生回合载入对应的短指引。 [Issue Agent](roles/issue-agent.md) · [Work Agent](roles/work-agent.md) · [Review Agent](roles/review-agent.md)
 - **工作目录。** Issue Agent 在拆分时按需为子 Issue 指定独立 worktree。Work Agent 使用分配的目录，如需独立 worktree 先向上级提出，日常 Git 操作遵循项目约定。 [Workspace 分配](server-runner.md#workspace-分配)

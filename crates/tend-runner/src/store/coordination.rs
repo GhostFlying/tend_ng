@@ -283,8 +283,9 @@ impl Store {
             // A still-unanswered question can be older than the recovery
             // receipt window, so carry its stable ID separately.
             let mut query = self.0.prepare(&format!(
-                "SELECT o.id, substr(o.operation->>'$.action.request.question', 1, 512), o.rowid < 0
-                 FROM local_task_intents o
+                "SELECT o.id, substr(o.operation->>'$.action.request.question', 1, 512), o.rowid < 0,
+                        o.operation->>'$.action.report_id', json_extract(local.request, '$[1].report_review')
+                 FROM local_task_intents o LEFT JOIN local_work_operations local ON local.id=o.id
                  WHERE o.assignment_id = ?1 AND ({OPEN_ATTENTION_WAIT})
                    AND json_extract(o.operation, '$.action.proposal') IS NULL
                  ORDER BY o.rowid DESC LIMIT ?2",
@@ -296,13 +297,20 @@ impl Store {
                         if owner { BACKGROUND_COUNT } else { -1 }
                     ],
                     |row| {
-                        Ok(serde_json::json!({
+                        let mut question = serde_json::json!({
                             "attention_id": row.get::<_, String>(0)?,
                             "question": row.get::<_, String>(1)?,
                             // Older handoff proofs carry only the wait and omit
                             // proposal details. Do not claim the kind is known.
                             "kind": if row.get::<_, bool>(2)? { "unverified" } else { "ordinary" },
-                        }))
+                        });
+                        if let Some(report) = row.get::<_, Option<String>>(3)? {
+                            question["after_report_id"] = report.into();
+                            if row.get::<_, Option<bool>>(4)? == Some(true) {
+                                question["report_review"] = true.into();
+                            }
+                        }
+                        Ok(question)
                     },
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -411,7 +419,10 @@ impl Store {
     ) -> Result<Option<WorkOperation>> {
         let request = serde_json::to_string(&(&call.tool, &call.arguments))?;
         let prior = self.0.query_row(
-            "SELECT request, operation FROM local_work_operations WHERE run_id = ?1 AND call_id = ?2",
+            "SELECT request, operation FROM local_work_operations WHERE run_id = ?1 AND call_id = ?2
+             UNION ALL
+             SELECT r.request, o.operation FROM local_report_review_replays r
+             JOIN local_work_operations o ON o.id=r.operation_id WHERE r.run_id=?1 AND r.call_id=?2",
             params![run.id, call.call_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         ).optional()?;
@@ -760,6 +771,37 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A replacement native turn can rephrase the review or supply a new call ID.
+        // Keep this identity local to admission: the Server already reconciles the
+        // returned operation ID and publishes it after the referenced report.
+        if let WorkAction::AskStageAttention {
+            report_id,
+            request: question,
+        } = &operation.action
+            && call.arguments["report_review"] == true
+            && let Some(original) = tx
+                .query_row(
+                    "SELECT o.operation FROM local_work_operations o
+                 JOIN received_assignments a ON a.id=o.assignment_id
+                 WHERE a.task_id=?1 AND o.operation->>'$.action.kind'='ask_stage_attention'
+                   AND o.operation->>'$.action.report_id'=?2
+                   AND o.operation->>'$.action.request.reply_to' IS ?3
+                   AND json_extract(o.request, '$[1].report_review')=1
+                 ORDER BY o.rowid LIMIT 1",
+                    params![run.assignment.task_id, report_id, question.reply_to],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            let original: WorkOperation = serde_json::from_str(&original)?;
+            tx.execute(
+                "INSERT INTO local_report_review_replays(run_id,call_id,request,operation_id)
+                 VALUES (?1,?2,?3,?4)",
+                params![run.id, call.call_id, request, original.operation_id],
+            )?;
+            tx.commit()?;
+            return Ok(Some(original));
+        }
         let owner_feature = match &operation.action {
             WorkAction::WaitUntil { .. } => {
                 ensure!(

@@ -89,6 +89,13 @@ impl Store {
              CREATE INDEX IF NOT EXISTS local_runs_by_workspace_inode ON local_runs(
                  (workspace_stamp->>'device'),(workspace_stamp->>'inode'))
                WHERE workspace_stamp IS NOT NULL;
+             CREATE TABLE IF NOT EXISTS local_report_review_replays (
+                 run_id TEXT NOT NULL REFERENCES local_runs(id),
+                 call_id TEXT NOT NULL,
+                 request TEXT NOT NULL,
+                 operation_id TEXT NOT NULL REFERENCES local_work_operations(id),
+                 PRIMARY KEY(run_id, call_id)
+             );
              CREATE TABLE IF NOT EXISTS local_attention_stop_fences (
                  assignment_id TEXT PRIMARY KEY REFERENCES received_assignments(id),
                  run_id TEXT NOT NULL REFERENCES local_runs(id)
