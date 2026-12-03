@@ -91,6 +91,8 @@ impl Store {
                WHERE workspace_stamp IS NOT NULL;
              CREATE TABLE IF NOT EXISTS local_fetch_retries (
                  run_id TEXT PRIMARY KEY REFERENCES local_runs(id),
+                 repo_id TEXT NOT NULL,
+                 result TEXT,
                  first_error TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS local_report_review_replays (

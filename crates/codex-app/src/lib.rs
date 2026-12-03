@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 pub use home::{prepare_home, rollout_home, validate_home};
 pub use process::ProcessIdentity;
 #[cfg(unix)]
-pub use process::{supervise_command, supervised_output};
+pub use process::{supervise_command, supervised_capture, supervised_output};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{

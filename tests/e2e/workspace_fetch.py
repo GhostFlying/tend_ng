@@ -26,10 +26,19 @@ if [ "$1" = fetch ]; then
     echo "$mode" >> "$FIXTURE_ROOT/modes"
     case "$mode" in
         hold) while [ ! -f "$FIXTURE_ROOT/release-fetch" ]; do sleep .02; done ;;
-        once|always)
+        once|always|interrupt)
             count=$(wc -l < "$FIXTURE_ROOT/fetches")
-            if [ "$(cat "$FIXTURE_ROOT/fetch-mode")" = always ] || [ "$count" -eq 1 ]; then
+            if [ "$mode" = interrupt ] && [ "$count" -gt 1 ]; then
+                while [ ! -f "$FIXTURE_ROOT/release-retry" ]; do sleep .02; done
+            fi
+            if [ "$mode" = always ] || [ "$count" -eq 1 ]; then
+                if [ "$mode" = always ]; then
+                    awk 'BEGIN {for(i=0;i<3500;i++) print " * [new branch] refs/heads/topic-"i" -> origin/topic-"i}' >&2
+                fi
                 echo "error: cannot lock ref 'refs/remotes/origin/main': is at $(printf '%040x' "$count") but expected $(printf '%040x' 0)" >&2
+                if [ "$mode" = always ]; then
+                    awk 'BEGIN {for(i=0;i<3500;i++) print " * [new branch] refs/heads/tag-"i" -> origin/tag-"i}' >&2
+                fi
                 exit 1
             fi ;;
         permission) echo 'fatal: cannot update ref: Permission denied' >&2; exit 1 ;;
@@ -104,6 +113,18 @@ def exercise(args, root):
 
         proxy, posts = stack.enter_context(lose_first_response(
             address, drop_when=lambda reply: False, hold_response=drop_stop_once))
+        processes = {}
+
+        def start(runner):
+            log = stack.enter_context((root / f"{runner}.log").open("a"))
+            process = subprocess.Popen([args.runner, "--config", root / f"{runner}.json", "--db", root / f"{runner}.sqlite",
+                                        "--app-server", sys.executable, TESTS / "fixtures/direct_owner_app_server.py",
+                                        root], stderr=log, env={**env, "TEND_URL": f"http://{proxy}",
+                                        "PATH": f"{wrapper.parent}:{env['PATH']}", "FIXTURE_GIT": git,
+                                        "FIXTURE_ROOT": str(root)})
+            stack.callback(stop, process)
+            processes[runner] = process
+
         for runner, registration, agents in [
             ("first", "example", config["agents"]),
             ("second", "linked", [{"id": "economy", "category": "implementation-economy",
@@ -112,13 +133,7 @@ def exercise(args, root):
             path = root / f"{runner}.json"
             path.write_text(json.dumps({**config, "runner_id": runner, "agents": agents,
                                         "repos": [{"id": "example", "path": registration}]}))
-            log = stack.enter_context((root / f"{runner}.log").open("w"))
-            process = subprocess.Popen([args.runner, "--config", path, "--db", root / f"{runner}.sqlite",
-                                        "--app-server", sys.executable, TESTS / "fixtures/direct_owner_app_server.py",
-                                        root], stderr=log, env={**env, "TEND_URL": f"http://{proxy}",
-                                        "PATH": f"{wrapper.parent}:{env['PATH']}", "FIXTURE_GIT": git,
-                                        "FIXTURE_ROOT": str(root)})
-            stack.callback(stop, process)
+            start(runner)
         wait_for(lambda: cli("runner", "list"), lambda rows: len(rows) == 2)
         turns = root / "hold-turns"
         turns.touch()
@@ -167,6 +182,7 @@ def exercise(args, root):
         failed = dispatch("Start the persistent fetch fixture.")
         failed_run = state(failed, "failed")["run"]
         assert len(fetched()) == 2 and not failed_run.get("turn_id")
+        assert "selected diagnostics" in failed_run["phase"]["error"]
         assert failed_run["startup_retry"]["status"] == "retried"
         assert "0001 but expected" in failed_run["startup_retry"]["first_error"]
         assert "0002 but expected" in failed_run["phase"]["error"]
@@ -205,6 +221,22 @@ def exercise(args, root):
         assert (root / "modes").read_text().splitlines().count("permission") == 1
         assert state(parent, "completed")
         assert sql("server", "SELECT failed_start_run FROM router_inputs WHERE failed_start_run IS NOT NULL") == [(run,)]
+
+        reset("interrupt")
+        interrupted = dispatch("Start the interrupted fetch fixture.")
+        wait_for(fetched, lambda rows: len(rows) == 2)
+        runner = cli("issue", "read", interrupted)["placement"]["runner_id"]
+        [(original_run,)] = sql(runner, "SELECT id FROM local_runs WHERE state='prepared'")
+        processes[runner].kill()
+        processes[runner].wait(timeout=5)
+        start(runner)
+        ended = state(interrupted, "failed")["run"]
+        assert ended["run_id"] == original_run and len(fetched()) == 2
+        assert ended["startup_retry"]["status"] == "interrupted" and not ended.get("turn_id")
+        assert "reserved fetch retry result" in ended["phase"]["error"]
+        assert "but expected" in ended["startup_retry"]["first_error"]
+        wait_for(lambda: sql("server", "SELECT outcome FROM router_inputs WHERE failed_start_run=?", original_run),
+                 lambda rows: rows == [("completed",)])
 
 
 if __name__ == "__main__":

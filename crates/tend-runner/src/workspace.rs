@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     fs,
-    io::{self, Write},
+    io::{self, BufRead, Read, Seek, Write},
     os::unix::fs::{DirEntryExt, MetadataExt},
     path::{Path, PathBuf},
     process::Command,
@@ -151,6 +151,7 @@ fn workspace_key(run: &LocalRun) -> Option<&str> {
 pub fn prepare(
     root: &Path,
     run: &LocalRun,
+    store: &crate::store::Store,
     poll: &mut impl FnMut() -> Result<()>,
 ) -> Result<PathBuf> {
     ensure!(
@@ -177,7 +178,11 @@ pub fn prepare(
                 .get(&repo.id)
                 .map(String::as_str),
             &mut |cwd, args| {
-                if matches!(args.first(), Some(&"fetch" | &"worktree")) {
+                if args.first() == Some(&"fetch") {
+                    startup_fetch(store, &run.id, repo, || {
+                        supervised_git(&proof, cwd, args, None, poll)
+                    })
+                } else if args.first() == Some(&"worktree") {
                     supervised_git(&proof, cwd, args, None, poll)
                 } else {
                     git(cwd, args)
@@ -187,6 +192,37 @@ pub fn prepare(
     }
     record_mounts(&path, &mounts)?;
     Ok(path)
+}
+
+// Persist the budget immediately before dispatching the retry. On recovery,
+// an interrupted retry has no verified result and must never be issued again.
+fn startup_fetch(
+    store: &crate::store::Store,
+    run: &str,
+    repo: &Repo,
+    mut fetch: impl FnMut() -> Result<String>,
+) -> Result<String> {
+    if store.completed_fetch_retry(run, &repo.id)? {
+        return Ok(String::new());
+    }
+    let Err(first) = fetch() else {
+        return Ok(String::new());
+    };
+    if !first.is::<RefValueChanged>()
+        || !store.reserve_fetch_retry(run, &repo.id, &format!("{first:#}"))?
+    {
+        return Err(first);
+    }
+    let result = fetch();
+    store.finish_fetch_retry(
+        run,
+        &result
+            .as_ref()
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default(),
+    )?;
+    result
 }
 
 /// Add to the workspace already held by this Run, without changing its
@@ -642,9 +678,12 @@ pub fn supervised_git(
         .args(arguments)
         .current_dir(cwd)
         .env_remove(protocol::TOKEN_ENV);
-    let output = codex_app::supervised_output(command, deadline, poll)
+    let output = codex_app::supervised_capture(command, deadline, poll)
         .with_context(|| format!("run Git {} for the Tend workspace", arguments[0]))?;
-    git_result(arguments, output)
+    if !output.status.success() {
+        return Err(command_failure(arguments[0], output.stderr)?);
+    }
+    git_result(arguments, output.output()?)
 }
 
 pub(crate) fn try_mount_fence(path: &Path) -> Result<Option<fs::File>> {
@@ -717,7 +756,7 @@ fn git_command(cwd: &Path, arguments: &[&str], review: bool) -> Result<String> {
 }
 
 #[derive(Debug)]
-pub struct RefValueChanged(String);
+struct RefValueChanged(String);
 
 impl std::fmt::Display for RefValueChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -726,39 +765,81 @@ impl std::fmt::Display for RefValueChanged {
 }
 impl std::error::Error for RefValueChanged {}
 
-fn ref_value_changed(stderr: &str) -> bool {
+// Read every local diagnostic even when a large fetch prints megabytes of
+// successful ref updates. Bound both individual lines and the two errors that
+// can travel together in one 256 KiB sync request (including JSON escaping).
+fn ref_change_diagnostic(line: &str) -> Option<bool> {
     let oid = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    let mut changed = false;
-    for line in stderr.lines() {
-        // Remote output and the generic per-ref summary are not local CAS evidence.
-        if line.starts_with("fatal:")
-            || (line.trim_start().starts_with('!')
-                && !line.ends_with("(unable to update local ref)"))
+    if line.starts_with("fatal:")
+        || (line.trim_start().starts_with('!') && !line.ends_with("(unable to update local ref)"))
+    {
+        return Some(false);
+    }
+    let error = line.strip_prefix("error: ")?;
+    let parsed = error
+        .strip_prefix("cannot lock ref 'refs/")
+        .and_then(|s| s.split_once("': is at "))
+        .and_then(|(_, s)| s.split_once(" but expected "));
+    Some(
+        parsed.is_some_and(|(actual, expected)| oid(actual) && oid(expected) && actual != expected),
+    )
+}
+
+fn command_failure(command: &str, file: fs::File) -> Result<anyhow::Error> {
+    const LIMIT: usize = 4096;
+    let len = file.metadata()?.len();
+    let mut reader = io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut first_change = None;
+    let mut first_other = None;
+    loop {
+        line.clear();
+        if reader
+            .by_ref()
+            .take(LIMIT as u64)
+            .read_until(b'\n', &mut line)?
+            == 0
         {
-            return false;
+            break;
         }
-        if let Some(error) = line.strip_prefix("error: ") {
-            let parsed = error
-                .strip_prefix("cannot lock ref 'refs/")
-                .and_then(|s| s.split_once("': is at "))
-                .and_then(|(_, s)| s.split_once(" but expected "));
-            if !parsed.is_some_and(|(actual, expected)| {
-                oid(actual) && oid(expected) && actual != expected
-            }) {
-                return false;
-            }
-            changed = true;
+        if line.len() == LIMIT && !line.ends_with(b"\n") {
+            reader.skip_until(b'\n')?;
+        }
+        let text = String::from_utf8_lossy(&line);
+        match ref_change_diagnostic(text.trim_end()) {
+            Some(true) if first_change.is_none() => first_change = Some(text.trim_end().to_owned()),
+            Some(false) if first_other.is_none() => first_other = Some(text.trim_end().to_owned()),
+            _ => (),
         }
     }
-    changed
+    let retryable = command == "fetch" && first_change.is_some() && first_other.is_none();
+    let mut bytes = Vec::new();
+    let diagnostic = if len <= LIMIT as u64 {
+        reader.rewind()?;
+        reader.read_to_end(&mut bytes)?;
+        String::from_utf8_lossy(&bytes).trim().to_owned()
+    } else {
+        reader.seek(io::SeekFrom::End(-1024))?;
+        reader.read_to_end(&mut bytes)?;
+        let mut lines = vec![format!(
+            "[{} bytes of Git stderr; selected diagnostics and tail]",
+            len
+        )];
+        lines.extend(first_change);
+        lines.extend(first_other);
+        lines.push(String::from_utf8_lossy(&bytes).trim().to_owned());
+        lines.join("\n")
+    };
+    Ok(if retryable {
+        RefValueChanged(diagnostic).into()
+    } else {
+        anyhow::anyhow!("git {command} failed: {diagnostic}")
+    })
 }
 
 fn git_result(arguments: &[&str], output: std::process::Output) -> Result<String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if arguments[0] == "fetch" && ref_value_changed(&stderr) {
-            return Err(RefValueChanged(stderr.trim().to_owned()).into());
-        }
         bail!("git {} failed: {}", arguments[0], stderr.trim());
     }
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
@@ -1045,17 +1126,19 @@ mod tests {
             "a".repeat(40),
             "b".repeat(40)
         );
-        assert!(ref_value_changed(&diagnostic));
+        assert_eq!(ref_change_diagnostic(&diagnostic), Some(true));
         for other in [
             "error: cannot open '.git/FETCH_HEAD': Permission denied",
             "fatal: not a git repository",
             "error: cannot lock ref 'refs/remotes/origin/main': File exists",
             " ! [rejected] v1 -> v1 (would clobber existing tag)",
         ] {
-            assert!(!ref_value_changed(other));
-            assert!(!ref_value_changed(&format!("{diagnostic}\n{other}")));
+            assert_eq!(ref_change_diagnostic(other), Some(false));
         }
-        assert!(!ref_value_changed(&format!("remote: {diagnostic}")));
+        assert_eq!(
+            ref_change_diagnostic(&format!("remote: {diagnostic}")),
+            None
+        );
     }
 
     #[test]
