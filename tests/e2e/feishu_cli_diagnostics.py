@@ -112,6 +112,15 @@ def run(binary, root):
         script(f"printf 'unexpected stdout'; printf '%s' '{full}' >&2\nexit 7\n")
         result = supervise(flag, *args)
         assert result.returncode != 0 and result.stdout == b"\x01", result
+        for malformed in (
+            [False, identity, [code]],
+            {**envelope, "error": [code]},
+            {**envelope, "identity": {identity: None}},
+        ):
+            script(f"printf '%s' '{json.dumps(malformed)}' >&2\nexit 7\n")
+            result = supervise(flag, *args)
+            assert result.returncode != 0 and result.stdout == b"\x01", (malformed, result)
+            assert b"phase=exit exit_code=7 " in failures(result.stderr)[0], result
 
     # A complete but oversized envelope still fails closed, even with all the
     # routing fields present in the sampled prefix.
