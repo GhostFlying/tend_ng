@@ -31,10 +31,13 @@ impl Store {
     ) -> Result<bool> {
         let (tx, clock) = timing::begin(&mut self.db, "feishu_member_count")?;
         if !name.is_empty() {
+            // A later overlap page may carry an older title even after a restart.
+            // Only a message newer than this authoritative sample can supply the next name.
             tx.execute(
-                "INSERT INTO feishu_name_samples(owner,chat_id,sample)
-                SELECT ?1,?2,coalesce(max(sample),0)+1 FROM feishu_name_samples WHERE true
-                ON CONFLICT(owner,chat_id) DO UPDATE SET sample=excluded.sample",
+                "INSERT INTO feishu_name_samples(owner,chat_id,sample,hint_ms)
+                SELECT ?1,?2,coalesce(max(sample),0)+1,CAST(unixepoch('subsec')*1000 AS INTEGER)+1
+                FROM feishu_name_samples WHERE true
+                ON CONFLICT(owner,chat_id) DO UPDATE SET sample=excluded.sample,hint_ms=max(hint_ms,excluded.hint_ms)",
                 params![owner, chat],
             )?;
             feishu::name_rules::observe_name(&tx, owner, chat, name)?;

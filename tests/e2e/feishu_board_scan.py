@@ -68,11 +68,20 @@ def run(binary, root):
     with server(binary,root,env,**options):
         wait_for(lambda:sql(db,"SELECT message_id FROM feishu_board_inputs WHERE chat_id='oc_missing'"),lambda r:r==[("om_missing",)])
         assert not sql(db,"SELECT message_id FROM feishu_unresolved_mentions")
-    # Only ordinary history carries the new name here. No @ or chat-info name can help.
-    (root / "ordinary-rename").touch()
-    sql(db,"UPDATE feishu_chat_rules SET chat_name='Old room' WHERE chat_id='oc_service'")
-    sql(db,"UPDATE feishu_boards SET chat_name='Old room' WHERE chat_id='oc_service'")
+    # An authoritative sample supersedes older titles, including across a restart.
+    (root / "canonical-name").write_text("Old room")
+    with server(binary,root,env,**options):
+        wait_for(lambda:sql(db,"SELECT chat_name FROM feishu_chat_rules WHERE chat_id='oc_service'"),lambda r:r==[("Old room",)])
+    (root / "count-only").touch()
     sql(db,"INSERT INTO feishu_name_rules(owner,kind,pattern) VALUES(?,'literal','Capacity')",owner)
+    sql(db,"UPDATE feishu_scan SET phase='starting'")
+    with server(binary,root,env,**options):
+        wait_for(lambda:sql(db,"SELECT phase FROM feishu_scan"),lambda r:r==[("idle",)])
+        assert sql(db,"SELECT chat_name,name_excluded FROM feishu_chat_rules WHERE chat_id='oc_service'")==[("Old room",0)]
+        assert sql(db,"SELECT state FROM feishu_board_inputs WHERE message_id='om_also'")==[("queued",)]
+    # Only a new ordinary message carries the rename. The provider timestamps in whole seconds.
+    time.sleep(1.1)
+    (root / "ordinary-rename").write_text(str(int(time.time())))
     with server(binary,root,env,**options):
         wait_for(lambda:sql(db,"SELECT chat_name,name_excluded FROM feishu_chat_rules WHERE chat_id='oc_service'"),
                  lambda r:r==[("Capacity",1)])

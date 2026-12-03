@@ -37,6 +37,8 @@ def native(key):
         "answer": (group, owner, [], epoch),
         "thread": (group, other, [], epoch),
     }[key]
+    if key in ("answer","thread") and (root / "ordinary-rename").exists():
+        at = int((root / "ordinary-rename").read_text())
     return {"chat_id": chat, "chat_name": "" if key == "missing" else "Capacity", "message_id": f"om_{key}",
             "create_time": str(at * 1000), "msg_type": "text", "sender": {"id": sender, "id_type": "open_id"},
             "mentions": [{"id": user} for user in mentions], "body": {"content": json.dumps({"text": key})}}
@@ -50,7 +52,9 @@ if args[:3] == ["im","chats","get"]:
     data = {"name":"Capacity","user_count":"30"}
     if args[-1] == "oc_missing":
         data = {"name":"Later" if (root / "resolved").exists() else "", "user_count":"4"}
-    if (root / "ordinary-rename").exists():
+    if args[-1] == group and (root / "canonical-name").exists():
+        data["name"] = (root / "canonical-name").read_text()
+    if (root / "count-only").exists():
         data = {"user_count":"30"}
 elif args[:2] == ["api", "POST"]:
     params, filters = option("--params"), option("--data")["filter"]
