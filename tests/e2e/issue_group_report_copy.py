@@ -57,7 +57,6 @@ def exercise(args, root, fds):
                        progress) == [(1,)]
             (root / "finish-report-turn").touch()
         with start():
-            (root / "lose-report-receipt").unlink()
             [(report, copied, run, attachment)] = wait_for(lambda: sql(ledger, """
                 SELECT r.id,m.id,m.run_id,file.artifact_id FROM issue_group_post_decisions d
                 JOIN issue_group_outbox post ON post.seq=d.seq AND post.skipped AND post.provider_id IS NULL
@@ -72,9 +71,12 @@ def exercise(args, root, fds):
             assert primary == copied
             for unsent in (copied, native):
                 assert sql(provider, "SELECT key FROM attempts WHERE instr(text,?)>0", f"#message-{unsent}") == []
-            [(attempts, keys)] = sql(provider, "SELECT count(*),count(DISTINCT key) FROM attempts"
-                                               " WHERE text LIKE '交付报告%'")
-            assert attempts == keys + 1
+            parts = sql(provider, "SELECT text,count(*),count(DISTINCT key) FROM attempts"
+                                  " WHERE text LIKE '交付报告%' GROUP BY text ORDER BY min(rowid)")
+            assert len(parts) == 2, parts
+            body, manifest = parts
+            assert summary in body[0] and body[1:] == (2, 1), body
+            assert "fixture-evidence.txt" in manifest[0] and manifest[1:] == (1, 1), manifest
             group_posts = sql(provider, "SELECT text FROM messages WHERE chat='oc_group' AND author_type='app'")
             assert sum(summary in text for (text,) in group_posts) == 1
             assert any("fixture-evidence.txt" in text and "交付报告" in text for (text,) in group_posts)
