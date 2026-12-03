@@ -196,6 +196,27 @@ pub fn apply_parent(
     Ok(())
 }
 
+pub(super) struct DiscussionReply {
+    pub issue_message: Option<String>,
+    pub chat_message: Option<String>,
+}
+
+// Use the answer's persisted origin. Web/CLI Issue answers can lack a
+// separate Issue message; the saved conclusion anchors the reply there.
+pub(super) fn discussion_reply(
+    db: &Connection,
+    issue: &str,
+    input: &str,
+) -> Result<Option<DiscussionReply>> {
+    Ok(db.query_row("SELECT coalesce(r.feishu_local_id,c.message_id),source.id
+        FROM issue_inputs i JOIN attentions a ON a.id=i.payload->>'attention_id' AND a.answer_input_id=i.id
+        LEFT JOIN issue_attention_replies r ON r.input_id=i.id
+        LEFT JOIN investigation_conclusions c ON c.review_attention_id=a.id
+        LEFT JOIN chat_messages source ON source.seq=a.answer_seq
+        WHERE i.id=? AND a.issue_id=? AND i.payload->>'kind'='attention_answered'",
+        params![input,issue], |r| Ok(DiscussionReply {issue_message:r.get(0)?,chat_message:r.get(1)?})).optional()?)
+}
+
 pub(super) fn answer_task(
     db: &Connection,
     id: &str,
@@ -462,7 +483,9 @@ pub(super) fn publish_board_review_fallback(
          JOIN attention_report_dependencies dep ON dep.attention_id=a.id
          JOIN issue_reports r ON r.id=dep.report_id AND r.issue_id=a.issue_id
          JOIN issue_report_publications p ON p.report_id=r.id
-         JOIN chat_messages reply ON reply.id=p.message_id AND reply.reply_to=source.id AND reply.chat_id=source.chat_id
+         JOIN chat_messages reply ON reply.id=p.message_id AND reply.chat_id=source.chat_id
+           AND (reply.reply_to=source.id OR EXISTS(SELECT 1 FROM investigation_conclusions c
+                WHERE c.message_id=p.message_id AND c.corrects=reply.reply_to))
          WHERE i.seq=?1 AND a.question_seq IS NULL AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
            AND NOT EXISTS (SELECT 1 FROM proposal_versions v WHERE v.attention_id=a.id)",
         [seq],

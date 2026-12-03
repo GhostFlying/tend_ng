@@ -54,7 +54,8 @@ impl super::Store {
         if tx.execute("UPDATE router_inputs SET outcome='completed' WHERE seq=? AND report_id=? AND outcome IS NULL",
                       params![input, report])? == 1 {
             tx.execute("INSERT INTO chat_messages(id,chat_id,text,reply_to)
-                SELECT m.id,i.chat_id,m.text,source.id FROM router_inputs i
+                SELECT m.id,i.chat_id,m.text,coalesce(c.corrects,source.id) FROM router_inputs i
+                JOIN investigation_conclusions c ON c.message_id=i.report_id
                 JOIN chat_messages source ON source.seq=i.message_seq
                 JOIN issue_messages m ON m.id=i.report_id WHERE i.seq=?", [input])?;
             attach(&tx, report, input)?;

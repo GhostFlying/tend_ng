@@ -811,20 +811,10 @@ impl Store {
             "UPDATE received_assignments SET execution_state = ?2, retains_workspace = ?3 WHERE id = ?1",
             params![assignment_id, next_state, waiting_for_external],
         )?;
-        // A native final can repeat the already-published message even after a steer
-        // or a recovered tool call. Its original remains in the native turn. Other
-        // answers, including a new answer following the publication, still sync.
-        let mut final_reply = native_turn
+        let final_reply = native_turn
             .filter(|_| outcome == RunOutcome::Completed)
             .and_then(codex_app::Turn::final_reply);
-        if let Some(text) = &final_reply
-            && tx.query_row("SELECT EXISTS(SELECT 1 FROM local_work_operations o
-                 WHERE (o.run_id=?1 OR o.id IN (SELECT operation_id FROM local_report_review_replays WHERE run_id=?1))
-                 AND o.operation->'action'->>'kind'='publish_investigation'
-                 AND trim(o.operation->'action'->>'text')=trim(?2))", params![run.id,text], |r| r.get::<_,bool>(0))?
-        {
-            final_reply = None;
-        }
+        let final_reply = discussion_final(&tx, &run.id, final_reply)?;
         save_event(
             &tx,
             run,
@@ -898,6 +888,51 @@ pub(super) fn decode_record(payload: &str, kind: &str) -> Result<RunnerRecord> {
     } else {
         Ok(RunnerRecord::Operation(serde_json::from_str(payload)?))
     }
+}
+
+fn discussion_final(
+    db: &Connection,
+    run: &str,
+    final_reply: Option<String>,
+) -> Result<Option<String>> {
+    let Some(mut text) = final_reply else {
+        return Ok(None);
+    };
+    let mut query = db.prepare("SELECT o.operation->'action'->>'text' FROM local_work_operations o
+        WHERE (o.run_id=?1 OR o.id IN (SELECT operation_id FROM local_report_review_replays WHERE run_id=?1))
+          AND o.operation->'action'->>'kind'='publish_investigation' ORDER BY o.rowid")?;
+    let conclusions = query
+        .query_map([run], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if conclusions.is_empty() {
+        return Ok(Some(text));
+    }
+    // Explicit publication owns the delivery. Keep a final answer when the
+    // turn still owes a response, including to a confirmed mid-turn steer.
+    let unanswered: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM local_issue_inputs i
+        WHERE i.run_id=?1 AND i.payload->>'kind' IN ('issue_message','attention_answered','codebase_review_comment')
+        AND NOT EXISTS (SELECT 1 FROM local_work_operations o WHERE o.run_id=i.run_id
+          AND o.operation->'action'->>'kind'='post_issue_message'
+          AND o.operation->'action'->>'reply_to' IN (i.id,i.payload->'message'->>'id',i.payload->>'user_message_id')))",
+        [run], |r| r.get(0))?;
+    if !unanswered {
+        return Ok(None);
+    }
+    // Remove a repeated conclusion block, preserving its words when they
+    // occur within a new answer (for example a one-word conclusion).
+    for body in conclusions {
+        let body = body.trim();
+        if let Some(rest) = text.trim_start().strip_prefix(body)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            text = rest.trim_start().to_owned();
+        }
+        text = format!("\n{text}\n")
+            .replace(&format!("\n{body}\n"), "\n")
+            .trim()
+            .to_owned();
+    }
+    Ok((!text.is_empty()).then_some(text))
 }
 
 fn save_event(

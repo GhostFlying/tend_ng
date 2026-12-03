@@ -95,7 +95,7 @@ def exercise(args, root):
                                  for _, _, reply in posted), lambda n: n >= 2)
             task = initial["task_id"]
             answers = f.cli("issue", "messages", issue)["messages"]
-            assert [m["id"] for m in answers if m["text"] == case.V1] == [first["report"]]
+            assert [m["id"] for m in answers if case.V1 in m["text"]] == [first["report"]]
             assert any(m.get("reply_to") == during and m["text"] == case.DURATION_ANSWER for m in answers)
             assert f.sql("SELECT run_id FROM issue_inputs WHERE id=?", during) == [(initial["run"]["run_id"],)]
             card = next(c for c in f.request("/api/v1/issue-board")["issues"] if c["id"] == issue)
@@ -133,9 +133,11 @@ def exercise(args, root):
                                    " WHERE a.artifact_id=?", document), bool)
             assert first["report"] in (root / "server.artifacts" / document).read_text()
             attention(first["review"], "awaiting_user")
+            [(file_report,)] = f.sql("SELECT report_id FROM report_artifacts WHERE artifact_id=?", document)
+            f.cli("report", "backfill", first["report"], file_report, error="inline investigation revisions")
             f.send(case.MORE)
             revised = f.read("v2.json")
-            delivery(source, revised, case.V2)
+            delivery(first["report"], revised, case.V2)
             state(issue, "waiting", runs=4)
             assert f.sql("SELECT reply_to FROM issue_messages WHERE id=?", revised["report"]) == [(first["report"],)]
             assert f.sql("SELECT previous_report_id FROM report_revisions WHERE report_id=?",
@@ -146,8 +148,10 @@ def exercise(args, root):
             attention(first["other"], "awaiting_user")
             assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", issue)) == 3
             assert revised["report"] != first["report"] and revised["review"] != first["review"]
-            f.cli("issue", "answer", issue, first["other"], "保留独立记录。")
+            formal = f.send(case.FORMAL_QUERY)
             state(issue, "waiting", runs=5)
+            assert f.sql("SELECT text FROM chat_messages WHERE reply_to=?", formal) == [(case.FORMAL_ANSWER,)]
+            assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", issue)) == 3
             f.send(case.ACCEPT)
             closed = state(issue, "completed", runs=6)
             assert closed["issue_state"] == "closed" and closed["task_id"] == task

@@ -49,6 +49,11 @@ pub fn catalogue(
             "text":{"type":"string"},"reply_to":{"type":"string"}
         },"required":["text"],"additionalProperties":false}
     });
+    if inline_investigations && assignment.owns_root() {
+        post["inputSchema"]["properties"]["reply_to"]["description"] = json!(
+            "Use the original Issue message ID, or an answered Attention input_id to reply in its originating discussion."
+        );
+    }
     if independent_group_posts && assignment.owns_root() {
         post["inputSchema"]["properties"]["independent"] = json!({
             "type":"boolean","description":"Set true for progress, acknowledgements or standalone replies that should reach the Issue work group during this turn. Omit when repeating a formal report: the group receives the report with its files instead."
