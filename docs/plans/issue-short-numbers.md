@@ -8,4 +8,4 @@ Server 在用户 Issue 路由入口统一解析编号。Router 读取和转达�
 
 验证包括版本 22 和 23 升级、两份历史库补号一致性、重启、不可变约束、并发插入、派发和委派重放、数字和 UUID API/CLI 路径、Router 读取和转达。使用真实 Server、固定 App Server 输出和 Chromium 验证看板、主 Chat、通知、概览和讨论。核对桌面与手机视口的导航、消息锚点和页面宽度，保存实际渲染的原始截图。运行 Rust 和 Web 工具链检查及受影响的端到端回归。
 
-迁移用例 `tests/e2e/issue_short_numbers.py` 使用旧版本 Server 创建真实库。用 `62e11d9` 构建版本 22，用 `538dfb2` 构建版本 23，将二者的 Server 路径分别传给 `--v22-server` 和 `--v23-server`。可用 `--v23-cli` 同时验证旧 CLI 读取新 Server。浏览器回归使用 `tests/e2e/pull_board.py --web` 和 `tests/e2e/issue_chat.py --web`，前者可用 `TEND_ISSUE_NUMBER_SCREENSHOTS` 指定截图目录。
+当前的 `python3 tests/e2e/issue_short_numbers.py <server> <cli>` 在隔离的受支持库中核对编号、重开、不可变约束和并发写入。浏览器回归使用 `tests/e2e/pull_board.py --web` 和 `tests/e2e/issue_chat.py --web`，前者可用 `TEND_ISSUE_NUMBER_SCREENSHOTS` 指定截图目录。
