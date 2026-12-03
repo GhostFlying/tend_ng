@@ -24,6 +24,11 @@ pub struct LocalRun {
     pub author_workspace_stamp: Option<protocol::WorkspaceStamp>,
 }
 
+pub struct GuardedNativeSource {
+    pub execution: protocol::NativeExecutionStamp,
+    pub app_server: Option<AppServer>,
+}
+
 pub(super) fn create_tables(db: &Connection) -> Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
@@ -626,6 +631,37 @@ impl Store {
             "cannot release the verified guarded Run"
         );
         Ok(())
+    }
+
+    pub fn guarded_native_source(
+        &self,
+        run: &LocalRun,
+        thread: &str,
+    ) -> Result<Option<GuardedNativeSource>> {
+        let source = self
+            .0
+            .query_row(
+                "SELECT r.native_execution,
+                        CASE WHEN r.native_context IS NULL THEN a.app_server ELSE r.app_server END
+                 FROM local_runs r JOIN received_assignments a ON a.id = r.assignment_id
+                 WHERE r.id != ?1 AND r.thread_id = ?2 AND r.state = 'stopped'
+                   AND r.native_execution IS NOT NULL
+                 ORDER BY r.rowid DESC LIMIT 1",
+                params![run.id, thread],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        source
+            .map(|(execution, app_server)| {
+                Ok(GuardedNativeSource {
+                    execution: serde_json::from_str(&execution)?,
+                    app_server: app_server
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()?,
+                })
+            })
+            .transpose()
     }
 
     pub fn retry_resume(&self, run_id: &str) -> Result<()> {
