@@ -77,11 +77,12 @@ WHERE $row AND s.observation->'phase'->>'state'='stopped';
 -- source runner_run_events received
 SELECT 'activity',json_array('received',p.id,s.observation->>'run_id'),t.issue_id,'runner_run_events',
     coalesce(s.observation->>'started_at'*1000,m.created_at*1000,$now),s.observation->>'started_at' IS NULL,
-    json_object('type','received','input',p.id,'task',t.id,'run',s.observation->>'run_id','watch',p.payload->>'watch_id','fact',p.payload->>'fact_id','sha',p.payload->'fact'->>'head_sha','url',coalesce(p.payload->'fact'->>'url',p.payload->'comment'->>'url'),'agent',a.contract->'placement'->'agent'->>'id')
+    json_object('type','received','input',p.id,'task',t.id,'run',s.observation->>'run_id','watch',coalesce(d.watch_id,p.payload->>'watch_id'),'route',CASE WHEN d.watch_id IS NOT NULL AND d.watch_id!=p.payload->>'watch_id' THEN p.payload->>'watch_id' END,'fact',p.payload->>'fact_id','sha',p.payload->'fact'->>'head_sha','url',coalesce(p.payload->'fact'->>'url',p.payload->'comment'->>'url'),'agent',a.contract->'placement'->'agent'->>'id')
 FROM runner_run_events s
 JOIN tasks t ON t.id=s.observation->>'task_id'
 JOIN json_each(s.observation,'$.input_ids') input
 JOIN issue_inputs p ON p.id=input.value AND p.task_id=t.id
+LEFT JOIN external_deliveries d ON d.id=p.id
 JOIN runner_assignments a ON a.id=s.observation->>'assignment_id'
 LEFT JOIN issue_messages m ON m.id=s.observation->>'run_id' AND m.kind='run'
 WHERE $row AND s.observation->>'thread_id' IS NOT NULL AND s.observation->>'turn_id' IS NOT NULL AND s.observation->'phase'->>'state'='started';
@@ -142,9 +143,9 @@ WHERE $row AND s.state!='active';
 
 -- source issue_pulls pull_link
 SELECT 'activity',json_array('pull_link',s.issue_id,s.url),s.issue_id,'issue_pulls',
-    $now,1,
+    coalesce(link.linked_at_ms,$now),1,
     json_object('type','pull_link','url',s.url)
-FROM issue_pulls s
+FROM issue_pulls s LEFT JOIN codebase_comment_links link ON link.issue_id=s.issue_id AND link.url=s.url
 WHERE $row;
 
 -- source external_facts external
@@ -334,3 +335,24 @@ SELECT 'activity',json_array('run_start',s.observation->>'run_id'),t.issue_id,'r
 FROM runner_run_events s JOIN tasks t ON t.id=s.observation->>'task_id'
 WHERE $row AND s.observation->'phase'->>'state'='started' AND NOT EXISTS(
     SELECT 1 FROM issue_messages m WHERE m.id=s.observation->>'run_id' AND m.kind='run');
+
+-- source external_route_deliveries router_handoff
+SELECT 'activity',json_array('router_handoff',s.id),s.origin_issue,'external_route_deliveries',$now,1,
+    json_object('type','router_handoff','record',s.id,'route',s.route_id,'fact',s.fact_id,'batch',s.batch_id,
+        'url',f.url,'sha',f.fact->>'head_sha','chat',b.chat_id)
+FROM external_route_deliveries s JOIN external_facts f ON f.id=s.fact_id
+JOIN external_route_batches b ON b.id=s.batch_id WHERE $row AND s.origin_issue IS NOT NULL;
+
+-- source router_inputs router_external
+SELECT DISTINCT 'activity',json_array('router_external',s.seq),d.origin_issue,'router_inputs',
+    coalesce(b.released_at*1000,$now),1,json_object('type','router_queue','batch',s.external_batch,'chat',s.chat_id,'record',s.seq)
+FROM router_inputs s JOIN external_route_deliveries d ON d.batch_id=s.external_batch
+JOIN external_route_batches b ON b.id=s.external_batch WHERE $row AND d.origin_issue IS NOT NULL;
+
+-- source task_controls steer_result state
+SELECT 'activity',json_array('steer_result',s.id,s.state),t.issue_id,'task_controls',$now,1,
+    json_object('type','steer_result','control',s.id,'task',t.id,'run',s.run_id,'state',s.state,
+        'original_anchor','delivery-'||e.seq)
+FROM task_controls s JOIN tasks t ON t.id=s.task_id
+LEFT JOIN issue_delivery_entries e ON e.kind='steer' AND e.source_key=s.id
+WHERE $row AND s.action->>'kind'='steer' AND s.state IN ('delivered','undelivered','unknown','queued');

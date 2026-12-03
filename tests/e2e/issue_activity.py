@@ -22,7 +22,7 @@ SHA_WAIT = "68077266" + "0" * 32
 
 def seed(db):
     db.execute("INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','核对工作记录')")
-    titles = {92: "核对评审评论", 250: "取消定时复查", 274: "恢复工作区并重试", 278: "等待 PR #9 的 CI 结果"}
+    titles = {92: "核对评审评论", 250: "取消定时复查", 274: "恢复工作区并重试", 278: "等待 PR #9 的 CI 结果", 301: "外部路由回归"}
     for n, title in titles.items():
         db.execute("INSERT OR REPLACE INTO sqlite_sequence(name,seq) SELECT 'issue_short_numbers',? "
                    "WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='issue_short_numbers')", (n-1,))
@@ -68,6 +68,22 @@ def seed(db):
         db.execute("INSERT INTO issue_inputs(id,task_id,payload,run_id) VALUES(?,'task-278',?,?)",
                    (iid,json.dumps(payload),run))
         native(db,"task-278",run,[iid],receipt_time)
+
+    db.execute("INSERT INTO external_routes VALUES('main-route',1,?,?,'required')",(PR,json.dumps(condition)))
+    db.execute("INSERT INTO external_watches(id,issue_id,task_id,url,condition,mode,route_id) "
+               "VALUES('routed-watch','case-301','task-301',?,?,'required','main-route')",(PR,json.dumps(condition)))
+    db.execute("INSERT INTO external_deliveries VALUES('routed-input','routed-watch','fact-1',1796269901)")
+    routed = dict(kind="external_fact",child_issue_id="case-301",child_task_id="task-301",input_id="routed-input",
+                  summary="CI 已完成",fact_id="fact-1",watch_id="main-route",mode="required",fact=fact)
+    db.execute("INSERT INTO issue_inputs(id,task_id,payload,run_id) VALUES('routed-input','task-301',?,'route-run')",
+               (json.dumps(routed),))
+    native(db,"task-301","route-run",["routed-input"],1796269905)
+    for state in ("delivered","undelivered","unknown","queued"):
+        db.execute("INSERT INTO task_controls VALUES(?,'task-301','claim-task-301','route-run',?,?)",
+                   ("steer-"+state,json.dumps({"kind":"steer","text":"核对回执"}),state))
+    db.execute("INSERT INTO external_route_batches VALUES('external-batch','main',1796269910,1796269911)")
+    db.execute("INSERT INTO external_route_deliveries VALUES('rerouted','main-route','fact-1','external-batch','case-301')")
+    db.execute("INSERT INTO router_inputs(chat_id,message_seq,external_batch) VALUES('main',1,'external-batch')")
 
     db.execute("INSERT INTO codebase_comment_polls(url,due_at) VALUES(?,9999999999)",(MR,))
     db.execute("INSERT INTO codebase_comment_links(issue_id,url) VALUES('case-92',?)",(MR,))
@@ -193,6 +209,10 @@ def exercise(binary, screenshots):
             assert {(f["sha"],f["mode"]) for f in facts if f["type"]=="watch"}=={(SHA_WAIT,"wait"),(SHA_REQUIRED,"required")}
             assert {(f["sha"],f["run"]) for f in facts if f["type"]=="received"}=={(SHA_REQUIRED,"ci-run-0"),(SHA_WAIT,"ci-run-1")}
             assert all(f.get("watch_anchor") and f.get("original_anchor") for f in facts if f["type"]=="received")
+            facts=events(301)
+            assert any(f["type"]=="received" and f.get("route")=="main-route" and f["watch"]=="routed-watch" and f.get("watch_anchor") for f in facts)
+            assert {f["type"] for f in facts if f.get("batch")=="external-batch"}=={"router_queue","router_handoff"}
+            assert {f["state"] for f in facts if f["type"]=="steer_result" and f["original_anchor"]}=={"delivered","undelivered","unknown","queued"}
             comments=[r for r in rows(92) if r["event"] and r["event"]["kind"]=="codebase_review_comment"]
             assert len(comments)==6
             assert sum(any(x["state"]=="received" for x in r["receipts"]["receipts"]) for r in comments)==3

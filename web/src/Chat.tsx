@@ -1805,6 +1805,13 @@ export function Chat({
         {message.delivery?.aliases?.map((alias) => (
           <span key={alias} id={`message-${alias}`} />
         ))}
+        {message.delivery?.event?.fact.type === "review_round" && (
+          <details className="issue-delivery-original">
+            <summary>审阅候选与范围</summary>
+            <p>候选 · {String(message.delivery.event.fact.candidate)}</p>
+            <p>范围 · {String(message.delivery.event.fact.scope)}</p>
+          </details>
+        )}
         {message.delivery && openedIssue && (
           <DeliveryReceipts delivery={message.delivery} issue={openedIssue} />
         )}
@@ -1874,7 +1881,11 @@ export function Chat({
       );
     }
     const openedIssue = canonicalIssue ?? issue;
-    if (message.delivery?.event?.kind === "activity" && openedIssue) {
+    if (
+      !message.issue &&
+      message.delivery?.event?.kind === "activity" &&
+      openedIssue
+    ) {
       return (
         <IssueActivityRow
           key={message.id}
