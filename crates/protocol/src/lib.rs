@@ -163,6 +163,8 @@ pub struct CreateIssue {
     pub repo_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub record_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create_feishu_group: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -175,6 +177,8 @@ pub struct CreateIssueReceipt {
     pub recorded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_group: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]

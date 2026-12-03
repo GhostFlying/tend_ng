@@ -83,6 +83,7 @@ fn direct_defaults_use_registered_repo_eligibility_even_when_offline_and_full() 
             category: category.map(str::to_owned),
             repo_ids: vec![repo.into()],
             record_only: true,
+            create_feishu_group: false,
         })
     };
     for (op, repo, explicit, expected) in [

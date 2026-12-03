@@ -1167,6 +1167,12 @@ impl Store {
         let execution_slot_limit = super::handoff::execution_slot_limit(&tx, profile)?;
         super::board::refresh(&tx)?;
         super::timing::commit(tx, timing)?;
+        if !confirmed_runs.is_empty()
+            || !confirmed_operations.is_empty()
+            || !confirmed_commentary.is_empty()
+        {
+            crate::feishu::wake_issue_groups();
+        }
         Ok(Some(RunnerSyncReply {
             run_commentary: true,
             confirmed_commentary,

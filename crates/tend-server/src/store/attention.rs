@@ -551,6 +551,7 @@ impl Store {
             super::board::refresh(&tx)?;
         }
         super::timing::commit(tx, timing)?;
+        crate::feishu::wake_issue_groups();
         Ok(reply)
     }
 
@@ -643,6 +644,7 @@ impl Store {
         let result = lookup(&tx, &input.chat, id)?;
         super::board::refresh(&tx)?;
         super::timing::commit(tx, timing)?;
+        crate::feishu::wake_issue_groups();
         Ok(result)
     }
 }

@@ -12,6 +12,11 @@ pub(super) const TREE: &str = "WITH RECURSIVE tree(id) AS (
     SELECT id FROM issues WHERE id = ?1
     UNION ALL SELECT i.id FROM issues i JOIN tree p ON i.parent_issue_id = p.id
 )";
+// Keep opaque sequential cursor IDs in the positive JSON-safe integer range,
+// well above ordinary SQLite message positions. The ledger only records a
+// cursor for a paginated Issue with Feishu originals.
+const FEISHU_CURSOR_BASE: i64 = 1 << 52;
+
 const MESSAGE_COLUMNS: &str = "m.id, m.issue_id, i.title, m.kind, m.author, m.text, m.reply_to,
      m.run_id, m.source_message_id, m.created_at, m.forwarded_from, n.number,
      CASE WHEN m.kind = 'dispatch' THEN
@@ -460,6 +465,40 @@ impl Store {
         } else {
             (None, Vec::new(), false)
         };
+        let (message_before, order_version): (i64, Option<i64>) = if delivery {
+            (before, None)
+        } else {
+            let saved = if before > FEISHU_CURSOR_BASE && before != i64::MAX {
+                tx.query_row(
+                    "SELECT slot,version FROM issue_group_message_cursors WHERE id=?1 AND issue=?2",
+                    params![before - FEISHU_CURSOR_BASE, issue],
+                    |r| Ok((r.get(0)?, Some(r.get(1)?))),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            if let Some(saved) = saved {
+                saved
+            } else {
+                let has_originals = tx
+                    .prepare_cached(&format!(
+                    "{TREE} SELECT 1 FROM tree JOIN issue_group_bindings b ON b.issue_id=tree.id
+                     JOIN issue_group_inbox f ON f.binding=b.id LIMIT 1"
+                ))?
+                    .exists([issue])?;
+                let version = if has_originals {
+                    Some(tx.query_row(
+                        "SELECT coalesce(max(version),0) FROM issue_group_message_order",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                } else {
+                    None
+                };
+                (before, version)
+            }
+        };
         let (mut page, next_before, delivery_entries) = if delivery {
             let (entries, next_before) = if activity {
                 super::issue_deliveries::read_page(
@@ -498,18 +537,36 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             (page, next_before, Some(entries))
         } else {
+            let (seq, order_join) = if order_version.is_some() {
+                (
+                    "coalesce(p.seq,m.seq)",
+                    "LEFT JOIN issue_group_message_order p ON p.version=(
+                       SELECT version FROM issue_group_message_order WHERE local_id=m.id
+                         AND version<=?4 ORDER BY version DESC LIMIT 1)",
+                )
+            } else {
+                ("m.seq", "")
+            };
             let mut statement = tx.prepare(&format!(
                 "{TREE}
-            SELECT m.seq, {MESSAGE_COLUMNS} FROM issue_messages m
+            SELECT {seq}, {MESSAGE_COLUMNS} FROM issue_messages m
             JOIN tree ON tree.id = m.issue_id JOIN issues i ON i.id = m.issue_id
-            JOIN issue_short_numbers n ON n.issue_id = i.id
-            WHERE m.seq < ?2 AND NOT EXISTS (
+            JOIN issue_short_numbers n ON n.issue_id = i.id {order_join}
+            WHERE {seq} < ?2 AND NOT EXISTS (
                 SELECT 1 FROM issue_native_replies f
                 WHERE f.message_id = m.id AND f.explicit_message_id IS NOT NULL
-            ) ORDER BY m.seq DESC LIMIT ?3"
+            ) ORDER BY {seq} DESC LIMIT ?3"
             ))?;
+            let limit = PAGE_SIZE + 1;
+            let bindings = [
+                &issue as &dyn rusqlite::ToSql,
+                &message_before,
+                &limit,
+                &order_version,
+            ];
+            let count = if order_version.is_some() { 4 } else { 3 };
             let mut page = statement
-                .query_map(params![issue, before, PAGE_SIZE + 1], |row| {
+                .query_map(&bindings[..count], |row| {
                     Ok((row.get::<_, i64>(0)?, read_message(row, 1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -560,7 +617,7 @@ impl Store {
         let approvals = if delivery {
             Vec::new()
         } else {
-            super::proposals::issue_events(&tx, issue, next_before.unwrap_or(0), before)?
+            super::proposals::issue_events(&tx, issue, next_before.unwrap_or(0), message_before)?
                 .into_iter()
                 .map(|(seq, mut event)| {
                     event.before_message_id = page
@@ -598,6 +655,20 @@ impl Store {
         };
         let direct_origin = super::direct_issues::is_origin(&tx, &chat_id)?;
         tx.commit()?;
+        // Write after the read transaction to avoid trying to upgrade a
+        // potentially stale WAL snapshot while callbacks are being ingested.
+        let next_before = if let Some((slot, version)) = next_before.zip(order_version) {
+            self.db.execute(
+                "INSERT OR IGNORE INTO issue_group_message_cursors(issue,slot,version) VALUES(?,?,?)",
+                params![issue,slot,version],
+            )?;
+            Some(self.db.query_row(
+                "SELECT id+?4 FROM issue_group_message_cursors WHERE issue=?1 AND slot=?2 AND version=?3",
+                params![issue,slot,version,FEISHU_CURSOR_BASE], |r| r.get(0),
+            )?)
+        } else {
+            next_before
+        };
         Ok(Some(IssueMessagePage {
             issue_id: Some(issue.to_owned()),
             short_number,

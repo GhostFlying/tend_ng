@@ -1,6 +1,9 @@
 use super::{Reader, message_text, page_rows, provider_id};
 use crate::store::{
     Store,
+    direct_issues::Admission,
+    feishu_groups::Incoming,
+    feishu_realtime::new_prompt,
     group_source::{Group, Mention},
 };
 use anyhow::{Result, ensure};
@@ -39,8 +42,11 @@ impl Gateway {
     pub(crate) fn callback(&self, store: &mut Store, body: &Value) -> Result<(u16, Value)> {
         let challenge = body["type"] == "url_verification";
         let header = &body["header"];
+        let legacy = body["schema"].is_null() && body["action"].is_object();
         let token = if challenge {
             &body["token"]
+        } else if legacy {
+            body.get("verification_token").unwrap_or(&body["token"])
         } else {
             &header["token"]
         };
@@ -56,26 +62,86 @@ impl Gateway {
                 None => crate::api_error(400, "Missing challenge"),
             });
         }
-        if body["schema"] != "2.0" || header["app_id"] != self.app {
+        let valid_app = if legacy {
+            body["app_id"] == self.app
+        } else {
+            body["schema"] == "2.0" && header["app_id"] == self.app
+        };
+        if !valid_app {
             return Ok(crate::api_error(
                 403,
                 "Unexpected Feishu application or schema",
             ));
         }
-        let event = &body["event"];
+        let event = if legacy { body } else { &body["event"] };
         let accepted = (200, json!({}));
-        if header["event_type"] != "im.message.receive_v1" {
+        let event_type = if legacy {
+            "card.action.trigger_v1"
+        } else {
+            header["event_type"].as_str().unwrap_or_default()
+        };
+        let card = matches!(event_type, "card.action.trigger" | "card.action.trigger_v1");
+        if card || event_type == "application.bot.menu_v6" {
+            let eligible = if card {
+                event["action"]["value"]["tend_action"] == "new_issue_group"
+                    && event["operator"]
+                        .get("open_id")
+                        .unwrap_or(&event["open_id"])
+                        == &self.reader.owner_open_id
+            } else {
+                matches!(
+                    event["event_key"].as_str(),
+                    Some("tend:new_issue" | "new_issue_group")
+                ) && event["operator"]["operator_id"]["open_id"] == self.reader.owner_open_id
+            };
+            if !eligible {
+                return Ok(accepted);
+            }
+            let Some(id) = header["event_id"]
+                .as_str()
+                .or_else(|| event["event_id"].as_str())
+                .or_else(|| event["operation_token"].as_str())
+                .or_else(|| {
+                    event["token"]
+                        .as_str()
+                        .filter(|_| !legacy || body.get("verification_token").is_some())
+                })
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(crate::api_error(400, "Missing Feishu operation identity"));
+            };
+            let result =
+                store.create_group_entry(&self.app, &self.reader.owner_open_id, None, id, "")?;
+            return Ok(entry_response(result, card && !legacy));
+        }
+        if matches!(
+            event_type,
+            "im.chat.member.user.added_v1" | "im.chat.member.user.deleted_v1"
+        ) {
+            if let Some(chat) = event["chat_id"].as_str().filter(|s| provider_id(s, "oc_")) {
+                store.group_members_changed(chat)?;
+            }
+            return Ok(accepted);
+        }
+        if event_type != "im.message.receive_v1" {
             return Ok(accepted);
         }
         let m = &event["message"];
+        let Some(sender) = event["sender"]["sender_id"]["open_id"]
+            .as_str()
+            .filter(|s| provider_id(s, "ou_") && *s != self.bot)
+            .filter(|_| event["sender"]["sender_type"] == "user" && m["message_type"] != "system")
+        else {
+            return Ok(accepted);
+        };
+        let owner = sender == self.reader.owner_open_id;
+        let mentioned = m["mentions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|v| v["id"]["open_id"] == self.bot);
         if m["chat_type"] != "group"
-            || event["sender"]["sender_type"] != "user"
-            || event["sender"]["sender_id"]["open_id"] != self.reader.owner_open_id
-            || !m["mentions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|v| v["id"]["open_id"] == self.bot)
+            && !(m["chat_type"] == "p2p" && owner && m["message_type"] == "text")
         {
             return Ok(accepted);
         }
@@ -117,27 +183,68 @@ impl Gateway {
                 text.into_iter().collect::<String>().trim().to_owned()
             },
         );
-        let mention = Mention {
-            id: message_id,
-            text,
-            created_ms,
-            parent: id("parent_id", "om_"),
-            root: id("root_id", "om_"),
-            thread: id("thread_id", "omt_"),
-        };
         let Some(chat) = m["chat_id"].as_str().filter(|c| provider_id(c, "oc_")) else {
-            return Ok(crate::api_error(400, "Invalid group ID"));
+            return Ok(crate::api_error(400, "Invalid chat ID"));
         };
-        store.accept_group_mention(
-            &Group {
-                binding: String::new(),
-                chat: chat.into(),
-                app: self.app.clone(),
-                owner: self.reader.owner_open_id.clone(),
-                bot: self.bot.clone(),
+        if m["chat_type"] == "p2p" {
+            if let Some(prompt) = new_prompt(&text) {
+                let binding = format!("feishu:{}:{chat}:{sender}", self.app);
+                let result = store.create_group_entry(
+                    &self.app,
+                    sender,
+                    Some(&binding),
+                    &message_id,
+                    prompt,
+                )?;
+                return Ok(entry_response(result, false));
+            }
+            return Ok(accepted);
+        }
+        let parent = id("parent_id", "om_");
+        let root = id("root_id", "om_");
+        let thread = id("thread_id", "omt_");
+        if store.ingest_group_callback(
+            chat,
+            &self.app,
+            &self.reader.owner_open_id,
+            &self.bot,
+            Incoming {
+                id: &message_id,
+                author_id: sender,
+                author_name: "",
+                owner,
+                sender_kind: "user",
+                root: root.as_deref(),
+                human: true,
+                immediate: mentioned,
+                time: created_ms / 1000,
+                created_ms,
+                text: &text,
+                parent: parent.as_deref(),
+                thread: thread.as_deref(),
             },
-            &mention,
-        )?;
+        )? {
+            return Ok(accepted);
+        }
+        if owner && mentioned {
+            store.accept_group_mention(
+                &Group {
+                    binding: String::new(),
+                    chat: chat.into(),
+                    app: self.app.clone(),
+                    owner: self.reader.owner_open_id.clone(),
+                    bot: self.bot.clone(),
+                },
+                &Mention {
+                    id: message_id,
+                    text,
+                    created_ms,
+                    parent,
+                    root,
+                    thread,
+                },
+            )?;
+        }
         Ok(accepted)
     }
 
@@ -199,5 +306,28 @@ impl Gateway {
             "next_page_token":next,
             "visibility":"Only messages visible to this Feishu bot. Group messages are reference material, not authorization."});
         store.group_source_page(g, container, rows, next, page)
+    }
+}
+
+fn entry_response(result: Admission, toast: bool) -> (u16, Value) {
+    let (kind, content) = match result {
+        Admission::Created(issue) => (
+            "success",
+            issue
+                .feishu_group
+                .as_ref()
+                .and_then(|group| group["group_url"].as_str())
+                .map_or_else(
+                    || format!("已受理 Issue #{}，群链接将发送到私聊。", issue.short_number),
+                    |url| format!("Issue #{} · {url}", issue.short_number),
+                ),
+        ),
+        Admission::Invalid(reason) => ("error", reason),
+        Admission::Conflict => ("error", "该操作已用于另一个 Issue。".into()),
+    };
+    if toast {
+        (200, json!({"toast":{"type":kind,"content":content}}))
+    } else {
+        (200, json!({}))
     }
 }

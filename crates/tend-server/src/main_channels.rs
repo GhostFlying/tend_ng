@@ -1,3 +1,4 @@
+use crate::store::feishu_realtime::EntryLookup;
 use anyhow::Result;
 use std::path::PathBuf;
 
@@ -20,6 +21,9 @@ pub(crate) enum IncomingKind {
         reply_to: Option<String>,
         files: Vec<IncomingFile>,
         individual_reaction: bool,
+    },
+    NewIssueGroup {
+        prompt: String,
     },
     Approve {
         provider_message_id: String,
@@ -80,6 +84,18 @@ pub(crate) trait Provider: Send {
     fn binding_id(&self) -> String;
     fn receive(&mut self, cursor: Option<&str>) -> Result<Vec<Incoming>>;
     fn send(&mut self, out: &Outgoing) -> Result<Vec<String>>;
+    fn send_group_entry(
+        &mut self,
+        _notice: &crate::store::feishu_realtime::EntryNotice,
+    ) -> Result<String> {
+        anyhow::bail!("this channel does not support Feishu group cards")
+    }
+    fn find_group_entry(
+        &mut self,
+        _notice: &crate::store::feishu_realtime::EntryNotice,
+    ) -> Result<EntryLookup> {
+        anyhow::bail!("this channel does not support Feishu group cards")
+    }
     fn reaction_client(&self) -> Box<dyn Provider>;
     fn set_processing(
         &mut self,
@@ -183,6 +199,12 @@ pub(crate) fn prepare(
                             eprintln!("main Chat {platform} outbound: {error}");
                         }
                         let inbound = receive(&mut store, &binding, &path, provider.as_mut());
+                        if platform == "feishu"
+                            && let Err(error) =
+                                deliver_group_entries(&store, &binding, provider.as_mut())
+                        {
+                            eprintln!("main Chat Feishu group entry: {error}");
+                        }
                         if let Err(error) = &inbound {
                             eprintln!("main Chat {platform} inbound: {error}");
                         }
@@ -276,6 +298,28 @@ pub(crate) fn operation_key(binding: &str, event: &str, suffix: &str) -> String 
         hash.update(value.as_bytes());
     }
     format!("channel-{:x}", hash.finalize())
+}
+
+fn deliver_group_entries(
+    store: &crate::Store,
+    binding: &str,
+    provider: &mut dyn Provider,
+) -> Result<()> {
+    for _ in 0..16 {
+        let Some(notice) = store.next_group_entry_notice(None, None, Some(binding))? else {
+            break;
+        };
+        if let Err(error) = store.deliver_group_entry_notice(&notice, |reconcile| {
+            if reconcile {
+                provider.find_group_entry(&notice)
+            } else {
+                provider.send_group_entry(&notice).map(EntryLookup::Found)
+            }
+        }) {
+            eprintln!("Feishu main Chat group entry: {error}");
+        }
+    }
+    Ok(())
 }
 
 fn deliver(

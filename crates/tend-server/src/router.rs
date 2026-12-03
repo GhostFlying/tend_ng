@@ -39,6 +39,7 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     "If you choose to handle time-consuming work yourself for a direct Main Chat user request, call tend_publish_progress before starting the multi-step tool work. ",
     "Publish one concise, concrete sentence in the user's language about what you will check or do. Do not rely on native commentary, publish reasoning, or send a progress message for an ordinary direct answer. ",
     "Use tend_dispatch_issue to assign project work. Its receipt tells you the current assignment status. ",
+    "When the user asks for a new Issue with a Feishu group, set create_feishu_group=true in that dispatch. Report the pending group status or confirmed link, without asking them to choose a repository unless the work needs it. ",
     "When one person can deliver the outcome, explicitly set an appropriate Work category so the Work Agent owns the original top-level Issue and Task. Use the category decision context for this input and its stable IDs, not display names. Do not switch categories automatically when an explicitly requested category has no candidate. ",
     "Use a top-level coordination category from the category decision context only when multiple independent deliveries need coordination. Do not create a placeholder child for one person's work. ",
     "Keep the same delivery endpoint through every handoff. When the user asks to merge, apply the repository's existing merge gates, do focused verification, and report the verified remote main SHA. ",
@@ -114,6 +115,7 @@ fn dispatch_tool(name: &str, description: &str) -> Value {
                 "objective": { "type": "string" },
                 "category": { "type": "string", "description": "Stable top-level category ID from this input's category decision context." },
                 "repo_ids": { "type": "array", "items": { "type": "string" } },
+                "create_feishu_group": { "type": "boolean", "description": "Request a dedicated Feishu group in the same transaction when the user asks for one." },
                 "agent": {"type":"object","properties":{"id":{"type":"string"},"runner_id":{"type":"string"}},
                           "required":["id","runner_id"],"additionalProperties":false},
                 "base_refs": { "type":"object", "additionalProperties": {"type":"string"} },
@@ -894,7 +896,7 @@ impl TurnHandler for DispatchHandler<'_> {
                 else {
                     return Ok(tool_error("A valid operation ID is required"));
                 };
-                tool_receipt(
+                self.dispatch_receipt(
                     self.store
                         .read_dispatch(self.attempt_id, &call, operation_id)?,
                     "No dispatch with that operation ID belongs to this Chat input",
@@ -1182,15 +1184,37 @@ impl DispatchHandler<'_> {
             self.dispatcher_name,
         );
         match result {
-            Ok(result) => tool_receipt(
+            Ok(result) => self.dispatch_receipt(
                 result,
                 "Dispatch call does not match its saved origin or intent",
             ),
+            Err(error) if error.is::<crate::store::feishu_groups::Unavailable>() => {
+                Ok(tool_error(&error.to_string()))
+            }
             Err(error) => match error.downcast::<crate::store::categories::Unavailable>() {
                 Ok(error) => Ok(tool_error(&error.0)),
                 Err(error) => Err(error),
             },
         }
+    }
+    fn dispatch_receipt(
+        &self,
+        result: Option<protocol::IssueDetail>,
+        missing: &str,
+    ) -> Result<ToolOutput> {
+        let Some(result) = result else {
+            return Ok(tool_error(missing));
+        };
+        let issue = match &result {
+            protocol::IssueDetail::Dispatched(issue) => &issue.issue_id,
+            protocol::IssueDetail::Recorded(issue) => &issue.issue_id,
+        };
+        let mut body = serde_json::to_value(&result)?;
+        self.store.include_issue_group(issue, &mut body)?;
+        Ok(ToolOutput {
+            success: true,
+            body,
+        })
     }
 }
 

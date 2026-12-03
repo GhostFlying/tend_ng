@@ -28,6 +28,7 @@ const DIAGNOSE: &str = "--tend-feishu-failure-diagnostics";
 // response and prevents a runaway writer from exhausting memory before timeout.
 const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
 pub(crate) const USER_ERROR_CODE: &str = "--tend-membership-error-code";
+pub(crate) const BOT_ERROR_CODE: &str = "--tend-feishu-bot-error-code";
 pub(crate) const EDIT_ERROR_CODE: &str = "--tend-feishu-edit-error-code";
 
 pub(crate) fn command(cli: &Path, limit: Duration, grace: Duration) -> io::Result<Command> {
@@ -119,6 +120,10 @@ pub(crate) fn start(mut command: Command) -> io::Result<Supervised> {
 }
 
 impl Supervised {
+    pub(crate) fn dispatched(&self) -> bool {
+        self.started.is_ok()
+    }
+
     pub(crate) fn output(mut self, input: Option<&[u8]>) -> io::Result<Vec<u8>> {
         // Reap the supervisor outside the rule gate even if start failed.
         let written = input.map(|bytes| {
@@ -155,7 +160,8 @@ pub(crate) fn supervise(mut args: impl Iterator<Item = OsString>) -> io::Result<
     let diagnose = args.next_if(|arg| arg == DIAGNOSE).is_some();
     let edit_error_code = args.next_if(|arg| arg == EDIT_ERROR_CODE).is_some();
     let user_error_code = args.next_if(|arg| arg == USER_ERROR_CODE).is_some();
-    let structured = edit_error_code || user_error_code;
+    let bot_error_code = args.next_if(|arg| arg == BOT_ERROR_CODE).is_some();
+    let structured = edit_error_code || user_error_code || bot_error_code;
     let args: Vec<_> = args.collect();
     let operation = diagnose.then(|| diagnostics::operation(&args));
     let mut command = Command::new(program);
@@ -209,12 +215,13 @@ pub(crate) fn supervise(mut args: impl Iterator<Item = OsString>) -> io::Result<
     let output = output.ok_or(ErrorKind::InvalidData)?;
     if status.success() {
         stdout.write_all(&output)?;
-    } else if user_error_code {
-        let code = error_code(stderr.structured_response(&output), "user")
+    } else if user_error_code || bot_error_code {
+        let identity = if user_error_code { "user" } else { "bot" };
+        let code = error_code(stderr.structured_response(&output), identity)
             .ok_or(ErrorKind::InvalidData)?;
         serde_json::to_writer(
             &mut stdout,
-            &serde_json::json!({"ok":false,"identity":"user","error":{"code":code}}),
+            &serde_json::json!({"ok":false,"identity":identity,"error":{"code":code}}),
         )?;
     } else if let Some(code) = edit_error_code
         .then(|| edit_limit_code(stderr.structured_response(&output)))

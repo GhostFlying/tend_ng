@@ -10,11 +10,11 @@ use serde_json::{Value, json};
 pub(crate) mod report_copies;
 pub(crate) mod review;
 
-fn group_url(chat: &str) -> String {
+pub(super) fn group_url(chat: &str) -> String {
     format!("https://applink.feishu.cn/client/chat/open?openChatId={chat}")
 }
 
-fn status(db: &Connection, issue: &str, binding: Option<&str>) -> Result<Value> {
+pub(super) fn status(db: &Connection, issue: &str, binding: Option<&str>) -> Result<Value> {
     Ok(db.query_row(
         "SELECT id,state,chat_id,last_error,pinned FROM issue_group_bindings
          WHERE issue_id=?1 AND ((?2 IS NULL AND review_url IS NULL) OR id=?2) ORDER BY rowid DESC LIMIT 1",
@@ -26,6 +26,15 @@ fn status(db: &Connection, issue: &str, binding: Option<&str>) -> Result<Value> 
                 "last_error":row.get::<_,Option<String>>(3)?, "navigation_pinned":row.get::<_,bool>(4)?}))
         }).optional()?.unwrap_or_else(||json!({"issue_id":issue,"state":"unbound"})))
 }
+
+#[derive(Debug)]
+pub(crate) struct Unavailable;
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Feishu group sync needs a configured Feishu profile and public Web origin")
+    }
+}
+impl std::error::Error for Unavailable {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CreatePolicy {
@@ -161,7 +170,7 @@ pub(crate) fn operate(
     status(db, issue, binding.as_deref())
 }
 
-fn enabled(db: &Connection) -> Result<bool> {
+pub(super) fn enabled(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM issue_group_settings)",
         [],
@@ -301,6 +310,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = operate(&tx, issue, operation, action, chat, policy)?;
         tx.commit()?;
+        crate::feishu::wake_issue_groups();
         Ok(result)
     }
     pub fn active_groups(&self) -> Result<Vec<Binding>> {
@@ -328,11 +338,110 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
+    #[cfg(test)]
     pub fn activate_group(&self, id: &str, chat: &str) -> Result<bool> {
-        Ok(self.db.execute("UPDATE issue_group_bindings SET chat_id=?,state='active' WHERE id=? AND state='pending'",params![chat,id])?==1)
+        self.activate_group_with_members(id, chat, false, (0, 0))
+    }
+    pub fn activate_group_with_members(
+        &self,
+        id: &str,
+        chat: &str,
+        single: bool,
+        sample: (i64, i64),
+    ) -> Result<bool> {
+        Ok(self.db.execute(
+            "UPDATE issue_group_bindings SET chat_id=?2,state='active',
+            single_human=(?3 AND membership_generation=?4),
+            membership_observed_ms=?5 WHERE id=?1 AND state='pending'",
+            params![id, chat, single, sample.0, sample.1],
+        )? == 1)
+    }
+    pub fn begin_group_membership_read(&self, binding: &str) -> Result<(i64, i64)> {
+        Ok(self.db.query_row(
+            "SELECT membership_generation,CAST(unixepoch('subsec')*1000 AS INTEGER)
+             FROM issue_group_bindings WHERE id=?",
+            [binding],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+    pub fn group_members_observed(
+        &self,
+        binding: &str,
+        sample: (i64, i64),
+        single: bool,
+    ) -> Result<()> {
+        self.db.execute(
+            "UPDATE issue_group_bindings SET single_human=?3,membership_observed_ms=?4
+             WHERE id=?1 AND state='active' AND membership_generation=?2",
+            params![binding, sample.0, single, sample.1],
+        )?;
+        Ok(())
+    }
+    pub fn group_members_changed(&self, chat: &str) -> Result<()> {
+        self.db.execute("UPDATE issue_group_bindings SET single_human=0,membership_generation=membership_generation+1
+            WHERE chat_id=? AND review_url IS NULL AND state!='stopped'", [chat])?;
+        Ok(())
+    }
+    pub fn ingest_group_callback(
+        &mut self,
+        chat: &str,
+        app: &str,
+        owner: &str,
+        bot: &str,
+        mut m: Incoming<'_>,
+    ) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let binding = tx.query_row(
+            "SELECT b.id,b.single_human,b.since_time,g.binding IS NOT NULL FROM issue_group_bindings b
+             LEFT JOIN issue_group_origins g ON g.binding=b.id WHERE b.chat_id=? AND b.state='active' AND b.review_url IS NULL",
+            [chat],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,i64>(2)?,r.get::<_,bool>(3)?)),
+        ).optional()?;
+        let Some((binding, single, since, external)) = binding else {
+            return Ok(false);
+        };
+        if m.time < since
+            || !super::group_source::profile_matches(&tx, &binding, Some(app), owner, Some(bot))?
+        {
+            return Ok(true);
+        }
+        // Joining an external chat via a mention does not opt that room in
+        // to collecting other participants' conversation.
+        if external && !(m.owner && m.immediate) {
+            return Ok(true);
+        }
+        if m.human
+            && !m.owner
+            && !tx
+                .prepare_cached("SELECT 1 FROM issue_group_inbox WHERE chat=? AND provider_id=?")?
+                .exists(params![chat, m.id])?
+        {
+            tx.execute(
+                "UPDATE issue_group_bindings SET single_human=0,membership_generation=membership_generation+1 WHERE id=?",
+                [&binding],
+            )?;
+        }
+        m.immediate |= single && m.owner;
+        Self::ingest_group_in_tx(&tx, &binding, false, chat, m)?;
+        tx.commit()?;
+        crate::feishu::wake_issue_groups();
+        Ok(true)
     }
     pub fn group_error(&self, id: &str, error: Option<&str>) -> Result<()> {
         self.db.execute("UPDATE issue_group_bindings SET last_error=?1 WHERE id=?2 AND state!='stopped' AND last_error IS NOT ?1",params![error,id])?;
+        Ok(())
+    }
+    pub fn group_clear_outbound_error(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE issue_group_bindings SET last_error=NULL WHERE id=? AND last_error IN (
+            'send_group_message_failed','pin_navigation_failed','update_group_progress_failed','group_setup_failed',
+            'owner_identity_unavailable','bot_identity_unavailable')", [id])?;
+        Ok(())
+    }
+    pub fn group_history_result(&self, id: &str, received: bool) -> Result<()> {
+        self.db.execute("UPDATE issue_group_bindings SET last_error=CASE WHEN ?2 THEN NULL ELSE 'read_group_history_failed' END
+            WHERE id=?1 AND state='active' AND (last_error IS NULL OR last_error='read_group_history_failed'
+                OR last_error='awaiting group owner or administrator approval')", params![id,received])?;
         Ok(())
     }
     pub fn group_live(&self, id: &str) -> Result<bool> {
@@ -364,17 +473,53 @@ impl Store {
         )?;
         Ok(())
     }
+    #[cfg(test)]
     pub fn ingest_group_message(
         &mut self,
         binding: &Binding,
         chat: &str,
         m: Incoming<'_>,
     ) -> Result<()> {
+        self.ingest_group_history(binding, chat, m, None)
+    }
+
+    pub fn ingest_group_history(
+        &mut self,
+        binding: &Binding,
+        chat: &str,
+        mut m: Incoming<'_>,
+        review_single: Option<bool>,
+    ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(review_single) = review_single {
+            let single = if binding.review_url.is_some() {
+                review_single
+            } else {
+                // Overlap scans contain old participants who may have left.
+                // Only a new non-owner original at/after this read began
+                // contradicts a one-human observation for a Tend-created room.
+                if m.human && !m.owner {
+                    tx.execute(
+                        "UPDATE issue_group_bindings SET single_human=0,membership_generation=membership_generation+1
+                         WHERE id=?1 AND creation_key IS NOT NULL AND ?2>=membership_observed_ms
+                         AND NOT EXISTS(SELECT 1 FROM issue_group_inbox WHERE chat=?3 AND provider_id=?4)",
+                        params![binding.id, m.created_ms, chat, m.id],
+                    )?;
+                }
+                tx.query_row(
+                    "SELECT single_human AND (creation_key IS NULL OR ?2) FROM issue_group_bindings WHERE id=?1",
+                    params![binding.id, m.owner],
+                    |r| r.get(0),
+                )?
+            };
+            m.immediate |= m.human && single;
+        }
         Self::ingest_group_in_tx(&tx, &binding.id, binding.review_url.is_some(), chat, m)?;
-        Ok(tx.commit()?)
+        tx.commit()?;
+        crate::feishu::wake_issue_groups();
+        Ok(())
     }
 
     pub(super) fn ingest_group_in_tx(
@@ -382,7 +527,7 @@ impl Store {
         binding_id: &str,
         review_binding: bool,
         chat: &str,
-        m: Incoming<'_>,
+        mut m: Incoming<'_>,
     ) -> Result<()> {
         let echo_or_seen:bool=tx.query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM issue_group_bindings WHERE id=?1 AND state='active' AND chat_id=?2)
@@ -395,6 +540,42 @@ impl Store {
                     JOIN issue_group_bindings b ON b.id=o.binding WHERE p.provider_id=?3 AND b.chat_id=?2)",
                 params![binding_id,chat,m.id],|r|r.get(0))?;
         if echo_or_seen {
+            // Use the first verified provider parent and the original stored
+            // author, text and local identity. Do not run ordinary intake twice.
+            let late_owner_quote = if m.human && m.owner && m.parent.is_some() {
+                tx.query_row(
+                    "SELECT b.issue_id, f.local_id, original.text
+                     FROM issue_group_inbox f JOIN issue_group_bindings b ON b.id=f.binding
+                     JOIN issue_messages original ON original.id=f.local_id
+                     WHERE f.chat=?1 AND f.provider_id=?2 AND f.author_id=?3 AND f.is_owner
+                       AND f.parent_id IS NULL AND b.state='active' AND b.chat_id=f.chat",
+                    params![chat, m.id, m.author_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+            } else {
+                None
+            };
+            // A later observation can provide missing thread metadata. The
+            // original input is never admitted or steered again.
+            tx.execute("UPDATE issue_group_inbox SET parent_id=coalesce(parent_id,?3),
+                   root_id=coalesce(root_id,?4),thread_id=coalesce(thread_id,?5)
+                 WHERE chat=?1 AND provider_id=?2 AND ((parent_id IS NULL AND ?3 IS NOT NULL)
+                    OR (root_id IS NULL AND ?4 IS NOT NULL) OR (thread_id IS NULL AND ?5 IS NOT NULL))",
+                params![chat,m.id,m.parent,m.root,m.thread])?;
+            resolve_group_parent(tx, chat, m.id)?;
+            if let Some((issue, local, text)) = late_owner_quote {
+                let quote = quoted_delivery(tx, &issue, chat, m.parent)?;
+                if apply_quoted_answer(tx, &issue, &local, &text, quote.as_ref())? {
+                    super::board::refresh(tx)?;
+                }
+            }
             return Ok(());
         }
         let recipient = review::recipient(tx, chat, &m)?;
@@ -432,7 +613,13 @@ impl Store {
             "DELETE FROM issue_review_unresolved WHERE chat=? AND provider_id=?",
             [chat, m.id],
         )?;
-        let local = protocol::new_id();
+        let blank =
+            if m.owner && m.human && binding.review_url.is_none() && !m.text.trim().is_empty() {
+                super::feishu_realtime::blank_origin(tx, &binding.issue, &binding.id)?
+            } else {
+                None
+            };
+        let local = blank.clone().unwrap_or_else(protocol::new_id);
         tx.execute("INSERT INTO issue_group_inbox(chat,provider_id,binding,local_id,author_id,is_owner,parent_id,thread_id,sender_kind,root_id,sent_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             params![chat,m.id,binding.id,local,m.author_id,m.owner,m.parent,m.thread,m.sender_kind,m.root,m.created_ms])?;
         if binding.review_url.is_some() {
@@ -441,9 +628,6 @@ impl Store {
                 [&local],
             )?;
         }
-        let parent=tx.query_row("SELECT f.local_id FROM issue_group_inbox f JOIN issue_group_bindings b ON b.id=f.binding WHERE f.chat=?1 AND f.provider_id=?2 AND b.issue_id=?3
-                 UNION ALL SELECT o.source FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
-                    WHERE b.issue_id=?3 AND b.chat_id=?1 AND o.provider_id=?2 AND o.kind IN ('message','message_post') LIMIT 1",params![chat,m.parent,binding.issue],|r|r.get::<_,String>(0)).optional()?;
         let author = if m.owner {
             "飞书 · 你".into()
         } else {
@@ -456,13 +640,26 @@ impl Store {
                 }
             )
         };
-        tx.execute("INSERT INTO issue_messages(id,issue_id,kind,author,text,reply_to,created_at) VALUES(?,?,'user',?,?,?,?)",
-                params![local,binding.issue,author,m.text,parent,m.time])?;
+        if blank.is_some() {
+            tx.execute(
+                "UPDATE issue_messages SET author=?,text=?,created_at=? WHERE id=?",
+                params![author, m.text, m.time, local],
+            )?;
+            reconcile_original(tx, &binding.id, chat, &local, &m)?;
+            let task = super::feishu_realtime::start_blank(tx, &binding.issue, &local, m.text)?;
+            super::feishu_realtime::stage_reaction(tx, &binding.id, &local, None, Some(&task))?;
+            super::board::refresh(tx)?;
+            return Ok(());
+        }
+        tx.execute("INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at) VALUES(?,?,'user',?,?,?)",
+                params![local,binding.issue,author,m.text,m.time])?;
+        reconcile_original(tx, &binding.id, chat, &local, &m)?;
         // A provider quote is durable even when its target is a report or
         // Attention, which have no Issue timeline message ID of their own.
         let quote = quoted_delivery(tx, &binding.issue, chat, m.parent)?;
         let answered =
             m.owner && apply_quoted_answer(tx, &binding.issue, &local, m.text, quote.as_ref())?;
+        m.immediate |= answered;
         let native = if let Some(mr) = &binding.review_url {
             tx.query_row("SELECT input_id FROM issue_review_native WHERE issue_id=?1 AND url=?2 AND chat=?3 AND provider_id=?4", params![binding.issue,mr,chat,m.id], |r|r.get::<_,String>(0)).optional()?
         } else {
@@ -533,6 +730,23 @@ impl Store {
                         "INSERT INTO issue_group_unassigned(local_id,issue_id,summary,urgent,received_ms) VALUES(?,?,?,?,?)",
                         params![local,binding.issue,summary,m.immediate,now],
                     )?;
+            }
+        }
+        if m.immediate && m.human && binding.review_url.is_none() {
+            let input = if answered {
+                tx.query_row("SELECT input_id FROM issue_delivery_inputs WHERE attention_source_message=? LIMIT 1",
+                    [&local], |r| r.get::<_,String>(0)).optional()?
+            } else {
+                Some(local.clone())
+            };
+            if let Some(input) = input {
+                super::feishu_realtime::stage_reaction(
+                    tx,
+                    &binding.id,
+                    &local,
+                    Some(&input),
+                    None,
+                )?;
             }
         }
         super::board::refresh(tx)?;
@@ -696,7 +910,16 @@ impl Store {
             body: OutgoingBody::Text(text),
         }))
     }
-    pub fn retry_group_thread(&self, seq: i64) -> Result<()> {
+    pub fn group_outbox_retry_delay(&self, binding: &str) -> Result<Option<std::time::Duration>> {
+        let delay: Option<u64> = self.db.query_row(
+            "SELECT min(retry_at)-unixepoch() FROM issue_group_outbox WHERE binding=?
+                AND NOT skipped AND provider_id IS NULL AND retry_at>unixepoch()",
+            [binding],
+            |r| r.get(0),
+        )?;
+        Ok(delay.map(std::time::Duration::from_secs))
+    }
+    pub fn retry_group_delivery(&self, seq: i64) -> Result<()> {
         self.db.execute("UPDATE issue_group_outbox SET retry_at=unixepoch()+10 WHERE seq=? AND provider_id IS NULL",[seq])?;
         Ok(())
     }
@@ -757,6 +980,7 @@ impl Store {
             params![seq, provider],
         )?;
         tx.commit()?;
+        crate::feishu::wake_issue_groups();
         Ok(())
     }
     pub fn group_outcome(&self, seq: i64, provider: Option<&str>) -> Result<()> {
@@ -765,6 +989,7 @@ impl Store {
         // The group may already contain a reply when we recover a lost send
         // receipt. Reconcile it using the original pinned sender and question.
         if let Some(provider) = provider {
+            repair_outgoing_parent(&tx, seq, provider)?;
             let replies = {
                 let mut stmt=tx.prepare_cached("SELECT b.issue_id,b.chat_id,m.id,m.text FROM issue_group_outbox o
                    JOIN issue_group_bindings b ON b.id=o.binding JOIN issue_group_inbox i ON i.binding=b.id AND i.parent_id=?2
@@ -789,8 +1014,158 @@ impl Store {
             }
         }
         tx.commit()?;
+        crate::feishu::wake_issue_groups();
         Ok(())
     }
+}
+
+// Provider IDs are scoped to their chat and the Issue which saw the
+// original. Repair only the presentation and inputs still behind their wake
+// deadline, never Runner-eligible payloads or an already confirmed Steer.
+fn attach_original_parent(db: &Connection, child: &str, parent: &str) -> Result<()> {
+    if child == parent
+        || db.execute(
+            "UPDATE issue_messages SET reply_to=?2 WHERE id=?1 AND reply_to IS NULL",
+            params![child, parent],
+        )? == 0
+    {
+        return Ok(());
+    }
+    db.execute(
+        "UPDATE issue_inputs SET payload=json_set(payload,'$.message.reply_to',?2)
+        WHERE id=?1 AND run_id IS NULL AND wake_at>unixepoch('subsec')*1000
+          AND payload->>'kind'='issue_message'",
+        params![child, parent],
+    )?;
+    // Delta clients also need the repaired reply on an already loaded page.
+    db.execute("INSERT INTO activity_positions(issue,entry,pinned,at_ms,run_clock,received)
+        SELECT p.issue,p.entry,p.pinned,p.at_ms,p.run_clock,p.received FROM issue_delivery_messages m
+        JOIN activity_positions p ON p.entry=m.entry_seq AND p.until_version IS NULL AND p.visible
+        WHERE m.message_id=?", [child])?;
+    Ok(())
+}
+
+fn resolve_group_parent(db: &Connection, chat: &str, provider: &str) -> Result<()> {
+    let pair = db.query_row(
+        "SELECT f.local_id,coalesce(
+            (SELECT root.local_id FROM issue_group_inbox root JOIN issue_group_bindings b ON b.id=root.binding
+             WHERE root.chat=f.chat AND root.provider_id=f.parent_id AND b.issue_id=dest.issue_id),
+            (SELECT o.source FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
+             JOIN issue_messages m ON m.id=o.source
+             WHERE b.chat_id=f.chat AND o.provider_id=f.parent_id AND b.issue_id=dest.issue_id
+               AND o.kind IN ('message','message_post') LIMIT 1))
+         FROM issue_group_inbox f JOIN issue_group_bindings dest ON dest.id=f.binding
+         WHERE f.chat=? AND f.provider_id=? AND f.parent_id IS NOT NULL",
+        params![chat,provider],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)),
+    ).optional()?;
+    if let Some((child, Some(parent))) = pair {
+        attach_original_parent(db, &child, &parent)?;
+    }
+    Ok(())
+}
+
+fn attach_original_children(
+    db: &Connection,
+    issue: &str,
+    chat: &str,
+    provider: &str,
+    local: &str,
+) -> Result<()> {
+    let mut stmt = db.prepare_cached(
+        "SELECT f.local_id FROM issue_group_bindings b
+        JOIN issue_group_inbox f ON f.binding=b.id AND f.parent_id=?3
+        WHERE b.issue_id=?1 AND b.chat_id=?2 AND f.chat=?2",
+    )?;
+    let children = stmt
+        .query_map(params![issue, chat, provider], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for child in children {
+        attach_original_parent(db, &child, local)?;
+    }
+    Ok(())
+}
+
+pub(super) fn repair_outgoing_parent(db: &Connection, seq: i64, provider: &str) -> Result<()> {
+    if let Some((issue,chat,local))=db.query_row(
+        "SELECT b.issue_id,b.chat_id,o.source FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
+         JOIN issue_messages m ON m.id=o.source WHERE o.seq=? AND o.kind IN ('message','message_post')",
+        [seq], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)),
+    ).optional()? {
+        attach_original_children(db,&issue,&chat,provider,&local)?;
+    }
+    Ok(())
+}
+
+fn reconcile_original(
+    db: &Connection,
+    binding: &str,
+    chat: &str,
+    local: &str,
+    m: &Incoming<'_>,
+) -> Result<()> {
+    resolve_group_parent(db, chat, m.id)?;
+    let issue: String = db.query_row(
+        "SELECT issue_id FROM issue_group_bindings WHERE id=?",
+        [binding],
+        |r| r.get(0),
+    )?;
+    attach_original_children(db, &issue, chat, m.id, local)?;
+    // The activity view already uses sent_ms. For sequence-based CLI pages
+    // retain unrelated positions and inherit the existing numeric slot set.
+    let mut stmt=db.prepare_cached(
+        "SELECT f.local_id,coalesce(p.seq,m.seq) FROM issue_group_inbox f
+         JOIN issue_messages m ON m.id=f.local_id LEFT JOIN issue_group_message_order p ON p.version=(
+            SELECT version FROM issue_group_message_order WHERE local_id=m.id ORDER BY version DESC LIMIT 1)
+         WHERE f.binding=?1 AND f.sent_ms>=?2 ORDER BY f.sent_ms,m.seq",
+    )?;
+    let rows = stmt
+        .query_map(params![binding, m.created_ms], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, seq) in changed_slots(&rows) {
+        db.execute(
+            "INSERT INTO issue_group_message_order(local_id,seq) VALUES(?,?)",
+            params![id, seq],
+        )?;
+    }
+    Ok(())
+}
+
+fn changed_slots(rows: &[(String, i64)]) -> impl Iterator<Item = (&str, i64)> {
+    let mut slots: Vec<_> = rows.iter().map(|(_, seq)| *seq).collect();
+    slots.sort_unstable();
+    rows.iter()
+        .zip(slots)
+        .filter_map(|((id, old), seq)| (*old != seq).then_some((id.as_str(), seq)))
+}
+
+fn order_open_group_batch(db: &Connection, local: &str, now: i64) -> Result<()> {
+    let mut stmt=db.prepare_cached(
+        "SELECT o.input_id,o.seq FROM issue_inputs seed JOIN issue_group_inbox f ON f.local_id=seed.id
+         JOIN issue_group_bindings b ON b.id=f.binding AND b.review_url IS NULL
+         JOIN issue_inputs i ON i.task_id=seed.task_id AND i.wake_at=seed.wake_at AND i.run_id IS NULL
+         JOIN issue_group_inbox peer ON peer.local_id=i.id AND peer.binding=f.binding AND peer.sent_ms IS NOT NULL
+         JOIN issue_input_order o ON o.input_id=i.id
+         WHERE seed.id=?1 AND seed.wake_at>?2 AND NOT EXISTS(SELECT 1 FROM issue_input_steers s WHERE s.input_id=i.id)
+         ORDER BY peer.sent_ms,i.rowid",
+    )?;
+    let rows = stmt
+        .query_map(params![local, now], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let changed: Vec<_> = changed_slots(&rows).collect();
+    for (id, _) in &changed {
+        db.execute("DELETE FROM issue_input_order WHERE input_id=?", [id])?;
+    }
+    for (id, seq) in changed {
+        db.execute(
+            "INSERT INTO issue_input_order(seq,input_id) VALUES(?,?)",
+            params![seq, id],
+        )?;
+    }
+    Ok(())
 }
 
 type QuotedDelivery = (String, String, Option<u32>, Option<String>, Option<String>);
@@ -920,7 +1295,21 @@ fn deliver_discussion(
         summary,
         cause: IssueInputCause::IssueMessage { message },
     };
-    coordination::enqueue_with_window(db, task, input, now, !immediate)?;
+    // A late immediate original may itself close the still-open batch.
+    // Stage it in that cohort before releasing any member to the Runner.
+    let closes_inverted = immediate && db.prepare_cached(
+        "SELECT 1 FROM issue_group_inbox f JOIN issue_group_inbox peer ON peer.binding=f.binding
+         JOIN issue_group_bindings b ON b.id=f.binding AND b.review_url IS NULL
+         JOIN issue_inputs i ON i.id=peer.local_id AND i.task_id=?2 AND i.run_id IS NULL AND i.wake_at>?3
+         WHERE f.local_id=?1 AND peer.sent_ms>f.sent_ms LIMIT 1",
+    )?.exists(params![id,task,now])?;
+    coordination::enqueue_with_window(db, task, input, now, !immediate || closes_inverted)?;
+    if !immediate || closes_inverted {
+        order_open_group_batch(db, id, now)?;
+    }
+    if closes_inverted {
+        coordination::flush_pending(db, task)?;
+    }
     if immediate {
         coordination::prefer_issue_steer(db, task, id)?;
     }
@@ -928,10 +1317,18 @@ fn deliver_discussion(
 }
 
 pub(super) fn deliver_unassigned(db: &Connection, task: &str) -> Result<()> {
+    // Reorder originals within their arrival slots, including the clock
+    // that opened the fixed window. Discovering an older original later
+    // must not extend a backlog batch when the first Task is staged.
     let mut stmt = db.prepare_cached(
-        "SELECT q.local_id,q.summary,q.urgent,q.received_ms FROM tasks t
+        "SELECT q.local_id,q.summary,q.urgent,coalesce(clock.received_ms,q.received_ms) FROM tasks t
         JOIN issue_group_unassigned q ON q.issue_id=t.issue_id
-        JOIN issue_messages m ON m.id=q.local_id WHERE t.id=? ORDER BY m.seq",
+        JOIN issue_messages m ON m.id=q.local_id
+        LEFT JOIN issue_group_message_order o ON o.version=(
+            SELECT version FROM issue_group_message_order WHERE local_id=m.id ORDER BY version DESC LIMIT 1)
+        LEFT JOIN issue_messages slot ON slot.seq=o.seq
+        LEFT JOIN issue_group_unassigned clock ON clock.local_id=slot.id AND clock.issue_id=q.issue_id
+        WHERE t.id=? ORDER BY coalesce(o.seq,m.seq)",
     )?;
     let pending = stmt
         .query_map([task], |row| {

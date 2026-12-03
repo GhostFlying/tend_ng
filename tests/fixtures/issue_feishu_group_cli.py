@@ -3,6 +3,7 @@ from datetime import datetime
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import sys
@@ -24,7 +25,10 @@ def emit(value):
 
 
 def arg(flag):
-    return json.loads(args[args.index(flag) + 1]) if flag in args else {}
+    if flag not in args:
+        return {}
+    raw = args[args.index(flag) + 1]
+    return json.load(sys.stdin) if raw == "-" else json.loads(raw)
 
 
 if args == ["whoami"]:
@@ -42,6 +46,26 @@ db.row_factory = sqlite3.Row
 with db:
     db.execute("INSERT INTO calls(method,path,identity) VALUES(?,?,?)", (method, path, identity))
 
+realtime = (root / "realtime-group-mode").exists()
+if realtime:
+    chats.update({"oc_main", "oc_multi", "oc_rebind"})
+    chats.update(f"oc_group{row[0] + 1}" for row in db.execute("SELECT rowid FROM creations"))
+
+
+def render_post(content):
+    post = content["zh_cn"]
+    assert isinstance(post["title"], str)
+    rendered = [post["title"]]
+    for [node] in post["content"]:
+        assert node["tag"] in {"text", "a", "md", "code_block"}
+        if node["tag"] == "text":
+            assert node == {"tag": "text", "text": node["text"], "un_escape": False}
+        elif node["tag"] == "a":
+            assert node["href"] == node["text"]
+        rendered.append(node["text"])
+    return "\n".join(rendered)
+
+
 review = root / "review-members.json"
 if review.exists():
     members = json.loads(review.read_text())
@@ -57,7 +81,7 @@ if path == "/open-apis/im/v1/images":
 elif path == "/open-apis/im/v1/chats" and method == "POST":
     assert identity == "bot" and params["user_id_type"] == "open_id" and params["set_bot_manager"]
     assert body["owner_id"] == owner and body["chat_type"] == "private" and body["chat_mode"] == "group"
-    assert "Tend #1" in body["name"]
+    assert re.match(r"Tend #[1-9][0-9]* · ", body["name"]) if realtime else "Tend #1" in body["name"]
     if (root / "hold-group-create").exists():
         sys.exit(1)
     with db:
@@ -66,19 +90,48 @@ elif path == "/open-apis/im/v1/chats" and method == "POST":
     if (root / "lose-create-receipt").exists():
         (root / "lose-create-receipt").unlink()
         sys.exit(1)
+    if (root / "hold-create-receipt").exists():
+        sys.exit(1)
+    if (root / "delay-group-create-receipt").exists():
+        (root / "group-create-receipt-waiting").touch()
+        deadline = time.monotonic() + 10
+        while not (root / "release-group-create-receipt").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.025)
     rowid = db.execute("SELECT rowid FROM creations WHERE key=?", (params["uuid"],)).fetchone()[0]
     data = {"chat_id": f"oc_group{rowid + 1}"}
 elif path.rsplit("/", 1)[0] == "/open-apis/im/v1/chats" and path.rsplit("/", 1)[1] in chats:
-    assert identity == "user" and method == "GET"
+    assert method == "GET"
+    chat = path.rsplit("/", 1)[1]
+    if realtime and chat == "oc_main":
+        assert identity == "bot"
+        emit({"identity": identity, "ok": True, "data": {"chat_mode":"p2p"}})
+    assert identity == "user"
     data = {"chat_mode": "group", "chat_type": "private"}
+    if realtime:
+        data["user_count"] = 2 if chat in {"oc_multi", "oc_rebind"} else 1
     if (root / "group-counts.json").exists():
         counts = json.loads((root / "group-counts.json").read_text())
         if counts is None:
             sys.exit(1)
         data.update(counts)
+    gate = root / f"hold-count-{chat}"
+    if gate.exists():
+        gate.unlink()
+        (root / f"count-in-flight-{chat}").touch()
+        deadline = time.monotonic() + 10
+        while not (root / f"release-count-{chat}").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.03)
 elif path == "/open-apis/bot/v3/info":
     assert identity == "bot" and method == "GET"
     data = {"open_id": "ou_tend"}  # lark-cli unwraps the native bot object.
+elif path == "/open-apis/im/v1/chat_p2p/batch_query" and realtime:
+    assert identity == "user" and method == "POST"
+    assert body == {"chatter_ids":["ou_tend"]} and params == {"chatter_id_type":"open_id"}
+    if (root / "delay-entry-dm-resolution").exists():
+        time.sleep(2.5)
+    data = {"p2p_chats":[{"chat_id":"oc_main","chatter_id":"ou_tend"}]}
 elif path.endswith("/members/is_in_chat"):
     assert any(path.startswith(f"/open-apis/im/v1/chats/{chat}/") for chat in chats) and method == "GET"
     chat = path.split("/")[-3]
@@ -113,36 +166,90 @@ elif method == "POST" and path.endswith("/messages/search"):
             "SELECT id FROM messages WHERE chat=? AND author_type='user' AND created>=? AND created<? ORDER BY created DESC",
             (chat, start, end))]
     data = {"has_more": False, "items": items}
+elif re.fullmatch(r"/open-apis/im/v1/messages/om_[^/]+/reactions(?:/[^/]+)?", path):
+    assert identity == "bot"
+    target = path.split("/")[5]
+    if realtime:
+        with db:
+            db.execute("INSERT INTO reaction_calls VALUES(?,?,?,?)", (method, target, path, json.dumps(params)))
+        if method == "GET":
+            if (root / f"hold-reaction-receipt-{target}").exists():
+                # The POST ran but both receipt and read-back are briefly unavailable.
+                if db.execute("SELECT id FROM reactions WHERE target=?", (target,)).fetchone():
+                    sys.exit(1)
+            if params.get("page_token") is None:
+                data = {"items":[{"operator":{"operator_type":"app","operator_id":"cli_other"},
+                    "reaction_id":"other", "reaction_type":{"emoji_type":"OnIt"}}],
+                    "has_more":True,"page_token":"own"}
+            else:
+                assert params["page_token"] == "own"
+                data = {"items":[{"operator":{"operator_type":"app","operator_id":app},
+                    "reaction_id":row[0], "reaction_type":{"emoji_type":"OnIt"}}
+                    for row in db.execute("SELECT id FROM reactions WHERE target=?",(target,))],
+                    "has_more":False}
+        elif method == "POST":
+            assert body == {"reaction_type":{"emoji_type":"OnIt"}}
+            rid = f"reaction_{target}"
+            with db:
+                db.execute("INSERT INTO reactions VALUES(?,?)",(target,rid))
+            marker = root / "lose-add-reaction"
+            if (root / f"hold-reaction-receipt-{target}").exists():
+                sys.exit(1)
+            if marker.exists():
+                marker.unlink()
+                sys.exit(1)
+            data = {"reaction_id":rid}
+        else:
+            assert method == "DELETE"
+            with db:
+                assert db.execute("DELETE FROM reactions WHERE target=? AND id=?",
+                                  (target,path.split("/")[-1])).rowcount == 1
+            marker = root / "lose-remove-reaction"
+            if marker.exists():
+                marker.unlink()
+                sys.exit(1)
+            data = {}
+    else:
+        data = {"items":[], "has_more":False} if method == "GET" else {}
 elif method == "PUT" and path.startswith("/open-apis/im/v1/messages/om_"):
     assert identity == "bot"
     mid = path.split("/")[-1]
+    content = json.loads(body["content"])
+    text = render_post(content) if body["msg_type"] == "post" else content["text"]
+    marker = root / "delete-progress-before-final"
+    if realtime and body["msg_type"] == "post" and "RT FINAL" in text and marker.exists():
+        marker.unlink()
+        with db:
+            db.execute("DELETE FROM messages WHERE id=?", (mid,))
+            db.execute("DELETE FROM posts WHERE id=?", (mid,))
+        print(json.dumps({"identity":identity,"ok":False,"error":{"code":230072}}), file=sys.stderr)
+        sys.exit(1)
     with db:
-        changed = db.execute("UPDATE messages SET text=? WHERE id=? AND author_type='app'",
-                             (json.loads(body["content"])["text"], mid)).rowcount
+        changed = db.execute("UPDATE messages SET text=? WHERE id=? AND author_type='app'", (text, mid)).rowcount
+        if body["msg_type"] == "post":
+            assert db.execute("UPDATE posts SET content=? WHERE id=?", (body["content"],mid)).rowcount == 1
+            db.execute("INSERT INTO post_edits VALUES(?,?,?)",(mid,text,time.monotonic()))
     assert changed == 1
     data = {"message_id": mid}
 elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")):
     parent = path.split("/")[-2] if path.endswith("/reply") else None
     if parent:
-        assert body["reply_in_thread"] and "receive_id" not in body and params == {}
         [chat] = db.execute("SELECT chat FROM messages WHERE id=?", (parent,)).fetchone()
+        assert "receive_id" not in body and params == {}
+        assert (realtime and chat == "oc_main") or body["reply_in_thread"]
     else:
         chat = body["receive_id"]
+        if realtime and params.get("receive_id_type") == "open_id":
+            assert chat == owner
+            chat = "oc_main"
     assert identity == "bot" and chat in chats
     content = json.loads(body["content"])
     if body["msg_type"] == "post":
-        post = content["zh_cn"]
-        assert isinstance(post["title"], str)
-        rendered = [post["title"]]
-        for [node] in post["content"]:
-            assert node["tag"] in {"text", "a", "md", "code_block"}
-            if node["tag"] == "text":
-                assert node == {"tag": "text", "text": node["text"], "un_escape": False}
-            elif node["tag"] == "a":
-                assert node["href"] == node["text"]
-            rendered.append(node["text"])
-        assert len(args[args.index("--data") + 1].encode("utf-8")) < 30_000
-        text = "\n".join(rendered)
+        text = render_post(content)
+        assert len(json.dumps(body, ensure_ascii=False).encode("utf-8")) < 30_000
+    elif realtime and body["msg_type"] == "interactive":
+        assert chat == "oc_main"
+        text = json.dumps(content, ensure_ascii=False)
     else:
         assert body["msg_type"] == "text"
         text = content["text"]
@@ -155,6 +262,17 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
         with db:
             db.execute("INSERT INTO attempts VALUES(?,?)", (key, text))
         sys.exit(1)
+    if realtime and body["msg_type"] == "interactive":
+        if (root / "entry-denied").exists():
+            (root / "entry-denied-seen").touch()
+            print(json.dumps({"identity":identity,"ok":False,"error":{"code":230013}}), file=sys.stderr)
+            sys.exit(1)
+        if any((root / f"entry-offline-{n}").exists() for n in re.findall(r"\*\*Issue #([0-9]+)\*\*", text)):
+            (root / "entry-offline-seen").touch()
+            sys.exit(1)
+    if realtime and text.startswith("交付报告") and (root / "hold-report-parts").exists():
+        (root / "report-part-attempted").touch()
+        sys.exit(1)
     with db:
         db.execute("INSERT INTO attempts VALUES(?,?)", (key, text))
         db.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?,?,?,?,?,?)",
@@ -164,13 +282,34 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
             db.execute("INSERT OR IGNORE INTO posts VALUES(?,?)", (mid, body["content"]))
             assert db.execute("SELECT content FROM posts WHERE id=?", (mid,)).fetchone()[0] == body["content"]
         first = db.execute("SELECT count(*) FROM attempts WHERE key=?", (key,)).fetchone()[0] == 1
+    if realtime and body["msg_type"] == "interactive" and (root / "hold-entry-receipt").exists():
+        sys.exit(1)
+    if realtime and text.startswith("⏳ 正在处理"):
+        if (root / "hold-progress-receipt").exists():
+            release = False
+            if (root / "release-progress-at-stop").exists():
+                with sqlite3.connect(root / "server.sqlite") as ledger:
+                    phase = ledger.execute("""SELECT r.observation->>'$.phase.state' FROM issue_group_progress p
+                          JOIN task_runs r ON r.id=p.run_id JOIN issue_group_bindings b ON b.id=p.binding
+                          WHERE b.chat_id=? ORDER BY p.rowid DESC LIMIT 1""", (chat,)).fetchone()
+                release = phase == ("stopped",)
+            if not release:
+                sys.exit(1)
+        if first and (root / "lose-progress-receipt").exists():
+            (root / "lose-progress-receipt").unlink(missing_ok=True)
+            sys.exit(1)
     lose_report = root / "lose-report-receipt"
-    lost_report = lose_report.exists() and text.startswith(lose_report.read_text())
+    lose_part = root / "lose-report-part"
+    if lose_part.exists() and re.match(r"^交付报告 · [^ ]+ · 正文 " + re.escape(lose_part.read_text()) + r"/", text):
+        lose_part.unlink()
+        lost_report = True
+    else:
+        lost_report = lose_report.exists() and text.startswith(lose_report.read_text())
     if first and (text == "DISCUSSION-ANSWER" or "review report A" in text or "OWNER-ANSWER" in text or text.startswith("已关联 PR / MR\n")
                   or lost_report):
         # Feishu accepted the message before the CLI lost its reply.
         if lost_report:
-            lose_report.unlink()
+            lose_report.unlink(missing_ok=True)
         quote = root / "quote-lost-report"
         if lost_report and quote.exists():
             quote.unlink()
@@ -185,10 +324,51 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
                 ])
         sys.exit(4)
     data = {"message_id": mid}
+elif realtime and method == "GET" and identity == "bot" and path.startswith("/open-apis/im/v1/messages/om_"):
+    mid = path.split("/")[-1]
+    [chat] = db.execute("SELECT chat FROM messages WHERE id=?", (mid,)).fetchone()
+    thread = "omt_" + mid if db.execute("SELECT 1 FROM messages WHERE parent=?", (mid,)).fetchone() else None
+    data = {"items":[{"message_id":mid,"chat_id":chat,"thread_id":thread}]}
 elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bot":
     with (root / "bot-history-requests").open("a") as log:
         log.write(json.dumps(params) + "\n")
     container = params["container_id"]
+    if realtime and params.get("card_msg_content_type") == "raw_card_content":
+        if container == "oc_main" and (root / "slow-entry-pagination").exists():
+            offset = int(params.get("page_token", "0"))
+            with (root / "entry-page-calls").open("a") as log:
+                log.write(json.dumps([offset, params["start_time"], params["end_time"]]) + "\n")
+            time.sleep(1.7)
+            rows = db.execute("""SELECT id FROM messages WHERE chat='oc_main' AND author_type='user'
+                   AND created>=? AND created<? ORDER BY created,id LIMIT 51 OFFSET ?""",
+                   (int(params["start_time"])*1000, int(params["end_time"])*1000, offset)).fetchall()
+            emit({"identity":identity,"ok":True,"data":{
+                "has_more": len(rows)>50, "page_token":str(offset+50) if len(rows)>50 else None,
+                "items":[{"message_id":r[0],"chat_id":container,"msg_type":"text",
+                          "sender":{"sender_type":"user","id":owner},"body":{"content":"{}"}} for r in rows[:50]]}})
+        if (root / "hold-recovery-history").exists():
+            sys.exit(1)
+        if params["container_id_type"] == "thread":
+            rows = db.execute("SELECT * FROM messages WHERE parent=? ORDER BY created", (container.removeprefix("omt_"),))
+        else:
+            rows = db.execute("SELECT * FROM messages WHERE chat=? AND parent IS NULL AND created>=? ORDER BY created",
+                              (container, int(params["start_time"]) * 1000))
+        items = []
+        for row in rows:
+            post = db.execute("SELECT content FROM posts WHERE id=?", (row["id"],)).fetchone()
+            content = post[0] if post else row["text"]
+            if post or (row["chat"] == "oc_main" and row["author_type"] == "app" and '"elements"' in content):
+                items.append({"message_id":row["id"],"chat_id":row["chat"],"msg_type":"post" if post else "interactive",
+                              "sender":{"sender_type":row["author_type"],"id":row["author"]},"body":{"content":content}})
+        emit({"identity":identity,"ok":True,"data":{"has_more":False,"items":items}})
+    if realtime and container == "oc_main":
+        rows = db.execute("SELECT * FROM messages WHERE chat=? AND author_type='user' AND created>=? AND created<? ORDER BY created",
+                          (container, int(params["start_time"]) * 1000, int(params["end_time"]) * 1000))
+        emit({"identity":identity,"ok":True,"data":{"has_more":False,"items":[
+            {"message_id":r["id"],"chat_id":r["chat"],"create_time":str(r["created"]),"msg_type":"text",
+             "sender":{"sender_type":"user","id_type":"open_id","id":r["author"]},
+             "body":{"content":json.dumps({"text":r["text"]})}}
+            for r in rows]}})
     assert "start_time" not in params and "end_time" not in params
     if container == "omt_denied":
         sys.exit(1)
@@ -214,6 +394,9 @@ elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1
     else:
         chat = params["container_id"]
         assert chat in chats and params["container_id_type"] == "chat" and params["with_sender_name"]
+        if realtime and (root / "slow-history").exists():
+            (root / "history-reading").touch()
+            time.sleep(8)
         # The threaded response is deliberately absent from chat history.
         rows = db.execute("SELECT * FROM messages WHERE chat=? AND parent IS NULL AND created>=? AND created<? ORDER BY created",
                           (chat, int(params["start_time"]) * 1000, int(params["end_time"]) * 1000)).fetchall()
@@ -227,6 +410,8 @@ elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1
                 "body": {"content": post[0] if post else json.dumps({"text": row["text"]})}}
         if row["parent"]:
             item.update(parent_id=row["parent"], thread_id="omt_discussion")
+            if realtime:
+                item["root_id"] = row["parent"]
         extra = db.execute("SELECT fields FROM message_meta WHERE id=?", (row["id"],)).fetchone()
         if extra:
             item.update(json.loads(extra[0]))

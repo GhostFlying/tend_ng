@@ -71,6 +71,8 @@ App Server 以 `item/tool/call` 交给执行端，回调携带 `threadId`、`tur
 
 Server 启用 Issue 飞书群后，Owner 可用 `tend_manage_feishu_group` 为本 Issue 创建群、绑定指定群或停止同步。Runner 只持久受理原操作，Server 同步后执行并记录群状态。用户通过 `tend issue feishu-group <issue>` 查看状态，在该命令后加 `create`、`bind <oc_chat_id>` 或 `stop` 发起对应操作。群成员的讨论可在既定目标内采纳，扩大范围或需要本人决定时交给用户。
 
+Router 用户明确要求建立新 Issue 并拉群时，用 `tend_dispatch_issue` 的可选 `create_feishu_group: true`。常规派发默认不建群。派发与创建请求一起持久受理，工具回执的 `feishu_group` 给出当前状态，确认后可用原操作 ID 的 `tend_read_dispatch` 查链接。建群不需要预选仓库，按实际工作决定 `repo_ids`，Owner 可后续用 `tend_mount_repo`。Owner 的原生 commentary 在普通飞书工作群上用一条临时进展消息显示，显式正式交付与独立留言不需要改用 commentary。 [群收发与入口](chat-routing.md#issue-的飞书关联群)
+
 外部群直接创建的 Issue 可用 `tend_read_group_source` 按需读取专属 Bot 可见的本群和已识别话题。后续页用 `next_page_token` 和同一个 `thread_id`，旧 Runner 可把 `next_before` 作为数值 `before` 读取后续页。收到字节片段时，用 `next_before` 和 `next_offset` 读完并拼接，再解析 JSON。升级前已发给同一群绑定的数值游标及字节偏移仍能续读此前捕获的原件。群历史仅供参考，不替代部署者授权。需要仓库时用 `tend_mount_repo` 挂载登记仓库。 [外部群收件](chat-routing.md#issue-的飞书关联群)
 
 顶层 Owner 用 `tend_post_issue_message` 发进展、确认或独立答复时，可设置 `independent: true`，让工作群不等待本轮结束。复述正式交付时不要标成独立；工作群会关联本轮实际投往该群的报告，保留附件。两种留言都保留原 Issue 消息身份。

@@ -98,6 +98,7 @@ pub(crate) fn install_tracking(db: &Connection) -> Result<()> {
 pub(crate) fn commit(tx: Transaction<'_>) -> Result<()> {
     refresh(&tx)?;
     tx.commit()?;
+    crate::feishu::wake_issue_groups();
     Ok(())
 }
 
