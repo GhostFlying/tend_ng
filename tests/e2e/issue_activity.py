@@ -160,20 +160,28 @@ def exercise(binary, screenshots):
             seed(db)
 
         # Preserve the existing delivery index and its public sequence numbers
-        # across a v95 upgrade, including facts that already had a recipient.
+        # across v95 and v96 upgrades, including facts that already had a recipient.
         with server(binary,root,env,**config) as address:
             old_page = api("issues/92/messages?timeline=deliveries")
             old_ids = [r["seq"] for r in old_page["delivery_entries"]]
-        with closing(sqlite3.connect(root/"server.sqlite")) as db, db:
-            db.executescript("""
-                DROP TABLE activity_external_objects;
-                DROP TABLE activity_scope;
-                DROP TABLE activity_originals;
-                DROP TABLE activity_clock;
-                DROP INDEX activity_message_time;
-                DELETE FROM issue_delivery_entries WHERE kind IN ('activity','activity_input');
-                PRAGMA user_version=95;
-            """)
+        for version in (95,96):
+            with closing(sqlite3.connect(root/"server.sqlite")) as db, db:
+                db.executescript("""
+                    DROP TABLE activity_external_objects;
+                    DROP TABLE activity_scope;
+                    DROP TABLE activity_originals;
+                    DROP TABLE activity_clock;
+                    DROP INDEX activity_message_time;
+                    DELETE FROM issue_delivery_entries WHERE kind IN ('activity','activity_input');
+                """)
+                if version==95:
+                    db.execute("DROP TABLE feishu_todo_deliveries")
+                db.execute(f"PRAGMA user_version={version}")
+            with server(binary,root,env,**config) as address:
+                assert [r["seq"] for r in api("issues/92/messages?timeline=deliveries")["delivery_entries"]] == old_ids
+            with closing(sqlite3.connect(root/"server.sqlite")) as db:
+                assert db.execute("PRAGMA user_version").fetchone()==(97,)
+                db.execute("SELECT 1 FROM feishu_todo_deliveries LIMIT 1")
 
         with server(binary,root,env,**config) as address:
             assert [r["seq"] for r in api("issues/92/messages?timeline=deliveries")["delivery_entries"]] == old_ids
