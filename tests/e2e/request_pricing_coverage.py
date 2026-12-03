@@ -1,4 +1,4 @@
-"""Compare #147 and the candidate on the same synthetic persisted ledger.
+"""Verify pricing projections across restart on a synthetic persisted ledger.
 
 Generate the fixture with the Rust test request_pricing_coverage_fixture and
 TEND_REQUEST_PRICING_FIXTURE_DB set to a new absolute path. No original
@@ -17,14 +17,6 @@ from chat import server
 from issue_chat import WEB
 
 
-def old_wire(value):
-    if isinstance(value, dict):
-        return {key: old_wire(item) for key, item in value.items() if key not in ("unpriced_requests", "cache_hit_sample")}
-    if isinstance(value, list):
-        return [old_wire(item) for item in value]
-    return value
-
-
 def run(args, root):
     db = root / "server.sqlite"
     shutil.copyfile(args.fixture, db)
@@ -35,11 +27,6 @@ def run(args, root):
                     for table in ("token_requests", "token_agent_requests")]
 
     original = ledger()
-    with sqlite3.connect(db) as conn:
-        # Ask the actual baseline binary to regenerate its own valid v52
-        # pricing projection from the same saved ledgers before upgrading.
-        conn.execute("PRAGMA user_version=51")
-
     env = {**os.environ, "TEND_TOKEN": "isolated-request-pricing-coverage",
            "CODEX_HOME": str(root / "codex-home")}
 
@@ -56,16 +43,14 @@ def run(args, root):
             "issue": cli("issue", "token-usage", f"#{number}"),
         }
 
-    with server(args.baseline_server, root, env) as address:
+    with server(args.server, root, env) as address:
         _, baseline = snapshot({**env, "TEND_URL": f"http://{address}"})
     assert ledger() == original
 
     with server(args.server, root, env, web_dir=WEB / "dist" if args.evidence else None) as address:
         local = {**env, "TEND_URL": f"http://{address}"}
         number, candidate = snapshot(local)
-        assert old_wire(candidate) == baseline, "pricing upgrade changed an existing projection field"
-        with sqlite3.connect(db) as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] >= 54
+        assert candidate == baseline
         total = candidate["overview"]["total"]
         assert total["estimate"] == {"usd": "1.0942952", "partial": True, "unpriced_requests": 4}
         direct = candidate["issue"]["direct"]
@@ -81,12 +66,12 @@ def run(args, root):
             subprocess.run(["node", WEB / "tests/request-pricing-coverage.mjs", str(number)],
                            env={**local, "TEND_SCREENSHOTS": str(args.evidence)}, check=True, timeout=120)
     assert ledger() == original
-    print("PASS pricing upgrade: all previous fields and both raw ledgers unchanged; 52 priced, 4 Feishu unpriced")
+    print("PASS persisted pricing: all previous fields and both raw ledgers unchanged; 52 priced, 4 Feishu unpriced")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("fixture", "baseline_server", "server", "cli"):
+    for name in ("fixture", "server", "cli"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--evidence", type=Path)
     with tempfile.TemporaryDirectory(prefix="tend-pricing-coverage-") as temp:

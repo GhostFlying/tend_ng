@@ -1,5 +1,5 @@
 use super::*;
-use protocol::{RUNNER_SYNC_BATCH, RunOutcome, TokenModel};
+use protocol::{RUNNER_SYNC_BATCH, TokenModel};
 use serde_json::{Value, json, to_value};
 use std::{fs, path::PathBuf, time::Instant};
 
@@ -228,77 +228,6 @@ fn model_evidence_enriches_and_retracts_without_quarantining_valid_counts() -> R
 }
 
 #[test]
-fn upgrades_existing_selected_models_and_merges_exact_catalog_aliases() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let path = fixture.file();
-    let mut store = Store::initialize(&path)?;
-    base(&store.db)?;
-    issue(&store.db, "root", None)?;
-    issue(&store.db, "child", Some("root"))?;
-    assignment(&store.db, "job", "child", "runner")?;
-    let run = native_run("test-run", "job");
-    let mut records = [
-        observation(&run, 1, None),
-        observation(&run, 2, None),
-        observation(&run, 3, None),
-    ];
-    records[0].model = Some(TokenModel::TurnContext("gpt-6.2-sol".into()));
-    records[0].last = TokenCounts::from_fields([101, 100, 20, 10, 1, 0].map(Some));
-    records[1].model = Some(TokenModel::Response("openai/gpt-6.2-sol-20261117".into()));
-    records[1].last = TokenCounts::from_fields([272002, 272001, 20, 10, 1, 0].map(Some));
-    records[2].model = Some(TokenModel::TurnContext("gpt-6.2-sol-unlisted".into()));
-    records[2].last = records[0].last;
-    sync(&mut store, "runner", std::slice::from_ref(&run), &records)?;
-    let expected = view(&store, "root")?["subtree"].clone();
-    assert_eq!(expected["models"].as_array().unwrap().len(), 2);
-    assert_eq!(expected["models"][0]["model"], "gpt-6.2-sol");
-    assert_eq!(expected["models"][0]["selected_model_requests"], 1);
-    assert_eq!(expected["models"][0]["response_model_requests"], 1);
-    assert_eq!(expected["models"][0]["estimate"]["usd"], "1.08813");
-    assert_eq!(
-        expected["models"][0]["cache_hit_sample"],
-        json!({"requests":2,"input_tokens":"272101","cached_input_tokens":"40"})
-    );
-    assert_eq!(expected["models"][1]["estimate_gap"], "no_exact_price");
-    assert!(expected["models"][1]["estimate"]["usd"].is_null());
-    assert_eq!(
-        expected["estimate"],
-        json!({"usd":"1.08813", "partial":true,"unpriced_requests":1})
-    );
-
-    store.db.execute_batch(
-        "UPDATE token_run_tallies SET tally=json_set(json_remove(tally,'$.model_usage.selected'),
-           '$.model_usage.requested', json('{\"gpt-6.2-sol\":1,\"gpt-6.2-sol-unlisted\":1}'));
-         UPDATE token_issue_rollups SET summary=json_remove(summary,'$.tally.model_usage.selected')
-           WHERE json_type(summary,'$.tally.model_usage.selected') IS NOT NULL;
-         UPDATE token_global_rollup SET summary=json_remove(summary,'$.tally.model_usage.selected');
-         PRAGMA user_version=48;",
-    )?;
-    drop(store);
-    let mut upgraded = Store::initialize(&path)?;
-    assert_eq!(view(&upgraded, "root")?["subtree"], expected);
-    assert_eq!(view(&upgraded, "child")?["direct"], expected);
-    assert_eq!(
-        to_value(upgraded.token_overview(None, None)?)?["total"],
-        expected
-    );
-    upgraded.rebuild_token_usage(&protocol::TokenUsageScope::All)?;
-    assert_eq!(view(&upgraded, "root")?["subtree"], expected);
-    upgraded.db.execute_batch(
-        "UPDATE token_run_tallies SET tally=json_remove(tally,'$.model_usage');
-         UPDATE token_issue_rollups SET summary=json_remove(summary,'$.tally.model_usage');
-         UPDATE token_global_rollup SET summary=json_remove(summary,'$.tally.model_usage');
-         PRAGMA user_version=83;",
-    )?;
-    drop(upgraded);
-    assert_eq!(
-        view(&Store::initialize(&path)?, "root")?["subtree"],
-        expected
-    );
-    Ok(())
-}
-
-#[test]
 fn retains_zero_and_provable_long_rate_in_rebuild() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut store = Store::test_fixture(&fixture.file())?;
@@ -453,85 +382,6 @@ fn verifies_original_identity_and_counts_each_run_once_even_when_batches_reorder
         1
     );
     assert!(store.issue_token_usage("unknown")?.is_none());
-    Ok(())
-}
-
-#[test]
-fn migration_counts_only_accepted_starts_and_late_use_repairs_the_original_run() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let path = fixture.file();
-    let store = Store::initialize(&path)?;
-    base(&store.db)?;
-    issue(&store.db, "root", None)?;
-    issue(&store.db, "child", Some("root"))?;
-    assignment(&store.db, "original", "child", "runner")?;
-    assignment(&store.db, "not-started", "root", "runner")?;
-    let start = native_run("old", "original");
-    assert!(crate::store::run::apply(&store.db, "runner", &start)?);
-    let mut stop = native_run("old", "original");
-    stop.event_id = "stop-old".into();
-    stop.phase = RunPhase::Stopped {
-        outcome: RunOutcome::Cancelled,
-        error: None,
-        waiting_for_children: false,
-        waiting_for_attention: false,
-        waiting_for_external: false,
-        queued_input: false,
-    };
-    assert!(crate::store::run::apply(&store.db, "runner", &stop)?);
-    // Stopped-before-start with ids present does not establish a denominator.
-    let mut failed = native_run("fail", "not-started");
-    failed.phase = stop.phase;
-    assert!(crate::store::run::apply(&store.db, "runner", &failed)?);
-    crate::store::remove_token_usage_schema(&store.db)?;
-    crate::store::codebase_comments::drop_schema(&store.db)?;
-    crate::store::discussion::remove_quick_handoff_and_title_schema(&store.db)?;
-    store.db.pragma_update(None, "user_version", 37)?;
-    drop(store);
-
-    let mut store = Store::initialize(&path)?;
-    let rollup = view(&store, "root")?;
-    assert_eq!(rollup["subtree"]["unobserved_before_collection"], 1);
-    assert_eq!(rollup["subtree"]["started_runs"], 1);
-    assert_eq!(rollup["subtree"]["total_tokens"]["tokens"], Value::Null);
-
-    // A replacement already owns and started the same Task. Replay cannot
-    // change its lifecycle or assign the old usage to the replacement.
-    store.db.execute(
-        "INSERT INTO runner_assignments (id, task_id, runner_id, contract, state, expires_at)
-                     VALUES ('replacement', 'original', 'other', ?1, 'accepted', 0)",
-        [r#"{"placement":{"agent":{"id":"work"}}}"#],
-    )?;
-    store.db.execute(
-        "UPDATE tasks SET current_assignment='replacement', status='accepted' WHERE id='original'",
-        [],
-    )?;
-    let mut successor = native_run("new", "original");
-    successor.assignment_id = "replacement".into();
-    sync(&mut store, "other", &[successor], &[])?;
-    let late = observation(&start, 0, Some(0));
-    sync(&mut store, "runner", &[start], &[late])?;
-    let rollup = view(&store, "root")?;
-    assert_eq!(rollup["subtree"]["started_runs"], 2);
-    assert_eq!(rollup["subtree"]["observed_runs"], 1);
-    assert_eq!(rollup["subtree"]["unobserved_before_collection"], 0);
-    assert_eq!(rollup["subtree"]["unobserved_no_usage"], 1);
-    assert_eq!(rollup["subtree"]["total_tokens"]["tokens"], "0");
-    assert_eq!(
-        store
-            .db
-            .query_row("SELECT run_id FROM token_requests", [], |r| r
-                .get::<_, String>(0))?,
-        "old"
-    );
-    assert_eq!(
-        store
-            .db
-            .query_row("SELECT status FROM tasks WHERE id='original'", [], |r| {
-                r.get::<_, String>(0)
-            })?,
-        "running"
-    );
     Ok(())
 }
 
@@ -1766,7 +1616,7 @@ fn legacy_root_page_is_partial_and_child_audit_uses_native_keys() -> Result<()> 
 }
 
 #[test]
-fn legacy_optional_zero_prices_stay_partial_through_migration_rebuild_and_replay() -> Result<()> {
+fn legacy_optional_zero_prices_stay_partial_through_rebuild_and_replay() -> Result<()> {
     use protocol::TokenUsageScope::All;
     let fixture = Fixture::new()?;
     let path = fixture.file();
@@ -1785,12 +1635,13 @@ fn legacy_optional_zero_prices_stay_partial_through_migration_rebuild_and_replay
     // provider provenance). Neither migration nor rebuild may edit its bytes.
     store.db.execute_batch(
         "UPDATE token_requests SET last=json_remove(last,'$.provider_counts');
-         PRAGMA user_version=51;",
+",
     )?;
     let raw = |s: &Store| -> Result<String> {
         Ok(s.db.query_row("SELECT last FROM token_requests", [], |r| r.get(0))?)
     };
     let original = raw(&store)?;
+    store.rebuild_token_usage(&protocol::TokenUsageScope::All)?;
     drop(store);
     let mut store = Store::initialize(&path)?;
     let verify = |s: &Store, raw_read: Value| -> Result<()> {

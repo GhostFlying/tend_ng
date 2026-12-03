@@ -4,22 +4,6 @@ use protocol::{AgentCategory, default_agent_categories};
 use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 
-pub(crate) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS agent_category_snapshot (
-             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-             catalogue TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS task_agent_versions (
-             task_id TEXT NOT NULL REFERENCES tasks(id),
-             host_id TEXT NOT NULL,
-             agent TEXT NOT NULL,
-             PRIMARY KEY(task_id, host_id)
-         );",
-    )?;
-    Ok(())
-}
-
 pub(super) fn read(db: &Connection) -> Result<Vec<AgentCategory>> {
     let saved: Option<String> = db
         .query_row(

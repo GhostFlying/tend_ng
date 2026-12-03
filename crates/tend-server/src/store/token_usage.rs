@@ -1,7 +1,7 @@
 pub(super) mod backfill;
 mod models;
 pub(super) mod overview;
-pub(super) mod pricing_migration;
+
 pub(super) mod range;
 pub(super) mod rebuild;
 pub(crate) mod system;
@@ -14,39 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 type RequestKey<'a> = (&'a str, &'a str, &'a str);
-
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("token_usage/schema.sql"))?;
-    // Only accepted Starts establish coverage. A final task_runs row alone
-    // cannot distinguish a pre-turn failure from an executed turn.
-    db.execute(
-        "INSERT INTO token_runs (run_id, assignment_id, issue_id, thread_id, turn_id, legacy, tally)
-         SELECT r.id, r.assignment_id, t.issue_id,
-                json_extract(e.observation, '$.thread_id'), json_extract(e.observation, '$.turn_id'), 1, ?1
-         FROM runner_run_events e
-         JOIN task_runs r ON r.id = json_extract(e.observation, '$.run_id')
-             AND r.assignment_id = json_extract(e.observation, '$.assignment_id')
-         JOIN tasks t ON t.id = r.task_id AND t.id = json_extract(e.observation, '$.task_id')
-         WHERE json_extract(e.observation, '$.phase.state') = 'started'
-           AND length(json_extract(e.observation, '$.thread_id')) > 0
-           AND length(json_extract(e.observation, '$.turn_id')) > 0",
-        [serde_json::to_string(&Tally::default())?],
-    )?;
-    db.execute(
-        "WITH direct AS (
-             SELECT issue_id, count(*) AS n FROM token_runs GROUP BY issue_id
-         ), grouped AS (
-             SELECT issue_id, 'direct' AS scope, n FROM direct UNION ALL
-             SELECT c.ancestor, 'subtree', sum(d.n) FROM direct d
-             JOIN token_issue_tree c ON c.descendant = d.issue_id GROUP BY c.ancestor
-         )
-         INSERT INTO token_issue_rollups (issue_id, scope, summary)
-         SELECT issue_id, scope, json_object('started_runs', n, 'observed_runs', 0,
-             'legacy_unobserved', n, 'tally', json(?1)) FROM grouped",
-        [serde_json::to_string(&Tally::default())?],
-    )?;
-    Ok(())
-}
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 struct Totals {

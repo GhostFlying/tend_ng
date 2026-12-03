@@ -1,26 +1,4 @@
-use super::{Connection, OptionalExtension, Result, Store, params};
-
-pub(crate) fn migrate_board_scan(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS feishu_board_scan_pages (
-           owner TEXT NOT NULL, scope TEXT NOT NULL, start_at INTEGER NOT NULL, through_at INTEGER NOT NULL,
-           stage TEXT NOT NULL, token TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0,
-           retry_at INTEGER NOT NULL DEFAULT 0, gap TEXT, PRIMARY KEY(owner,scope)
-         ) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS feishu_board_scan_tokens (
-           owner TEXT NOT NULL, scope TEXT NOT NULL, stage TEXT NOT NULL, token TEXT NOT NULL,
-           PRIMARY KEY(owner,scope,stage,token), FOREIGN KEY(owner,scope)
-             REFERENCES feishu_board_scan_pages(owner,scope) ON DELETE CASCADE
-         ) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS feishu_board_evidence_gaps (
-           owner TEXT NOT NULL, chat_id TEXT NOT NULL, message_id TEXT NOT NULL, gap TEXT NOT NULL, PRIMARY KEY(owner,chat_id,message_id)
-         ) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS feishu_board_evidence_cursor (
-           owner TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id TEXT NOT NULL
-         ) WITHOUT ROWID;",
-    )?;
-    Ok(())
-}
+use super::{OptionalExtension, Result, Store, params};
 
 pub(crate) struct ScanPage {
     pub start: i64,

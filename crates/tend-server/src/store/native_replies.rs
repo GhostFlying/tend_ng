@@ -6,21 +6,6 @@ use protocol::{
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS issue_native_replies (
-            run_id TEXT PRIMARY KEY REFERENCES task_runs(id),
-            message_id TEXT NOT NULL UNIQUE REFERENCES issue_messages(id),
-            user_message_ids TEXT NOT NULL,
-            explicit_message_id TEXT UNIQUE REFERENCES issue_messages(id),
-            result_id TEXT REFERENCES runner_operations(id)
-         );
-         CREATE INDEX IF NOT EXISTS issue_explicit_replies_by_run ON issue_messages(run_id, reply_to)
-            WHERE kind = 'agent' AND reply_to IS NOT NULL;",
-    )?;
-    Ok(())
-}
-
 fn completed(run: &RunObservation) -> bool {
     matches!(
         run.phase,

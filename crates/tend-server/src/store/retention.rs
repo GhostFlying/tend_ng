@@ -9,11 +9,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::path::{Component, Path};
 
-pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("retention/schema.sql"))?;
-    Ok(())
-}
-
 #[derive(Copy, Clone)]
 pub struct Policy(i64);
 
@@ -656,45 +651,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn workspace_retention_migrates_known_terminal_history_and_floors_unknown_history() -> Result<()>
-    {
-        let store = Store::initialize(Path::new(":memory:"))?;
-        let db = &store.db;
-        db.execute_batch(
-            "INSERT INTO chat_messages(id,chat_id,text,created_at) VALUES ('source','main','fixture',10);
-             INSERT INTO issues(id,source_seq,title,objective) VALUES ('known',1,'known','fixture');
-             UPDATE issues SET state='closed' WHERE id='known';
-             UPDATE issue_activity SET changed_at=20 WHERE issue_id='known';
-             INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at)
-                VALUES ('late','known','user','fixture','later',30);
-             INSERT INTO issues(id,source_seq,title,objective,state)
-                VALUES ('unknown',1,'unknown','fixture','cancelled');
-             DELETE FROM retention_issue_clock;",
-        )?;
-        let clock = |issue| {
-            db.query_row(
-                "SELECT terminal_at,activity_at,revision FROM retention_issue_clock WHERE issue_id=?1",
-                [issue],
-                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?, r.get::<_,i64>(2)?)),
-            )
-        };
-        let before = timestamp(db)?;
-        migrate(db)?;
-        assert_eq!(clock("known")?, (Some(20), 30, 0));
-        assert!(clock("unknown")?.0.is_some_and(|time| time >= before));
-        let unknown = clock("unknown")?;
-        migrate(db)?;
-        assert_eq!(clock("unknown")?, unknown, "first observation is stable");
-        db.execute("UPDATE issues SET state='open' WHERE id='known'", [])?;
-        assert_eq!(clock("known")?.0, None);
-        db.execute("UPDATE issues SET state='cancelled' WHERE id='known'", [])?;
-        let recancelled = clock("known")?;
-        assert!(recancelled.0.is_some_and(|at| at >= before));
-        assert_eq!(recancelled.2, 2);
-        Ok(())
-    }
 
     #[test]
     fn workspace_retention_separates_cleanup_and_statistics_thresholds() {

@@ -304,45 +304,6 @@ def main():
             cli("discussion", "rename", renamed_to_default, "新讨论")
             assert cli("discussion", "read", unnamed)["title"] == "未命名讨论"
 
-        # Model a database stored by v32, including its actual generated title.
-        sql(db, "DROP TABLE discussion_quick_handoffs")
-        sql(db, "ALTER TABLE discussion_drafts DROP COLUMN manual")
-        sql(db, "ALTER TABLE discussions DROP COLUMN title_source")
-        sql(db, "DROP INDEX discussions_by_activity")
-        sql(db, "ALTER TABLE discussions DROP COLUMN archived")
-        sql(db, "CREATE INDEX discussions_by_activity ON discussions(updated_at DESC, chat_id)")
-        sql(db, "UPDATE discussions SET title='新讨论' WHERE chat_id=?", unnamed)
-        sql(db, "UPDATE discussions SET updated_at=created_at+1 WHERE chat_id=?", renamed_to_default)
-        sql(db, "DROP INDEX issues_token_usage_page")
-        sql(db, "DROP TABLE token_global_rollup")
-        for table in ("token_feishu_attempt_launch", "token_agent_backfill", "token_agent_requests", "token_agent_turns",
-                      "token_agent_attempts", "token_agent_rollups"):
-            sql(db, f"DROP TABLE {table}")
-        for trigger in ("token_issue_tree_insert", "token_backfill_reroute", "token_rebuild_track_start",
-                        "token_rebuild_track_insert", "token_rebuild_track_update", "token_rebuild_track_delete"):
-            sql(db, f"DROP TRIGGER {trigger}")
-        for table in ("token_rebuild_dirty", "token_rebuild_state", "token_rebuild_runs", "token_rebuild_issues",
-                      "token_run_tallies", "token_backfill_ambiguous", "token_backfill_audit", "token_backfill_keys",
-                      "token_backfill_seen", "token_backfill_items", "token_backfill_readers", "token_backfill_jobs"):
-            sql(db, f"DROP TABLE {table}")
-        for table in ("token_usage_pending", "token_requests", "token_runs", "token_issue_rollups", "token_issue_tree"):
-            sql(db, f"DROP TABLE {table}")
-        for table in ("codebase_comment_batches", "codebase_comment_sightings", "codebase_comment_facts",
-                      "codebase_comment_links", "codebase_comment_polls"):
-            sql(db, f"DROP TABLE {table}")
-        sql(db, "DROP INDEX pulls_due")
-        sql(db, "ALTER TABLE pulls DROP COLUMN provider")
-        sql(db, "ALTER TABLE pulls RENAME TO github_pulls")
-        sql(db, "CREATE INDEX github_pulls_due ON github_pulls(due_at) WHERE due_at IS NOT NULL")
-        sql(db, "DROP VIEW runner_handoff_limits")
-        sql(db, "ALTER TABLE runner_replacements DROP COLUMN occupied_slots")
-        sql(db, "ALTER TABLE runner_replacements DROP COLUMN slot_budget")
-        # These later tables must not exist when v34 rebuilds issue_messages.
-        # Otherwise SQLite retargets their foreign keys to old_issue_messages.
-        sql(db, "DROP TABLE issue_native_replies")
-        sql(db, "DROP TABLE issue_group_unassigned")
-        sql(db, "PRAGMA user_version=32")
-
         with server(args.server, root, env, **options), runner_process(command, env, root):
             assert cli("discussion", "read", chat)["title"] == "可恢复的讨论"
             assert cli("discussion", "read", unnamed)["title"] == "未命名讨论"
@@ -609,7 +570,7 @@ def main():
             failed = wait_for(lambda: messages(unavailable), lambda rows: bool(rows and rows[0]["router_state"] == "failed"))
             assert len(failed) == 1 and failed[0]["id"] == msg and "not configured" in failed[0]["router_error"]
 
-    print("PASS Discussion v32 upgrade, CLI/API archive and restore across restart, history and in-flight reply preserved, original thread and retry, exact turn scopes, Runner worktree switches, and Router handoff")
+    print("PASS Discussion title persistence, CLI/API archive and restore across restart, history and in-flight reply preserved, original thread and retry, exact turn scopes, Runner worktree switches, and Router handoff")
 
 
 if __name__ == "__main__":

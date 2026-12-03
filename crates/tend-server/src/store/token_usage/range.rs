@@ -88,50 +88,6 @@ impl Window {
     }
 }
 
-pub(in crate::store) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE INDEX IF NOT EXISTS token_requests_occurrence
-         ON token_requests(json_extract(last, '$.occurrence.millis'))
-         WHERE conflict IS NULL AND json_extract(last, '$.occurrence.millis') IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS token_requests_run_occurrence
-         ON token_requests(run_id, json_extract(last, '$.occurrence.millis'))
-         WHERE conflict IS NULL AND json_extract(last, '$.occurrence.millis') IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS token_runs_by_issue ON token_runs(issue_id, run_id);
-         CREATE INDEX IF NOT EXISTS token_agent_requests_occurrence
-         ON token_agent_requests(json_extract(meter, '$.occurrence.millis'))
-         WHERE json_extract(meter, '$.occurrence.millis') IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS token_agent_shared_occurrence
-         ON token_agent_requests(json_extract(meter, '$.occurrence.millis'))
-         WHERE shadowed = 1 AND conflict IS NULL
-           AND json_extract(meter, '$.occurrence.millis') IS NOT NULL;",
-    )?;
-    Ok(())
-}
-
-pub(in crate::store) fn migrate_branch_occurrence(db: &Connection) -> Result<()> {
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('token_requests')
-         WHERE name = 'agent_occurrence_ms')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        db.execute_batch("ALTER TABLE token_requests ADD COLUMN agent_occurrence_ms INTEGER")?;
-    }
-    // Seed only dated, clean Server observations with an exact Issue key.
-    // This is a cache migration. Neither ledger's evidence is replaced.
-    db.execute_batch(
-        "UPDATE token_requests AS q
-         SET agent_occurrence_ms = json_extract(a.meter, '$.occurrence.millis')
-         FROM token_agent_requests a INDEXED BY token_agent_requests_occurrence
-         WHERE (q.thread_id, q.turn_id, q.response_id) = (a.thread, a.turn, a.response)
-           AND a.conflict IS NULL AND json_extract(a.meter, '$.occurrence.millis') IS NOT NULL
-           AND q.agent_occurrence_ms IS NOT json_extract(a.meter, '$.occurrence.millis');",
-    )?;
-    db.execute_batch(include_str!("branch_occurrence.sql"))?;
-    Ok(())
-}
-
 // The effective time must be one of the two input times. Seek both indexes
 // and exclude a key from the second arm when its Issue timestamp is already
 // in the first. The Rust projection then tests the winning time.

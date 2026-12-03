@@ -1,7 +1,7 @@
 mod actions;
 pub(super) mod progress;
 mod quick;
-pub(super) use actions::{migrate_actions, pin_prompt_references};
+pub(super) use actions::pin_prompt_references;
 
 use super::{Store, timing};
 use anyhow::{Result, ensure};
@@ -17,116 +17,9 @@ use std::collections::HashSet;
 
 const UNTITLED_DISCUSSION: &str = "未命名讨论";
 
-pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE discussions (
-            chat_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL UNIQUE, creation TEXT NOT NULL,
-            title TEXT NOT NULL, origin TEXT, quoted_text TEXT,
-            created_at INTEGER NOT NULL DEFAULT (unixepoch()), updated_at INTEGER NOT NULL DEFAULT (unixepoch())
-         );
-         CREATE INDEX discussions_by_activity ON discussions(updated_at DESC, chat_id);
-         CREATE TABLE discussion_references (
-            chat_id TEXT NOT NULL REFERENCES discussions(chat_id), id TEXT NOT NULL, reference TEXT NOT NULL,
-            PRIMARY KEY(chat_id, id)
-         );
-         CREATE TABLE discussion_drafts (
-            id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES discussions(chat_id),
-            message_id TEXT NOT NULL UNIQUE REFERENCES chat_messages(id), draft TEXT
-         );
-         CREATE INDEX discussion_drafts_by_chat ON discussion_drafts(chat_id);
-         CREATE TABLE discussion_handoffs (
-            operation_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES discussions(chat_id),
-            draft_id TEXT NOT NULL UNIQUE REFERENCES discussion_drafts(id), intent TEXT NOT NULL,
-            message_id TEXT NOT NULL UNIQUE REFERENCES chat_messages(id)
-         );
-         CREATE INDEX discussion_handoffs_by_chat ON discussion_handoffs(chat_id);",
-    )?;
-    Ok(())
-}
-
-pub fn migrate_archive(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "ALTER TABLE discussions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1));
-         DROP INDEX discussions_by_activity;
-         CREATE INDEX discussions_by_activity ON discussions(archived, updated_at);",
-    )?;
-    // In v32 only accepting an ordinary message or renaming could move
-    // updated_at. When no such message exists, a changed timestamp proves a
-    // rename even to the old default. A draft's internal input did not touch it.
-    // Message activity and same-second renames cannot reliably prove intent.
-    db.execute(
-        "UPDATE discussions AS d SET title=?1 WHERE d.title='新讨论'
-           AND json_extract(d.creation, '$.title') IS NULL
-           AND (d.updated_at=d.created_at OR EXISTS (
-               SELECT 1 FROM chat_messages m
-                WHERE m.chat_id=d.chat_id AND m.operation_id IS NOT NULL
-                  AND NOT EXISTS (
-                      SELECT 1 FROM discussion_drafts draft WHERE draft.message_id=m.id
-                  )
-           ))",
-        [UNTITLED_DISCUSSION],
-    )?;
-    Ok(())
-}
-
 /// A real prompt has a user operation ID and is not an internal draft input.
 const REAL_PROMPT: &str = "m.operation_id IS NOT NULL
     AND NOT EXISTS(SELECT 1 FROM discussion_drafts d WHERE d.message_id=m.id)";
-
-pub fn migrate_titles_and_handoffs(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "ALTER TABLE discussions ADD COLUMN title_source TEXT NOT NULL DEFAULT 'manual'
-           CHECK (title_source IN ('default','prompt','manual'));",
-    )?;
-    quick::migrate(db)?;
-    // Legacy builds recorded the create intent and last activity but not
-    // individual renames. Preserve all provably manual titles, including
-    // renames after the latest ordinary prompt, before backfilling defaults.
-    // The legacy message insert and activity update could straddle one second.
-    let mut candidates = db.prepare(&format!(
-        "SELECT d.chat_id,
-           (SELECT m.text FROM chat_messages m WHERE m.chat_id=d.chat_id AND {REAL_PROMPT}
-            ORDER BY m.seq LIMIT 1)
-           FROM discussions d WHERE d.chat_id>?2 AND d.title=?1 AND json_extract(d.creation, '$.title') IS NULL
-             AND d.updated_at<=COALESCE(
-               (SELECT m.created_at FROM chat_messages m WHERE m.chat_id=d.chat_id AND {REAL_PROMPT}
-                ORDER BY m.seq DESC LIMIT 1) + 1, d.created_at)
-           ORDER BY d.chat_id LIMIT 64"
-    ))?;
-    let mut after = String::new();
-    loop {
-        let rows = candidates
-            .query_map(params![UNTITLED_DISCUSSION, after], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if rows.is_empty() {
-            break;
-        }
-        for (chat, prompt) in rows {
-            let (title, source) = match prompt {
-                Some(prompt) => (title_from_prompt(&prompt), "prompt"),
-                None => (UNTITLED_DISCUSSION.to_owned(), "default"),
-            };
-            db.execute(
-                "UPDATE discussions SET title=?2,title_source=?3 WHERE chat_id=?1",
-                params![chat, title, source],
-            )?;
-            after = chat;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn remove_quick_handoff_and_title_schema(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "DROP TABLE discussion_quick_handoffs;
-         ALTER TABLE discussion_drafts DROP COLUMN manual;
-         ALTER TABLE discussions DROP COLUMN title_source;",
-    )?;
-    Ok(())
-}
 
 fn title_from_prompt(text: &str) -> String {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1071,14 +964,6 @@ mod tests {
         Ok(())
     }
 
-    fn legacy_database(db: &Connection) -> Result<()> {
-        remove_quick_handoff_and_title_schema(db)?;
-        crate::store::remove_token_usage_overview_schema(db)?;
-        crate::store::remove_agent_usage_schema(db)?;
-        db.pragma_update(None, "user_version", 41)?;
-        Ok(())
-    }
-
     #[test]
     fn complete_unicode_title_comes_only_from_first_prompt() -> Result<()> {
         let mut store = Store::test_fixture(std::path::Path::new(":memory:"))?;
@@ -1113,58 +998,6 @@ mod tests {
         store.rename_discussion(&chat, UNTITLED_DISCUSSION)?;
         assert_eq!(send(&mut store, &chat, "first", &raw)?, first);
         assert_eq!(title(&store, &chat)?, UNTITLED_DISCUSSION);
-        Ok(())
-    }
-
-    #[test]
-    fn migration_reads_first_real_prompt_and_preserves_known_manual_titles() -> Result<()> {
-        let workspace = TempDb::new()?;
-        let mut store = Store::initialize(&workspace.path)?;
-        let backfill = new_discussion(&mut store, None)?;
-        let draft_only = new_discussion(&mut store, None)?;
-        let explicit_default = new_discussion(&mut store, Some(UNTITLED_DISCUSSION))?;
-        let manual_default = new_discussion(&mut store, None)?;
-        let manual_other = new_discussion(&mut store, None)?;
-        let blank = new_discussion(&mut store, None)?;
-        for chat in [&backfill, &draft_only] {
-            store.request_discussion_draft(chat, &protocol::new_id(), true, None)?;
-        }
-        for chat in [&backfill, &explicit_default, &manual_default, &manual_other] {
-            store.db.execute(
-                "INSERT INTO chat_messages(id,chat_id,text,created_at) VALUES(?1,?2,'Agent text',100)",
-                params![protocol::new_id(), chat],
-            )?;
-            send(&mut store, chat, &protocol::new_id(), " 首条\n　输入 ")?;
-            send(&mut store, chat, &protocol::new_id(), "Later input")?;
-        }
-        send(&mut store, &blank, &protocol::new_id(), "　 \n")?;
-        store.rename_discussion(&manual_other, "Other manual title")?;
-        store.db.execute(
-            "UPDATE discussions SET title=?1,updated_at=(SELECT MAX(m.created_at) FROM chat_messages m WHERE m.chat_id=discussions.chat_id)
-              WHERE chat_id IN (?2,?3,?4)",
-            params![UNTITLED_DISCUSSION, backfill, blank, manual_default],
-        )?;
-        store.db.execute(
-            "UPDATE discussions SET updated_at=updated_at+5 WHERE chat_id=?1",
-            [&manual_default],
-        )?;
-        store.db.execute(
-            "UPDATE discussions SET updated_at=updated_at+1 WHERE chat_id=?1",
-            [&backfill],
-        )?;
-        legacy_database(&store.db)?;
-        drop(store);
-        let mut store = Store::initialize(&workspace.path)?;
-        assert_eq!(title(&store, &backfill)?, "首条 输入");
-        assert_eq!(title(&store, &manual_other)?, "Other manual title");
-        for chat in [&draft_only, &explicit_default, &manual_default, &blank] {
-            assert_eq!(title(&store, chat)?, UNTITLED_DISCUSSION);
-            send(&mut store, chat, &protocol::new_id(), "After migration")?;
-        }
-        assert_eq!(title(&store, &draft_only)?, "After migration");
-        for chat in [&explicit_default, &manual_default, &blank] {
-            assert_eq!(title(&store, chat)?, UNTITLED_DISCUSSION);
-        }
         Ok(())
     }
 
@@ -1225,82 +1058,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.directory);
         }
-    }
-
-    #[test]
-    fn archive_migration_distinguishes_legacy_defaults_from_explicit_titles() -> Result<()> {
-        let mut store = Store::initialize(std::path::Path::new(":memory:"))?;
-        store.db.execute_batch(
-            "DROP INDEX discussions_by_activity;
-             ALTER TABLE discussions DROP COLUMN archived;
-             CREATE INDEX discussions_by_activity ON discussions(updated_at DESC, chat_id);",
-        )?;
-        let cases = [
-            ("implicit", None, "新讨论", 100, UNTITLED_DISCUSSION),
-            ("explicit", Some("新讨论"), "新讨论", 100, "新讨论"),
-            ("different_title", None, "自选标题", 200, "自选标题"),
-            (
-                "changed_explicit",
-                Some("其他标题"),
-                "新讨论",
-                200,
-                "新讨论",
-            ),
-            ("same_name_rename", None, "新讨论", 200, "新讨论"),
-            ("same_name_with_draft", None, "新讨论", 200, "新讨论"),
-            (
-                "untitled_with_message",
-                None,
-                "新讨论",
-                200,
-                UNTITLED_DISCUSSION,
-            ),
-        ];
-        for (chat, requested, stored, updated, _) in cases {
-            let request = CreateDiscussion {
-                operation_id: format!("op-{chat}"),
-                title: requested.map(str::to_owned),
-                origin: None,
-            };
-            store.db.execute(
-                "INSERT INTO discussions(chat_id,operation_id,creation,title,created_at,updated_at)
-                 VALUES (?1,?2,?3,?4,100,?5)",
-                params![
-                    chat,
-                    request.operation_id,
-                    serde_json::to_string(&request)?,
-                    stored,
-                    updated
-                ],
-            )?;
-        }
-        store.db.execute(
-            "INSERT INTO chat_messages (chat_id,id,text,operation_id,created_at)
-             VALUES ('untitled_with_message','test-message','fixture','test-operation',199)",
-            [],
-        )?;
-        assert!(matches!(
-            store.request_discussion_draft("same_name_with_draft", "draft-op", false, None)?,
-            Change::Ok(())
-        ));
-        let tx = store.db.transaction()?;
-        migrate_archive(&tx)?;
-        tx.commit()?;
-        for (id, _, _, updated, title) in cases {
-            let header = store.discussion_detail(id)?.expect("same ID");
-            assert_eq!(header["title"], title, "{id}");
-            assert_eq!(header["updated_at"], updated, "{id}");
-            assert_eq!(header["archived"], false, "{id}");
-        }
-        let replay = CreateDiscussion {
-            operation_id: "op-implicit".into(),
-            title: None,
-            origin: None,
-        };
-        assert_eq!(create(&mut store, &replay)?, "implicit");
-        assert_eq!(store.discussion_list(false)?.len(), cases.len());
-        assert!(store.discussion_list(true)?.is_empty());
-        Ok(())
     }
 
     #[test]

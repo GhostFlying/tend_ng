@@ -1,111 +1,18 @@
 """Verify the mixed delivery timeline against a real Server and Web build."""
 import argparse
+import gzip
 from contextlib import closing
 from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import tempfile
-import time
 
 from chat import server
 from issue_chat import WEB
-from issue_review_receipts import FIRST, SECOND, seed as seed_review, run_records, sync_body
+from issue_review_receipts import FIRST, SECOND, run_records, sync_body
 
-
-
-def restore_previous_projection_schema(db):
-    db.executescript("""
-        DROP TABLE IF EXISTS activity_external_objects;
-        DROP TABLE IF EXISTS activity_scope;
-        DROP TABLE IF EXISTS activity_originals;
-        DROP TABLE IF EXISTS activity_clock;
-        DROP TABLE issue_delivery_reviews;
-        DROP TABLE issue_delivery_input_scope;
-        DROP TABLE issue_delivery_batch_scope;
-        DROP TABLE issue_delivery_inputs;
-        DROP TABLE issue_delivery_messages;
-        DROP TABLE issue_delivery_scope;
-        DROP TABLE issue_delivery_entries;
-        PRAGMA user_version=75;
-    """)
-
-
-
-def seed_mixed(db):
-    for issue, title, agent, parent in (
-        ("mixed", "交付前复核", "Laurel", None),
-        ("mixed-child", "验证离线启动", "Cedar", "mixed"),
-        ("mixed-review", "独立审阅打包改动", "Elm", "mixed"),
-        ("approval-history", "历史批准位置", "Pine", None),
-    ):
-        db.execute("INSERT INTO issues(id,source_seq,title,objective,parent_issue_id) "
-                   "SELECT ?,seq,?,'核对发布候选。',? FROM chat_messages WHERE id='source'",
-                   (issue, title, parent))
-        task, claim = f"{issue}-task", f"{issue}-claim"
-        db.execute("INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities) "
-                   "VALUES(?,?,'implementation','accepted','[]','[]')", (task, issue))
-        contract = {"placement": {"assignment_id": claim, "runner_id": "fixture", "host_id": "fixture-host",
-                                    "agent": {"id": agent, "category": "implementation", "revision": "1"}},
-                    "task_id": task, "issue_id": issue, "source_message_id": "source", "chat_id": "main",
-                    "work": {"title": title, "objective": "核对发布候选。"}}
-        db.execute("INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at) "
-                   "VALUES(?,?,'fixture',?,'accepted',0)", (claim, task, json.dumps(contract)))
-        db.execute("UPDATE tasks SET current_assignment=? WHERE id=?", (claim, task))
-    for event, state, mode in (("pull", "merged", "required"), ("ci", "success", "wait")):
-        name = f"mixed-{event}"
-        fact = {"url": "https://github.com/example/release/pull/48", "event": event, "state": state,
-                "head_sha": "a"*40, "check": "linux-build" if event == "ci" else None,
-                "run_id": "328" if event == "ci" else None}
-        body = {"input_id": name, "child_issue_id": "mixed-child", "child_task_id": "mixed-task",
-                "summary": f"GitHub {event} {state}", "kind": "external_fact", "watch_id": name,
-                "fact_id": f"fact-{name}", "mode": mode, "fact": fact}
-        db.execute("INSERT INTO issue_inputs(id,task_id,payload) VALUES(?,'mixed-task',?)",
-                   (name, json.dumps(body)))
-
-    db.executescript("""
-    INSERT INTO issues(id,source_seq,title,objective)
-        SELECT 'aliases-root',seq,'高扇出转交','核对旧锚点' FROM chat_messages WHERE id='source';
-    INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at) VALUES
-        ('original-alias','aliases-root','user','user','多方采用同一个原说明。',1780000050);
-    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<35)
-        INSERT INTO issues(id,source_seq,title,objective,parent_issue_id)
-        SELECT 'alias-child-'||i,seq,'收件方 '||i,'沿用原说明','aliases-root' FROM n
-        CROSS JOIN chat_messages WHERE id='source';
-    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<35)
-        INSERT INTO issue_messages(id,issue_id,kind,author,text,forwarded_from,created_at)
-        SELECT 'alias-message-'||i,'alias-child-'||i,'relay','Laurel','多方采用同一个原说明。','original-alias',1780000050 FROM n;
-    INSERT INTO issue_messages(id,issue_id,kind,author,text,reply_to,created_at) VALUES
-        ('alias-reply-preview','alias-child-2','user','user','已核对前面的转达。','alias-message-2',1780000051),
-        ('alias-reply-lazy','alias-child-7','user','user','另外核对这一条转达。','alias-message-7',1780000052);
-
-    INSERT INTO runner_operations(id,runner_id,operation) VALUES
-        ('historic-attention','fixture','{}'),('historic-report','fixture','{}'),('historic-artifact','fixture','{}'),
-        ('mixed-review-request','fixture','{}');
-    INSERT INTO child_dispatches(task_id,operation_id) VALUES('mixed-review-task','mixed-review-request');
-    INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at) VALUES
-        ('mixed-review-request','mixed-review','dispatch','Cedar','独立核对发布材料的变更范围。',1780000060),
-        ('approval-before','approval-history','agent','Pine','批准前的最后一条原消息。',1780000070);
-    INSERT INTO tend_reviews(request_id,author_issue_id,author_task_id,review_issue_id,review_task_id,candidate,scope)
-        VALUES('mixed-review-request','mixed-child','mixed-child-task','mixed-review','mixed-review-task','fixture','复核交付材料');
-    INSERT INTO issue_reports(id,issue_id,summary) VALUES('historic-report','approval-history','历史批准原报告');
-    INSERT INTO artifacts(id,issue_id,task_id,runner_id,name,bytes)
-        VALUES('historic-artifact','approval-history','approval-history-task','fixture','plan.md',10);
-    INSERT INTO attentions(id,issue_id,task_id,source_seq,request)
-        SELECT 'historic-attention','approval-history','approval-history-task',seq,'{"question":"批准吗？"}'
-        FROM chat_messages WHERE id='source';
-    INSERT INTO proposal_versions(attention_id,version,operation_id,report_id,artifact_id,question,title,highlights,action)
-        VALUES('historic-attention',1,'historic-attention','historic-report','historic-artifact','批准吗？','历史批准','[]','试验');
-    INSERT INTO issue_inputs(id,task_id,payload)
-        VALUES('historic-approval','approval-history-task',
-          '{"input_id":"historic-approval","kind":"attention_answered","attention_id":"historic-attention","answer":"同意","summary":"同意","child_issue_id":"approval-history","child_task_id":"approval-history-task"}');
-    INSERT INTO proposal_decisions(attention_id,version,input_id,decided_at,after_issue_seq)
-        SELECT 'historic-attention',1,'historic-approval',1780000070,seq FROM issue_messages WHERE id='approval-before';
-    INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at) VALUES
-        ('approval-after','approval-history','agent','Pine','批准后的下一条原消息。',1780000070);
-    """)
 
 
 def exercise(binary, screenshots, web):
@@ -128,28 +35,8 @@ def exercise(binary, screenshots, web):
                     return result
 
         config = dict(github_cli="/bin/false", codebase_cli="/bin/false")
-        with server(binary, root, env, **config) as address:
-            api(address, "runners/fixture/sync", sync_body())
-            seed_review(root)
-
-        # Reproduce the previous schema with its real source rows intact.
-        with closing(sqlite3.connect(root / "server.sqlite")) as db, db:
-            restore_previous_projection_schema(db)
-            db.execute("UPDATE issue_inputs SET wake_at=? WHERE wake_at=100",
-                       (int(time.time()*1000)-60000,))
-            db.executescript("""
-            INSERT INTO issues(id,source_seq,title,objective,parent_issue_id)
-                SELECT 'grandchild',source_seq,'验证工作区','核对准备流程','child' FROM issues WHERE id='child';
-            INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at)
-                VALUES('historical','grandchild','agent','Elm','早期历史记录。',1760000000),
-                      ('discussion-only','child','user','飞书 · 示例成员','这条群讨论尚未送给 Agent。',1780000000);
-            """)
-            seed_mixed(db)
-            db.executemany(
-                "INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at) "
-                "VALUES(?,'grandchild','agent','Elm','分页历史记录。',1760000001)",
-                [(f"history-{index}",) for index in range(52)],
-            )
+        fixture = Path(__file__).resolve().parents[1] / "fixtures" / "server-v97" / "issue_business_deliveries.sqlite.gz"
+        (root / "server.sqlite").write_bytes(gzip.decompress(fixture.read_bytes()))
 
         with server(binary, root, env, web_dir=WEB / "dist" if web else None, **config) as address:
             def get(path):
@@ -281,7 +168,7 @@ def exercise(binary, screenshots, web):
             [message] = [r for r in collect("parent") if r["message_id"] == posted["message_id"]]
             assert message["receipts"]["receipts"][0]["run_id"] == "child-confirmed"
             assert len([r for r in collect("parent") if r["seq"] == seq]) == 1
-    print("PASS legacy migration, mixed paging, subtree filtering, real HTTP queue, exact Run and replay receipts")
+    print("PASS persisted history, mixed paging, subtree filtering, real HTTP queue, exact Run and replay receipts")
 
 
 def main():

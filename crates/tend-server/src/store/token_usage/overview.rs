@@ -38,27 +38,6 @@ CROSS JOIN issue_short_numbers n ON n.issue_id = i.id
 WHERE i.parent_issue_id = ?1 AND (i.source_seq, i.id) < (?2, ?3)
 ORDER BY i.source_seq DESC, i.id DESC LIMIT ?4";
 
-pub(in crate::store) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE INDEX issues_token_usage_page ON issues(parent_issue_id, source_seq DESC, id DESC);
-         CREATE TABLE token_global_rollup (
-             id INTEGER PRIMARY KEY CHECK (id = 1),
-             summary TEXT NOT NULL
-         );",
-    )?;
-    let mut total = Summary::default();
-    let mut query = db.prepare("SELECT summary FROM token_issue_rollups WHERE scope = 'direct'")?;
-    let mut rows = query.query([])?;
-    while let Some(row) = rows.next()? {
-        total.merge(&serde_json::from_str(row.get_ref(0)?.as_str()?)?);
-    }
-    db.execute(
-        "INSERT INTO token_global_rollup VALUES (1, ?1)",
-        [serde_json::to_string(&total)?],
-    )?;
-    Ok(())
-}
-
 pub(super) fn read_global(db: &Connection) -> Result<Summary> {
     Ok(db
         .prepare_cached("SELECT summary FROM token_global_rollup WHERE id = 1")?

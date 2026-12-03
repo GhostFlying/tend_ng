@@ -3,34 +3,6 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-pub(in crate::store) fn migrate_actions(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS discussion_action_sources(
-             draft_id TEXT PRIMARY KEY REFERENCES discussion_drafts(id),
-             prompt_seq INTEGER REFERENCES chat_messages(seq),
-             requires_final INTEGER NOT NULL DEFAULT 0,
-             source_draft_id TEXT REFERENCES discussion_drafts(id)
-         );
-         CREATE TABLE IF NOT EXISTS discussion_prompt_references(
-             prompt_seq INTEGER PRIMARY KEY REFERENCES chat_messages(seq), refs TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS discussion_thread_tools(
-             thread_id TEXT PRIMARY KEY, revision INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS discussion_scope_refresh(
-             attempt_id TEXT PRIMARY KEY REFERENCES router_attempts(id),
-             completed INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE TABLE IF NOT EXISTS discussion_edit_sends(
-             operation_id TEXT PRIMARY KEY, draft_id TEXT NOT NULL UNIQUE REFERENCES discussion_drafts(id),
-             quick_operation TEXT NOT NULL REFERENCES discussion_quick_handoffs(operation_id),
-             intent TEXT NOT NULL, body TEXT
-         );
-         CREATE UNIQUE INDEX IF NOT EXISTS discussion_selected_edit ON discussion_edit_sends(quick_operation) WHERE body IS NOT NULL;"
-    )?;
-    Ok(())
-}
-
 pub(super) fn pin_source(
     db: &Connection,
     draft: &str,

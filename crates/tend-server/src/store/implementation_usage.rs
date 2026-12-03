@@ -5,33 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod additional;
-pub(super) use additional::{migrate_additional_work, record_additional_claim};
-
-// Only these two dispatch paths supply provenance. An Issue's inherited
-// source chat and its current Owner are not evidence of who dispatched it.
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS implementation_selections (
-            seq INTEGER PRIMARY KEY,
-            issue_id TEXT NOT NULL UNIQUE REFERENCES issues(id),
-            source TEXT NOT NULL CHECK(source IN ('router','owner')),
-            category TEXT NOT NULL,
-            dispatched_at INTEGER NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS implementation_selections_time
-           ON implementation_selections(dispatched_at, source, category, seq);
-         CREATE INDEX IF NOT EXISTS implementation_selections_cell
-           ON implementation_selections(source, category, dispatched_at, seq);",
-    )?;
-    db.execute_batch(&format!(
-        "{INSERT_CONFIRMED}
-         WHERE EXISTS (SELECT 1 FROM tasks claimed JOIN runner_assignments a ON a.task_id = claimed.id
-                       WHERE claimed.issue_id = origin.issue_id AND {WORK_CLAIM})
-         ORDER BY origin.dispatched_at, origin.issue_id
-         ON CONFLICT(issue_id) DO NOTHING;"
-    ))?;
-    Ok(())
-}
+pub(super) use additional::record_additional_claim;
 
 const INSERT_CONFIRMED: &str = "WITH implementation_dispatch_origins AS (
            SELECT d.issue_id, 'router' AS source, t.category, m.created_at AS dispatched_at

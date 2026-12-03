@@ -28,12 +28,6 @@ FROM runner_assignments s
 JOIN tasks t ON t.id=s.task_id
 WHERE $row AND s.state IN ('issued','rejected','revoked','expired');
 
--- source runner_assignments legacy_takeover history
-SELECT 'activity',json_array('accepted',s.id),t.issue_id,'runner_assignments',NULL,1,
-    json_object('type','assignment_result','assignment',s.id,'task',s.task_id,'state',s.state,'agent',s.contract->'placement'->'agent'->>'id')
-FROM runner_assignments s JOIN tasks t ON t.id=s.task_id
-WHERE $row AND s.state='accepted' AND NOT EXISTS(SELECT 1 FROM issue_messages m WHERE m.assignment_id=s.id AND m.kind='takeover');
-
 -- source issue_activity transition
 SELECT 'activity',json_array('transition',s.seq),s.issue_id,'issue_activity',
     s.changed_at*1000,1,
@@ -140,18 +134,6 @@ SELECT 'activity',json_array('timer_state',s.id,s.state),t.issue_id,'owner_timer
 FROM owner_timers s
 JOIN tasks t ON t.id=s.task_id
 WHERE $row AND s.state!='active';
-
--- source owner_timers timer_prior_fire history
-SELECT 'activity',json_array('timer_state',s.id,'fired'),t.issue_id,'owner_timers',
-    s.fired_ms,1,
-    json_object('type','timer_state','watch',s.id,'task',s.task_id,'state','fired','reason',s.timer->>'reason')
-FROM owner_timers s JOIN tasks t ON t.id=s.task_id
-WHERE $row AND s.state='withdrawn' AND s.fired_ms IS NOT NULL;
-
--- source codebase_comment_links legacy_link_time history
-SELECT 'activity',json_array('pull_link',s.issue_id,s.url),s.issue_id,'codebase_comment_links',
-    s.linked_at_ms,1,json_object('type','pull_link','url',s.url)
-FROM codebase_comment_links s WHERE $row AND s.linked_at_ms IS NOT NULL;
 
 -- source issue_pulls pull_link
 SELECT 'activity',json_array('pull_link',s.issue_id,s.url),s.issue_id,'issue_pulls',
@@ -332,21 +314,6 @@ SELECT 'activity',json_array('router_queue',s.seq),coalesce(r.issue_id,a.issue_i
     json_object('type','router_queue','record',s.seq,'report',r.id,'attention',a.id,'chat',s.chat_id)
 FROM router_inputs s LEFT JOIN issue_reports r ON r.id=s.report_id LEFT JOIN attentions a ON a.id=s.attention_id
 WHERE $row AND coalesce(r.issue_id,a.issue_id) IS NOT NULL;
-
--- source pulls pull_snapshot history
-SELECT 'activity',json_array('pull_snapshot',s.url),o.issue_id,'pulls',s.observed_at*1000,1,
-    json_object('type','pull_snapshot','url',s.url,'title',s.facts->>'title','draft',s.facts->>'draft',
-        'state',s.facts->>'state','sha',s.facts->>'head_sha','branch',s.facts->>'head_branch',
-        'repository',s.facts->>'head_repository','merge_sha',s.facts->>'merge_commit_sha')
-FROM pulls s JOIN activity_external_objects o ON o.url=s.url WHERE $row AND s.facts IS NOT NULL;
-
--- source runner_run_events legacy_run_start history
-SELECT 'activity',json_array('run_start',s.observation->>'run_id'),t.issue_id,'runner_run_events',
-    s.observation->>'started_at'*1000,0,json_object('type','run_start','record',s.id,'task',t.id,
-    'run',s.observation->>'run_id','assignment',s.observation->>'assignment_id')
-FROM runner_run_events s JOIN tasks t ON t.id=s.observation->>'task_id'
-WHERE $row AND s.observation->'phase'->>'state'='started' AND NOT EXISTS(
-    SELECT 1 FROM issue_messages m WHERE m.id=s.observation->>'run_id' AND m.kind='run');
 
 -- source external_route_deliveries router_handoff
 SELECT 'activity',json_array('router_handoff',s.id),s.origin_issue,'external_route_deliveries',$now,1,

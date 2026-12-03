@@ -11,44 +11,6 @@ pub enum Registration {
     Conflict,
 }
 
-pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE INDEX issue_pulls_by_url ON issue_pulls(url);
-         CREATE TABLE external_routes (
-           id TEXT PRIMARY KEY, message_seq INTEGER NOT NULL REFERENCES chat_messages(seq),
-           url TEXT NOT NULL REFERENCES github_pulls(url), condition TEXT NOT NULL,
-           mode TEXT NOT NULL CHECK(mode IN ('optional', 'required'))
-         );
-         CREATE INDEX external_routes_by_url ON external_routes(url);
-         CREATE UNIQUE INDEX external_route_router ON external_routes(message_seq, condition)
-           WHERE mode = 'optional';
-         ALTER TABLE external_watches ADD COLUMN route_id TEXT REFERENCES external_routes(id);
-         ALTER TABLE external_watches ADD COLUMN origin_issue TEXT REFERENCES issues(id);
-         CREATE UNIQUE INDEX external_watch_route ON external_watches(route_id, task_id) WHERE route_id IS NOT NULL;
-         CREATE TABLE external_route_batches (
-           id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, due_at INTEGER NOT NULL, released_at INTEGER
-         );
-         CREATE UNIQUE INDEX open_external_route_batch
-           ON external_route_batches(chat_id) WHERE released_at IS NULL;
-         CREATE INDEX due_external_route_batch
-           ON external_route_batches(due_at) WHERE released_at IS NULL;
-         CREATE TABLE external_route_deliveries (
-           id TEXT PRIMARY KEY, route_id TEXT NOT NULL REFERENCES external_routes(id),
-           fact_id TEXT NOT NULL REFERENCES external_facts(id),
-           batch_id TEXT NOT NULL REFERENCES external_route_batches(id),
-           origin_issue TEXT REFERENCES issues(id), UNIQUE(route_id, fact_id)
-         );
-         CREATE INDEX external_routes_by_batch ON external_route_deliveries(batch_id);
-         ALTER TABLE router_inputs ADD COLUMN external_batch TEXT REFERENCES external_route_batches(id);
-         DROP INDEX router_user_input;
-         CREATE UNIQUE INDEX router_user_input ON router_inputs(message_seq)
-           WHERE report_id IS NULL AND attention_id IS NULL AND external_batch IS NULL;
-         CREATE UNIQUE INDEX router_external_input ON router_inputs(external_batch)
-           WHERE external_batch IS NOT NULL;",
-    )?;
-    Ok(())
-}
-
 impl Store {
     pub fn require_external(
         &mut self,

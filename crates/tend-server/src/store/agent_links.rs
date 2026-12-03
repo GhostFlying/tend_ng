@@ -1,6 +1,6 @@
 use anyhow::Result;
 use protocol::{AgentDefinitionLink, AgentNamePreview, AgentPreviewConfig, Placement, valid_id};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -84,21 +84,6 @@ const LIVE_ROSTER: &str = "SELECT r.id, r.host_id, r.profile
     LEFT JOIN runner_replacements p INDEXED BY sqlite_autoindex_runner_replacements_1
         ON p.predecessor = r.id
     WHERE p.retired_at IS NULL";
-
-pub(super) fn install_live_roster(tx: &Transaction<'_>) -> Result<()> {
-    let installed: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-         WHERE type = 'table' AND name = 'agent_preview_live_runners')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !installed {
-        // An additive read index. Older Servers can keep writing the original
-        // tables, and SQLite maintains membership in those same transactions.
-        tx.execute_batch(include_str!("agent_links/live_roster.sql"))?;
-    }
-    Ok(())
-}
 
 impl super::Store {
     /// The Issue Web overview can opt into a compact live roster. It depends
@@ -207,20 +192,6 @@ mod tests {
     use rusqlite::StatementStatus::VmStep;
     use serde_json::json;
 
-    fn legacy_db() -> Result<Connection> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             CREATE TABLE runners (id TEXT PRIMARY KEY, host_id TEXT NOT NULL,
-                                   profile TEXT NOT NULL, last_seen INTEGER NOT NULL);
-             CREATE TABLE runner_replacements (
-                predecessor TEXT PRIMARY KEY REFERENCES runners(id),
-                successor TEXT NOT NULL REFERENCES runners(id), drained_at INTEGER, retired_at INTEGER
-             );",
-        )?;
-        Ok(db)
-    }
-
     fn register(db: &Connection, runner: &str) -> Result<()> {
         db.execute(
             "INSERT INTO runners (id,host_id,profile,last_seen) VALUES (?1, 'host', ?2, 1)
@@ -235,26 +206,17 @@ mod tests {
         Ok(())
     }
 
-    fn install(db: &mut Connection) -> Result<()> {
-        let tx = db.transaction()?;
-        install_live_roster(&tx)?;
-        tx.commit()?;
-        Ok(())
-    }
-
     #[test]
-    fn roster_bootstraps_and_follows_registration_and_retirement() -> Result<()> {
-        let mut db = legacy_db()?;
+    fn roster_follows_registration_and_retirement() -> Result<()> {
+        let store = super::super::Store::initialize(std::path::Path::new(":memory:"))?;
+        let db = &store.db;
         for runner in ["predecessor", "retired", "survivor"] {
-            register(&db, runner)?;
+            register(db, runner)?;
         }
         db.execute_batch(
-            "INSERT INTO runner_replacements VALUES ('predecessor', 'survivor', 1, NULL);
-             INSERT INTO runner_replacements VALUES ('retired', 'survivor', 1, 2);",
+            "INSERT INTO runner_replacements(predecessor, successor, drained_at, retired_at) VALUES ('predecessor', 'survivor', 1, NULL);
+             INSERT INTO runner_replacements(predecessor, successor, drained_at, retired_at) VALUES ('retired', 'survivor', 1, 2);",
         )?;
-        install(&mut db)?;
-        install(&mut db)?;
-        let store = super::super::Store { db };
         let active = || -> Result<Vec<String>> {
             let mut ids: Vec<_> = store
                 .agent_preview_roster()?
@@ -278,7 +240,7 @@ mod tests {
         // to present a retired Runner as current.
         store.db.execute_batch(
             "INSERT INTO agent_preview_live_runners VALUES ('predecessor');
-             INSERT INTO runner_replacements VALUES ('new', 'survivor', 3, 4);",
+             INSERT INTO runner_replacements(predecessor, successor, drained_at, retired_at) VALUES ('new', 'survivor', 3, 4);",
         )?;
         assert_eq!(active()?, ["survivor"]);
         store.db.execute_batch(

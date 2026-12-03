@@ -5,43 +5,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-pub(crate) fn migrate(db: &Connection) -> Result<()> {
-    for (table, column, ty) in [
-        (
-            "issue_group_bindings",
-            "review_url",
-            "TEXT REFERENCES pulls(url)",
-        ),
-        ("issue_group_bindings", "creation_key", "TEXT"),
-        ("issue_group_outbox", "reply_id", "TEXT"),
-        ("issue_group_outbox", "reply_thread", "TEXT"),
-        ("issue_group_outbox", "retry_at", "INTEGER"),
-        ("issue_group_inbox", "sender_kind", "TEXT"),
-        ("issue_group_inbox", "root_id", "TEXT"),
-    ] {
-        if !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
-            [table, column],
-            |r| r.get::<_, bool>(0),
-        )? {
-            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
-        }
-    }
-    db.execute_batch(include_str!("review_groups.sql"))?;
-    Ok(())
-}
-
-pub(in crate::store) fn migrate_link_scope(db: &Connection) -> Result<()> {
-    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_group_watches') WHERE name='follow_closed')", [], |r|r.get::<_,bool>(0))? {
-        db.execute_batch("ALTER TABLE review_group_watches ADD COLUMN follow_closed INTEGER NOT NULL DEFAULT 0;
-            INSERT INTO review_group_watches(issue_id,url,follow_closed)
-            SELECT l.issue_id,l.url,1 FROM issue_pulls l JOIN issues i ON i.id=l.issue_id
-            JOIN pulls p ON p.url=l.url WHERE i.state='open' AND p.provider='codebase' AND p.repository GLOB 'lynx/*'
-            ON CONFLICT(issue_id,url) DO UPDATE SET follow_closed=1;")?;
-    }
-    Ok(())
-}
-
 pub(super) fn status(db: &Connection, issue: &str) -> Result<Value> {
     let mut stmt = db.prepare("SELECT w.url,b.chat_id,b.state,coalesce(b.last_error,w.error),b.id
         FROM review_group_watches w LEFT JOIN issue_group_bindings b

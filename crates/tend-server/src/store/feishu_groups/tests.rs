@@ -228,50 +228,8 @@ fn identical_report_does_not_stand_in_for_a_multi_question_native_answer() -> Re
 }
 
 #[test]
-fn markdown_migration_keeps_queued_message_identity_and_payload() -> Result<()> {
-    let (store, binding) = setup()?;
-    store
-        .db
-        .execute_batch("DROP TRIGGER issue_group_public_message")?;
-    migrate(&store.db)?;
-    let origin = "https://tend.example";
-    let insert = |id: &str| {
-        store.db.execute(
-        "INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES (?,'issue','agent','Pine','**done**')",
-        [id],
-    )
-    };
-    insert("delivered")?;
-    let delivered = store.group_outgoing(&binding, origin)?.unwrap();
-    store.group_outcome(delivered.seq, Some("om_delivered"))?;
-    insert("pending")?;
-    let pending = store.group_outgoing(&binding, origin)?.unwrap();
-
-    store.db.execute_batch(include_str!("message_post.sql"))?;
-    insert("new")?;
-    let retry = store.group_outgoing(&binding, origin)?.unwrap();
-    assert_eq!((retry.seq, retry.key), (pending.seq, pending.key));
-    assert!(
-        matches!(retry.body, OutgoingBody::Text(Some(s)) if s == "Pine\n**done**\nhttps://tend.example/issues/1#message-pending")
-    );
-    store.group_outcome(retry.seq, Some("om_pending"))?;
-    let new = store.group_outgoing(&binding, origin)?.unwrap();
-    assert!(
-        matches!(new.body, OutgoingBody::Message {author, text, link} if author == "Pine" && text == "**done**" && link.ends_with("#message-new"))
-    );
-    store.group_outcome(new.seq, Some("om_new"))?;
-    assert!(store.group_outgoing(&binding, origin)?.is_none());
-    Ok(())
-}
-
-#[test]
-fn formal_report_parts_migrate_forward_and_keep_the_original_binding_and_quote() -> Result<()> {
+fn formal_report_parts_keep_the_original_binding_and_quote() -> Result<()> {
     let (mut store, binding) = setup()?;
-    store.db.execute_batch(
-        "DROP TRIGGER issue_group_report;
-         DROP TABLE issue_group_report_parts;",
-    )?;
-    migrate(&store.db)?;
     let add_report = |store: &Store, id, issue| -> Result<()> {
         store.db.execute(
             "INSERT INTO runner_operations(id,runner_id,operation) VALUES(?,'runner','{}')",
@@ -284,17 +242,6 @@ fn formal_report_parts_migrate_forward_and_keep_the_original_binding_and_quote()
         Ok(())
     };
     let origin = "https://tend.example";
-    add_report(&store, "legacy-delivered", "issue")?;
-    let sent = store.group_outgoing(&binding, origin)?.unwrap();
-    store.group_outcome(sent.seq, Some("om_legacy"))?;
-    add_report(&store, "legacy-pending", "issue")?;
-    let legacy = store.group_outgoing(&binding, origin)?.unwrap();
-    migrate_report_parts(&store.db)?;
-    let pending = store.group_outgoing(&binding, origin)?.unwrap();
-    assert_eq!((pending.seq, &pending.key), (legacy.seq, &legacy.key));
-    assert_eq!(text(&pending), text(&legacy));
-    store.group_outcome(legacy.seq, Some("om_legacy_pending"))?;
-    assert!(store.group_outgoing(&binding, origin)?.is_none());
     add_report(&store, "child-only", "child")?;
     assert!(store.group_outgoing(&binding, origin)?.is_none());
     add_report(&store, "new-report", "issue")?;
@@ -367,7 +314,7 @@ fn formal_report_parts_migrate_forward_and_keep_the_original_binding_and_quote()
     add_report(&store, "after-stop", "issue")?;
     assert_eq!(
         count(&store.db, "SELECT count(*) FROM issue_group_outbox")?,
-        3
+        1
     );
     Ok(())
 }
@@ -426,13 +373,6 @@ fn timeline_receipts_keep_the_child_deadline_when_group_input_flushes_it() -> Re
                              \"message\":{\"id\":\"later\"}}',?1)",
         [batch.due_at_ms],
     )?;
-    store.db.execute_batch(
-        "DROP INDEX pending_message_receipts;
-         ALTER TABLE issue_inputs DROP COLUMN message_batch_id;
-         ALTER TABLE issue_inputs DROP COLUMN message_due_at;
-         ALTER TABLE issue_inputs DROP COLUMN message_source_issue;",
-    )?;
-    crate::store::issue_receipts::migrate(&store.db)?;
     let migrated = store.issue_messages("issue", i64::MAX)?.unwrap();
     let [migrated] = migrated.receipts.unwrap().batches.try_into().ok().unwrap();
     assert_eq!(migrated.due_at_ms, batch.due_at_ms);
@@ -1145,11 +1085,9 @@ fn branch_discovery_and_later_direct_link_watch_the_same_existing_review_room() 
         assert_eq!(groups[0]["chat_id"], "oc_existing");
         assert_eq!(groups[0]["mr_url"], raw);
     }
-    store.db.execute_batch(
-        "ALTER TABLE review_group_watches DROP COLUMN follow_closed;
-        UPDATE issues SET state='open' WHERE id='child';",
-    )?;
-    review::migrate_link_scope(&store.db)?;
+    store
+        .db
+        .execute("UPDATE issues SET state='open' WHERE id='child'", [])?;
     assert_eq!(
         count(
             &store.db,
@@ -1159,7 +1097,7 @@ fn branch_discovery_and_later_direct_link_watch_the_same_existing_review_room() 
     );
     store.db.execute_batch(
         "UPDATE review_group_watches SET due_at=0;
-        UPDATE issues SET state='cancelled' WHERE id='child';",
+        UPDATE issues SET state='cancelled' WHERE id IN ('issue','child');",
     )?;
     assert!(store.due_review_group_watch()?.is_none());
     store.observe_review_groups(raw, Ok(&["oc_other".into()].into()))?;

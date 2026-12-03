@@ -4,18 +4,6 @@ use codex_app::ToolCall;
 use protocol::Receipt;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS router_chat_feedback (
-            message_seq INTEGER PRIMARY KEY REFERENCES chat_messages(seq),
-            issue_id TEXT REFERENCES issues(id),
-            progress_input INTEGER UNIQUE REFERENCES router_inputs(seq),
-            CHECK ((issue_id IS NULL) <> (progress_input IS NULL))
-         );",
-    )?;
-    Ok(())
-}
-
 // The caller owns the dispatch or relay transaction and its replay identity.
 // A committed acceptance does not imply a Runner claimed the work.
 pub(super) fn accept_work(db: &Connection, source: &str, issue: &str, text: &str) -> Result<()> {

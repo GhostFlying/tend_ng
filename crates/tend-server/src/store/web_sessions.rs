@@ -1,21 +1,8 @@
 use super::Store;
 use anyhow::Result;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{TransactionBehavior, params};
 
 pub(crate) type Digest = [u8; 32];
-
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE web_sessions (
-             id_digest BLOB PRIMARY KEY NOT NULL CHECK(length(id_digest) = 32),
-             credential_generation BLOB NOT NULL CHECK(length(credential_generation) = 32),
-             origin TEXT NOT NULL,
-             expires_at INTEGER NOT NULL
-         ) WITHOUT ROWID;
-         CREATE INDEX web_sessions_by_expiry ON web_sessions(expires_at);",
-    )?;
-    Ok(())
-}
 
 impl Store {
     pub(crate) fn prepare_web_sessions(&self, generation: &Digest, now: i64) -> Result<()> {

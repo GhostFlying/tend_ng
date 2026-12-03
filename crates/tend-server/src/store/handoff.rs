@@ -25,37 +25,6 @@ struct DeliveryReceipt {
     available: bool,
 }
 
-pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "ALTER TABLE runners ADD COLUMN protocol INTEGER NOT NULL DEFAULT 1;
-         ALTER TABLE tasks ADD COLUMN handoff TEXT;
-         CREATE TABLE runner_replacements (
-            predecessor TEXT PRIMARY KEY REFERENCES runners(id),
-            successor TEXT NOT NULL REFERENCES runners(id), drained_at INTEGER, retired_at INTEGER
-         );
-         CREATE INDEX replacement_successor ON runner_replacements(successor);
-         CREATE TABLE handoff_roots (root_id TEXT PRIMARY KEY REFERENCES issues(id), runner_id TEXT NOT NULL REFERENCES runners(id));
-         CREATE TABLE runner_handoff_proofs (id TEXT PRIMARY KEY, predecessor TEXT NOT NULL, proof TEXT NOT NULL);",
-    )?;
-    Ok(())
-}
-
-pub fn migrate_slot_budget(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "ALTER TABLE runner_replacements ADD COLUMN slot_budget INTEGER NOT NULL DEFAULT 0;
-         ALTER TABLE runner_replacements ADD COLUMN occupied_slots INTEGER NOT NULL DEFAULT 0;
-         UPDATE runner_replacements SET slot_budget = coalesce((
-             SELECT json_extract(profile, '$.slot_limit') FROM runners WHERE id = predecessor
-         ), 0);
-         UPDATE runner_replacements SET occupied_slots = slot_budget;
-         CREATE VIEW runner_handoff_limits AS
-           SELECT successor, min(slot_budget - occupied_slots) AS limit_slots
-           FROM runner_replacements WHERE drained_at IS NULL AND retired_at IS NULL
-           GROUP BY successor;",
-    )?;
-    Ok(())
-}
-
 pub fn note_drain_slots(db: &Connection, runner: &str, occupied: u32) -> Result<()> {
     // A fenced predecessor cannot reserve a new Run. Replayed or older
     // snapshots cannot take slots back from the successor.
@@ -767,35 +736,6 @@ mod budget_tests {
         assert!(store.retire_runner("old", Path::new("."))?);
         assert!(store.replace_runner("old", "new", None)?.is_some());
         assert!(store.replace_runner("new", "third", None)?.is_some());
-        Ok(())
-    }
-
-    #[test]
-    fn legacy_budget_migration_reserves_unknown_occupancy() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch(
-            "CREATE TABLE runners(id TEXT, profile TEXT);
-             CREATE TABLE runner_replacements(predecessor TEXT, successor TEXT, drained_at INTEGER, retired_at INTEGER);
-             INSERT INTO runners VALUES ('old', '{\"slot_limit\":3}'), ('prior', '{\"slot_limit\":4}');
-             INSERT INTO runner_replacements VALUES ('old','new',NULL,NULL), ('prior','old',1,2);",
-        )?;
-        migrate_slot_budget(&db)?;
-        assert_eq!(
-            db.query_row(
-                "SELECT slot_budget, occupied_slots FROM runner_replacements WHERE predecessor = 'old'",
-                [],
-                |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)),
-            )?,
-            (3, 3)
-        );
-        assert_eq!(
-            db.query_row(
-                "SELECT successor, limit_slots FROM runner_handoff_limits",
-                [],
-                |row| { Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)) }
-            )?,
-            ("new".to_owned(), 0)
-        );
         Ok(())
     }
 }

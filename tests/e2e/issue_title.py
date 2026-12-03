@@ -368,45 +368,21 @@ def exercise_budget(f, *, full):
         assert f.history(issue)["changes"] == history
 
 
-def mixed_versions(f, legacy_server, legacy_runner):
-    if legacy_server:
-        with f.start_server(legacy_server), f.run():
-            f.owners_ready()
-            message = f.send(sample.LEGACY)
-            before = f.read("new-worker-False.json")
-            wait_for(lambda: f.cli("issue", "read", before["issue_id"]),
-                     lambda issue: issue["issue_state"] == "closed")
-            f.settled_router(message)
-            f.cli("issue", "rename", before["issue_id"], "Unsupported", error="HTTP 404")
-            assert f.sql("SELECT id FROM local_work_operations WHERE json_extract(operation, '$.action.kind') = 'rename_issue'",
-                         database="runner") == []
-        f.gate("expect-rename")
-        with f.start_server(), f.run():
-            # Wait for ordered negotiation on the pre-upgrade Runner database.
-            wait_for(lambda: f.sql("SELECT name FROM local_server_features", database="runner"),
-                     lambda rows: rows == [("issue_rename",)])
-            f.send(sample.LEGACY)
-            after = f.read("new-worker-True.json")
-            wait_for(lambda: f.title(after["issue_id"]), lambda title: title == "Renamed after Server upgrade")
-            assert f.title(before["issue_id"]) == "Compatibility fixture"
-            assert f.history(before["issue_id"]) == {"changes": []}
-            assert len(f.history(after["issue_id"])["changes"]) == 1
-        (f.root / "expect-rename").unlink()
-    if legacy_runner:
-        f.gate("old-runner")
-        with f.start_server(), f.run(binary=legacy_runner):
-            f.owners_ready()
-            f.send(sample.LEGACY)
-            old = f.read("legacy-worker-False.json")
-            wait_for(lambda: f.cli("issue", "read", old["issue_id"]),
-                     lambda issue: issue["issue_state"] == "closed")
-            assert f.title(old["issue_id"]) == "Compatibility fixture"
-            assert f.history(old["issue_id"]) == {"changes": []}
+def old_runner(f, legacy_runner):
+    f.gate("old-runner")
+    with f.start_server(), f.run(binary=legacy_runner):
+        f.owners_ready()
+        f.send(sample.LEGACY)
+        old = f.read("legacy-worker-False.json")
+        wait_for(lambda: f.cli("issue", "read", old["issue_id"]),
+                 lambda issue: issue["issue_state"] == "closed")
+        assert f.title(old["issue_id"]) == "Compatibility fixture"
+        assert f.history(old["issue_id"]) == {"changes": []}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("server", "cli", "runner", "--legacy-server", "--legacy-runner"):
+    for name in ("server", "cli", "runner", "--legacy-runner"):
         parser.add_argument(name, type=lambda path: Path(path).resolve())
     parser.add_argument("--web", action="store_true")
     args = parser.parse_args()
@@ -418,13 +394,9 @@ def main():
             exercise_budget(Fixture(args, Path(tmp)), full=full)
         scope = "full reconciliation" if full else "incremental sync"
         print(f"PASS rejected oversized title and ordered split records through {scope}")
-    if args.legacy_server:
-        with tempfile.TemporaryDirectory(prefix="tend-issue-title-old-server-") as tmp:
-            mixed_versions(Fixture(args, Path(tmp)), args.legacy_server, None)
-        print("PASS new Runner with the old Server and the same ledger across Server upgrade")
     if args.legacy_runner:
         with tempfile.TemporaryDirectory(prefix="tend-issue-title-old-runner-") as tmp:
-            mixed_versions(Fixture(args, Path(tmp)), None, args.legacy_runner)
+            old_runner(Fixture(args, Path(tmp)), args.legacy_runner)
         print("PASS old Runner with the new Server, without Issue rename")
 
 

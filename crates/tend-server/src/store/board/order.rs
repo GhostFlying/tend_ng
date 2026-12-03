@@ -20,47 +20,6 @@ pub(super) const BOARD_KEYS: &str = "WITH keys AS (
             SELECT 1 FROM chat_messages m WHERE m.seq = i.source_seq AND m.chat_id = ?5))
 )";
 
-pub(crate) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "ALTER TABLE issues ADD COLUMN board_stage TEXT;
-         ALTER TABLE issues ADD COLUMN board_entered_at INTEGER;
-         ALTER TABLE issues ADD COLUMN board_ready_at INTEGER;
-         ALTER TABLE issues ADD COLUMN board_entry_key INTEGER
-             GENERATED ALWAYS AS (COALESCE(board_entered_at, 0)) VIRTUAL;
-         DROP INDEX pending_issue_inputs;
-         CREATE INDEX pending_issue_inputs ON issue_inputs(task_id, wake_at) WHERE run_id IS NULL;",
-    )?;
-    db.execute_batch(
-        "CREATE INDEX board_entry_order ON issues(board_entry_key DESC, id DESC);
-         CREATE INDEX board_deadline_order ON issues(board_ready_at DESC, id DESC)
-             WHERE board_ready_at IS NOT NULL;",
-    )?;
-    Ok(())
-}
-
-pub(crate) fn reconcile_legacy(db: &Connection) -> Result<()> {
-    // Seed rows predating the projection and repair stages whose predicates
-    // changed. Run after all source tables and columns have been migrated.
-    let now = now(db)?;
-    let mut after = String::new();
-    loop {
-        let batch = db
-            .prepare_cached(
-                "SELECT id FROM issues WHERE id > ?1
-                 AND (board_stage IS NULL OR board_stage IN ('todo', 'waiting'))
-                 ORDER BY id LIMIT 128",
-            )?
-            .query_map([&after], |row| Ok((row.get::<_, String>(0)?, false)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let Some((last, _)) = batch.last() else {
-            break;
-        };
-        after.clone_from(last);
-        project(db, &batch, now, EntryClock::Legacy)?;
-    }
-    Ok(())
-}
-
 // Install only after the main schema is ready. The dirty set is in memory on
 // each connection, participates in the surrounding transaction and is empty
 // again after either commit or rollback. None of these triggers write to WAL.
@@ -137,7 +96,7 @@ pub(crate) fn refresh(tx: &Transaction<'_>) -> Result<()> {
 pub(crate) fn record_reopen(db: &Connection, issue: String) -> Result<()> {
     // Preserve this Issue's new entry even if the same receipt batch stops
     // the Run and closes it again. Other cards are projected only at commit.
-    project(db, &[(issue, false)], now(db)?, EntryClock::Business)
+    project(db, &[(issue, false)], now(db)?)
 }
 
 fn refresh_using(
@@ -158,7 +117,7 @@ fn refresh_using(
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !affected.is_empty() {
-        project(tx, &affected, clock()?, EntryClock::Business)?;
+        project(tx, &affected, clock()?)?;
         tx.execute("DELETE FROM temp.board_dirty", [])?;
     }
     Ok(())
@@ -191,17 +150,7 @@ fn stage_key(stage: BoardStage) -> &'static str {
     }
 }
 
-enum EntryClock {
-    Business,
-    Legacy,
-}
-
-fn project(
-    db: &Connection,
-    affected: &[(String, bool)],
-    now: i64,
-    entry_clock: EntryClock,
-) -> Result<()> {
+fn project(db: &Connection, affected: &[(String, bool)], now: i64) -> Result<()> {
     let ids = serde_json::to_string(&affected.iter().map(|(id, _)| id).collect::<Vec<_>>())?;
     let mut progress = read_progress(db, &ids)?;
     let attentions = read_attentions(db, &ids)?;
@@ -239,12 +188,7 @@ fn project(
         };
         let effective_entry = matured.or(entered);
         let next_entry = if *created || effective_stage.is_some_and(|prior| prior != stage) {
-            // A corrected historical stage has no proven entry time. The old
-            // time belonged to another stage, and upgrade time is not evidence.
-            match entry_clock {
-                EntryClock::Business => Some(now),
-                EntryClock::Legacy => None,
-            }
+            Some(now)
         } else {
             effective_entry
         };
@@ -255,21 +199,6 @@ fn project(
             update.execute(params![id, stage, next_entry, next_deadline])?;
         }
     }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn remove_projection_schema(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "DROP INDEX board_entry_order;
-         DROP INDEX board_deadline_order;
-         ALTER TABLE issues DROP COLUMN board_entry_key;
-         ALTER TABLE issues DROP COLUMN board_ready_at;
-         ALTER TABLE issues DROP COLUMN board_entered_at;
-         ALTER TABLE issues DROP COLUMN board_stage;
-         DROP INDEX pending_issue_inputs;
-         CREATE INDEX pending_issue_inputs ON issue_inputs(task_id) WHERE run_id IS NULL;",
-    )?;
     Ok(())
 }
 

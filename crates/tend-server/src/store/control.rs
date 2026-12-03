@@ -12,21 +12,6 @@ pub enum ResultState<T> {
     Missing,
 }
 
-pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE task_controls (
-            id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
-            assignment_id TEXT REFERENCES runner_assignments(id), run_id TEXT,
-            action TEXT NOT NULL, state TEXT NOT NULL
-         );
-         CREATE INDEX task_controls_pending ON task_controls(assignment_id) WHERE state = 'pending';
-         CREATE TABLE issue_transitions (
-            id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), state TEXT NOT NULL, reason TEXT NOT NULL
-         );",
-    )?;
-    Ok(())
-}
-
 fn state(db: &Connection, id: &str) -> Result<Option<(ControlView, String)>> {
     Ok(db
         .query_row(

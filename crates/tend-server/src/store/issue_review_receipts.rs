@@ -5,23 +5,6 @@ use protocol::{
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    for (table, column) in [
-        ("codebase_comment_batches", "receipt_batch_key"),
-        ("issue_inputs", "review_comment_batch_key"),
-    ] {
-        let present = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
-            (table, column),
-            |row| row.get::<_, bool>(0),
-        )?;
-        if !present {
-            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
-        }
-    }
-    Ok(())
-}
-
 // Each legacy input keeps its own evidence before a later barrier can clear
 // the old wake or stamp a shared flush on inputs that were already available.
 const BATCH_KEY: &str = "coalesce(i.review_comment_batch_key, 'window:' || i.wake_at,

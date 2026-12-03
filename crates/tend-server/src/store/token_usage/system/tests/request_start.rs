@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn feishu_legacy_request_start_fixture() -> Result<()> {
+fn feishu_request_start_fixture() -> Result<()> {
     let file = Fixture::new()?;
     let mut store = Store::initialize(&file.file())?;
     let day0 = chrono::DateTime::parse_from_rfc3339("2026-11-23T16:00:00Z")?.to_utc();
@@ -35,20 +35,12 @@ fn feishu_legacy_request_start_fixture() -> Result<()> {
             store.record_agent_response(&id, &id, "turn", request);
         }
     }
-    // Export the pre-feature shape for the isolated Server/CLI migration
-    // fixture. The application owns the backfill and all aggregation.
+    // CLI coverage opens a private copy of the committed, undated requests.
     let initial = root_page(&store)?;
     assert_eq!(initial["total"]["reported_requests"], 184);
     assert_eq!(initial["total"]["total_tokens"]["tokens"], "184000");
     assert_eq!(initial["total"]["models"].as_array().unwrap().len(), 2);
     if let Some(dest) = std::env::var_os("TEND_REQUEST_START_FIXTURE_DB") {
-        store.db.execute_batch(
-            "DROP TABLE token_feishu_rejected_native_keys;
-             ALTER TABLE token_feishu_attempt_launch DROP COLUMN turn_sent_ms;
-             ALTER TABLE token_feishu_attempt_launch DROP COLUMN turn_completed;
-             DROP INDEX token_agent_attempts_turn;
-             PRAGMA user_version=62;",
-        )?;
         store
             .db
             .execute("VACUUM INTO ?1", [Path::new(&dest).to_str().unwrap()])?;

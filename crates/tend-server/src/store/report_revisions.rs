@@ -4,27 +4,6 @@ use protocol::{BackfillReportRevision, ReportRevisionReceipt, valid_id};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::fmt;
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE report_revisions (
-             previous_report_id TEXT NOT NULL PRIMARY KEY REFERENCES issue_reports(id),
-             report_id TEXT NOT NULL UNIQUE REFERENCES issue_reports(id),
-             previous_message_id TEXT NOT NULL REFERENCES issue_report_publications(message_id),
-             message_id TEXT NOT NULL REFERENCES issue_report_publications(message_id),
-             CHECK (previous_report_id != report_id AND previous_message_id != message_id)
-         );
-         CREATE TABLE report_revision_receipts (
-             operation_id TEXT NOT NULL PRIMARY KEY,
-             previous_report_id TEXT NOT NULL REFERENCES report_revisions(previous_report_id),
-             created INTEGER NOT NULL CHECK (created IN (0, 1))
-         );
-         CREATE INDEX report_proposal_candidates
-           ON runner_operations(json_extract(operation, '$.action.proposal.report_id'))
-           WHERE json_extract(operation, '$.action.kind') = 'ask_attention';",
-    )?;
-    Ok(())
-}
-
 #[derive(Debug)]
 pub enum Rejection {
     Invalid(&'static str),
@@ -321,7 +300,7 @@ mod tests {
     };
 
     #[test]
-    fn report_revision_migrates_and_replays_under_real_writer_contention() -> Result<()> {
+    fn report_revision_persists_and_replays_under_real_writer_contention() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("tend-report-revision-{}", protocol::new_id()));
         fs::create_dir(&dir)?;
         struct Cleanup(std::path::PathBuf);
@@ -333,26 +312,8 @@ mod tests {
         let _cleanup = Cleanup(dir.clone());
         let path = dir.join("server.sqlite");
         let original = Store::initialize(&path)?;
-        // Restore the pre-feature schema and seed an existing v26 publication.
-        crate::store::discussion::remove_quick_handoff_and_title_schema(&original.db)?;
-        super::super::board::remove_projection_schema(&original.db)?;
-        crate::store::remove_token_usage_schema(&original.db)?;
-        super::super::pull::restore_legacy_schema(&original.db)?;
         original.db.execute_batch(
-            "DROP TABLE discussion_handoffs;
-         DROP TABLE discussion_drafts;
-         DROP TABLE discussion_references;
-         DROP TABLE discussions;
-         DROP TABLE web_sessions;
-             DROP VIEW runner_handoff_limits;
-             ALTER TABLE runner_replacements DROP COLUMN occupied_slots;
-             ALTER TABLE runner_replacements DROP COLUMN slot_budget;
-             DROP TABLE issue_attention_replies;
-             DROP TABLE report_revision_receipts;
-             DROP TABLE report_revisions;
-             DROP INDEX report_proposal_candidates;
-             PRAGMA user_version = 26;
-             INSERT INTO chat_messages (seq, id, chat_id, text, operation_id) VALUES
+            "INSERT INTO chat_messages (seq, id, chat_id, text, operation_id) VALUES
                  (1, 'request', 'main', 'Synthetic request', 'send');
              INSERT INTO chat_messages (id, chat_id, text, reply_to) VALUES
                  ('old-message', 'main', 'Old report', 'request'),

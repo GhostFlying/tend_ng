@@ -7,38 +7,6 @@ use protocol::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "ALTER TABLE tasks ADD COLUMN workspace_key TEXT;
-         CREATE TABLE external_facts (
-             id TEXT PRIMARY KEY, url TEXT NOT NULL REFERENCES github_pulls(url),
-             fact TEXT NOT NULL, error TEXT, observed_at INTEGER NOT NULL DEFAULT (unixepoch())
-         );
-         CREATE TABLE external_latest (
-             url TEXT NOT NULL REFERENCES github_pulls(url), stream TEXT NOT NULL,
-             fact_id TEXT NOT NULL REFERENCES external_facts(id), PRIMARY KEY(url, stream)
-         );
-         CREATE TABLE external_watches (
-             id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id),
-             task_id TEXT NOT NULL REFERENCES tasks(id), url TEXT NOT NULL REFERENCES github_pulls(url),
-             condition TEXT NOT NULL, mode TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'active'
-         );
-         CREATE INDEX external_active ON external_watches(url) WHERE state = 'active';
-         CREATE INDEX external_task ON external_watches(task_id);
-         CREATE TABLE external_batches (
-             task_id TEXT PRIMARY KEY REFERENCES tasks(id), due_at INTEGER NOT NULL
-         );
-         CREATE INDEX external_batches_due ON external_batches(due_at);
-         CREATE TABLE external_deliveries (
-             id TEXT PRIMARY KEY, watch_id TEXT NOT NULL REFERENCES external_watches(id),
-             fact_id TEXT NOT NULL REFERENCES external_facts(id), released_at INTEGER,
-             UNIQUE(watch_id, fact_id)
-         );
-         CREATE INDEX external_undelivered ON external_deliveries(watch_id) WHERE released_at IS NULL;"
-    )?;
-    Ok(())
-}
-
 struct Watch {
     id: String,
     task: String,

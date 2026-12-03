@@ -11,24 +11,6 @@ pub(super) fn complete_file(path: &std::path::Path, bytes: u64) -> std::io::Resu
     }
 }
 
-pub fn create_tables(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE artifacts (
-             id TEXT PRIMARY KEY REFERENCES runner_operations(id),
-             issue_id TEXT NOT NULL REFERENCES issues(id),
-             task_id TEXT NOT NULL REFERENCES tasks(id),
-             runner_id TEXT NOT NULL REFERENCES runners(id),
-             name TEXT NOT NULL,
-             bytes INTEGER NOT NULL,
-             available INTEGER NOT NULL DEFAULT 0,
-             published INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE INDEX artifacts_by_issue ON artifacts(issue_id);
-         CREATE INDEX pending_artifacts ON artifacts(runner_id) WHERE available = 0;",
-    )?;
-    Ok(())
-}
-
 // Replacement registration verifies the same host and workspace root. Follow
 // only the uploader's predecessor chain, including generations already retired.
 const PRODUCERS: &str = "WITH RECURSIVE producers(id) AS (

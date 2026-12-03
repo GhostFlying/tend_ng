@@ -18,11 +18,6 @@ use std::{
 const STAGE_BATCH: usize = 128;
 const DIRTY_BATCH: i64 = 32;
 
-pub(in crate::store) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("rebuild.sql"))?;
-    Ok(())
-}
-
 pub(in crate::store) fn abandon(db: &Connection) -> Result<()> {
     db.execute(
         "UPDATE token_rebuild_state SET collecting = 0 WHERE id = 1 AND collecting",

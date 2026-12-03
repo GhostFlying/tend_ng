@@ -2,47 +2,6 @@ use anyhow::Result;
 use protocol::{IssueInputReceipt, IssueInputReceiptState, IssueInputReceipts};
 use rusqlite::Connection;
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    for (column, kind) in [
-        ("message_batch_id", "TEXT"),
-        ("message_due_at", "INTEGER"),
-        ("message_source_issue", "TEXT"),
-    ] {
-        let present = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('issue_inputs') WHERE name = ?1)",
-            [column],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if !present {
-            db.execute_batch(&format!(
-                "ALTER TABLE issue_inputs ADD COLUMN {column} {kind}"
-            ))?;
-        }
-    }
-    db.execute_batch(
-        "-- An unreleased wake still proves its cohort. Do not reconstruct
-         -- cleared deadlines from flush IDs, which can span many input types.
-         WITH receipts AS MATERIALIZED (
-             SELECT p.id, p.wake_at, m.issue_id,
-                    coalesce(min(p.message_batch_id) OVER cohort, min(p.id) OVER cohort) AS batch
-             FROM issue_inputs p INDEXED BY due_child_windows
-             JOIN issue_messages m ON m.id = p.payload->'message'->>'id'
-                 AND m.issue_id = p.payload->>'child_issue_id'
-             WHERE p.run_id IS NULL AND p.wake_at IS NOT NULL
-               AND p.payload->>'kind' = 'issue_message'
-             WINDOW cohort AS (PARTITION BY p.task_id, p.wake_at)
-         )
-         UPDATE issue_inputs AS p SET (message_batch_id, message_due_at, message_source_issue) = (
-             SELECT batch, wake_at, issue_id FROM receipts WHERE id = p.id
-         ) WHERE p.id IN (SELECT id FROM receipts) AND p.message_batch_id IS NULL;
-
-         CREATE INDEX IF NOT EXISTS pending_message_receipts
-             ON issue_inputs(message_source_issue)
-             WHERE run_id IS NULL AND message_batch_id IS NOT NULL;",
-    )?;
-    Ok(())
-}
-
 pub(super) fn record(db: &Connection, input: &str, source: &str) -> Result<()> {
     // The scheduler has selected its real window. Stamp the resulting
     // receipt without changing the wake, intake order or flush membership.

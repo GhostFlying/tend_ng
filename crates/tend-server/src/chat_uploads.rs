@@ -10,19 +10,6 @@ use std::{
     path::Path,
 };
 
-pub fn create_tables(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS chat_uploads (
-             id TEXT PRIMARY KEY, name TEXT NOT NULL, bytes INTEGER NOT NULL,
-             sha256 TEXT NOT NULL);
-         CREATE TABLE IF NOT EXISTS chat_message_uploads (
-             message_seq INTEGER NOT NULL REFERENCES chat_messages(seq),
-             position INTEGER NOT NULL, upload_id TEXT NOT NULL REFERENCES chat_uploads(id),
-             PRIMARY KEY(message_seq, position), UNIQUE(message_seq, upload_id));",
-    )?;
-    Ok(())
-}
-
 pub fn valid_name(name: &str) -> bool {
     !name.trim().is_empty()
         && name.len() <= 255
@@ -205,9 +192,10 @@ mod tests {
     #[test]
     fn retry_keeps_original_bytes_and_rejects_partial_or_changed_uploads() -> Result<()> {
         let root = std::env::temp_dir().join(format!("tend-chat-upload-{}", protocol::new_id()));
-        let db = Connection::open_in_memory()?;
-        create_tables(&db)?;
-        db.execute_batch("CREATE TABLE artifacts(id TEXT PRIMARY KEY)")?;
+        fs::create_dir(&root)?;
+        let path = root.join("fixture.sqlite");
+        crate::store::Store::initialize(&path)?;
+        let db = Connection::open(&path)?;
         let key = "test";
         let mut input: &[u8] = b"short";
         assert!(write(&db, &root, key, "notes.txt", &mut input, Some(100)).is_err());

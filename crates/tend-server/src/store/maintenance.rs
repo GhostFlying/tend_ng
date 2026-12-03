@@ -9,43 +9,6 @@ pub(super) const STALL_AFTER: i64 = 30 * 60;
 const BATCH: i64 = 32;
 const PAGE: usize = 24;
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS maintenance_cases (
-            seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
-            kind TEXT NOT NULL, subject TEXT NOT NULL, status TEXT NOT NULL,
-            first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, changed_at INTEGER NOT NULL,
-            revision INTEGER NOT NULL, ignored_revision INTEGER,
-            fault TEXT NOT NULL, followup TEXT,
-            UNIQUE(kind,subject)
-         );
-         CREATE INDEX IF NOT EXISTS maintenance_cases_pending ON maintenance_cases(kind, subject)
-            WHERE status!='recovered';
-         CREATE INDEX IF NOT EXISTS maintenance_cases_active ON maintenance_cases(seq)
-            WHERE status='active' AND ignored_revision IS NOT revision;
-         CREATE INDEX IF NOT EXISTS maintenance_cases_history ON maintenance_cases(seq)
-            WHERE status!='active' AND ignored_revision IS NOT revision;
-         CREATE INDEX IF NOT EXISTS maintenance_cases_ignored ON maintenance_cases(seq)
-            WHERE ignored_revision=revision;
-         CREATE TABLE IF NOT EXISTS maintenance_scan_progress (
-            owner TEXT PRIMARY KEY REFERENCES feishu_scan(owner),
-            advanced_at INTEGER, completed_through INTEGER, completed_at INTEGER
-         );
-         CREATE TABLE IF NOT EXISTS maintenance_default_discussions (
-            case_id TEXT NOT NULL REFERENCES maintenance_cases(id),
-            revision INTEGER NOT NULL,
-            chat_id TEXT NOT NULL UNIQUE REFERENCES discussions(chat_id),
-            PRIMARY KEY(case_id,revision)
-         );
-         CREATE TABLE IF NOT EXISTS maintenance_notes (
-            case_id TEXT NOT NULL REFERENCES maintenance_cases(id), revision INTEGER NOT NULL,
-            chat_id TEXT NOT NULL, message_id TEXT NOT NULL UNIQUE REFERENCES chat_messages(id),
-            PRIMARY KEY(case_id,revision,chat_id)
-         );",
-    )?;
-    Ok(())
-}
-
 const SCAN: &str = "feishu_scan_stalled";
 const TASK: &str = "task_execution_failed";
 const COLUMNS: &str = "id,kind,status,first_seen,last_seen,changed_at,revision,

@@ -4,18 +4,6 @@ use protocol::WorkOperation;
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE issue_reviews (
-            operation_id TEXT PRIMARY KEY REFERENCES runner_operations(id),
-            issue_id TEXT NOT NULL REFERENCES issues(id),
-            run_id TEXT NOT NULL REFERENCES task_runs(id)
-         );
-         CREATE INDEX issue_reviews_by_issue ON issue_reviews(issue_id);",
-    )?;
-    Ok(())
-}
-
 pub fn record(db: &Connection, issue: &str, operation: &WorkOperation) -> Result<()> {
     db.execute(
         "INSERT INTO issue_reviews VALUES (?1, ?2, ?3)",

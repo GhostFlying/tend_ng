@@ -3,30 +3,6 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
-pub(in crate::store) fn migrate_additional_work(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS router_category_choices (
-            input_seq INTEGER PRIMARY KEY REFERENCES router_inputs(seq) ON DELETE CASCADE,
-            choices TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS additional_work_claims (
-            seq INTEGER PRIMARY KEY,
-            child_issue_id TEXT NOT NULL UNIQUE REFERENCES issues(id),
-            parent_issue_id TEXT NOT NULL REFERENCES issues(id),
-            operation_id TEXT NOT NULL UNIQUE REFERENCES runner_operations(id),
-            assignment_id TEXT NOT NULL REFERENCES runner_assignments(id),
-            previous_category TEXT NOT NULL,
-            new_category TEXT NOT NULL,
-            claimed_at INTEGER NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS additional_work_claims_time
-           ON additional_work_claims(claimed_at, seq);",
-    )?;
-    // Older ordinary delegations do not preserve an explicit scope-change
-    // attribution. Do not infer one from titles, tiers or current ownership.
-    Ok(())
-}
-
 pub(in crate::store) fn record_additional_claim(
     db: &Connection,
     task: &str,

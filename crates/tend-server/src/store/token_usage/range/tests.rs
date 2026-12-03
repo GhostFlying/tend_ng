@@ -418,7 +418,7 @@ fn sql_plans_seek_on_the_time_and_issue_indexes() -> Result<()> {
 }
 
 #[test]
-fn branch_agent_time_cache_migrates_and_tracks_both_ledgers() -> Result<()> {
+fn branch_agent_time_cache_survives_reopen_and_tracks_both_ledgers() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut store = Store::initialize(&fixture.file())?;
     base(&store.db)?;
@@ -487,17 +487,6 @@ fn branch_agent_time_cache_migrates_and_tracks_both_ledgers() -> Result<()> {
     assert_eq!(borrowed(&store)?, Some(milli));
     assert_eq!(branch_count(&store)?, Some(1));
 
-    // Preserve the original schema-61 ledger and amputate only the new
-    // cache schema, as a preexisting candidate DB would appear to migration.
-    store.db.execute_batch(
-        "DROP TRIGGER token_request_bind_agent_occurrence;
-         DROP TRIGGER token_agent_occurrence_insert;
-         DROP TRIGGER token_agent_occurrence_update;
-         DROP TRIGGER token_agent_occurrence_delete;
-         DROP INDEX token_requests_run_agent_occurrence;
-         ALTER TABLE token_requests DROP COLUMN agent_occurrence_ms;
-         PRAGMA user_version = 61;",
-    )?;
     drop(store);
     let mut store = Store::initialize(&fixture.file())?;
     assert_eq!(borrowed(&store)?, Some(milli));

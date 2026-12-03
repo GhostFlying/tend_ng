@@ -1,4 +1,4 @@
-"""Upgrade real v22/v23 databases and check permanent Issue numbering through Server and CLI."""
+"""Check permanent Issue numbering through Server and CLI."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -46,7 +46,6 @@ def legacy_inventory(root):
 
 
 def readback(db, expected):
-    assert db.execute("PRAGMA user_version").fetchone() == (31,)
     assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     assert number_map(db) == expected
 
@@ -106,44 +105,35 @@ def parallel_insert(path, expected):
     return expected + added
 
 
-def check_upgrade(root, legacy_server, version, args, env):
+def check_reopen(root, args, env):
     root.mkdir()
-    with server(legacy_server, root, env):
+    with server(args.server, root, env):
         pass
     inventory = legacy_inventory(root)
     expected = [(number, row[0]) for number, row in enumerate(inventory, 1)]
     path = root / "server.sqlite"
-    copies = [root / "copy-a", root / "copy-b"]
-    for copy in copies:
-        copy.mkdir()
-        with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(copy / path.name)) as dest:
-            assert source.execute("PRAGMA user_version").fetchone() == (version,)
-            source.backup(dest)
+    with server(args.server, root, env) as address:
+        with closing(sqlite3.connect(path)) as db:
+            readback(db, expected)
+            assert db.execute(
+                "SELECT id, title, state, parent_issue_id FROM issues ORDER BY rowid"
+            ).fetchall() == inventory
+            immutable(db, *expected[0])
+        for number, (issue, title, _, _) in enumerate(inventory, 1):
+            overview = get(address, env["TEND_TOKEN"], f"{ISSUE_PATH}/{number}/overview")
+            assert overview["id"] == issue
+            assert overview["title"] == title and overview["short_number"] == number
+            if number == 1:
+                assert overview["children"] == [
+                    {"id": inventory[-1][0], "title": "Closed child", "short_number": 4}
+                ]
 
-    for copy in copies:
-        with server(args.server, copy, env) as address:
-            with closing(sqlite3.connect(copy / path.name)) as db:
-                readback(db, expected)
-                assert db.execute(
-                    "SELECT id, title, state, parent_issue_id FROM issues ORDER BY rowid"
-                ).fetchall() == inventory
-                immutable(db, *expected[0])
-            for number, (issue, title, _, _) in enumerate(inventory, 1):
-                overview = get(address, env["TEND_TOKEN"], f"{ISSUE_PATH}/{number}/overview")
-                assert overview["id"] == issue
-                assert overview["title"] == title and overview["short_number"] == number
-                if number == 1:
-                    assert overview["children"] == [
-                        {"id": inventory[-1][0], "title": "Closed child", "short_number": 4}
-                    ]
-
-    # Exercise live Server writes after upgrading one copy, then restart it.
-    copy = copies[0]
-    with server(args.server, copy, env) as address:
+    # Exercise live writes against the persisted mappings, then restart.
+    with server(args.server, root, env) as address:
         connected = {**env, "TEND_URL": f"http://{address}"}
 
-        def cli(*words, binary=args.cli):
-            result = subprocess.run([binary, *words], env=connected, text=True,
+        def cli(*words):
+            result = subprocess.run([args.cli, *words], env=connected, text=True,
                                     capture_output=True, timeout=8)
             assert result.returncode == 0, result.stderr
             return json.loads(result.stdout)
@@ -172,21 +162,20 @@ def check_upgrade(root, legacy_server, version, args, env):
                 assert get(address, env["TEND_TOKEN"], f"{ISSUE_PATH}/{reference}{suffix}") == legacy
         for reference in ("99999", "0", "-1", "05", "%230", "%2305", "9223372036854775808"):
             get(address, env["TEND_TOKEN"], f"{ISSUE_PATH}/{reference}", status=404)
-        if args.v23_cli:
-            assert cli("issue", "read", issue, binary=args.v23_cli)["issue_id"] == issue
-            assert cli("issue", "messages", issue, binary=args.v23_cli)["messages"][0]["issue_id"] == issue
-
         cli("issue", "cancel", str(number), "Fixture cancellation", "cancel-short")
         assert cli("issue", "read", issue)["issue_state"] == "cancelled"
         cli("issue", "reopen", f"#{number}", "Fixture reopening", "reopen-short")
         restored = cli("issue", "read", issue)
         assert restored["issue_state"] == "open" and restored["short_number"] == number
-        expected = parallel_insert(copy / path.name, expected)
-    with server(args.server, copy, env) as address:
-        with closing(sqlite3.connect(copy / path.name)) as db:
+        expected = parallel_insert(path, expected)
+    with server(args.server, root, env) as address:
+        with closing(sqlite3.connect(path)) as db:
             readback(db, expected)
-        assert get(address, env["TEND_TOKEN"], f"{ISSUE_PATH}/{number}") == restored
-    print(f"PASS v{version} migration on two copies, restart, immutable mappings, "
+        assert get(address, env["TEND_TOKEN"], f"{ISSUE_PATH}/{number}") == get(
+            address, env["TEND_TOKEN"], f"{ISSUE_PATH}/{issue}")
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute("SELECT number FROM issue_short_numbers WHERE issue_id=?", (issue,)).fetchone() == (number,)
+    print("PASS persisted numbering, restart, immutable mappings, "
           f"{WRITERS} concurrent SQLite writers, and equivalent API/CLI paths")
 
 
@@ -194,15 +183,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for executable in ("server", "cli"):
         parser.add_argument(executable, type=lambda value: Path(value).resolve())
-    for executable in ("v22-server", "v23-server", "v23-cli"):
-        parser.add_argument(f"--{executable}", type=lambda value: Path(value).resolve(),
-                            required=executable.endswith("-server"))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tend-issue-short-numbers-") as directory:
         root = Path(directory)
         env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": "issue-short-number-fixture"}
-        for version, legacy_server in [(22, args.v22_server), (23, args.v23_server)]:
-            check_upgrade(root / f"v{version}", legacy_server, version, args, env)
+        check_reopen(root / "current", args, env)
 
 
 if __name__ == "__main__":

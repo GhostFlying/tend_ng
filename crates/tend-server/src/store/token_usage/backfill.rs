@@ -12,24 +12,6 @@ use serde_json::{Value, json};
 
 const PAGE: i64 = 100;
 
-pub(in crate::store) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("backfill.sql"))?;
-    Ok(())
-}
-
-pub(in crate::store) fn migrate_ambiguities(db: &Connection) -> Result<()> {
-    let mut sql = db.prepare(
-        "SELECT thread_id, turn_id FROM token_runs GROUP BY thread_id, turn_id HAVING count(*) > 1",
-    )?;
-    let ambiguous = sql
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (thread, turn) in ambiguous {
-        note_turn_ambiguity(db, &thread, &turn)?;
-    }
-    Ok(())
-}
-
 fn request(
     db: &Connection,
     key: Key<'_>,
@@ -688,30 +670,6 @@ pub(super) fn note_turn_ambiguity(db: &Connection, thread: &str, turn: &str) -> 
     )?
     .execute(params![thread, turn])?;
     Ok(true)
-}
-
-pub(in crate::store) fn migrate_occurrence_snapshot(
-    db: &Connection,
-    root_only: bool,
-) -> Result<()> {
-    // Migration fixtures may reset user_version on an otherwise current DB.
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('token_backfill_items')
-         WHERE name = 'occurrence_snapshot')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        db.execute_batch("ALTER TABLE token_backfill_items ADD COLUMN occurrence_snapshot TEXT")?;
-        if root_only {
-            // Before schema 48 an in-flight snapshot could only have root keys.
-            db.execute_batch(
-                "UPDATE token_backfill_items SET gap = 'child_reader_unsupported'
-                 WHERE state = 'pending' AND offset > 0",
-            )?;
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn pending_query(terminal: bool) -> String {

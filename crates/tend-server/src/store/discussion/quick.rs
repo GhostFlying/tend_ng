@@ -12,23 +12,6 @@ use serde_json::{Value, json};
 
 const PROMPT: &str = "Write the Main Chat handoff message for this standalone discussion. Use the whole relevant discussion within Tend's request boundary, using the saved history tool when earlier context is missing. Write directly to the Main Chat assistant: convey the user's established intent and final outcome as a standalone request, a conclusion to share, or a specific decision they want help with. Do not retell the discussion or use fixed headings or a form. Quote the user's relevant original words with their source message links. Convey the final decision or action plan, supporting evidence and the next step the user actually wants from Main Chat. For a sync-only request carry open items as context without requesting a decision. Include only reasons, actual constraints and unresolved choices necessary for the next step. Ignore unrelated last turns, examples, UI/button prompts and the act of transferring; none is a new goal or authorization. Distinguish the user's decisions from the assistant's suggestions and use only real user messages as evidence of authorization. Do not infer a target Issue or turn exploration, a report, or a request for help deciding into an instruction to implement. Where scope matters, state exactly what the user authorized and where it stops. Tend adds the reference list and authorization notice separately. Return only the natural-language message in the user's language, with no JSON, template, or code fence. An explicitly selected Feishu suggestion is substantive context even without a user prompt. Otherwise, if there is nothing substantive to carry over, return exactly TEND_NO_HANDOFF.";
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "ALTER TABLE discussion_drafts ADD COLUMN manual INTEGER NOT NULL DEFAULT 0
-           CHECK (manual IN (0, 1));
-         CREATE TABLE discussion_quick_handoffs (
-           operation_id TEXT PRIMARY KEY,
-           draft_id TEXT NOT NULL UNIQUE REFERENCES discussion_drafts(id),
-           references_snapshot TEXT NOT NULL,
-           generation INTEGER NOT NULL DEFAULT 1,
-           after_attempt INTEGER NOT NULL DEFAULT 0,
-           native_thread_id TEXT,
-           native_turn_frontier TEXT
-         );",
-    )?;
-    Ok(())
-}
-
 pub struct QuickInput {
     pub operation_id: String,
     pub after_attempt: i64,

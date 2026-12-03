@@ -5,41 +5,6 @@ use anyhow::Result;
 use protocol::{RequestMeter, RequestOccurrence, RequestStartSource};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-pub(in crate::store) fn migrate(db: &Connection) -> Result<()> {
-    for (column, sql) in [
-        (
-            "turn_sent_ms",
-            "ALTER TABLE token_feishu_attempt_launch ADD COLUMN turn_sent_ms INTEGER",
-        ),
-        (
-            "turn_completed",
-            "ALTER TABLE token_feishu_attempt_launch ADD COLUMN turn_completed INTEGER NOT NULL DEFAULT 0",
-        ),
-    ] {
-        let exists = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('token_feishu_attempt_launch') WHERE name=?1)",
-            [column],
-            |r| r.get::<_, bool>(0),
-        )?;
-        if !exists {
-            db.execute_batch(sql)?;
-        }
-    }
-    db.execute_batch(
-        "CREATE INDEX IF NOT EXISTS token_agent_attempts_turn
-         ON token_agent_attempts(thread, turn) WHERE turn IS NOT NULL;
-         CREATE TABLE IF NOT EXISTS token_feishu_rejected_native_keys (
-             attempt TEXT NOT NULL REFERENCES token_agent_attempts(id),
-             thread TEXT NOT NULL,
-             turn TEXT NOT NULL,
-             response TEXT NOT NULL,
-             native_ms INTEGER,
-             PRIMARY KEY (attempt, thread, turn, response)
-         ) WITHOUT ROWID;",
-    )?;
-    Ok(())
-}
-
 impl Store {
     pub(crate) fn record_feishu_turn_sent(&self, attempt: &str, millis: i64) -> Result<()> {
         if millis > 0 {

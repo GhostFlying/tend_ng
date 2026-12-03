@@ -6,64 +6,8 @@ use protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub fn create_tables(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "ALTER TABLE issues ADD COLUMN parent_issue_id TEXT REFERENCES issues(id);
-         ALTER TABLE tasks ADD COLUMN pinned_runner_id TEXT REFERENCES runners(id);
-         CREATE TABLE runner_operations (
-            id TEXT PRIMARY KEY,
-            runner_id TEXT NOT NULL REFERENCES runners(id),
-            operation TEXT NOT NULL
-         );
-         CREATE TABLE child_dispatches (
-            task_id TEXT PRIMARY KEY REFERENCES tasks(id),
-            operation_id TEXT NOT NULL UNIQUE REFERENCES runner_operations(id)
-         );
-         CREATE TABLE issue_inputs (
-            id TEXT PRIMARY KEY,
-            assignment_id TEXT NOT NULL REFERENCES runner_assignments(id),
-            payload TEXT NOT NULL,
-            run_id TEXT REFERENCES task_runs(id)
-         );
-         CREATE INDEX pending_issue_inputs ON issue_inputs(assignment_id) WHERE run_id IS NULL;",
-    )?;
-    Ok(())
-}
-
-pub(super) fn migrate_input_targets(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "ALTER TABLE tasks ADD COLUMN pinned_agent_id TEXT;
-         ALTER TABLE tasks ADD COLUMN previous_task_id TEXT REFERENCES tasks(id);
-         CREATE INDEX tasks_by_issue ON tasks(issue_id);
-         ALTER TABLE issue_inputs RENAME TO old_issue_inputs;
-         CREATE TABLE issue_inputs (
-            id TEXT PRIMARY KEY,
-            task_id TEXT NOT NULL REFERENCES tasks(id),
-            payload TEXT NOT NULL,
-            run_id TEXT REFERENCES task_runs(id)
-         );
-         INSERT INTO issue_inputs(id, task_id, payload, run_id)
-         SELECT o.id, a.task_id, o.payload, o.run_id FROM old_issue_inputs o
-         JOIN runner_assignments a ON a.id = o.assignment_id ORDER BY o.rowid;
-         DROP TABLE old_issue_inputs;
-         CREATE INDEX pending_issue_inputs ON issue_inputs(task_id) WHERE run_id IS NULL;",
-    )?;
-    Ok(())
-}
-
 const CHILD_WINDOW_MS: i64 = 300_000;
 const NOW_MS: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
-
-pub(super) fn migrate_continuity(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "ALTER TABLE issue_inputs ADD COLUMN wake_at INTEGER;
-         CREATE INDEX pending_child_windows ON issue_inputs(task_id, wake_at)
-           WHERE run_id IS NULL AND wake_at IS NOT NULL;
-         CREATE INDEX due_child_windows ON issue_inputs(wake_at, task_id)
-           WHERE run_id IS NULL AND wake_at IS NOT NULL;",
-    )?;
-    Ok(())
-}
 
 pub fn apply(
     db: &Connection,

@@ -86,21 +86,10 @@ def run(args, root):
             " WHERE run_id=? AND response_id='pricing-180'",
             (run,),
         ).rowcount == 1
-        for table, column, base, condition, values in [
-            ("token_run_tallies", "tally", "$", "run_id=?", (run,)),
-            ("token_issue_rollups", "summary", "$.tally", "issue_id=?", (primary,)),
-            ("token_global_rollup", "summary", "$.tally", "id=1", ()),
-        ]:
-            keys = [f"{base}.known[{i}]" for i in (2, 3, 5)]
-            pairs = ", ".join(f"'{key}', json_extract({column}, '{key}')+1" for key in keys)
-            db.execute(
-                f"UPDATE {table} SET {column}=json_remove(json_set({column}, {pairs}), ?)"
-                f" WHERE {condition}", (f"{base}.model_usage", *values),
-            )
         original = ledger(db)
         assert len(original) == 422 and all(row[-1] is None for row in original)
-        db.execute("PRAGMA user_version=51")
     with server(args.server, root, env, **options):
+        cli("token-usage", "rebuild", "--all")
         issue = cli("issue", "token-usage", primary)
         overview = cli("token-usage", "overview")
         assert live["total"]["estimate"] == overview["total"]["estimate"]
@@ -123,8 +112,6 @@ def run(args, root):
         assert cli("issue", "token-usage", primary) == issue
         assert cli("token-usage", "overview") == overview
         with sqlite3.connect(db_file) as db:
-            # Later independent migrations may raise the current schema version.
-            assert db.execute("PRAGMA user_version").fetchone()[0] >= 52
             assert ledger(db) == original
             samples = db.execute(
                 "SELECT last FROM token_requests q JOIN token_runs r USING(run_id) "
@@ -153,7 +140,7 @@ def run(args, root):
                     },
                     "issue_deepseek": issue_model, "runner_deepseek": runner_model,
                     "issue_gpt": gpt, "issue_raw_counts": native,
-                    "post_migration_and_explicit_rebuild_agree": True,
+                    "restart_and_explicit_rebuild_agree": True,
                     "ledger_unchanged": True,
                     "mixed_field_replay_conflicts": 0,
                     "legacy_default_zero_counted_as_billed": False,

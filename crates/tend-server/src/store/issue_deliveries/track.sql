@@ -1,7 +1,7 @@
--- One write-side adapter for backfill and all live durable ingress. This is
+-- Track live durable ingress. This is
 -- installed on the same Store connections as the board's projection tracking.
 CREATE TEMP TABLE issue_delivery_intake (
-    kind TEXT, id TEXT, at_ms INTEGER, historical INTEGER NOT NULL
+    kind TEXT, id TEXT, at_ms INTEGER
 );
 CREATE TEMP TRIGGER issue_delivery_index_input AFTER INSERT ON issue_delivery_intake
 WHEN NEW.kind='input' BEGIN
@@ -11,8 +11,8 @@ WHEN NEW.kind='input' BEGIN
     INSERT INTO issue_delivery_inputs(input_id,entry_seq,source_issue,original_issue,forward_run,target_issue,
         enqueued_task,enqueued_assignment,enqueued_ms,batch_task,batch_key,due_ms,wake_ms)
     SELECT k.id,e.seq,k.source_issue,k.original_issue,k.forward_run,k.target_issue,
-        CASE WHEN NOT NEW.historical THEN k.task_id END,
-        CASE WHEN NOT NEW.historical THEN k.assignment_id END,
+        k.task_id,
+        k.assignment_id,
         NEW.at_ms,k.task_id,k.batch_key,k.wake_at,k.wake_at
     FROM issue_delivery_input_keys k JOIN issue_delivery_entries e
         ON e.kind=k.entry_kind AND e.source_key=k.source_key WHERE k.id=NEW.id
@@ -55,14 +55,14 @@ WHEN NEW.kind='steer' BEGIN
     DELETE FROM issue_delivery_intake;
 END;
 CREATE TEMP TRIGGER issue_delivery_input AFTER INSERT ON main.issue_inputs BEGIN
-    INSERT INTO issue_delivery_intake VALUES ('input',NEW.id,CAST(unixepoch('subsec')*1000 AS INTEGER),0);
+    INSERT INTO issue_delivery_intake VALUES ('input',NEW.id,CAST(unixepoch('subsec')*1000 AS INTEGER));
 END;
 CREATE TEMP TRIGGER issue_delivery_message AFTER INSERT ON main.issue_messages BEGIN
-    INSERT INTO issue_delivery_intake VALUES ('message',NEW.id,CAST(unixepoch('subsec')*1000 AS INTEGER),0);
+    INSERT INTO issue_delivery_intake VALUES ('message',NEW.id,CAST(unixepoch('subsec')*1000 AS INTEGER));
 END;
 CREATE TEMP TRIGGER issue_delivery_steer AFTER INSERT ON main.task_controls
 WHEN NEW.action->>'kind'='steer' BEGIN
-    INSERT INTO issue_delivery_intake VALUES ('steer',NEW.id,CAST(unixepoch('subsec')*1000 AS INTEGER),0);
+    INSERT INTO issue_delivery_intake VALUES ('steer',NEW.id,CAST(unixepoch('subsec')*1000 AS INTEGER));
 END;
 CREATE TEMP TRIGGER issue_delivery_input_window
 AFTER UPDATE OF wake_at,review_comment_batch_key ON main.issue_inputs
