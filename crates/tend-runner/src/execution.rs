@@ -649,8 +649,8 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
                     && run.assignment.role() == Some(protocol::AgentRole::Work);
                 input["delegation_decision"] = json!({
                     "enabled_work_categories": store.run_category_choices(&run.id)?,
-                    "category_guidance": protocol::IMPLEMENTATION_CHOICE_GUIDANCE,
-                    "selection_scope": "Use these enabled delegated Work categories and their deployment descriptions when choosing new work. No directory lookup is needed just to discover an ID. Use candidate lookup for current availability or a named configuration. Independent review is a separate action.",
+                    "category_guidance": protocol::CATEGORY_CHOICE_GUIDANCE,
+                    "selection_scope": "These are the only enabled delegated Work categories available for new work from this Run. Use candidate lookup only for current availability or a named configuration. Independent review is a separate action.",
                     "additional_work_guidance": "When scope grows, reassess the work yourself. Keep small additions toward the same outcome on this Task and native session. Delegate only genuinely new work with its own acceptance boundary when the current tier is unsuitable. Keep responsibility and the agreed endpoint on the original Task.",
                     "recording": can_mark_additional.then_some("For that new implementation work only, pass additional_work_reason to tend_delegate_work with the concrete difficulty and independent acceptance boundary. Omit it for ordinary splitting, review, retries or continuation."),
                 });
