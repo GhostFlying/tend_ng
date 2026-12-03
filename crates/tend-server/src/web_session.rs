@@ -342,6 +342,10 @@ fn web_route(method: &Method, url: &str) -> bool {
                 "ignore" | "discussions" | "handoff",
             ],
         ) => valid(id),
+        (Method::Get | Method::Post, ["feishu-suggestions", "name-rules"]) => true,
+        (Method::Post, ["feishu-suggestions", "name-rules", id, "remove"]) => {
+            id.parse::<i64>().is_ok_and(|i| i > 0)
+        }
         (Method::Get, ["feishu-suggestions"])
         | (Method::Post, ["feishu-suggestions", "sync" | "settings"]) => true,
         (

@@ -1178,6 +1178,14 @@ fn shared_review_room_requires_consistent_mr_and_thread_and_retries_keep_one_rec
 -> Result<()> {
     let (mut store, _) = setup()?;
     let chat = "oc_shared";
+    store
+        .add_name_rule(
+            "ou_owner",
+            serde_json::from_value(json!({"pattern":"[样例]"}))?,
+        )?
+        .unwrap();
+    store.board_group_info("ou_owner", chat, "[样例] 协作", Some(4))?;
+    assert!(store.feishu_chat_rule("ou_owner", chat)?.blocked);
     let a = review_binding(&mut store, "issue", 17, chat)?;
     let b = review_binding(&mut store, "child", 18, chat)?;
     let ambiguous = input("om_mixed", false, "review this", None);

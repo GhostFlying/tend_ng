@@ -157,7 +157,8 @@ const TIMER_WAIT_SCHEMA: i64 = 91;
 const BOARD_ROUTER_RECOVERY_SCHEMA: i64 = 92;
 const PERSONAL_FEISHU_SCHEMA: i64 = 93;
 const DISCUSSION_ACTIONS_SCHEMA: i64 = 94;
-pub(crate) const SCHEMA_VERSION: i64 = DISCUSSION_ACTIONS_SCHEMA;
+const FEISHU_NAME_RULES_SCHEMA: i64 = 95;
+pub(crate) const SCHEMA_VERSION: i64 = FEISHU_NAME_RULES_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -583,6 +584,9 @@ impl Store {
         }
         if version < DISCUSSION_ACTIONS_SCHEMA {
             discussion::migrate_actions(&tx)?;
+        }
+        if version < FEISHU_NAME_RULES_SCHEMA {
+            feishu::name_rules::migrate(&tx)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

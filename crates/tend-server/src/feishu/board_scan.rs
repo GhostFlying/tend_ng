@@ -5,16 +5,17 @@ use super::{
 use crate::store::feishu::board_scan::ScanPage;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::Instant,
 };
 
 // Feishu returns user_count as a decimal string. Missing or unavailable
 // membership leaves explicit mentions available and suspends ordinary work.
-pub(super) fn refresh_members(
+pub(super) fn refresh_group(
     store: &mut Store,
     reader: &Reader,
     chat: &str,
+    name_hint: &str,
 ) -> Result<bool, ScanError> {
     // Serialize membership samples from the scanner and the claim worker so
     // a slower, earlier response cannot overwrite a newer crossing.
@@ -22,23 +23,40 @@ pub(super) fn refresh_members(
     let _sample = MEMBERSHIP.lock().map_err(|_| ScanError::Storage)?;
     let chats = [chat];
     let access = Access {
+        metadata_only: true,
         scan_chats: Some((store, &chats)),
         ..reader.access()
     };
-    let count = access
+    let data = access
         .messages(&["im", "chats", "get", "--as", "user", "--chat-id", chat])
-        .ok()
-        .and_then(|data| {
-            let value = &data["user_count"];
-            value
-                .as_i64()
-                .or_else(|| value.as_str()?.parse().ok())
-                .filter(|n| *n > 0)
-        });
+        .unwrap_or_default();
+    let count = {
+        let value = &data["user_count"];
+        value
+            .as_i64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .filter(|n| *n > 0)
+    };
+    let name = data["name"]
+        .as_str()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(name_hint);
     let _guard = super::lock_rules(&reader.gate).map_err(|_| ScanError::Storage)?;
-    store
-        .board_member_count(&reader.owner_open_id, chat, count)
-        .map_err(|_| ScanError::Storage)
+    let owner = &reader.owner_open_id;
+    let small = store
+        .board_group_info(owner, chat, name, count)
+        .map_err(|_| ScanError::Storage)?;
+    let rule = store
+        .feishu_chat_rule(owner, chat)
+        .map_err(|_| ScanError::Storage)?;
+    if !rule.explicitly_blocked
+        && !store
+            .board_name_ready(owner, chat)
+            .map_err(|_| ScanError::Storage)?
+    {
+        return Err(ScanError::Coverage);
+    }
+    Ok(small && !rule.blocked)
 }
 
 // Each pass gets one page per source. A busy group cannot hold another group's
@@ -72,8 +90,7 @@ pub(super) fn scan(
             watch.scanned_at,
         ));
     }
-    let mut measured = std::collections::HashSet::new();
-    let mut names = HashMap::new();
+    let mut measured = HashSet::new();
     let mut last_discovery = Instant::now();
     let mut discovery_end = end;
     while let Some((scope, observed_from, checkpoint)) = scopes.pop_front() {
@@ -95,10 +112,16 @@ pub(super) fn scan(
             let rule = store
                 .feishu_chat_rule(owner, &scope)
                 .map_err(|_| ScanError::Storage)?;
-            if rule.blocked {
+            if rule.explicitly_blocked {
                 continue;
             }
-            if measured.insert(scope.clone()) && !refresh_members(store, reader, &scope)? {
+            if measured.insert(scope.clone()) {
+                refresh_group(store, reader, &scope, "")?;
+            }
+            if !store
+                .board_scannable(owner, &scope)
+                .map_err(|_| ScanError::Storage)?
+            {
                 continue;
             }
             if let Some(ms) = rule.observe_from_ms {
@@ -123,7 +146,7 @@ pub(super) fn scan(
             }
             continue;
         }
-        match read_and_record(store, &access, &scope, &page, &mut names) {
+        match read_and_record(store, &access, &scope, &page, &mut measured) {
             Ok(Some((stage, token))) => {
                 if store
                     .board_scan_next_page(owner, &scope, &stage, &token)
@@ -179,7 +202,7 @@ fn read_and_record(
     access: &Access<'_>,
     scope: &str,
     page: &ScanPage,
-    names: &mut HashMap<String, String>,
+    measured: &mut HashSet<String>,
 ) -> ScanResult<Option<(String, String)>> {
     let (mut messages, next) = {
         let scoped_chats = [scope];
@@ -187,7 +210,7 @@ fn read_and_record(
             scan_chats: (!scope.is_empty()).then_some((store, scoped_chats.as_slice())),
             ..access.reader.access()
         };
-        let access = &scoped;
+
         let mut params = json!({"page_size":50});
         if !page.token.is_empty() {
             params["page_token"] = json!(page.token);
@@ -201,7 +224,7 @@ fn read_and_record(
             params["with_sender_name"] = json!(true);
             params["card_msg_content_type"] = json!("raw_card_content");
             params["only_thread_root_messages"] = json!(false);
-            let response = access.message_api("/open-apis/im/v1/messages", params)?;
+            let response = scoped.message_api("/open-apis/im/v1/messages", params)?;
             let (rows, next) = page_data(&response, &page.token)?;
             let parsed = rows
                 .iter()
@@ -224,7 +247,7 @@ fn read_and_record(
                 filter["chat_ids"] = json!([scope]);
             }
             let body = json!({"query":"","filter":filter});
-            let response = access.messages(&[
+            let response = scoped.messages(&[
                 "api",
                 "POST",
                 "/open-apis/im/v1/messages/search",
@@ -245,13 +268,25 @@ fn read_and_record(
                 if !scope.is_empty() && chat.is_some_and(|c| c != scope) {
                     return Err(ScanError::Coverage);
                 }
-                if let Some(chat) = chat
-                    && store
+                if let Some(chat) = chat {
+                    let rule = store
                         .feishu_chat_rule(access.owner(), chat)
-                        .map_err(|_| ScanError::Storage)?
-                        .blocked
-                {
-                    continue;
+                        .map_err(|_| ScanError::Storage)?;
+                    if rule.explicitly_blocked {
+                        continue;
+                    }
+                    if rule.blocked {
+                        if measured.insert(chat.to_owned()) {
+                            refresh_group(store, access.reader, chat, "")?;
+                        }
+                        if store
+                            .feishu_chat_rule(access.owner(), chat)
+                            .map_err(|_| ScanError::Storage)?
+                            .blocked
+                        {
+                            continue;
+                        }
+                    }
                 }
                 let id = meta["message_id"]
                     .as_str()
@@ -273,41 +308,14 @@ fn read_and_record(
         if !(page.start..=page.through).contains(&m.evidence.created_at) {
             continue;
         }
-        if !store
-            .feishu_chat_rule(access.owner(), &m.chat_id)
-            .map_err(|_| ScanError::Storage)?
-            .accepts(&m.evidence)
-        {
-            continue;
-        }
-        if m.chat_name.is_empty() && m.direct_mention {
-            let name = names.entry(m.chat_id.clone()).or_insert_with(|| {
-                let chats = [m.chat_id.as_str()];
-                let scoped = Access {
-                    scan_chats: Some((store, &chats)),
-                    ..access.reader.access()
-                };
-                scoped
-                    .messages(&[
-                        "im",
-                        "chats",
-                        "get",
-                        "--as",
-                        "user",
-                        "--chat-id",
-                        &m.chat_id,
-                    ])
-                    .ok()
-                    .and_then(|v| v["name"].as_str().map(|s| s.chars().take(120).collect()))
-                    .unwrap_or_default()
-            });
-            m.chat_name = name.clone();
+        if m.direct_mention && measured.insert(m.chat_id.clone()) {
+            refresh_group(store, access.reader, &m.chat_id, &m.chat_name)?;
         }
         store
             .board_observe(
                 access.owner(),
                 &m.chat_id,
-                &m.chat_name,
+                "",
                 &m.evidence,
                 m.direct_mention,
                 now(),

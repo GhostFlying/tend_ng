@@ -22,13 +22,15 @@ impl Store {
         Ok(())
     }
 
-    pub fn board_member_count(
+    pub fn board_group_info(
         &mut self,
         owner: &str,
         chat: &str,
+        name: &str,
         count: Option<i64>,
     ) -> Result<bool> {
         let (tx, clock) = timing::begin(&mut self.db, "feishu_member_count")?;
+        feishu::name_rules::observe_name(&tx, owner, chat, name)?;
         let known:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM feishu_board_members WHERE owner_identity=?1 AND chat_id=?2)",params![owner,chat],|r|r.get(0))?;
         let was_small = small_group(&tx, owner, chat)?;
         tx.execute("INSERT INTO feishu_board_members(owner_identity,chat_id,member_count) VALUES(?1,?2,?3) ON CONFLICT(owner_identity,chat_id) DO UPDATE SET member_count=?3 WHERE member_count IS NOT ?3",params![owner,chat,count])?;

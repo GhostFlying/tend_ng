@@ -10,7 +10,7 @@ const SUMMARY: &str = "WITH item_counts AS (
             ON i.owner_identity=t.owner_identity AND i.chat_id=t.chat_id AND i.id=t.item_id
             WHERE t.owner_identity=b.owner_identity AND t.chat_id=b.chat_id ORDER BY t.kind,t.item_id LIMIT 1) headline,
         CASE WHEN g.mute_until_ms=-1 OR g.mute_until_ms>unixepoch('subsec')*1000 THEN g.mute_until_ms END mute_until_ms,
-        g.ignored_at_ms IS NOT NULL ignored
+        coalesce(g.name_excluded,0) name_excluded, g.ignored_at_ms IS NOT NULL ignored
     FROM feishu_boards b LEFT JOIN item_counts c USING(owner_identity,chat_id)
     LEFT JOIN feishu_chat_rules g ON g.owner=b.owner_identity AND g.chat_id=b.chat_id WHERE b.owner_identity=?1
 ), ranked AS (SELECT *,CASE WHEN mine_count>0 THEN 0 WHEN open_count>0 THEN 1 ELSE 2 END AS priority FROM summary) ";
@@ -22,7 +22,7 @@ fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "mine_count":row.get::<_,i64>("mine_count")?,"source_at":row.get::<_,i64>("source_at")?,
         "waiting_count":row.get::<_,i64>("waiting_count")?,"mute_until_ms":row.get::<_,Option<i64>>("mute_until_ms")?,
         "headline":row.get::<_,Option<String>>("headline")?,"last_assessed_at":row.get::<_,Option<i64>>("last_assessed_at")?,
-        "ignored":row.get::<_,bool>("ignored")?,"error":row.get::<_,Option<String>>("last_error")?}),
+        "name_excluded":row.get::<_,bool>("name_excluded")?, "ignored":row.get::<_,bool>("ignored")?,"error":row.get::<_,Option<String>>("last_error")?}),
     )
 }
 
@@ -64,7 +64,7 @@ impl Store {
         limit: usize,
     ) -> Result<Value> {
         let (rank, at, id) = before.unwrap_or((-1, 0, ""));
-        let sql=format!("{SUMMARY} SELECT * FROM ranked WHERE NOT ignored AND (NOT ?6 OR open_count>0 OR mute_until_ms IS NOT NULL) AND (priority>?2 OR
+        let sql=format!("{SUMMARY} SELECT * FROM ranked WHERE NOT ignored AND (NOT ?6 OR (NOT name_excluded AND (open_count>0 OR mute_until_ms IS NOT NULL))) AND (priority>?2 OR
             (priority=?2 AND (source_at<?3 OR (source_at=?3 AND chat_id>?4)))) ORDER BY priority,source_at DESC,chat_id LIMIT ?5");
         let mut boards = self
             .db

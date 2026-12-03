@@ -136,6 +136,21 @@ fn small_group(db: &Connection, owner: &str, chat: &str) -> Result<bool> {
 }
 
 impl Store {
+    pub fn board_scannable(&self, owner: &str, chat: &str) -> Result<bool> {
+        Ok(small_group(&self.db, owner, chat)?
+            && !feishu::chat_rule(&self.db, owner, chat)?.blocked)
+    }
+
+    pub fn board_name_ready(&self, owner: &str, chat: &str) -> Result<bool> {
+        feishu::name_rules::name_ready(&self.db, owner, chat)
+    }
+
+    pub fn board_retry_metadata(&self, owner: &str, chat: &str, now: i64) -> Result<()> {
+        // An unresolved name must not keep every other group's due batch behind it.
+        self.db.execute("UPDATE feishu_boards SET retry_at=max(retry_at,?3) WHERE owner_identity=?1 AND chat_id=?2",params![owner,chat,now+30])?;
+        Ok(())
+    }
+
     pub fn board_cutover(&self) -> Result<i64> {
         Ok(self.db.query_row(
             "SELECT cutover FROM feishu_board_epoch WHERE singleton=1",
@@ -158,6 +173,14 @@ impl Store {
             "Invalid Feishu observation"
         );
         let (tx, clock) = timing::begin(&mut self.db, "feishu_board_observe")?;
+        feishu::name_rules::observe_name(&tx, owner, chat, name)?;
+        if mention {
+            tx.execute("INSERT INTO feishu_chat_rules(owner,chat_id,version) VALUES(?1,?2,0) ON CONFLICT DO NOTHING",params![owner,chat])?;
+            ensure!(
+                feishu::name_rules::name_ready(&tx, owner, chat)?,
+                "Group name unavailable"
+            );
+        }
         let rule = feishu::chat_rule(&tx, owner, chat)?;
         let cutover: i64 =
             tx.query_row("SELECT cutover FROM feishu_board_epoch", [], |r| r.get(0))?;
@@ -172,13 +195,13 @@ impl Store {
             .optional()?;
         let changed_source = referenced.as_ref().is_some_and(|old| old != &version);
         if !rule.accepts(message) || (message.created_at < cutover && !changed_source) {
+            timing::commit(tx, clock)?;
             return Ok(());
         }
         let direct = mention && !message.source.withdrawn;
         if direct {
             tx.execute("INSERT INTO feishu_boards(owner_identity,chat_id,chat_name,task_id,observe_from,scanned_at,processed_at,source_at)
-                VALUES(?1,?2,?3,?4,?5,?5,?6,?5) ON CONFLICT(owner_identity,chat_id) DO UPDATE SET
-                chat_name=CASE WHEN excluded.chat_name NOT IN ('',excluded.chat_id) THEN excluded.chat_name ELSE chat_name END",
+                VALUES(?1,?2,coalesce((SELECT chat_name FROM feishu_chat_rules WHERE owner=?1 AND chat_id=?2),?3),?4,?5,?5,?6,?5) ON CONFLICT DO NOTHING",
                 params![owner,chat,name,protocol::new_id(),message.created_at,cutover])?;
             // Reopening a quiet group starts a fresh incremental watch at this mention.
             // Duplicate overlapping search hits cannot move the watch boundary.
@@ -207,12 +230,9 @@ impl Store {
                  AND EXISTS(SELECT 1 FROM feishu_personal_todos t WHERE t.owner_identity=s.owner_identity AND t.chat_id=s.chat_id))",
                 params![owner,chat,source_ms],|r|r.get(0))?;
             if !watching || (!changed_source && referenced.is_some()) {
+                timing::commit(tx, clock)?;
                 return Ok(());
             }
-        }
-        if !direct && !name.is_empty() && name != chat {
-            tx.execute("UPDATE feishu_boards SET chat_name=?3 WHERE owner_identity=?1 AND chat_id=?2 AND chat_name<>?3",
-                params![owner,chat,name])?;
         }
         let cause = if direct {
             "mention"
@@ -246,7 +266,7 @@ impl Store {
     pub fn board_watches(&self, owner: &str) -> Result<Vec<BoardWatch>> {
         Ok(self.db.prepare_cached("SELECT b.chat_id,b.scanned_at,b.observe_from FROM feishu_boards b
             LEFT JOIN feishu_board_rules g ON g.owner=b.owner_identity AND g.chat_id=b.chat_id
-            WHERE b.owner_identity=?1 AND NOT coalesce(g.blocked,0) AND EXISTS(SELECT 1 FROM feishu_personal_todos i
+            WHERE b.owner_identity=?1 AND NOT coalesce(g.explicitly_blocked,0) AND EXISTS(SELECT 1 FROM feishu_personal_todos i
             WHERE i.owner_identity=b.owner_identity AND i.chat_id=b.chat_id)
             ORDER BY b.scanned_at,b.chat_id")?.query_map([owner],|r|Ok(BoardWatch{chat_id:r.get(0)?,scanned_at:r.get(1)?,observe_from:r.get(2)?}))?
             .collect::<rusqlite::Result<_>>()?)
@@ -275,6 +295,9 @@ impl Store {
         now: i64,
     ) -> Result<Option<BoardRun>> {
         let (tx, clock) = timing::begin(&mut self.db, "feishu_board_claim")?;
+        if !feishu::name_rules::name_ready(&tx, owner, chat)? {
+            return Ok(None);
+        }
         let group=tx.query_row("SELECT b.chat_id,b.task_id,b.processed_at,b.session,b.session_home,g.resumed_at_ms,COALESCE(g.version,0),b.last_error,p.run_id
             FROM feishu_board_inputs p JOIN feishu_boards b USING(owner_identity,chat_id)
             LEFT JOIN feishu_board_rules g ON g.owner=b.owner_identity AND g.chat_id=b.chat_id

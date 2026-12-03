@@ -382,6 +382,29 @@ async function checkServerBoard(page, name, mobile) {
     .getByRole("region", { name: "群列表" })
     .locator(`a[href="${path}"]`);
   await row.waitFor();
+  await page.getByRole("button", { name: "更多扫描设置" }).click();
+  await page.getByRole("button", { name: "群名排除规则" }).click();
+  const rules = page.getByRole("dialog", { name: "群名排除规则" });
+  await rules.getByLabel("群名关键词").fill("[样例].");
+  await rules.getByRole("button", { name: "添加" }).click();
+  await rules.getByRole("button", { name: "删除 [样例]." }).waitFor();
+  await rules.getByLabel("匹配方式").selectOption("regex");
+  await rules.getByLabel("群名正则").fill("[");
+  await rules.getByRole("button", { name: "添加" }).click();
+  await rules.getByRole("alert").filter({ hasText: "无效正则" }).waitFor();
+  const pattern = "^演练群-[0-9]+$";
+  await rules.getByLabel("群名正则").fill(pattern);
+  await rules.getByRole("button", { name: "添加" }).click();
+  const removeRegex = rules.getByRole("button", { name: "删除 " + pattern });
+  await removeRegex.waitFor();
+  if (output)
+    await page.screenshot({
+      path: join(output, "feishu-name-rules-" + name + ".png"),
+    });
+  await removeRegex.click();
+  await rules.getByRole("button", { name: "删除 [样例]." }).click();
+  await rules.getByText("尚未添加规则。").waitFor();
+  await rules.getByRole("button", { name: "关闭" }).click();
   if (mobile && output)
     await page.screenshot({
       path: join(output, "feishu-server-mobile-list.png"),

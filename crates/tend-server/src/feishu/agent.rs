@@ -162,15 +162,19 @@ pub fn spawn(db: &Path, reader: Reader, config: Config) -> Result<()> {
                 else {
                     return Ok(None);
                 };
-                if ordinary {
+                if ordinary || store.has_name_rules(&reader.owner_open_id)? {
                     if reader.access().verify_identity().is_err() {
-                        store.board_member_count(&reader.owner_open_id, &chat, None)?;
+                        store.board_group_info(&reader.owner_open_id, &chat, "", None)?;
+                        store.board_retry_metadata(&reader.owner_open_id, &chat, at)?;
                         return Ok(None);
                     }
-                    if !super::board_scan::refresh_members(&mut store, &reader, &chat)
-                        .map_err(|_| anyhow::anyhow!("membership unavailable"))?
-                    {
-                        return Ok(None);
+                    match super::board_scan::refresh_group(&mut store, &reader, &chat, "") {
+                        Ok(false) if ordinary => return Ok(None),
+                        Err(_) => {
+                            store.board_retry_metadata(&reader.owner_open_id, &chat, at)?;
+                            return Ok(None);
+                        }
+                        Ok(_) => {}
                     }
                 }
                 store.board_claim_group(&reader.owner_open_id, &chat, at)

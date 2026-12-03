@@ -492,3 +492,88 @@ fn legacy_other_only_and_timed_mute_are_independent_of_archiving() -> Result<()>
     );
     Ok(())
 }
+
+#[test]
+fn name_exclusions_fence_discovery_queue_and_results() -> Result<()> {
+    for rename in [false, true] {
+        let mut s = db()?;
+        let add = |s: &mut Store, rule: Value| -> Result<i64> {
+            s.add_name_rule(OWNER, serde_json::from_value(rule)?)?
+                .unwrap();
+            Ok(s.list_name_rules(OWNER)?.last().unwrap()["id"]
+                .as_i64()
+                .unwrap())
+        };
+        assert!(s.list_name_rules(OWNER)?.is_empty());
+        assert!(
+            s.add_name_rule(
+                OWNER,
+                serde_json::from_value(json!({"kind":"regex","pattern":"["}))?
+            )?
+            .is_err()
+        );
+        assert!(s.list_name_rules(OWNER)?.is_empty());
+        let literal = add(&mut s, json!({"pattern":"[lab]."}))?;
+        let first = message("om_first", 120);
+        let excluded_name = "示例 [lab]. 24";
+        s.board_observe(OWNER, "oc_new", excluded_name, &first, true, 130)?;
+        assert!(s.board_detail(false, OWNER, "oc_new", None, 5)?.is_none());
+        // These characters would match an unescaped regular expression.
+        s.board_observe(OWNER, CHAT, "lab24", &first, true, 130)?;
+        let run = s.board_claim(OWNER, 131)?.unwrap();
+        s.board_finish(&run, &[change(&first, 0)], std::slice::from_ref(&first))?;
+        let history = s.board_item_history(OWNER, CHAT, "app-capacity", None, 5)?;
+        s.board_observe(OWNER, CHAT, "", &message("om_running", 140), false, 141)?;
+        let stale = s.board_claim(OWNER, 442)?.unwrap();
+        s.board_observe(OWNER, CHAT, "", &message("om_queued", 443), true, 444)?;
+        let regex = if rename {
+            s.board_group_info(OWNER, CHAT, excluded_name, Some(30))?;
+            add(&mut s, json!({"kind":"regex","pattern":"24$"}))?
+        } else {
+            let id = add(&mut s, json!({"kind":"regex","pattern":"24$"}))?;
+            s.board_group_info(OWNER, CHAT, excluded_name, Some(30))?;
+            id
+        };
+        s.remove_name_rule(OWNER, regex)?;
+        assert!(s.feishu_chat_rule(OWNER, CHAT)?.blocked);
+        assert_eq!(s.board_list(true, OWNER, None, 10)?["boards"], json!([]));
+        assert_eq!(
+            s.board_list(false, OWNER, None, 10)?["boards"][0]["name_excluded"],
+            true
+        );
+        assert!(!s.board_current(&stale)?);
+        s.board_fail(&stale, "late failure", 450)?;
+        assert!(s.board_claim(OWNER, 500)?.is_none());
+        assert_eq!(
+            s.db.query_row(
+                "SELECT count(*) FROM feishu_board_inputs WHERE state='name_excluded'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+        if rename {
+            s.board_group_info(OWNER, CHAT, "lab24", Some(30))?;
+        } else {
+            s.remove_name_rule(OWNER, literal)?;
+        }
+        assert!(!s.feishu_chat_rule(OWNER, CHAT)?.blocked);
+        assert!(
+            s.board_finish(&stale, &[change(&first, 1)], std::slice::from_ref(&first))
+                .is_err()
+        );
+        assert_eq!(
+            s.board_item_history(OWNER, CHAT, "app-capacity", None, 5)?,
+            history
+        );
+        s.board_observe(OWNER, CHAT, "", &message("om_overlap", 499), true, 501)?;
+        assert!(s.board_claim(OWNER, 502)?.is_none());
+        let now = crate::feishu::now() + 2;
+        s.board_observe(OWNER, CHAT, "", &message("om_future", now), false, now)?;
+        assert_eq!(
+            s.board_claim(OWNER, now + 301)?.unwrap().triggers,
+            ["om_future"]
+        );
+    }
+    Ok(())
+}
