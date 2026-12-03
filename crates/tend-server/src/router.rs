@@ -53,6 +53,8 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     "Extend tracking beyond merge to CI success, a package, or deployment only when the user explicitly asks for that endpoint. ",
     include_str!("../../../docs/roles/rebase-review.md"),
     " ",
+    include_str!("../../../docs/roles/defense-review.md"),
+    " ",
     "When observation is needed, let one responsible Agent observe and share the exact SHA and result along the ownership chain. Do not duplicate checks or hold this turn open for an existing child event. ",
     "For a new Issue, write a recognizable title naming the actual work and expected result. Avoid generic titles like Investigate an issue or Handle the request. Existing Issue titles are not yours to edit. ",
     "Preserve the user's original goal, named targets, explicit limits, and stopping point in the dispatch objective. Add only the context needed to carry out that work. ",
@@ -1431,6 +1433,15 @@ mod tests {
         assert!(
             super::ROUTER_INSTRUCTIONS.contains(guidance),
             "Router prompt omitted the canonical rebase review guidance"
+        );
+    }
+
+    #[test]
+    fn router_prompt_includes_the_shared_defense_review_guidance() {
+        let guidance = include_str!("../../../docs/roles/defense-review.md").trim();
+        assert!(
+            super::ROUTER_INSTRUCTIONS.contains(guidance),
+            "Router prompt omitted the shared defense review guidance"
         );
     }
 }

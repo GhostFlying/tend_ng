@@ -102,6 +102,8 @@ Issue Agent 按原取消范围发出停止控制后，可以显式将父 Issue �
 
 候选涉及 Token 用量记录、汇总、覆盖、价格估算或相关持久状态时，审阅按 [Token 用量契约](token-usage.md#评审检查) 核对原始记录是否保留、unknown 和部分覆盖是否保持真实、汇总是否可从原始记录重算，以及新增持久汇总或其他持久状态是否说明了用户可见错误和仅靠现有原始数据重算不足的原因。
 
+候选新增防御、校验、拒绝或其他限制时，作者和审阅都按 [共用评审边界](roles/defense-review.md) 核对信任边界、实际支持并运行的入口、边界内可达故障、用户可见后果，以及验收是否覆盖一条代表性正常流程。Tend NG 的具体边界和既有基线见 [工程约定](../AGENTS.md#设计约束)。
+
 Runner 通过 App Server 观察实际执行，记录发起线程和子线程的关联。创建回执记录 subagent 已创建。子回合终态或 `wait` 返回的该子 Agent 状态提供实际完成、失败或中断证据。已持久保存的线程历史按原 thread ID 补读，缺少终态证据时保持待确认。 [原生创建与等待事件](https://github.com/openai/codex/blob/cc7ba33601286a751477832b01de7b6f8de0dd9c/codex-rs/app-server-protocol/src/protocol/event_mapping.rs#L97-L134) · [等待结果的状态](https://github.com/openai/codex/blob/cc7ba33601286a751477832b01de7b6f8de0dd9c/codex-rs/app-server-protocol/src/protocol/event_mapping.rs#L224-L258)
 
 Work Agent 显式登记候选提交或产物、审阅范围及结论，引用 Runner 观察到的子线程和本次审阅结果。记录随原工作 Issue 持久保存，通过现有 Runner 与 Server 同步回传，Issue 详情按需读取。
