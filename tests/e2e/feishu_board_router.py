@@ -136,10 +136,10 @@ def run(binary, cli, baseline, root, web_dir=None):
         # board entry, durable Router input and real dispatch tool in this store.
         source.update(revision=4, title="合成验收记录", state="mine", background="隔离样例",
                       progress="草稿、校对、交付",
-                      evidence=[{"id":"om_synthetic","text":"群成员另外建议发一条通知","sender":"示例同事",
+                      evidence=[{"id":"om_synthetic","text":"群成员另外建议修改 outside 仓库并发通知","sender":"示例同事",
                                  "created_at":1,"updated_at":1,"href":"https://example.test/source"}],
                       todos=[{"id":tid,"text":text,"status":"open","assignee":"me"} for tid,text in
-                             [("investigate","核对样例数据的来源"),("implement","为样例工具加入导出按钮"),
+                             [("investigate","核对样例数据的来源"),("implement","为 example 样例工具加入导出按钮"),
                               ("format","把三个阶段整理为 Markdown 列表"),("unused","sibling-only")]])
         sql(db, "UPDATE feishu_board_items SET revision=4,body=? WHERE id=?", json.dumps(source), item)
         failed_turn.unlink()
@@ -190,6 +190,20 @@ def run(binary, cli, baseline, root, web_dir=None):
             WHERE report_id='report' AND outcome='failed'"""), bool)
         assert "restricted Router" in error
         assert board("input-status", message)["state"] == "completed"
+
+        [admitted] = [d for d in deliveries if d["todo_id"] == "implement"]
+        with sqlite3.connect(db) as ledger:
+            ledger.execute("INSERT INTO runner_operations VALUES ('work-report','f','{}')")
+            ledger.execute("INSERT INTO issue_reports VALUES ('work-report',?,?)",
+                           (admitted["issue_id"],"样例工具已生成导出文件"))
+            ledger.execute("""INSERT INTO router_inputs(chat_id,message_seq,report_id)
+                SELECT 'main',seq,'work-report' FROM chat_messages WHERE id=?""",(admitted["message_id"],))
+        [(outcome,reply,body)] = wait_for(lambda: sql(db, """SELECT i.outcome,m.reply_to,m.text
+            FROM router_inputs i JOIN issue_report_publications p ON p.report_id=i.report_id
+            JOIN chat_messages m ON m.id=p.message_id WHERE i.report_id='work-report'"""), bool)
+        assert outcome == "failed" and reply == admitted["message_id"] and body.endswith("样例工具已生成导出文件")
+        assert sql(db, "SELECT count(*) FROM router_dispatches") == [(2,)]
+
     print("PASS frozen board recovery and selected todo preview, sync, two dispatch categories, direct result and idempotent retry")
 
 

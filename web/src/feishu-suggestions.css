@@ -782,6 +782,9 @@
   padding: 4px 11px;
   font-size: 12px;
 }
+.fs-item .fs-links {
+  margin: 10px 0 0;
+}
 .fs-item .fs-links:empty {
   display: none;
 }

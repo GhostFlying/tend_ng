@@ -35,7 +35,7 @@ try {
   for (const [text, mode] of [
     ["把三个阶段整理为 Markdown 列表", "sync"],
     ["核对样例数据的来源", "work"],
-    ["为样例工具加入导出按钮", "work"],
+    ["为 example 样例工具加入导出按钮", "work"],
     ["把三个阶段整理为 Markdown 列表", "work"],
   ]) {
     await preview(text);
@@ -57,6 +57,27 @@ try {
     await page.screenshot({
       path: join(process.env.TEND_SCREENSHOTS, "todo-results.png"),
     });
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 960 });
+    const button = card.getByRole("button", { name: "仅同步整项到主 Chat" });
+    // The fixture also exercises an older whole-item handoff on the card.
+    const action = (await button.count())
+      ? button
+      : card.getByRole("button", { name: "带入讨论" });
+    await action.scrollIntoViewIfNeeded();
+    assert.ok(
+      await action.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        return el.contains(
+          document.elementFromPoint(rect.x + rect.width / 2, rect.bottom - 2),
+        );
+      }),
+      `results obscure the action at ${width}px`,
+    );
+    const toolbar = await card.locator(".fs-actions").first().boundingBox();
+    const links = await card.locator(".fs-links").boundingBox();
+    assert.ok(links.y >= toolbar.y + toolbar.height, `overlap at ${width}px`);
+  }
 } finally {
   await browser.close();
 }

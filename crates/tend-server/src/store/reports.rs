@@ -159,7 +159,8 @@ pub(super) fn publish_fallback(db: &Connection, input: i64) -> Result<()> {
          FROM router_inputs i JOIN issue_reports r ON r.id = i.report_id
          JOIN chat_messages source ON source.seq = i.message_seq
          WHERE i.seq = ?1 AND i.outcome IS NOT NULL
-           AND (EXISTS (SELECT 1 FROM attention_report_dependencies d WHERE d.report_id = r.id)
+           AND (EXISTS (SELECT 1 FROM feishu_todo_deliveries d WHERE d.message_id=source.id AND d.mode='work')
+                OR EXISTS (SELECT 1 FROM attention_report_dependencies d WHERE d.report_id = r.id)
                 OR EXISTS (
                   SELECT 1 FROM report_artifacts f WHERE f.report_id = r.id
                   AND NOT EXISTS (
