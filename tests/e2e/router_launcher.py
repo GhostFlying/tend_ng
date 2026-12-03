@@ -16,7 +16,7 @@ from main_chat_channels import api
 
 def check(binary, root, web):
     model, effort = "deepseek-v4.1-flash", "high"
-    env = {**os.environ, "TEND_TOKEN": "fixture-local"}
+    env = {**os.environ, "TEND_TOKEN": "fixture-local", "PYTHONDONTWRITEBYTECODE":"1"}
     env.pop("CODEX_HOME", None)
     path = root / "deployment.json"
     log = root / "server.log"
@@ -126,6 +126,62 @@ def check(binary, root, web):
           "original reply identity and native thread after restart")
 
 
+def equivalent_backend_retry(binary, root):
+    app = dict(program=sys.executable, args=[str(FIXTURE),str(root / "native.sqlite")], codex_home="shared-home")
+    path = root / "router.json"
+    data = {"app_servers":{"default":app,"ark":app}, "router":{"app_server":"default"}}
+    path.write_text(json.dumps(data))
+    env = {**os.environ, "TEND_TOKEN":"fixture-local"}
+    messages = "/api/v1/chats/main/messages"
+    with server(binary, root, env, router_file=path) as addr:
+        source = api(addr, messages, {"operation_id":"retry", "text":"Replay once."})["message_id"]
+        # The first native process exits after receipt, before starting its turn.
+        wait_for(lambda: (api(addr,"/api/v1/agents")["router"] or {}).get("app_server"), bool)
+        def received():
+            with sqlite3.connect(root / "native.sqlite") as db:
+                return db.execute("SELECT count(*) FROM start_requests").fetchone()[0]
+        wait_for(received, bool)
+    data["router"]["app_server"] = "ark"
+    path.write_text(json.dumps(data))
+    with server(binary, root, env, router_file=path) as addr:
+        reply = wait_for(lambda: next((m for m in api(addr,messages)["messages"]
+                         if m["reply_to"] == source), None), bool)
+        assert reply["text"] == "The second attempt answered."
+        assert reply["router_signature"]["config"]["app_server"] == "ark"
+    print("PASS retry after ID-only cutover on a verified identical backend")
+
+
+def inherited_home(binary, root):
+    # Discussion reserves both explicit and service-inherited homes before issuing read grants.
+    discussion = root / "discussion.json"
+    for path in ("discussion-home", "discussion-cwd", "fallback"):
+        (root / path).mkdir()
+    discussion.write_text(json.dumps(dict(host_id="local", program="/bin/false",
+        codex_home="discussion-home", cwd="discussion-cwd", repos={})))
+    path = root / "router.json"
+    app = {"program":sys.executable, "args":[str(FIXTURE),str(root / "native.sqlite")]}
+    data = {"router":{"app_server":"ark"}, "app_servers":{"ark":{**app,"codex_home":"ark-home"}, "default":app}}
+    path.write_text(json.dumps(data))
+    env = {**os.environ, "TEND_TOKEN":"fixture-local", "CODEX_HOME":str(root / "fallback")}
+    pid = root / "pid"
+    log = root / "server.log"
+    with server(binary, root, env, router_file=path, discussion_config=discussion, pid_file=pid, log_file=log) as addr:
+        def active():
+            return (api(addr, "/api/v1/agents")["router"] or {}).get("app_server")
+        wait_for(active, lambda value: value == "ark")
+        data["router"]["app_server"] = "default"
+        path.write_text(json.dumps(data))
+        os.kill(int(pid.read_text()), signal.SIGHUP)
+        wait_for(active, lambda value: value == "default")
+        data["app_servers"]["default"]["codex_home"] = "discussion-cwd/mistyped"
+        path.write_text(json.dumps(data))
+        os.kill(int(pid.read_text()), signal.SIGHUP)
+        wait_for(lambda: "Main Router reload failed" in log.read_text(), bool)
+        assert not any((root / "discussion-cwd").iterdir())
+        assert active() == "default"
+    print("PASS Discussion reservation for the named launcher's inherited home")
+
+
 def cutover(binary, previous, root):
     env = {**os.environ, "TEND_TOKEN": "fixture-local", "CODEX_HOME": str(root / "original-home")}
     path = "/api/v1/chats/main/messages"
@@ -185,6 +241,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tend-router-launcher-") as temp:
         check(args.server, Path(temp), args.web)
+    with tempfile.TemporaryDirectory(prefix="tend-router-inherited-") as temp:
+        inherited_home(args.server, Path(temp))
+    with tempfile.TemporaryDirectory(prefix="tend-router-id-retry-") as temp:
+        equivalent_backend_retry(args.server, Path(temp))
     if args.previous_server:
         with tempfile.TemporaryDirectory(prefix="tend-router-cutover-") as temp:
             cutover(args.server, args.previous_server, Path(temp))

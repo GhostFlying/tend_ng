@@ -189,7 +189,6 @@ fn main() -> Result<()> {
         .context("resolve Router working directory")?;
     let router_file = router_file.context("--router-config needs a Server-local JSON file")?;
     let deployment = router::launcher::Deployment::read(&router_file)?;
-    let router_homes: Vec<_> = deployment.homes().map(Path::to_owned).collect();
     let launch = deployment.select()?;
     let router_home = &launch.codex_home;
     let token = env::var(TOKEN_ENV).context("set TEND_TOKEN before starting Server")?;
@@ -226,7 +225,7 @@ fn main() -> Result<()> {
         github_cli.clone(),
         auth.clone(),
     )?;
-    discussion.protect_router_homes(router_home, &router_homes)?;
+    discussion.protect_router_homes(router_home, &deployment.homes())?;
     let discussion_home = discussion.codex_home();
     let feishu = feishu::load(
         feishu_config.as_deref(),
@@ -236,6 +235,7 @@ fn main() -> Result<()> {
     if let Some(home) = feishu.as_ref().and_then(feishu::Config::private_home) {
         discussion.protect_feishu_home(home.to_owned())?;
     }
+    codex_app::prepare_home(router_home)?;
     let feishu_paths = feishu.as_ref().and_then(feishu::Config::private_paths);
     let feishu_owner = feishu.as_ref().map(|config| config.owner().to_owned());
     let rule_gate = feishu::RuleGate::default();
