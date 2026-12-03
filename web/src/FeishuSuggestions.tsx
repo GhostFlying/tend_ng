@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -807,6 +808,46 @@ function GroupDetail({
   );
   const { pages, error, more, loadingMore } = usePages(read, reload);
   const board = pages[0];
+  const title = board?.chat_name || chat;
+  const headRef = useRef<HTMLDivElement>(null);
+  const controlsRef = useRef<HTMLDivElement>(null);
+  const [stackActions, setStackActions] = useState(false);
+  useLayoutEffect(() => {
+    if (!board) return;
+    const head = headRef.current;
+    const controls = controlsRef.current;
+    if (!head || !controls) return;
+    const headEl = head;
+    const controlsEl = controls;
+    let live = true;
+    function measure() {
+      if (!live) return;
+      const heading = headEl.querySelector("h2");
+      const context = document.createElement("canvas").getContext("2d");
+      if (!heading || !context) return;
+      const style = getComputedStyle(heading);
+      context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+      const spacing = Number.parseFloat(style.letterSpacing) || 0;
+      const natural = context.measureText(title).width + spacing * title.length;
+      const gap = Number.parseFloat(getComputedStyle(headEl).columnGap) || 0;
+      setStackActions(
+        natural > headEl.clientWidth - controlsEl.offsetWidth - gap,
+      );
+    }
+    measure();
+    const observer =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(measure);
+    observer?.observe(headEl);
+    window.addEventListener("resize", measure);
+    void document.fonts?.ready.then(measure);
+    return () => {
+      live = false;
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [board, title]);
   const [muteMenu, setMuteMenu] = useState(false);
   const [muteError, setMuteError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -905,9 +946,14 @@ function GroupDetail({
   const paused = ignored || board.status === "ignored";
   return (
     <article className="fs-detail fs-board" ref={detailRef}>
-      <div className="fs-detail-head">
-        <h2>{board.chat_name || chat}</h2>
-        <div className="fs-board-controls">
+      <div
+        className={
+          "fs-detail-head" + (stackActions ? " fs-board-head-stacked" : "")
+        }
+        ref={headRef}
+      >
+        <h2>{title}</h2>
+        <div className="fs-board-controls" ref={controlsRef}>
           {board.mute_until_ms ? (
             <button
               className="fs-button"
@@ -921,20 +967,16 @@ function GroupDetail({
               静音
             </button>
           )}
-          <ActionsMenu label="群操作">
-            {(close) => (
-              <button
-                disabled={busy}
-                onClick={() => {
-                  close();
-                  if (paused) void changeChat(chat, false);
-                  else setConfirm(true);
-                }}
-              >
-                {paused ? "恢复此会话" : "忽略此会话"}
-              </button>
-            )}
-          </ActionsMenu>
+          <button
+            className="fs-button"
+            disabled={busy}
+            onClick={() => {
+              if (paused) void changeChat(chat, false);
+              else setConfirm(true);
+            }}
+          >
+            {paused ? "恢复此会话" : "忽略此会话"}
+          </button>
         </div>
       </div>
       {muteMenu && (

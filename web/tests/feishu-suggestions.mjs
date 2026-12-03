@@ -12,7 +12,7 @@ if (output) await mkdir(output, { recursive: true });
 const now = Date.parse("2026-12-02T18:40:00+08:00") / 1000;
 const group = {
   chat_id: "oc_apps",
-  chat_name: "移动端测试协作",
+  chat_name: "移动端测试协作与跨端发布验收联合沟通群",
   headline: "验证应用 B 的签名",
   mine_count: 1,
   waiting_count: 1,
@@ -267,24 +267,75 @@ try {
     await groupLink.waitFor();
     assert.equal(await list.locator(".fs-row").count(), 2);
     await page.getByRole("button", { name: "全部群" }).click();
-    if (mobile) {
-      await shot("list");
-      await groupLink.click();
-    }
+    if (mobile) await shot("list");
+    await groupLink.click();
     await detail.getByRole("heading", { name: group.chat_name }).waitFor();
+    const controls = detail.locator(".fs-board-controls");
+    await controls.getByRole("button", { name: "静音", exact: true }).waitFor();
+    await controls.getByRole("button", { name: "忽略此会话" }).waitFor();
+    assert.equal(
+      await detail.getByRole("button", { name: "群操作" }).count(),
+      0,
+    );
+    const [titleBox, controlBox] = await Promise.all([
+      detail.getByRole("heading", { name: group.chat_name }).boundingBox(),
+      controls.boundingBox(),
+    ]);
+    assert.ok(titleBox && controlBox);
+    assert.ok(
+      controlBox.y >= titleBox.y + titleBox.height,
+      "group actions wrap below a long title",
+    );
     const waiting = detail
       .locator(".fs-items")
       .filter({ has: page.locator("summary", { hasText: "我在等" }) });
     await waiting.locator("summary").first().click();
     const itemPanel = detail.getByRole("region", { name: quota.title });
     assert.ok(await itemPanel.getByText(quota.progress).isVisible());
+    const onlyAction = detail.locator(".fs-board > .fs-button");
+    assert.equal(await onlyAction.count(), 1);
+    assert.equal(
+      await onlyAction.evaluate(
+        (el) => globalThis.getComputedStyle(el).marginBottom,
+      ),
+      "18px",
+    );
+    const [onlyActionBox, usageBox] = await Promise.all([
+      onlyAction.boundingBox(),
+      detail.locator(".fs-usage").boundingBox(),
+    ]);
+    assert.ok(onlyActionBox && usageBox);
+    assert.ok(
+      Math.abs(usageBox.y - onlyActionBox.y - onlyActionBox.height - 18) <=
+        0.75,
+      "the final action keeps an 18px gap above usage",
+    );
     await shot("board");
+    if (output) {
+      await detail.locator(".fs-usage").scrollIntoViewIfNeeded();
+      await shot("board-bottom");
+      await detail.locator(".fs-detail-head").first().scrollIntoViewIfNeeded();
+    }
     await detail.getByRole("button", { name: "更多事项" }).click();
     await detail
       .locator(".fs-items > summary")
       .filter({ hasText: "已结束" })
       .click();
     await detail.getByRole("heading", { name: "旧版测试包归档" }).waitFor();
+    assert.equal(
+      await detail.locator(".fs-board > .fs-button").count(),
+      0,
+      "the all-groups view ends without an action button",
+    );
+    const [lastGroupBox, usageBox2] = await Promise.all([
+      detail.locator(".fs-items").last().boundingBox(),
+      detail.locator(".fs-usage").boundingBox(),
+    ]);
+    assert.ok(lastGroupBox && usageBox2);
+    assert.ok(
+      usageBox2.y - (lastGroupBox.y + lastGroupBox.height) <= 1,
+      "usage keeps the existing list spacing when no action follows",
+    );
     await itemPanel.getByText("飞书原文", { exact: false }).first().click();
     assert.equal(
       await itemPanel
@@ -311,7 +362,14 @@ try {
       .filter({ hasText: "已忽略" })
       .click();
     await changeItem(false);
-    await detail.getByRole("button", { name: "群操作" }).click();
+    await detail.getByRole("button", { name: "忽略此会话" }).click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "确认忽略会话" })
+      .click();
+    await detail.getByRole("button", { name: "恢复此会话" }).waitFor();
+    await detail.getByRole("button", { name: "恢复此会话" }).click();
+    await detail.getByRole("button", { name: "忽略此会话" }).waitFor();
     await detail.getByRole("button", { name: "忽略此会话" }).click();
     await page
       .getByRole("dialog")
@@ -341,6 +399,72 @@ try {
     await detail.getByRole("heading", { name: "旧版建议已清理" }).waitFor();
     await detail.getByRole("link", { name: "查看群看板" }).click();
     await groupLink.waitFor();
+    await page.goto(base + "/feishu-suggestions?chat=oc_apps");
+    await detail.getByRole("heading", { name: group.chat_name }).waitFor();
+    const viewAll = detail.getByRole("button", {
+      name: "查看群内全部事项",
+    });
+    await viewAll.waitFor();
+    const actions = detail.locator(".fs-board > .fs-button");
+    assert.equal(await actions.count(), 2);
+    assert.deepEqual(
+      await actions.evaluateAll((els) =>
+        els.map((el) => globalThis.getComputedStyle(el).marginBottom),
+      ),
+      ["16px", "18px"],
+      "only the final action receives the extra bottom margin",
+    );
+    const [viewAllBox, usageBox3] = await Promise.all([
+      viewAll.boundingBox(),
+      detail.locator(".fs-usage").boundingBox(),
+    ]);
+    assert.ok(viewAllBox && usageBox3);
+    const gap = usageBox3.y - (viewAllBox.y + viewAllBox.height);
+    assert.ok(
+      Math.abs(gap - 18) <= 0.75,
+      `last action keeps an 18px gap above usage, got ${gap}`,
+    );
+    if (mobile) {
+      await page.goto(base + "/feishu-suggestions?chat=oc_weekly");
+      await detail.getByRole("heading", { name: second.chat_name }).waitFor();
+      const [titleBox, shortControlsBox] = await Promise.all([
+        detail.getByRole("heading", { name: second.chat_name }).boundingBox(),
+        detail.locator(".fs-board-controls").boundingBox(),
+      ]);
+      assert.ok(titleBox && shortControlsBox);
+      assert.ok(
+        shortControlsBox.y >= titleBox.y + titleBox.height,
+        "short group actions stay below the title on mobile",
+      );
+    } else {
+      for (const width of [1152, 1024]) {
+        await page.setViewportSize({ width, height: 768 });
+        await page.goto(base + "/feishu-suggestions?chat=oc_weekly");
+        await detail.getByRole("heading", { name: second.chat_name }).waitFor();
+        const shortControls = detail.locator(".fs-board-controls");
+        await shortControls
+          .getByRole("button", { name: "静音", exact: true })
+          .waitFor();
+        const head = detail.locator(".fs-detail-head").first();
+        assert.equal(
+          await head.evaluate((el) =>
+            el.classList.contains("fs-board-head-stacked"),
+          ),
+          false,
+          `short title stays unstacked at ${width}px`,
+        );
+        const [titleBox, controlsBox] = await Promise.all([
+          detail.getByRole("heading", { name: second.chat_name }).boundingBox(),
+          shortControls.boundingBox(),
+        ]);
+        assert.ok(titleBox && controlsBox);
+        assert.ok(
+          controlsBox.x >= titleBox.x + titleBox.width &&
+            controlsBox.y < titleBox.y + titleBox.height,
+          `short group actions stay beside the title at ${width}px`,
+        );
+      }
+    }
     assert.deepEqual(reads, []);
     assert.ok(
       await page.evaluate(
@@ -429,10 +553,15 @@ async function checkServerBoard(page, name, mobile) {
       item.evidence[0].href,
     );
   }
-  if (output)
+  if (output) {
     await page.screenshot({
       path: join(output, "feishu-server-" + name + "-board.png"),
     });
+    await detail.locator(".fs-usage").scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: join(output, "feishu-server-" + name + "-board-bottom.png"),
+    });
+  }
   await page.goto(
     base +
       path +
