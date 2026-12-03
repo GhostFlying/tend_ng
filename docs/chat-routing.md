@@ -271,7 +271,7 @@ Web 的「讨论」入口打开 `/discussions`，单个讨论使用 `/discussion
 
 待办行的「预览与转交」展示版本、所选原文、个人下一步和参考证据。关闭预览即可结束。「转交主 Chat 并开始工作」将这条具体待办作为已登录用户的当次委托。主 Router 按工作性质直接处理或派给相应类型的 Owner。「仅同步这条待办」在主 Chat 留存消息，不运行模型。页面链接到主消息、实际答复或受理的 Issue，领取状态从 Issue 的执行记录读取。
 
-Web 和 CLI 共用 `/api/v1/feishu-suggestions/boards/<group>/items/<item>/todos/<todo>/handoff`。GET 以 `revision` 预览，POST 指定 `revision` 和 `mode`（`work` 或 `sync`）。CLI 对应 `todo-preview`、`todo-work`、`todo-sync`。Server 在同一事务中从该账户的版本原件核实待办，冻结所选原文与证据，保存交付、主消息和 Router 输入。群内发言和事项背景仅供参考。确认同一条、同一版、同一模式会返回原消息，事项后来更新也能核对原结果。消费查证和失败重试共用下述原消息接口。所选待办沿普通主 Chat thread 受理。资源名从选中待办核对，目标仓库、能力或执行位置确需补充时由主 Chat 询问。已受理 Issue 的纯文字报告在 Router 无法转述时，Server 也会按原 report_id 投回原话题。
+Web 和 CLI 共用 `/api/v1/feishu-suggestions/boards/<group>/items/<item>/todos/<todo>/handoff`。GET 以 `revision` 预览，POST 指定 `revision` 和 `mode`（`work` 或 `sync`）。CLI 对应 `todo-preview`、`todo-work`、`todo-sync`。Server 在同一事务中从该账户的版本原件核实待办，冻结所选原文与证据，保存交付、主消息和 Router 输入。群内发言和事项背景仅供参考。确认同一条、同一版、同一模式会返回原消息，事项后来更新也能核对原结果。消费查证和失败重试共用下述原消息接口。所选待办沿普通主 Chat thread 受理。资源名从选中待办核对，目标仓库、能力或执行位置确需补充时由主 Chat 询问。已受理 Issue 的纯文字报告在 Router 无法转述时，Server 也会按原 report_id 投回原话题。以报告为交付的独立调查沿用主 Chat 的评阅停点，所选原文明确要求免等待时照办。若后台回合没有发布依赖该报告的普通评阅问题，Server 在确认原报告已送达同一话题后发布原问题，保留原 Attention 身份和待答状态。
 
 看板转交的 `sent` 回执证明摘要、主消息和 Router 输入已入库。按原主消息查消费结果可使用 `tend feishu-suggestions input-status <main-message-id>`，返回冻结快照、桥接讨论、原操作、输入序号、代次、状态、错误、尝试数、回复与 Issue 数。生成摘要失败仍用原 `handoff-retry` 命令，已发送摘要的消费失败用 `input-retry <main-message-id> <input-seq> <failed-generation>`。两者均需引用查到的失败代次。认证 API 为 `GET/POST /api/v1/feishu-suggestions/handoff-inputs/<main-message-id>`，POST 正文包含整数 `input_seq` 和 `generation`。
 

@@ -1344,6 +1344,7 @@ impl Store {
                 final_replies.push(id);
             }
         }
+        attention::publish_board_review_fallback(&tx, seq)?;
         main_processing::finished(&tx, seq, &final_replies, error.is_some())?;
         tx.commit()?;
         Ok(())

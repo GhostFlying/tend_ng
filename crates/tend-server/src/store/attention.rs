@@ -517,6 +517,52 @@ fn router_input(db: &Connection, attempt: &str, call: &ToolCall) -> Result<Optio
         .optional()?)
 }
 
+fn insert_question(db: &Connection, id: &str, chat: &str, source: &str, text: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO chat_messages(id, chat_id, text, reply_to) VALUES (?1, ?2, ?3, ?4)",
+        params![protocol::new_id(), chat, text, source],
+    )?;
+    db.execute(
+        "UPDATE attentions SET question_seq = ?2 WHERE id = ?1",
+        params![id, db.last_insert_rowid()],
+    )?;
+    Ok(())
+}
+
+pub(super) fn publish_board_review_fallback(
+    tx: &rusqlite::Transaction<'_>,
+    seq: i64,
+) -> Result<()> {
+    // A settled background turn can lack a tool publication. Publish the Owner's
+    // original ordinary question only after its exact report reached this topic.
+    let pending = tx.query_row(
+        "SELECT a.id, source.chat_id, source.id, a.request->>'question'
+         FROM router_inputs i JOIN attentions a ON a.id=i.attention_id AND a.source_seq=i.message_seq
+         JOIN chat_messages source ON source.seq=a.source_seq AND source.chat_id=i.chat_id
+         JOIN feishu_todo_deliveries d ON d.message_id=source.id AND d.mode='work'
+         JOIN attention_report_dependencies dep ON dep.attention_id=a.id
+         JOIN issue_reports r ON r.id=dep.report_id AND r.issue_id=a.issue_id
+         JOIN issue_report_publications p ON p.report_id=r.id
+         JOIN chat_messages reply ON reply.id=p.message_id AND reply.reply_to=source.id AND reply.chat_id=source.chat_id
+         WHERE i.seq=?1 AND a.question_seq IS NULL AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM proposal_versions v WHERE v.attention_id=a.id)",
+        [seq],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
+    ).optional()?;
+    if let Some((id, chat, source, question)) = pending {
+        insert_question(tx, &id, &chat, &source, &question)?;
+        super::board::refresh(tx)?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn attention(&self, chat: &str, id: &str) -> Result<Option<Attention>> {
         lookup(&self.db, chat, id)
@@ -594,19 +640,7 @@ impl Store {
             .proposal
             .as_ref()
             .map_or(text, |proposal| proposal.question.as_str());
-        tx.execute(
-            "INSERT INTO chat_messages(id, chat_id, text, reply_to) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                protocol::new_id(),
-                input.chat,
-                text,
-                existing.source_message_id
-            ],
-        )?;
-        tx.execute(
-            "UPDATE attentions SET question_seq = ?2 WHERE id = ?1",
-            params![id, tx.last_insert_rowid()],
-        )?;
+        insert_question(&tx, id, &input.chat, &existing.source_message_id, text)?;
         let result = lookup(&tx, &input.chat, id)?;
         super::board::commit(tx)?;
         Ok(result)
