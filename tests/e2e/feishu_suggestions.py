@@ -38,6 +38,76 @@ def board_fixture(root, screenshots=None):
     return group, db, env, options
 
 
+def verify_responsibility(binary, cli, root):
+    _, db, env, options = board_fixture(root)
+    at = int(time.time()) - 60
+    with server(binary, root, env):
+        sql(db, "UPDATE feishu_board_epoch SET cutover=?", at - 1)
+    owner, peer = "ou_fixture_owner", "ou_peer"
+    request = "@_user_1 这份样例清单，明天看看怎么校对。"
+    takeover = "@_user_1 收到，明天先看看。"
+    cases = {
+        "takeover": (request, takeover, None),
+        "verify": (request + "校对完发我，我核对编号后确认定稿。", takeover, "waiting"),
+        "assignment": ("@_user_1 先把样例清单发过来。",
+                       "@_user_1 样例清单已发，请你明天核对。", "mine"),
+        "commitment": ("@_user_1 把样例清单发过来，明天我来核对。",
+                       "@_user_1 好，样例清单已发。", "mine"),
+    }
+    rows = []
+    for key, (original, reply, _) in cases.items():
+        parent_id = f"om_request_{key}"
+        chat = f"oc_responsibility_{key}"
+        rows.extend([
+            dict(id=parent_id, chat=chat, at=at, sender=owner, text=original,
+                 mention=True, mention_target=peer),
+            dict(id=f"om_responsibility_{key}", chat=chat, at=at + 1, sender=peer,
+                 text=reply, mention=True, mention_target=owner, parent_id=parent_id),
+        ])
+    (root / "feishu-scenario.json").write_text(json.dumps({"rows": rows}, ensure_ascii=False))
+
+    def use(*words):
+        return json.loads(subprocess.check_output([cli, "feishu-suggestions", *words], env=env, timeout=6))
+
+    def runs():
+        observed = sql(db, "SELECT chat_id,state,error,read_ids,triggers FROM feishu_board_runs")
+        assert not any(row[1] == "failed" for row in observed), observed
+        return observed
+
+    with server(binary, root, env, **options):
+        completed = wait_for(runs, lambda rows: len(rows) == len(cases) and all(r[1] == "done" for r in rows),
+                             timeout=35)
+        assessments = {chat: (read_ids, triggers) for chat, _, _, read_ids, triggers in completed}
+        personal = {board["chat_id"] for board in use("list")["boards"]}
+        assert personal == {f"oc_responsibility_{key}" for key in cases if key != "takeover"}
+        for key, (original, reply, expected) in cases.items():
+            chat = f"oc_responsibility_{key}"
+            parent_id, reply_id = f"om_request_{key}", f"om_responsibility_{key}"
+            read_ids, triggers = map(json.loads, assessments[chat])
+            assert triggers == [reply_id] and {parent_id, reply_id} <= set(read_ids)
+            board = use("read", chat)
+            assert (board["mine_count"], board["waiting_count"]) == (int(expected == "mine"), int(expected == "waiting"))
+            if expected is None:
+                assert board["items"] == []  # No uncertain card or hidden non-personal item.
+                print("PASS responsibility takeover: empty changes, no board item or personal tracking")
+                continue
+            item, = board["items"]
+            todo, = item["todos"]
+            assert item["state"] == todo["tracking"] == expected and todo["status"] == "open"
+            evidence = {e["id"]: e["text"] for e in item["evidence"]}
+            assert set(item["evidence_ids"]) == {parent_id, reply_id}
+            assert evidence == {parent_id: original.replace("@_user_1", "@同事"),
+                                reply_id: reply.replace("@_user_1", "@本人")}, evidence
+            if expected == "waiting":
+                assert todo["assignee"] == "other" and todo["owner_next_step"] == "核对编号后确认定稿"
+                print("PASS responsibility verify: waiting + owner_next_step, with owner's original words")
+            else:
+                source = reply_id if key == "assignment" else parent_id
+                assert todo["assignee"] == "me" and todo["assignment_source"] == source
+                assert todo.get("owner_next_step") is None
+                print(f"PASS responsibility {key}: mine, with the actual assignment source")
+
+
 def run(binary, cli, root, screenshots):
     group, db, env, options = board_fixture(root, screenshots)
     owner = "ou_fixture_owner"
@@ -51,7 +121,7 @@ def run(binary, cli, root, screenshots):
         {"id": "om_thread_old", "at": start - 400, "text": "原先按对照应用申请",
          "thread": "omt_quota", "root": "om_history", "thread_only": True},
         {"id": "om_private", "chat": "oc_unrelated", "at": start - 86000, "text": "其他群历史"},
-        {"id": "om_ask", "at": start, "text": "@_user_1 请提供扩容应用的包名。额度调好后请你验收，收到验收包后也请核对签名。", "mention": True},
+        {"id": "om_ask", "at": start, "text": "@_user_1 请提供扩容应用的包名。额度调好后请你验收。", "mention": True},
     ]
 
     members = 30
@@ -85,9 +155,14 @@ def run(binary, cli, root, screenshots):
     with server(binary, root, env, **options):
         first, = completed(1)
         boards = use("list")["boards"]
-        assert len(boards) == 1 and boards[0]["chat_id"] == group and boards[0]["mine_count"] == 1, boards
+        assert len(boards) == 1 and boards[0]["chat_id"] == group, boards
+        assert (boards[0]["mine_count"], boards[0]["waiting_count"]) == (1, 1), boards
         item = use("item", group, "quota")
-        assert item["revision"] == 1 and item["state"] == "mine" and len(item["todos"]) == 1
+        assert item["revision"] == 1 and item["state"] == "mine"
+        package, approval = item["todos"]
+        assert package["id"] == "package" and package["tracking"] == "mine" and package["status"] == "open"
+        assert approval["id"] == "approval" and approval["tracking"] == "waiting"
+        assert approval["assignee"] == "other" and approval["owner_next_step"] == "验收设备额度"
         assert {"om_ask", "om_history"} == set(item["evidence_ids"])
         # Restart while the exact same @ is still visible to the global discovery reader.
     source.append({"id": "om_reply", "at": start + 86400, "sender": owner, "text": "包名是 com.example.fixture"})
@@ -106,6 +181,7 @@ def run(binary, cli, root, screenshots):
         item, = detail["items"]
         assert item["state"] == "waiting" and item["todos"][0]["status"] == "done"
         assert detail["mine_count"] == 0 and detail["waiting_count"] == 1
+        assert item["todos"][1]["id"] == approval["id"] and item["todos"][1]["tracking"] == "waiting"
         assert set(item["evidence_ids"]) == {"om_reply","om_ack"}
         runs = events(rollout(first[2]), "fixture_input")
         assert [r["trigger_ids"] for r in runs] == [["om_ask"], ["om_reply", "om_ack"]]
@@ -113,7 +189,7 @@ def run(binary, cli, root, screenshots):
     # of the fixture provider. The new session must read the old thread and item from scratch.
     old = rollout(first[2])
     old.rename(root / "previous-rollout.jsonl")
-    source.append({"id": "om_reopen", "at": int(time.time()) - 1, "text": "额度已生效，可以验收了；验收包稍后发。",
+    source.append({"id": "om_reopen", "at": int(time.time()) - 1, "text": "额度已生效，可以验收了。验收包稍后发，收到后也请核对签名。",
                    "thread": "omt_quota", "root": "om_history", "thread_only": True})
     publish()
     with server(binary, root, env, **options):
@@ -126,7 +202,13 @@ def run(binary, cli, root, screenshots):
         item = use("item", group, "quota")
         assert [v["revision"] for v in item["history"]] == [3, 2, 1]
         assert item["state"] == "mine" and item["todos"][0]["status"] == "done"
-        assert next(t for t in item["todos"] if t["id"]=="approval")["tracking"]=="mine"
+        current_todos = {t["id"]: t for t in item["todos"]}
+        executable = current_todos[approval["id"]]
+        assert executable["tracking"] == "mine" and executable["assignee"] == "me"
+        assert executable.get("owner_next_step") is None
+        assert current_todos["delivery"]["tracking"] == "waiting"
+        assert current_todos["delivery"]["owner_next_step"] == "验证包签名"
+        print("PASS mixed responsibilities: keep item mine with an open owner action; move the same waiting todo to mine when delivery is ready")
         assert set(item["evidence_ids"]) == {"om_reopen", "om_thread_old", "om_history"}
         calls = events(rollout(three[2]), "fixture_tool")
         assert {c[0] for c in calls} >= {"feishu_read_messages", "feishu_history", "feishu_board_item", "feishu_board_items"}
@@ -394,6 +476,8 @@ if __name__ == "__main__":
         scan_replay(args.server, Path(directory))
     with tempfile.TemporaryDirectory(prefix="feishu-board-end-to-end-") as directory:
         run(args.server, args.cli, Path(directory), args.screenshots)
+    with tempfile.TemporaryDirectory(prefix="feishu-assessment-responsibility-") as directory:
+        verify_responsibility(args.server, args.cli, Path(directory))
     with tempfile.TemporaryDirectory(prefix="feishu-session-recovery-") as directory:
         verify_session_recovery(args.server, args.cli, Path(directory))
     if sys.platform == "linux":

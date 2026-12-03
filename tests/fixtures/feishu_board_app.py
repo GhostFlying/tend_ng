@@ -79,6 +79,45 @@ def experiment_assessment(messages, read):
                  "evidence_ids": [question["id"], parent_id]}]}
 
 
+def responsibility_assessment(owner, messages, read, instructions):
+    # Scripted model responses. Check the real thread receives the responsibility
+    # guidance, and follow the provider's reply metadata to read the evidence.
+    for clause in ("省略主语时沿前后轮判断", "不新增个人待办，也不制造 uncertain",
+                   "owner_next_step 写明本人届时做什么", "引用体现本人责任的原话所在消息",
+                   "即使本人已被明确指派或已承诺，也先跟踪为等待",
+                   "有任何开放的 me 待办，事项仍为 mine"):
+        assert clause in instructions
+    reply, = messages["messages"]
+    parent, = read("feishu_read_messages", {"ids": [reply["source"]["reply_to"]]})["messages"]
+    peer = "ou_peer"
+    for message, author, target in ((reply, peer, owner), (parent, owner, peer)):
+        source = message["source"]
+        assert source["author_id"] == author
+        assert [person["id"] for person in source["mentions"]] == [target]
+        binding, = source["mention_bindings"]
+        assert binding["id"] == target
+        assert message["text"][binding["start"]:binding["end"]] == f"@{{{target}}}"
+    case = reply["id"].removeprefix("om_responsibility_")
+    assert parent["id"] == f"om_request_{case}"
+    assert not parent["source"].get("reply_to")
+    if case == "takeover":
+        return {"changes": []}
+
+    todo = {"id": "check-summary", "status": "open"}
+    if case == "verify":
+        state = "waiting"
+        todo.update(text="等同事发校对后的样例清单", assignee="other", owner_next_step="核对编号后确认定稿")
+    else:
+        assert case in {"assignment", "commitment"}
+        state = "mine"
+        todo.update(text="核对样例清单", assignee="me",
+                    assignment_source=reply["id"] if case == "assignment" else parent["id"])
+    return {"changes": [{"id": "sample-list", "expected_revision": 0, "state": state,
+                         "title": "校对样例清单", "background": "协作核对样例清单",
+                         "progress": todo["text"], "todos": [todo],
+                         "evidence_ids": [reply["id"], parent["id"]]}]}
+
+
 for line in sys.stdin:
     request = json.loads(line)
     params = request.get("params", {})
@@ -95,6 +134,7 @@ for line in sys.stdin:
                                        }}})
         case "thread/start":
             assert params["ephemeral"] is False and params["historyMode"] == "legacy"
+            instructions = params["developerInstructions"]
             assert {t["name"] for t in params["dynamicTools"]} == {
                 "feishu_read_messages", "feishu_history", "feishu_search", "feishu_board_item", "feishu_board_items"}
             thread = str(uuid.uuid4())
@@ -174,7 +214,7 @@ for line in sys.stdin:
                     assert old_item["todos"][0]["status"] == "done"
                     revisions["quota"] = old_item["revision"]
             todos = [{"id": "package", "text": text, "assignee": who, "status": status}]
-            if state == "waiting":
+            if state == "waiting" or "om_ask" in trigger_ids:
                 todos.append({"id": "approval", "text": "等额度生效", "assignee": "other", "status": "open","owner_next_step":"验收设备额度"})
             if "om_reopen" in trigger_ids or "om_observed" in trigger_ids:
                 todos[0]["status"]="done"
@@ -201,6 +241,9 @@ for line in sys.stdin:
                                      "state": state, "todos": todos, "evidence_ids": cited}]}
             if "om_card_question" in trigger_ids:
                 response = experiment_assessment(messages, read)
+            elif any(i.startswith("om_responsibility_") for i in trigger_ids):
+                assert not existing
+                response = responsibility_assessment(context["owner"]["id"], messages, read, instructions)
             for _ in range(2):
                 print(json.dumps({"method": "rawResponse/completed", "params": {
                     "threadId": thread, "turnId": turn, "responseId": "fixture-feishu-response",
