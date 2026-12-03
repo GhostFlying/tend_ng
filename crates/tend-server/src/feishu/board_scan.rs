@@ -15,7 +15,6 @@ pub(super) fn refresh_group(
     store: &mut Store,
     reader: &Reader,
     chat: &str,
-    name_hint: &str,
 ) -> Result<bool, ScanError> {
     // Serialize membership samples from the scanner and the claim worker so
     // a slower, earlier response cannot overwrite a newer crossing.
@@ -40,7 +39,7 @@ pub(super) fn refresh_group(
     let name = data["name"]
         .as_str()
         .filter(|n| !n.is_empty())
-        .unwrap_or(name_hint);
+        .unwrap_or_default();
     let _guard = super::lock_rules(&reader.gate).map_err(|_| ScanError::Storage)?;
     let owner = &reader.owner_open_id;
     let small = store
@@ -49,13 +48,6 @@ pub(super) fn refresh_group(
     let rule = store
         .feishu_chat_rule(owner, chat)
         .map_err(|_| ScanError::Storage)?;
-    if !rule.explicitly_blocked
-        && !store
-            .board_name_ready(owner, chat)
-            .map_err(|_| ScanError::Storage)?
-    {
-        return Err(ScanError::Coverage);
-    }
     Ok(small && !rule.blocked)
 }
 
@@ -90,6 +82,7 @@ pub(super) fn scan(
             watch.scanned_at,
         ));
     }
+    let scan_sample = store.name_sample().map_err(|_| ScanError::Storage)?;
     let mut measured = HashSet::new();
     let mut last_discovery = Instant::now();
     let mut discovery_end = end;
@@ -116,7 +109,7 @@ pub(super) fn scan(
                 continue;
             }
             if measured.insert(scope.clone()) {
-                refresh_group(store, reader, &scope, "")?;
+                refresh_group(store, reader, &scope)?;
             }
             if !store
                 .board_scannable(owner, &scope)
@@ -146,7 +139,7 @@ pub(super) fn scan(
             }
             continue;
         }
-        match read_and_record(store, &access, &scope, &page, &mut measured) {
+        match read_and_record(store, &access, &scope, &page, &mut measured, scan_sample) {
             Ok(Some((stage, token))) => {
                 if store
                     .board_scan_next_page(owner, &scope, &stage, &token)
@@ -170,7 +163,8 @@ pub(super) fn scan(
             }
         }
     }
-    recheck_evidence(store, &access)?;
+    retry_unresolved(store, &access, &mut measured, scan_sample)?;
+    recheck_evidence(store, &access, scan_sample)?;
     Ok(())
 }
 
@@ -203,6 +197,7 @@ fn read_and_record(
     scope: &str,
     page: &ScanPage,
     measured: &mut HashSet<String>,
+    scan_sample: i64,
 ) -> ScanResult<Option<(String, String)>> {
     let (mut messages, next) = {
         let scoped_chats = [scope];
@@ -277,7 +272,7 @@ fn read_and_record(
                     }
                     if rule.blocked {
                         if measured.insert(chat.to_owned()) {
-                            refresh_group(store, access.reader, chat, "")?;
+                            refresh_group(store, access.reader, chat)?;
                         }
                         if store
                             .feishu_chat_rule(access.owner(), chat)
@@ -309,20 +304,33 @@ fn read_and_record(
             continue;
         }
         if m.direct_mention && measured.insert(m.chat_id.clone()) {
-            refresh_group(store, access.reader, &m.chat_id, &m.chat_name)?;
+            refresh_group(store, access.reader, &m.chat_id)?;
         }
-        store
-            .board_observe(
-                access.owner(),
-                &m.chat_id,
-                "",
-                &m.evidence,
-                m.direct_mention,
-                now(),
-            )
-            .map_err(|_| ScanError::Storage)?;
+        record(store, access, m, m.direct_mention, scan_sample)?;
     }
     Ok(next)
+}
+
+fn record(
+    store: &mut Store,
+    access: &Access<'_>,
+    m: &FeishuMessage,
+    mention: bool,
+    scan_sample: i64,
+) -> ScanResult<()> {
+    // A name embedded in a message can retire the run, just like a chat metadata sample.
+    let _guard = super::lock_rules(&access.reader.gate).map_err(|_| ScanError::Storage)?;
+    store
+        .board_observe_message(
+            access.owner(),
+            &m.chat_id,
+            &m.chat_name,
+            &m.evidence,
+            mention,
+            now(),
+            scan_sample,
+        )
+        .map_err(|_| ScanError::Storage)
 }
 
 fn parse(
@@ -376,7 +384,55 @@ fn hydrate(
     Ok((result, ids.is_empty()))
 }
 
-fn recheck_evidence(store: &mut Store, access: &Access<'_>) -> ScanResult<()> {
+fn retry_unresolved(
+    store: &mut Store,
+    access: &Access<'_>,
+    measured: &mut HashSet<String>,
+    scan_sample: i64,
+) -> ScanResult<()> {
+    let owner = access.owner();
+    let mut groups = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for (chat, id) in store
+        .due_unresolved_mentions(owner, now())
+        .map_err(|_| ScanError::Storage)?
+    {
+        groups.entry(chat).or_default().push(id);
+    }
+    for (chat, ids) in groups {
+        let rule = store
+            .feishu_chat_rule(owner, &chat)
+            .map_err(|_| ScanError::Storage)?;
+        if rule.explicitly_blocked {
+            continue;
+        }
+        if measured.insert(chat.clone()) {
+            refresh_group(store, access.reader, &chat)?;
+        }
+        if store
+            .feishu_chat_rule(owner, &chat)
+            .map_err(|_| ScanError::Storage)?
+            .blocked
+        {
+            continue;
+        }
+        let expected = ids
+            .iter()
+            .map(|id| (id.as_str(), Some(chat.as_str())))
+            .collect();
+        match hydrate(store, access, expected) {
+            Ok((messages, _)) => {
+                for m in messages {
+                    record(store, access, &m, m.direct_mention, scan_sample)?;
+                }
+            }
+            Err(ScanError::Storage) => return Err(ScanError::Storage),
+            Err(_) => continue,
+        }
+    }
+    Ok(())
+}
+
+fn recheck_evidence(store: &mut Store, access: &Access<'_>, scan_sample: i64) -> ScanResult<()> {
     let owner = access.owner();
     let (chat, id) = store
         .evidence_scan_cursor(owner)
@@ -416,9 +472,7 @@ fn recheck_evidence(store: &mut Store, access: &Access<'_>) -> ScanResult<()> {
             .board_evidence_scan_result(owner, chat, &ids, &observed, gap.map(ScanError::category))
             .map_err(|_| ScanError::Storage)?;
         for message in messages {
-            store
-                .board_observe(owner, chat, "", &message.evidence, false, now())
-                .map_err(|_| ScanError::Storage)?;
+            record(store, access, &message, false, scan_sample)?;
         }
     }
     let (chat, id) = pending.last().ok_or(ScanError::Storage)?;

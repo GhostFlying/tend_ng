@@ -55,6 +55,29 @@ def run(binary, root):
     assert queued[0][0] > time.time() + 280
     assert sql(db, "SELECT COUNT(*) FROM feishu_suggestions") == [(0,)]
 
+    # An unresolved first @ must not block the healthy rows or the second global page.
+    (root / "missing-name").touch()
+    sql(db,"INSERT INTO feishu_name_rules(owner,kind,pattern) VALUES(?,'literal','Lab')",owner)
+    sql(db,"DELETE FROM feishu_board_inputs WHERE message_id='om_also'")
+    with server(binary, root, env, **options):
+        wait_for(lambda: sql(db,"SELECT message_id FROM feishu_unresolved_mentions"),lambda r:r==[("om_missing",)])
+        wait_for(lambda: sql(db,"SELECT message_id FROM feishu_board_inputs WHERE message_id='om_also'"),bool)
+    (root / "missing-name").unlink()
+    (root / "resolved").touch()
+    sql(db,"UPDATE feishu_unresolved_mentions SET retry_at=0")
+    with server(binary,root,env,**options):
+        wait_for(lambda:sql(db,"SELECT message_id FROM feishu_board_inputs WHERE chat_id='oc_missing'"),lambda r:r==[("om_missing",)])
+        assert not sql(db,"SELECT message_id FROM feishu_unresolved_mentions")
+    # Only ordinary history carries the new name here. No @ or chat-info name can help.
+    (root / "ordinary-rename").touch()
+    sql(db,"UPDATE feishu_chat_rules SET chat_name='Old room' WHERE chat_id='oc_service'")
+    sql(db,"UPDATE feishu_boards SET chat_name='Old room' WHERE chat_id='oc_service'")
+    sql(db,"INSERT INTO feishu_name_rules(owner,kind,pattern) VALUES(?,'literal','Capacity')",owner)
+    with server(binary,root,env,**options):
+        wait_for(lambda:sql(db,"SELECT chat_name,name_excluded FROM feishu_chat_rules WHERE chat_id='oc_service'"),
+                 lambda r:r==[("Capacity",1)])
+        assert not sql(db,"SELECT seq FROM feishu_board_inputs WHERE chat_id='oc_service' AND state='queued'")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

@@ -31,12 +31,13 @@ def native(key):
     chat, sender, mentions, at = {
         "old": (before, other, [owner], epoch - 1),
         "ignored": (ignored, other, [owner], epoch),
+        "missing": ("oc_missing", other, [owner], epoch),
         "ask": (group, other, [owner], epoch),
         "also": (group, other, [owner], epoch),
         "answer": (group, owner, [], epoch),
         "thread": (group, other, [], epoch),
     }[key]
-    return {"chat_id": chat, "chat_name": "Capacity", "message_id": f"om_{key}",
+    return {"chat_id": chat, "chat_name": "" if key == "missing" else "Capacity", "message_id": f"om_{key}",
             "create_time": str(at * 1000), "msg_type": "text", "sender": {"id": sender, "id_type": "open_id"},
             "mentions": [{"id": user} for user in mentions], "body": {"content": json.dumps({"text": key})}}
 
@@ -47,13 +48,21 @@ def result(items, token=None):
 
 if args[:3] == ["im","chats","get"]:
     data = {"name":"Capacity","user_count":"30"}
+    if args[-1] == "oc_missing":
+        data = {"name":"Later" if (root / "resolved").exists() else "", "user_count":"4"}
+    if (root / "ordinary-rename").exists():
+        data = {"user_count":"30"}
 elif args[:2] == ["api", "POST"]:
     params, filters = option("--params"), option("--data")["filter"]
     if filters.get("is_at_me"):
-        if params.get("page_token"):
+        if (root / "ordinary-rename").exists():
+            keys, token = [], None
+        elif params.get("page_token"):
             keys, token = ["also"], None
         else:
             keys, token = ["old", "ignored", "ask"], "next"
+            if (root / "missing-name").exists():
+                keys.insert(0,"missing")
     else:
         assert filters["chat_ids"] == [group]
         keys, token = ["answer", "thread"], None
