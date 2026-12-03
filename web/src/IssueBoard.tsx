@@ -33,6 +33,7 @@ const columns = Object.entries(issueStageLabels) as [BoardStage, string][];
 const cancelledPreferenceKey = "tend.ng.board.cancelled-expanded";
 
 const queuedLabels: Record<string, string> = {
+  schedule_queued: "定时任务排队中",
   awaiting_assignment: "待分配",
   awaiting_receipt: "待领取",
   accepted: "待开始执行",

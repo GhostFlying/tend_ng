@@ -15,19 +15,28 @@ pub(super) fn occur(
             |r| r.get::<_, bool>(0),
         )?;
     let task = (!overlaps).then(protocol::new_id);
-    db.execute("INSERT INTO schedule_occurrences(schedule,planned_ms,manual,task_id,objective,state,notify)
+    let inserted = db.execute("INSERT INTO schedule_occurrences(schedule,planned_ms,manual,task_id,objective,state,notify)
         SELECT seq,?2,?3,?4,objective,?5,notify FROM issue_schedules WHERE seq=?1
         ON CONFLICT(schedule,planned_ms) WHERE manual=0 DO NOTHING",
         params![schedule,planned,manual,task,if overlaps {"overlap"} else {"queued"}])?;
+    if inserted != 0
+        && let Some(task) = task
+    {
+        let issue: String = db.query_row(
+            "SELECT issue_id FROM issue_schedules WHERE seq=?",
+            [schedule],
+            |r| r.get(0),
+        )?;
+        queue_task(db, &task, &issue)?;
+    }
     Ok(())
 }
 
-// Keep the pending Task's identity in the occurrence queue until admission. Existing
-// Issue messages and receipts continue to target the live Task while it owns the workspace.
-const READY:&str="FROM schedule_occurrences o JOIN issue_schedules s ON s.seq=o.schedule
+// Only the head of each Issue queue can take over after its current Task settles.
+const READY: &str = "FROM schedule_occurrences o JOIN issue_schedules s ON s.seq=o.schedule
     WHERE o.state='queued' AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=s.issue_id)
     AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.issue_id=s.issue_id
-        AND t.status NOT IN ('completed','failed','cancelled'))
+        AND t.status NOT IN ('schedule_queued','completed','failed','cancelled'))
     AND NOT EXISTS(SELECT 1 FROM tasks t JOIN task_controls c ON c.task_id=t.id
         WHERE t.issue_id=s.issue_id AND c.state='pending')
     AND NOT EXISTS(SELECT 1 FROM schedule_occurrences earlier JOIN issue_schedules es ON es.seq=earlier.schedule
@@ -83,40 +92,53 @@ impl Store {
     }
 }
 
-fn admit(db: &Connection, task: &str, issue: &str) -> Result<()> {
-    let previous = super::super::coordination::latest_task(db, issue)?;
-    if let Some(prior) = previous {
-        db.execute("INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities,pinned_runner_id,pinned_agent_id,
-            previous_task_id,workspace_key,base_refs,requested_agent)
-            SELECT ?1,t.issue_id,t.category,'awaiting_assignment',t.repo_ids,t.required_capabilities,
-            coalesce(a.runner_id,t.pinned_runner_id),coalesce(a.contract->>'$.placement.agent.id',t.pinned_agent_id),
-            t.id,t.workspace_key,t.base_refs,t.requested_agent FROM tasks t LEFT JOIN runner_assignments a
-            ON a.id=(SELECT a2.id FROM tasks t2 JOIN runner_assignments a2 ON a2.task_id=t2.id
-                    WHERE t2.issue_id=t.issue_id AND a2.state='accepted' ORDER BY t2.rowid DESC,a2.rowid DESC LIMIT 1)
-            WHERE t.id=?2",params![task,prior])?;
-        super::super::coordination::move_pending(db, &prior, task)?;
-        super::super::runner::freeze_task_agents(db, task)?;
+fn queue_task(db: &Connection, task: &str, issue: &str) -> Result<()> {
+    if let Some(previous) = super::super::coordination::latest_task(db, issue)? {
+        db.execute(
+            "INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities,workspace_key,base_refs,requested_agent)
+             SELECT ?1,issue_id,category,'schedule_queued',repo_ids,required_capabilities,workspace_key,base_refs,requested_agent
+             FROM tasks WHERE id=?2",
+            params![task,previous],
+        )?;
     } else {
-        let (op, request): (String, String) = db.query_row(
+        let (op, raw): (String, String) = db.query_row(
             "SELECT operation_id,request FROM router_dispatches WHERE issue_id=?",
             [issue],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let dispatch = work::DispatchRequest::parse(serde_json::from_str(&request)?)?;
-        if let Err(error) = work::start_first_task(db, issue, &op, &dispatch, task) {
-            if error.is::<super::super::categories::Unavailable>() {
-                db.execute(
-                    "UPDATE schedule_occurrences SET state='failed' WHERE task_id=?",
-                    [task],
-                )?;
-                return Ok(());
-            }
-            return Err(error);
-        }
+        let dispatch = work::DispatchRequest::parse(serde_json::from_str(&raw)?)?;
+        work::insert_first_task(db, issue, &op, &dispatch, task, true)?;
     }
+    Ok(())
+}
+
+fn admit(db: &Connection, task: &str, issue: &str) -> Result<()> {
+    let previous = super::super::coordination::latest_task(db, issue)?;
+    if let Some(previous) = previous {
+        db.execute(
+            "UPDATE tasks SET (category,repo_ids,required_capabilities,pinned_runner_id,pinned_agent_id,
+                previous_task_id,workspace_key,base_refs,requested_agent) = (
+              SELECT prior.category,prior.repo_ids,prior.required_capabilities,
+                coalesce(a.runner_id,prior.pinned_runner_id),coalesce(a.contract->>'$.placement.agent.id',prior.pinned_agent_id),
+                prior.id,prior.workspace_key,prior.base_refs,prior.requested_agent FROM tasks prior
+              LEFT JOIN runner_assignments a ON a.id=(SELECT a2.id FROM tasks t2 JOIN runner_assignments a2 ON a2.task_id=t2.id
+                    WHERE t2.issue_id=prior.issue_id AND a2.state='accepted' ORDER BY t2.rowid DESC,a2.rowid DESC LIMIT 1)
+              WHERE prior.id=?2) WHERE id=?1", params![task,previous],
+        )?;
+        super::super::coordination::move_pending(db, &previous, task)?;
+    }
+    // Existing Owner routing orders Tasks by their insertion rowid. Join that order
+    // at admission; all durable relationships, controls and receipts use the stable text ID.
     db.execute(
-        "UPDATE schedule_occurrences SET state='admitted' WHERE task_id=?",
+        "UPDATE tasks SET status='awaiting_assignment',rowid=(SELECT max(rowid)+1 FROM tasks)
+         WHERE id=? AND status='schedule_queued'",
         [task],
     )?;
-    Ok(())
+    db.execute(
+        "UPDATE schedule_occurrences SET state='admitted',admitted=1 WHERE task_id=?",
+        [task],
+    )?;
+    super::super::feishu_groups::deliver_unassigned(db, task)?;
+    super::super::runner::freeze_task_agents(db, task)?;
+    super::super::runner::assign_task(db, task)
 }

@@ -244,7 +244,7 @@ pub(super) fn queue_window(db: &Connection, issue: &str) -> Result<()> {
         "INSERT INTO codebase_comment_batches(issue_id, due_at, retry_at, ordinary_task_id, github_task_id, receipt_batch_key)
          WITH current_task(id) AS (
              SELECT t.id FROM tasks t WHERE t.issue_id=?1 AND ({CAN_RECEIVE})
-               AND t.rowid=(SELECT max(latest.rowid) FROM tasks latest WHERE latest.issue_id=t.issue_id)
+               AND t.rowid=(SELECT max(latest.rowid) FROM admitted_tasks latest WHERE latest.issue_id=t.issue_id)
                AND NOT EXISTS(SELECT 1 FROM codebase_comment_batches older
                               WHERE older.issue_id=?1 AND older.due_at<=?4)
          ), windows(at, ordinary, github) AS (
@@ -272,7 +272,7 @@ pub(super) fn queue_window(db: &Connection, issue: &str) -> Result<()> {
            AND prior.status IN ('completed','failed','cancelled')
            AND t.status NOT IN ('completed','failed','cancelled')
            AND t.rowid > prior.rowid
-           AND t.rowid=(SELECT max(latest.rowid) FROM tasks latest WHERE latest.issue_id=t.issue_id)",
+           AND t.rowid=(SELECT max(latest.rowid) FROM admitted_tasks latest WHERE latest.issue_id=t.issue_id)",
         params![batch_key,issue],
     )?;
     let ordinary = db
@@ -474,7 +474,7 @@ fn release_batch(db: &Connection, issue: &str, batch_key: &str) -> Result<Option
     let active = db
         .query_row(
             &format!(
-                "SELECT t.status != 'cancelled' AND ({CAN_RECEIVE}) FROM tasks t
+                "SELECT t.status != 'cancelled' AND ({CAN_RECEIVE}) FROM admitted_tasks t
                        WHERE t.issue_id=?1 ORDER BY t.rowid DESC LIMIT 1"
             ),
             [issue],
@@ -534,7 +534,7 @@ pub(super) fn flush_for_task(db: &Connection, task: &str) -> Result<()> {
     let batches = db.prepare(
         &format!("SELECT b.issue_id, {RECEIPT_BATCH_KEY}
          FROM codebase_comment_batches b JOIN tasks t ON t.issue_id=b.issue_id
-         WHERE t.id=?1 AND t.rowid=(SELECT max(latest.rowid) FROM tasks latest WHERE latest.issue_id=t.issue_id) ORDER BY b.due_at"),
+         WHERE t.id=?1 AND t.rowid=(SELECT max(latest.rowid) FROM admitted_tasks latest WHERE latest.issue_id=t.issue_id) ORDER BY b.due_at"),
     )?.query_map([task], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (issue, batch_key) in batches {
         stage_inputs(db, &issue, task, None, &batch_key)?;
@@ -615,7 +615,7 @@ pub(super) fn reattach_stopped(db: &Connection, target: &str) -> Result<()> {
            ) s ON s.issue_id=i.id
            WHERE target.id=?1
              AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=target.issue_id)
-             AND target.rowid=(SELECT max(t.rowid) FROM tasks t WHERE t.issue_id=i.id)
+             AND target.rowid=(SELECT max(t.rowid) FROM admitted_tasks t WHERE t.issue_id=i.id)
          ) AND task_id IN (
            SELECT id FROM tasks old
            WHERE old.issue_id=(SELECT issue_id FROM tasks WHERE id=?1) AND old.status='cancelled'
@@ -630,7 +630,7 @@ pub(super) fn status(db: &Connection, issue: &str) -> Result<Vec<Value>> {
         "WITH recipient AS (
            SELECT t.status, a.id AS assignment, r.last_seen,
                   r.protocol >= 2 AND r.profile->>'codebase_review_comments'=1 AS supported
-           FROM tasks t LEFT JOIN runner_assignments a ON a.id=t.current_assignment
+           FROM admitted_tasks t LEFT JOIN runner_assignments a ON a.id=t.current_assignment
            LEFT JOIN runners r ON r.id=a.runner_id
            WHERE t.issue_id=?1 ORDER BY t.rowid DESC LIMIT 1
          )

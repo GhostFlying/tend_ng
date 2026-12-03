@@ -207,7 +207,7 @@ fn queue(
     if let Some((root, origin)) = association {
         let task: Option<String> = db
             .query_row(
-                "SELECT t.id FROM tasks t JOIN issues i ON i.id = t.issue_id
+                "SELECT t.id FROM admitted_tasks t JOIN issues i ON i.id = t.issue_id
              WHERE t.issue_id = ?1 AND i.state != 'cancelled'
              ORDER BY t.rowid DESC LIMIT 1",
                 [&root],

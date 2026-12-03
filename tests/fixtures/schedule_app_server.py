@@ -33,6 +33,9 @@ def router():
     elif app.text == "运行一次简报":
         issue = json.loads((app.root / (CI + ".json")).read_text())
         app.call(TOOL, {"issue_id": issue, "schedule_id": "weekday-ci", "action": "run_now"})
+    elif app.text == "追加核对":
+        issue = json.loads((app.root / (CI + ".json")).read_text())
+        app.call(TOOL, {"issue_id": issue, "schedule_id": "verify-once", "action": "run_now"})
     elif app.text == "运行后核对":
         from datetime import datetime, timezone, timedelta
         issue = json.loads((app.root / (CI + ".json")).read_text())
@@ -46,6 +49,8 @@ def owner(assignment):
     assert TOOL in app.tools
     if assignment["work"]["title"] == SELF:
         create("dependency-check", "0 10 * * 1-5", "检查当前 Issue 的依赖版本。")
+        receipt = create("dependency-check", "daily", "重复登记")
+        app.save("duplicate.json", receipt["operation_id"])
         app.call(TOOL, {"action": "pause_all", "issue_id": "other"}, success=False)
     elif assignment["scheduled"]["schedule_id"] == "weekday-ci":
         assert assignment["work_objective_kind"] == "scheduled_occurrence"

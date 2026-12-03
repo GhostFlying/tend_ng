@@ -114,6 +114,21 @@ pub(super) fn owner(
         && current == assignment
     {
         manage(db, issue, &agent, assignment, operation, change, clock(db)?)?;
+    } else {
+        db.execute(
+            "INSERT INTO schedule_operations(id,issue_id,actor,request,result)
+             SELECT ?1,?2,coalesce(a.contract->>'$.placement.agent.id',a.id),?4,?5
+             FROM runner_assignments a JOIN tasks t ON t.id=a.task_id
+             WHERE a.id=?3 AND t.issue_id=?2 ON CONFLICT(id) DO NOTHING",
+            params![
+                operation,
+                issue,
+                assignment,
+                serde_json::to_string(change)?,
+                json!({"error":"The source assignment is no longer the current Issue Owner"})
+                    .to_string()
+            ],
+        )?;
     }
     Ok(())
 }
@@ -138,6 +153,12 @@ fn manage(
     }
     let result = if state.as_deref() != Some("open") {
         json!({"error":"Issue must be open"})
+    } else if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tend_reviews WHERE review_issue_id=?)",
+        [issue],
+        |r| r.get::<_, bool>(0),
+    )? {
+        json!({"error":"A bound Review Issue requires an explicit candidate and review round. Schedule work on its owning Work Issue."})
     } else if change.id().is_some_and(|s| !protocol::valid_id(s)) {
         json!({"error":"Invalid schedule ID"})
     } else {
@@ -221,7 +242,9 @@ fn apply_change(
             }
         }
     };
-    if updated == 0 {
+    if updated == 0 && matches!(change, Create { .. }) {
+        Ok(json!({"error":"This Issue already has a schedule with that ID"}))
+    } else if updated == 0 {
         Ok(json!({"error":"No matching schedule in the required state"}))
     } else {
         Ok(json!({"issue_id":issue,"schedule_id":name,"updated":updated}))

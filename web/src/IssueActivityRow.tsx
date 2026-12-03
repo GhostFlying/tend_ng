@@ -9,6 +9,7 @@ const names: Record<string, string> = {
   assignment_result: "分配结果",
   transition: "状态变更",
   state_request: "Issue 操作",
+  schedule_operation: "定时操作",
   cq_progress: "CQ 节点进展",
   stop_request: "请求停止任务",
   control_result: "停止控制回执",
@@ -66,6 +67,7 @@ const fields: Record<string, string> = {
   previous: "原状态",
   record: "记录",
   operation: "操作",
+  schedule: "定时名称",
   reason: "原因",
   actor: "发起者",
   control: "控制",
@@ -155,6 +157,8 @@ export function IssueActivityRow({
   const type = String(f.type);
   let heading = names[type] ?? "Issue 更新";
   if (type === "task" && f.previous_task) heading = "重试 Task";
+  if (type === "schedule_operation")
+    heading = f.state === "rejected" ? "定时操作被拒绝" : "定时操作已生效";
   if (type === "state_request")
     heading = `${f.actor === "Owner" ? "负责人" : label(f.actor)}请求${label(f.state)}`;
   if (type === "transition" || type === "task_phase")
@@ -179,7 +183,7 @@ export function IssueActivityRow({
     obj && `${obj[1] === "pull" ? "PR #" : "MR !"}${obj[2]}`,
     f.event === "ci" ? "CI" : null,
     sha.slice(0, 8),
-    type === "run_stop" ? f.reason : null,
+    type === "run_stop" || type === "schedule_operation" ? f.reason : null,
     type === "assignment" || type === "received" ? f.agent : null,
     type === "artifact" ? f.name : null,
   ]

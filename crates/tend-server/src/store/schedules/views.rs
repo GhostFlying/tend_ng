@@ -23,7 +23,7 @@ pub(in crate::store) fn summaries(
 impl Store {
     pub fn schedules(&self, issue: Option<&str>) -> Result<Vec<Value>> {
         let sql="SELECT s.name,s.issue_id,i.title,n.number,s.objective,s.rule,s.timezone,s.creator,s.creator_ref,
-            s.state,s.next_ms,s.last_ms,s.notify,coalesce(t.status,o.state),o.seq
+            s.state,s.next_ms,s.last_ms,s.notify,CASE WHEN o.state='admitted' THEN t.status ELSE o.state END,o.seq
             FROM issue_schedules s JOIN issues i ON i.id=s.issue_id JOIN issue_short_numbers n ON n.issue_id=i.id
             LEFT JOIN schedule_occurrences o ON o.seq=(SELECT seq FROM schedule_occurrences
                 WHERE schedule=s.seq ORDER BY seq DESC LIMIT 1)
@@ -44,7 +44,7 @@ impl Store {
     }
 
     pub fn schedule_history(&self, issue: &str, name: &str, before: i64) -> Result<Value> {
-        let mut rows=self.db.prepare("SELECT o.seq,o.planned_ms,o.manual,o.task_id,coalesce(t.status,o.state),o.objective FROM issue_schedules s
+        let mut rows=self.db.prepare("SELECT o.seq,o.planned_ms,o.manual,o.task_id,CASE WHEN o.state='admitted' THEN t.status ELSE o.state END,o.objective FROM issue_schedules s
             JOIN schedule_occurrences o ON o.schedule=s.seq LEFT JOIN tasks t ON t.id=o.task_id
             WHERE s.issue_id=? AND s.name=? AND o.seq<? ORDER BY o.seq DESC LIMIT 51")?.query_map(params![issue,name,before],|r|Ok(json!({
                 "seq":r.get::<_,i64>(0)?,"planned_ms":r.get::<_,i64>(1)?,"manual":r.get::<_,bool>(2)?,"task_id":r.get::<_,Option<String>>(3)?,

@@ -215,7 +215,7 @@ pub fn apply(
         let claimed: TaskAssignment = serde_json::from_str(&contract)?;
         let current_owner = db.query_row(
             "SELECT current_assignment = ?2 AND NOT EXISTS(
-                 SELECT 1 FROM tasks newer WHERE newer.issue_id = t.issue_id AND newer.rowid > t.rowid
+                 SELECT 1 FROM admitted_tasks newer WHERE newer.issue_id = t.issue_id AND newer.rowid > t.rowid
              ) FROM tasks t WHERE t.id = ?1",
             params![source_task, operation.assignment_id],
             |row| row.get::<_, Option<bool>>(0),
@@ -1066,7 +1066,7 @@ pub(super) fn report_task_stop(db: &Connection, observation: &RunObservation) ->
 pub(super) fn latest_task(db: &Connection, issue: &str) -> Result<Option<String>> {
     Ok(db
         .query_row(
-            "SELECT t.id FROM tasks t JOIN issues i ON i.id = t.issue_id
+            "SELECT t.id FROM admitted_tasks t JOIN issues i ON i.id = t.issue_id
          WHERE t.issue_id = ?1 AND i.state != 'cancelled' ORDER BY t.rowid DESC LIMIT 1",
             [issue],
             |row| row.get(0),
@@ -1085,7 +1085,7 @@ pub(super) fn target_due_task(db: &Connection, issue: &str) -> Result<Option<Str
 fn find_target_task(db: &Connection, issue: &str, barrier: bool) -> Result<Option<String>> {
     let original = db
         .query_row(
-            "SELECT t.id, t.status, a.contract FROM tasks t
+            "SELECT t.id, t.status, a.contract FROM admitted_tasks t
              JOIN issues i ON i.id = t.issue_id AND i.state != 'cancelled'
              LEFT JOIN runner_assignments a ON a.id = t.current_assignment
              WHERE t.issue_id = ?1
