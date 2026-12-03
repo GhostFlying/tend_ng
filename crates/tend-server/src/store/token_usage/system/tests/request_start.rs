@@ -302,7 +302,7 @@ fn feishu_history_reconciles_identity_and_time_even_when_native_counts_are_rejec
             &home,
             "gpt-6.2-sol",
         )?;
-        store.bind_feishu_metering(id, "turn")?;
+        store.bind_agent_metering(id, "turn")?;
         store.record_feishu_turn_sent(id, midnight - 1_000)?;
         if !id.starts_with("first-") {
             store.record_agent_response(id, id, "turn", usage());

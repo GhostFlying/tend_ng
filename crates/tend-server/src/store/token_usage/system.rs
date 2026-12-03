@@ -92,8 +92,20 @@ impl Store {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn bind_feishu_metering(&self, id: &str, turn: &str) -> Result<()> {
+    pub(crate) fn start_assignment_check_metering(
+        &self,
+        thread: &str,
+        rollout: Option<&Path>,
+        process: &codex_app::ProcessIdentity,
+    ) -> Result<String> {
+        let id = protocol::new_id();
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        launch(&tx, &id, Source::Discussion, thread, rollout, process)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub(crate) fn bind_agent_metering(&self, id: &str, turn: &str) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         bind(&tx, id, turn)?;
         tx.commit()?;
@@ -968,7 +980,7 @@ mod tests {
                 &home,
                 "launch-model",
             )?;
-            store.bind_feishu_metering("assessment", turn)?;
+            store.bind_agent_metering("assessment", turn)?;
             let live = |store: &Store| {
                 store.record_agent_response("assessment", thread, turn, response(key.2, Some(40)));
             };

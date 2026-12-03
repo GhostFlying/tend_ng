@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import time
 from urllib.error import HTTPError
@@ -16,9 +17,52 @@ from issue_chat import free_port
 from issue_feishu_groups import fixture_process_lifetime, running_runner, setup_provider
 
 
+def verify_assignment_metering(args, env, root):
+    db = root / "server.sqlite"
+    # Match every actual verifier turn, including declined proposals, after replay.
+    native = sql(root / "app-home/fixture.sqlite", """
+        SELECT thread_id,id FROM turns
+        WHERE json_valid(text) AND json_type(text,'$.proposal')='object'
+        ORDER BY thread_id,id""")
+    decisions = sql(db, "SELECT verifier_thread,verifier_turn FROM feishu_discussion_decisions ORDER BY 1,2")
+    assert native == decisions and len(native) == 3, (native, decisions)
+    query = """
+        SELECT m.provider_id,t.observed,r.response,json_extract(r.meter,'$.total_tokens')
+        FROM feishu_discussion_decisions d
+        JOIN chat_messages c ON c.seq=d.message_seq
+        JOIN feishu_discussion_mentions m ON m.message=c.id
+        JOIN token_agent_attempts a ON (a.thread,a.turn)=(d.verifier_thread,d.verifier_turn)
+        JOIN token_agent_turns t ON t.attempt=a.id AND (t.thread,t.turn)=(a.thread,a.turn)
+        LEFT JOIN token_agent_requests r ON (r.thread,r.turn)=(t.thread,t.turn)
+        WHERE a.source='discussion' AND t.source='discussion' ORDER BY m.provider_id"""
+    expected = [("om_ambiguous", 0, None, None),
+                ("om_assign", 1, "discussion-response", 920),
+                ("om_expanded", 1, "unpriced-check", None)]
+    assert sql(db, query) == expected, sql(db, query)
+
+    def usage(*words):
+        return json.loads(subprocess.check_output([args.cli, "token-usage", *words], env=env, timeout=10))
+
+    source = next(row for row in usage("overview")["sources"] if row["source"] == "discussion")
+    assert source["responses_without_usage"] == 1, source
+    job = "group-checks-backfill"
+    usage("backfill", "--all", "--job", job)
+    scanned = wait_for(lambda: sql(db, """
+        SELECT m.provider_id,b.state,b.responses
+        FROM token_agent_backfill b JOIN token_agent_attempts a ON a.id=b.attempt
+        JOIN feishu_discussion_decisions d ON (a.thread,a.turn)=(d.verifier_thread,d.verifier_turn)
+        JOIN chat_messages c ON c.seq=d.message_seq JOIN feishu_discussion_mentions m ON m.message=c.id
+        WHERE b.job=? ORDER BY m.provider_id""", job),
+        lambda rows: len(rows) == 3 and all(state != "pending" for _, state, _ in rows))
+    assert scanned == [("om_ambiguous", "gap", 0), ("om_assign", "scanned", 1),
+                       ("om_expanded", "gap", 0)], scanned
+    assert sql(db, query) == expected, sql(db, query)
+
+
 def run(args, root, pass_fds):
     address = free_port()
     discussion, _ = setup(root, free_port())
+    (root / "app-home/system-meter-fixture").touch()
     env, provider, groups = setup_provider(root, address)
     groups.write_text(json.dumps({**json.loads(groups.read_text()), "app_id": "cli_group",
         "discussion": {"bot_open_id": "ou_tend", "verification_token": "fixture-token"}}))
@@ -137,6 +181,7 @@ def run(args, root, pass_fds):
             assert [json.loads(request)["container_id"] for request in later_reads] == ["omt_prior", "omt_prior"]
             assert sql(provider, "SELECT count(*) FROM attempts WHERE text LIKE '已建立 Issue #%'") == [(1,)]
             assert sql(db, "SELECT provider_id,skipped FROM issue_group_outbox WHERE kind='discussion_issue'") == [(None,0)]
+            verify_assignment_metering(args, env, root)
             [(objective,)] = sql(db, "SELECT objective FROM issues")
             assert all(fact in objective for fact in (chat, "om_assign", "ou_owner", "DISCUSSION-ANSWER"))
 
