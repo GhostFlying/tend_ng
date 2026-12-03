@@ -15,6 +15,7 @@
 | 工具调用、操作回执、session 恢复 | [Agent 工具与本地受理](docs/agent-tools.md) · [Codex 原生会话](docs/codex-rollouts.md) |
 | PR / CI 关联、采集与投递 | [外部事实与等待](docs/design.md#4-消息投递外部事件与等待) |
 | SQLite、消息与交付原件、查询代价 | [数据库存储与访问边界](docs/storage.md) |
+| Token 用量面板、原始记录、汇总与相关持久状态 | [Token 用量参考面板](docs/token-usage.md) |
 
 ## 设计约束
 
@@ -29,6 +30,7 @@
 - 按实际停妥证据归还 slot。原 Task 在 `waitfor` 期间继续独占 workspace。绑定审阅只在作者 Run 实际停妥后复用原目录，审阅 Run 停妥后作者才续跑。每一层的 `waitfor` 命中后，经负责原 Task 接续的 Runner 直接送给登记等待的 Agent。同 Host 接替时，前驱负责旧 Run 停妥，后继取得接续权后可在原 workspace 启动下一次 Run。同 Host 保留原件和原 Codex home，可凭停妥、已同步且相容的执行绑定续用原 native thread，新 Run 开启新 turn。未知状态按原身份查证。前驱私有数据的清理以 Server 最终同步确认、实际退出和已验证的共享原件与历史读取绑定为前提。 [等待与续跑](docs/task-lifecycle.md#命中事件与续跑) · [同机 Run 交接](docs/server-runner.md#同机接替时的-run-交接)
 - Runner 常规升级默认使用 main-build 的 `bin/tend-runner-upgrade` 同机接替。两代共用 Server 持久记录的前驱原 slot 预算，前驱自然停妥并实际退出后再退役。用同一 Runner ID 和库重启只用于本机恢复。 [常规升级](README.md#runner-常规升级默认同机新旧代交接)
 
+- Token 用量是个人参考面板，不是账单、结算、配额或预算依据。保留原始用量记录；unknown、字段缺失和覆盖不全保持真实，不补零、不伪装成完整；汇总必须能从原始记录重算，允许短时滞后。新增持久汇总或其他持久状态时，变更和评审须说明它解决的用户可见错误，以及为什么仅靠现有原始数据重算不够。 [Token 用量契约](docs/token-usage.md)
 - GitHub PR / CI 由 Server 使用自己的只读权限采集。Runner 管理本机仓库与 Git 访问。采集范围来自已关联或明确登记的对象。 [外部事实](docs/design.md#pr-和-ci-事实的采集与投递)
 - Lynx Codebase CQ 节点仅按 Owner 明确登记的 MR 和 build 只读采集。节点失败不结束整轮等待。能登记时结束回合，不循环读终端；查因、重试、修复和请用户处理由 Owner 按交付终点与授权决定。
 - 外部平台没有适配事件时，Owner 优先登记一次定时 `waitfor`，结束回合释放 slot。到期只做一次有界检查，再按实际情况及已有授权决定重试、再次预约或收尾；不以常驻 shell 或 systemd 占位。

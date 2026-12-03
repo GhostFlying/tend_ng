@@ -235,7 +235,7 @@ An Issue Owner can explicitly rename the claimed Issue from its own Run. For a m
 
 ## Token usage
 
-Open `/token-usage` from Resources on desktop or More on mobile. The page shows the system-wide usage observed for Issue Runs (including their native child Agents), the Main Chat Router, Discussion and handoff turns, and Feishu assessments. The source rows show what was observed, not what the provider billed. Browse top-level Issues or expand immediate children to compare direct and subtree values. The Token usage section on Issue detail remains available.
+Open `/token-usage` from Resources on desktop or More on mobile. The page shows the system-wide usage observed for Issue Runs (including their native child Agents), the Main Chat Router, Discussion and handoff turns, and Feishu assessments. The source rows show what was observed, not what the provider billed. Token usage is a personal reference panel, not an accounting, settlement, quota, or budget source. Raw request records remain authoritative; unknown fields and incomplete coverage stay unknown or partial rather than zero-filled. Summaries are derived, rebuildable from raw records, and may briefly lag them. See the [Token usage contract](docs/token-usage.md). Browse top-level Issues or expand immediate children to compare direct and subtree values. The Token usage section on Issue detail remains available.
 
 ```sh
 tend token-usage overview
