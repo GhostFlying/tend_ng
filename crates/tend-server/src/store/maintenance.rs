@@ -1,6 +1,6 @@
-use super::{Store, discussion::Change, timing};
+use super::{Change, Store, timing};
 use anyhow::Result;
-use protocol::{CreateDiscussion, RunObservation, RunOutcome, RunPhase};
+use protocol::{CreateIssue, RunObservation, RunOutcome, RunPhase};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -591,7 +591,8 @@ impl Store {
         by_id(&self.db, id)?
             .map(|case| {
                 let note = case.note(&self.db)?;
-                Ok(json!({"suggestion":case,"note":note}))
+                let issue = self.maintenance_issue_link(id, case.revision)?;
+                Ok(json!({"suggestion":case,"note":note,"issue":issue}))
             })
             .transpose()
     }
@@ -621,106 +622,92 @@ impl Store {
         &mut self,
         id: &str,
         revision: i64,
-        target: Destination<'_>,
+        target: Destination,
     ) -> Result<Change<Value>> {
         let (tx, clock) = timing::begin(&mut self.db, "maintenance_share")?;
         let Some(case) = by_id(&tx, id)? else {
             return Ok(Change::Missing);
         };
-        let chat = match target {
-            Destination::Main => Some("main".to_owned()),
-            Destination::Existing(id) => Some(id.to_owned()),
-            Destination::New => tx.query_row(
-                "SELECT chat_id FROM maintenance_default_discussions WHERE case_id=?1 AND revision=?2",
-                params![id,revision], |r| r.get(0),
-            ).optional()?,
-        };
-        if let Some(chat) = &chat
-            && let Some(message) = note_id(&tx, id, revision, chat)?
-        {
-            return Ok(Change::Ok(note_receipt(chat, &message)));
+        if matches!(target, Destination::Main) {
+            if let Some(message) = tx.query_row(
+                "SELECT message_id FROM maintenance_notes WHERE case_id=? AND revision=? AND chat_id='main'",
+                params![id,revision], |r| r.get::<_,String>(0),
+            ).optional()? {
+                return Ok(Change::Ok(note_receipt(&message)));
+            }
+        } else if let Some((issue, number)) = tx.query_row(
+            "SELECT l.issue_id,n.number FROM maintenance_issue_links l JOIN issue_short_numbers n ON n.issue_id=l.issue_id
+             WHERE l.case_id=? AND l.revision=?", params![id,revision],
+            |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)),
+        ).optional()? {
+            return Ok(Change::Ok(issue_receipt(&issue, number)));
         }
         if case.revision != revision {
             return Ok(Change::Conflict);
         }
-        let chat = match (chat, target) {
-            (Some(chat), Destination::Existing(_)) => {
-                let exists = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM discussions d WHERE d.chat_id=?1 AND d.archived=0
-                       AND NOT EXISTS(SELECT 1 FROM feishu_handoff_bridges b WHERE b.chat_id=d.chat_id))",
-                    [&chat], |r| r.get::<_,bool>(0),
-                )?;
-                if !exists {
-                    return Ok(Change::Missing);
-                }
-                chat
-            }
-            (Some(chat), _) => chat,
-            (None, _) => {
-                let chat = protocol::new_id();
-                let request = CreateDiscussion {
-                    operation_id: protocol::new_id(),
-                    title: Some(case.fault.title.clone()),
-                    origin: None,
-                };
-                tx.execute(
-                    "INSERT INTO discussions(chat_id,operation_id,creation,title,title_source)
-                       VALUES(?1,?2,?3,?4,'manual')",
-                    params![
-                        chat,
-                        request.operation_id,
-                        serde_json::to_string(&request)?,
-                        case.fault.title
-                    ],
-                )?;
-                tx.execute(
-                    "INSERT INTO maintenance_default_discussions VALUES(?1,?2,?3)",
-                    params![id, revision, chat],
-                )?;
-                chat
-            }
-        };
-        let message = protocol::new_id();
-        tx.execute(
-            "INSERT INTO chat_messages(id,chat_id,text) VALUES(?1,?2,?3)",
-            params![message, chat, case.note(&tx)?],
-        )?;
-        tx.execute(
-            "INSERT INTO maintenance_notes VALUES(?1,?2,?3,?4)",
-            params![id, revision, chat, message],
-        )?;
-        if chat != "main" {
+        let note = case.note(&tx)?;
+        let result = if matches!(target, Destination::Main) {
+            let message = protocol::new_id();
             tx.execute(
-                "UPDATE discussions SET updated_at=unixepoch() WHERE chat_id=?1",
-                [&chat],
+                "INSERT INTO chat_messages(id,chat_id,text) VALUES(?1,'main',?2)",
+                params![message, note],
             )?;
-        }
-        // Deliberately no router_inputs row. The user can reply explicitly.
+            tx.execute(
+                "INSERT INTO maintenance_notes VALUES(?1,?2,'main',?3)",
+                params![id, revision, message],
+            )?;
+            note_receipt(&message)
+        } else {
+            use super::direct_issues::Admission;
+            let title = super::interactive_title(&case.fault.title, "维护建议");
+            let prompt = format!(
+                "与用户一起探讨以下冻结的维护异常证据。仅供分析和讨论，等用户明确要求再采取行动，不改变或唤醒原工作。\n\n{note}"
+            );
+            let receipt = match Store::create_issue_in_tx(
+                &tx,
+                CreateIssue {
+                    operation_id: protocol::new_id(),
+                    prompt,
+                    title: Some(title),
+                    category: None,
+                    repo_ids: vec![],
+                    record_only: false,
+                },
+            )? {
+                Admission::Created(receipt) => receipt,
+                _ => return Ok(Change::Conflict),
+            };
+            tx.execute(
+                "INSERT INTO maintenance_issue_links VALUES(?,?,?)",
+                params![id, revision, receipt.issue_id],
+            )?;
+            super::board::refresh(&tx)?;
+            issue_receipt(&receipt.issue_id, receipt.short_number)
+        };
         timing::commit(tx, clock)?;
-        Ok(Change::Ok(note_receipt(&chat, &message)))
+        Ok(Change::Ok(result))
+    }
+
+    pub(crate) fn maintenance_issue_link(&self, id: &str, revision: i64) -> Result<Option<Value>> {
+        Ok(self.db.query_row(
+            "SELECT l.issue_id,n.number FROM maintenance_issue_links l JOIN issue_short_numbers n ON n.issue_id=l.issue_id
+             WHERE l.case_id=? AND l.revision=?",params![id,revision],
+            |r| Ok(issue_receipt(&r.get::<_,String>(0)?,r.get(1)?)),
+        ).optional()?)
     }
 }
 
-pub(crate) enum Destination<'a> {
+pub(crate) enum Destination {
     Main,
     New,
-    Existing(&'a str),
 }
 
-fn note_id(db: &Connection, id: &str, revision: i64, chat: &str) -> Result<Option<String>> {
-    Ok(db.query_row(
-        "SELECT message_id FROM maintenance_notes WHERE case_id=?1 AND revision=?2 AND chat_id=?3",
-        params![id,revision,chat], |r| r.get(0),
-    ).optional()?)
+fn note_receipt(message: &str) -> Value {
+    json!({"chat_id":"main","message_id":message,"href":format!("/#message-{message}")})
 }
 
-fn note_receipt(chat: &str, message: &str) -> Value {
-    let path = if chat == "main" {
-        "/".into()
-    } else {
-        format!("/discussions?chat={chat}")
-    };
-    json!({"chat_id":chat,"message_id":message,"href":format!("{path}#message-{message}")})
+fn issue_receipt(issue: &str, number: i64) -> Value {
+    json!({"issue_id":issue,"short_number":number,"href":format!("/issues/{number}")})
 }
 
 #[cfg(test)]

@@ -31,28 +31,6 @@ const CHECKS_AT_COMMIT: &str = "query($owner:String!, $repo:String!, $sha:GitObj
   } } }
 }";
 
-pub fn discussion_pull(program: &OsString, pull: &GitHubPull) -> Result<Value, &'static str> {
-    let output = request(
-        program,
-        &[
-            "api",
-            "--method",
-            "GET",
-            "--hostname",
-            "github.com",
-            &format!("repos/{}/pulls/{}", pull.repository, pull.number),
-        ],
-    )?;
-    if output["number"] != pull.number || !output["title"].is_string() {
-        return Err("invalid_response");
-    }
-    Ok(serde_json::json!({
-        "title": output["title"], "state": output["state"], "merged": output["merged"],
-        "draft": output["draft"], "head_sha": output["head"]["sha"],
-        "body": output["body"].as_str().map(|body| body.chars().take(12000).collect::<String>()),
-    }))
-}
-
 pub fn observe(
     program: &OsString,
     pull: &GitHubPull,

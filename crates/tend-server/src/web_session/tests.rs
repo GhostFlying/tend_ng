@@ -90,11 +90,6 @@ fn cookie_routes_are_explicit_and_method_specific() {
             Method::Post,
             "/api/v1/chats/main/attentions/test-id/approve",
         ),
-        (
-            Method::Get,
-            "/api/v1/discussions/fixture/handoff?operation_id=opaque",
-        ),
-        (Method::Post, "/api/v1/discussions/fixture/handoff"),
         (Method::Get, protocol::FEISHU_SUGGESTIONS_PATH),
         (Method::Get, "/api/v1/feishu-suggestions/ignored-chats"),
         (Method::Post, "/api/v1/feishu-suggestions/ignored-chats"),
@@ -116,7 +111,7 @@ fn cookie_routes_are_explicit_and_method_specific() {
         (Method::Post, "/api/v1/feishu-suggestions/fixture/ignore"),
         (
             Method::Post,
-            "/api/v1/feishu-suggestions/fixture/discussions",
+            "/api/v1/feishu-suggestions/boards/oc_fixture/items/fixture/issues",
         ),
         (Method::Post, "/api/v1/feishu-suggestions/fixture/handoff"),
         (Method::Get, "/api/v1/artifacts/fixture"),

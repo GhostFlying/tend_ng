@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 from chat import server, wait_for
-from discussions import sql
+from fixture_sql import sql
 from issue_chat import REQUEST, WEB, free_port, prepare
 from issue_feishu_groups import fixture_process_lifetime, running_runner, setup_provider
 from web_session import call, login, tls_proxy, web_headers

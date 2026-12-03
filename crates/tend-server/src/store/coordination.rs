@@ -278,7 +278,7 @@ pub fn apply(
             ..
         } = &operation.action
     {
-        super::attention::discussion_reply(db, &source_issue, input)?
+        super::attention::answer_origin(db, &source_issue, input)?
     } else {
         None
     };
@@ -1114,30 +1114,44 @@ fn find_target_task(db: &Connection, issue: &str, barrier: bool) -> Result<Optio
         // candidate can bring a completed bound review off the queue boundary.
         return Ok(Some(previous));
     }
-    let Some(contract) = contract else {
+    let prior: Option<TaskAssignment> =
+        contract.as_deref().map(serde_json::from_str).transpose()?;
+    // Cancelling an unclaimed direct Issue revokes its offer without saving a
+    // current assignment. After reopening, its first new input can queue a
+    // fresh Task from the existing admission rather than requiring old Runner
+    // state that never existed.
+    if prior.is_none()
+        && (status != "cancelled"
+            || !db
+                .prepare_cached("SELECT 1 FROM direct_issue_admissions WHERE issue_id=?")?
+                .exists([issue])?)
+    {
         return Ok(None);
-    };
+    }
     if barrier {
         // The immediate input will group the prefix after it moves to the
         // new recipient, including the input that caused the continuation.
         release_pending(db, &previous)?;
     }
-    let prior: TaskAssignment = serde_json::from_str(&contract)?;
     let task = protocol::new_id();
     db.execute(
         "INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities,
                             pinned_runner_id, pinned_agent_id, previous_task_id, workspace_key, base_refs, requested_agent)
          SELECT ?1, issue_id, category, 'awaiting_assignment', repo_ids,
-                CASE WHEN ?5 THEN '[]' ELSE required_capabilities END, ?3, ?4, id, workspace_key, base_refs, requested_agent
+                CASE WHEN ?5 THEN '[]' ELSE required_capabilities END,
+                coalesce(?3,pinned_runner_id), coalesce(?4,pinned_agent_id), id, workspace_key, base_refs, requested_agent
          FROM tasks WHERE id = ?2",
         params![
             task,
             previous,
-            prior.placement.runner_id,
-            prior.placement.agent.id,
-            prior.role() == Some(AgentRole::Coordinator),
+            prior.as_ref().map(|p| &p.placement.runner_id),
+            prior.as_ref().map(|p| &p.placement.agent.id),
+            prior.as_ref().is_some_and(|p| p.role() == Some(AgentRole::Coordinator)),
         ],
     )?;
+    if prior.is_none() {
+        super::runner::freeze_task_agents(db, &task)?;
+    }
     db.execute(
         &format!("UPDATE issue_inputs SET task_id = ?2 WHERE task_id = ?1 AND run_id IS NULL
            AND json_extract(payload, '$.kind') != 'review_finished'
@@ -1489,7 +1503,7 @@ pub(super) fn pending_inputs_for(
          ), page AS MATERIALIZED (
            SELECT seq, task_id, wake_at, flush_id FROM ready ORDER BY received, seq LIMIT ?2
          )
-         SELECT payload, assignment_id, owner_input,
+         SELECT payload, assignment_id, owner_input, received,
                 (SELECT s.run_id FROM issue_input_steers s JOIN task_runs r ON r.id=s.run_id
                  WHERE s.input_id=ready.payload->>'input_id' AND r.assignment_id=ready.assignment_id) FROM ready
          WHERE seq IN (SELECT seq FROM page)
@@ -1516,12 +1530,13 @@ pub(super) fn pending_inputs_for(
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, bool>(2)?,
-                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )?
         .map(|value| {
-            let (payload, assignment_id, owner_input, steer_run_id) = value?;
+            let (payload, assignment_id, owner_input, received, steer_run_id) = value?;
             let mut input: IssueInput = serde_json::from_str(&payload)?;
             if owner_input {
                 match input.cause {
@@ -1537,6 +1552,7 @@ pub(super) fn pending_inputs_for(
             }
             Ok(IssueDelivery {
                 steer_run_id,
+                order_seq: (received > 0).then_some(received),
                 assignment_id,
                 input,
             })
@@ -1728,6 +1744,14 @@ mod tests {
         let ready = pending_inputs_at(&db, "runner", None, 2, true, true, due)?;
         assert_eq!(ready.len(), RUNNER_SYNC_BATCH + 3);
         assert_eq!(ready[0].input.input_id, "user");
+        for delivery in ready {
+            let seq: i64 = db.query_row(
+                "SELECT seq FROM issue_input_order WHERE input_id = ?1",
+                [&delivery.input.input_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(delivery.order_seq, Some(seq));
+        }
         let cq = serde_json::json!({"kind":"external_fact","input_id":"cq","child_issue_id":"issue","child_task_id":"owner",
             "summary":"CQ","mode":"wait","watch_id":"watch","fact_id":"fact","fact":{"event":"cq","state":"failure",
             "url":"https://code.byted.org/example/guide/merge_requests/1","run_id":"71"}});
@@ -1753,6 +1777,14 @@ mod tests {
                     .iter()
                     .any(|delivery| delivery.input.input_id == "user")
             );
+            if capable {
+                let legacy = received
+                    .iter()
+                    .find(|delivery| delivery.input.input_id == "cq")
+                    .unwrap();
+                assert_eq!(legacy.order_seq, None);
+                assert!(serde_json::to_value(legacy)?.get("order_seq").is_none());
+            }
         }
         Ok(())
     }

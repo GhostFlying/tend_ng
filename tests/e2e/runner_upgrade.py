@@ -332,10 +332,16 @@ def main():
         assert continued["task"] == old_run["task"] == original["task_id"]
         assert continued["runner"] == successor and old_run["runner"] == "demo-runner"
         assert continued["run"] != old_run["run"] and continued["turn"] != old_run["turn"]
-        if args.predecessor:
-            assert continued["thread"] != old_run["thread"], "old runners do not provide a binding"
-        else:
+        [(native_run,)] = SQL(root / "server.sqlite", """
+            SELECT json_extract(proof, '$.context.native_thread.run_id') FROM runner_handoff_proofs
+            WHERE predecessor='demo-runner' AND json_extract(proof, '$.task_id')=?
+        """, old_run["task"])
+        if native_run is not None:
+            assert native_run == old_run["run"]
             assert continued["thread"] == old_run["thread"]
+        else:
+            assert args.predecessor, "current Runner must provide a native thread binding"
+            assert continued["thread"] != old_run["thread"]
         assert continued["cwd"] == old_run["cwd"] and Path(continued["cwd"]).is_relative_to(root)
         for name, task in [("original", original), *overlap.items()]:
             [(model, launch_args)] = SQL(next_db, """

@@ -101,6 +101,7 @@ pub fn serve(
     db: &Path,
     codebase_cli: OsString,
     retention: crate::store::retention::Policy,
+    group_gateway: Option<crate::feishu::group_intake::Gateway>,
 ) -> Result<SyncSender<(Request, Endpoint)>> {
     let (sender, receiver) = mpsc::sync_channel::<(Request, Endpoint)>(8);
     let receiver = Arc::new(Mutex::new(receiver));
@@ -110,6 +111,7 @@ pub fn serve(
         let receiver = Arc::clone(&receiver);
         let root = root.clone();
         let codebase_cli = codebase_cli.clone();
+        let group_gateway = group_gateway.clone();
         thread::spawn(move || {
             loop {
                 let job = receiver.lock().expect("Runner sync request queue").recv();
@@ -123,6 +125,7 @@ pub fn serve(
                     &root,
                     &codebase_cli,
                     retention,
+                    group_gateway.as_ref(),
                 )
                 .unwrap_or_else(|error| {
                     eprintln!("Runner sync request: {error:#}");
@@ -144,18 +147,72 @@ fn handle(
     artifact_root: &Path,
     codebase_cli: &OsStr,
     retention: crate::store::retention::Policy,
+    group_gateway: Option<&crate::feishu::group_intake::Gateway>,
 ) -> Result<(u16, Value)> {
     let runner_id = &endpoint.runner;
     if let Some((assignment, source, before, offset)) = &endpoint.group_source {
         if request.method() != &Method::Get {
             return Ok(api_error(405, "method not allowed"));
         }
-        return Ok(store
-            .read_group_source(runner_id, assignment, source, *before, *offset)?
-            .map(|page| (200, page))
-            .unwrap_or_else(|| {
-                api_error(404, "No active source group under this Owner assignment")
-            }));
+        let Some(group) = store.owner_source_group(runner_id, assignment)? else {
+            return Ok(api_error(
+                404,
+                "No active source group under this Owner assignment",
+            ));
+        };
+        // Numeric continuations issued before cutover read already captured
+        // bytes under the same binding. They do not require a provider fetch.
+        if source == "history"
+            && (*before != i64::MAX || *offset != 0)
+            && let Some(page) = store.legacy_group_source_page(&group, *before, *offset)?
+        {
+            return Ok((200, page));
+        }
+        let Some(gateway) = group_gateway else {
+            return Ok(api_error(503, "Dedicated Feishu bot is unavailable"));
+        };
+        if source == "discussion" {
+            // The previous Runner may request this spelling. The live group is
+            // now the source, not a separate Server conversation.
+            return Ok((
+                200,
+                serde_json::json!({"chat_id":group.chat,"items":[],
+                "visibility":"Use source=history for the original Feishu messages."}),
+            ));
+        }
+        if *offset != 0 {
+            return Ok(store
+                .group_source_fragment(&group, *before, *offset)?
+                .map_or_else(
+                    || api_error(404, "Unknown group history fragment"),
+                    |page| (200, page),
+                ));
+        }
+        let query: std::collections::HashMap<_, _> =
+            url::form_urlencoded::parse(request.query().as_bytes()).collect();
+        let mut thread = query.get("thread_id").map(|s| s.as_ref());
+        let mut token = query.get("page_token").map(|s| s.as_ref());
+        let cursor;
+        if *before != i64::MAX {
+            let Some(saved) = store.group_source_cursor(&group, *before)? else {
+                return Ok(api_error(404, "Unknown group history cursor"));
+            };
+            cursor = saved;
+            let saved_thread = (cursor.0 != group.chat).then_some(cursor.0.as_str());
+            if (thread.is_some() && thread != saved_thread) || token.is_some_and(|t| t != cursor.1)
+            {
+                return Ok(api_error(
+                    409,
+                    "Group history cursor does not match this request",
+                ));
+            }
+            thread = saved_thread;
+            token = Some(cursor.1.as_str());
+        }
+        return Ok(match gateway.history(store, &group, thread, token) {
+            Ok(page) => (200, page),
+            Err(error) => api_error(409, &error.to_string()),
+        });
     }
     if let Some((assignment, input)) = &endpoint.owner_history {
         if request.method() != &Method::Get {

@@ -253,7 +253,7 @@ fn issue(store: &Store) -> Result<()> {
          INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Sample [title]','Synthetic work');
          INSERT INTO issues(id,source_seq,title,objective,parent_issue_id)
             VALUES('child',1,'Sample [child]','Synthetic work','issue');
-         INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
+         INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{\"runner_id\":\"runner\",\"host_id\":\"host\",\"repos\":[],\"agents\":[],\"slot_limit\":1,\"running_slots\":0,\"available_for_assignment\":0}',0);
          INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
             VALUES('task','child','implementation','accepted','[]','[]');
          INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
@@ -304,11 +304,15 @@ fn task_probe_ignores_queue_wait_unproven_failure_and_ancestor_park() -> Result<
         store.maintenance_probe_tasks(&mut TaskCursors::default(), NOW)?;
         assert!(by_subject(&store.db, TASK, "task")?.is_none(), "{state}");
     }
-    store.db.execute("UPDATE tasks SET status='accepted'", [])?;
+    store
+        .db
+        .execute("UPDATE tasks SET status='accepted' WHERE id='task'", [])?;
     run_evidence(&store, "wait", RunOutcome::Failed, true)?;
     store.maintenance_probe_tasks(&mut TaskCursors::default(), NOW)?;
     assert!(by_subject(&store.db, TASK, "task")?.is_none());
-    store.db.execute("UPDATE tasks SET status='accepted'", [])?;
+    store
+        .db
+        .execute("UPDATE tasks SET status='accepted' WHERE id='task'", [])?;
     run_evidence(&store, "fail", RunOutcome::Failed, false)?;
     store
         .db
@@ -338,8 +342,8 @@ fn task_recovery_is_run_proof_not_status_edit_and_material_replays_are_stable() 
     let Change::Ok(new) = s.maintenance_share(&id, 1, Destination::New)? else {
         panic!("new")
     };
-    let new_id = new["chat_id"].as_str().unwrap();
-    let Change::Ok(same) = s.maintenance_share(&id, 1, Destination::Existing(new_id))? else {
+    let new_id = new["issue_id"].as_str().unwrap();
+    let Change::Ok(same) = s.maintenance_share(&id, 1, Destination::New)? else {
         panic!("replay")
     };
     assert_eq!(new, same);
@@ -347,7 +351,15 @@ fn task_recovery_is_run_proof_not_status_edit_and_material_replays_are_stable() 
         s.db.query_row("SELECT COUNT(*) FROM router_inputs", [], |r| r.get(0))?;
     assert_eq!(count, 0);
     assert_eq!(s.messages("main", i64::MAX)?.unwrap().messages.len(), 2);
-    assert_eq!(s.messages(new_id, i64::MAX)?.unwrap().messages.len(), 1);
+    assert_eq!(
+        s.issue_messages(new_id, i64::MAX)?
+            .unwrap()
+            .messages
+            .iter()
+            .filter(|m| m.text.contains("维护异常证据"))
+            .count(),
+        1
+    );
 
     s.db.execute("UPDATE issues SET state='closed' WHERE id='issue'", [])?;
     s.maintenance_probe_tasks(&mut cursors, NOW + 1)?;
@@ -357,15 +369,15 @@ fn task_recovery_is_run_proof_not_status_edit_and_material_replays_are_stable() 
     };
     assert_eq!(main, replayed);
     assert!(matches!(
-        s.maintenance_share(&id, 1, Destination::Existing("missing"))?,
+        s.maintenance_share(&id, 999, Destination::New)?,
         Change::Conflict
     ));
 
     s.db.execute("UPDATE issues SET state='open' WHERE id='issue'", [])?;
-    s.db.execute("UPDATE tasks SET status='completed'", [])?;
+    s.db.execute("UPDATE tasks SET status='completed' WHERE id='task'", [])?;
     s.maintenance_probe_tasks(&mut cursors, NOW + 2)?;
     assert_eq!(by_id(&s.db, &id)?.unwrap().status, "not_observed");
-    s.db.execute("UPDATE tasks SET status='accepted'", [])?;
+    s.db.execute("UPDATE tasks SET status='accepted' WHERE id='task'", [])?;
     run_evidence(&s, "failure-two", RunOutcome::Failed, false)?;
     s.maintenance_probe_tasks(&mut cursors, NOW + 3)?;
     let renewed = by_id(&s.db, &id)?.unwrap();
@@ -373,7 +385,7 @@ fn task_recovery_is_run_proof_not_status_edit_and_material_replays_are_stable() 
         (&*renewed.status, &*renewed.fault.marker, renewed.first_seen),
         ("active", "failure-two", NOW)
     );
-    s.db.execute("UPDATE tasks SET status='accepted'", [])?;
+    s.db.execute("UPDATE tasks SET status='accepted' WHERE id='task'", [])?;
     run_evidence(&s, "recovered", RunOutcome::Completed, false)?;
     s.maintenance_probe_tasks(&mut cursors, NOW + 4)?;
     let recovered = by_id(&s.db, &id)?.unwrap();

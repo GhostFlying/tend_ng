@@ -13,7 +13,7 @@ import threading
 import time
 
 from chat import server, wait_for
-from discussion_sandbox import AppServer
+from native_app_fixture import AppServer
 from issue_chat import TESTS, free_port
 
 MODEL = "gpt-5.4"

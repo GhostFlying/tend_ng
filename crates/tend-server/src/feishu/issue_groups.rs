@@ -20,7 +20,8 @@ mod report;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    discussion: Option<super::group_discussion::Config>,
+    #[serde(alias = "discussion")]
+    intake: Option<super::group_intake::Config>,
     app_id: String,
     owner_open_id: String,
     #[serde(default = "super::default_cli")]
@@ -35,7 +36,7 @@ pub(super) fn load(
     Reader,
     String,
     std::path::PathBuf,
-    Option<super::group_discussion::Gateway>,
+    Option<super::group_intake::Gateway>,
 )> {
     let path = path
         .canonicalize()
@@ -67,8 +68,8 @@ pub(super) fn load(
         gate: Default::default(),
     };
     let gateway = config
-        .discussion
-        .map(|cfg| super::group_discussion::Gateway::new(cfg, reader.clone(), &config.app_id))
+        .intake
+        .map(|cfg| super::group_intake::Gateway::new(cfg, reader.clone(), &config.app_id))
         .transpose()?;
     Ok((
         reader,
@@ -221,13 +222,19 @@ fn cycle(
             .as_deref()
             .context("active Feishu group missing chat ID")?;
         // Failures in a send or pin do not disable inbound discussions.
-        let nav = if g.review_url.is_none() {
+        let nav = if g.review_url.is_none() && g.external_since_ms.is_none() {
             sync_navigation(store, reader, origin, &g, chat, app, navigation)
         } else {
             Ok(())
         };
         let send = sync_outbox(store, reader, origin, &g, chat, artifacts);
-        let receive = sync_history(store, reader, &g, chat, user_count == Some(1), &bot);
+        let receive = if g.external_since_ms.is_some() {
+            // Callback intake is the authority for external groups. History is
+            // only read on demand and never routes ordinary group traffic.
+            Ok(())
+        } else {
+            sync_history(store, reader, &g, chat, user_count == Some(1), &bot)
+        };
         let error = if receive.is_err() {
             Some("read_group_history_failed")
         } else if send.is_err() {
@@ -455,9 +462,6 @@ fn sync_history(
                 .then_with(|| a.id.cmp(&b.id))
         });
         for message in window {
-            if g.handoff_ms.is_some_and(|from| message.created_ms < from) {
-                continue;
-            }
             store.ingest_group_message(
                 g,
                 chat,

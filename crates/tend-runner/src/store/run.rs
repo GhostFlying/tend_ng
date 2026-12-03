@@ -32,7 +32,7 @@ pub struct GuardedNativeSource {
 pub(super) fn create_tables(db: &Connection) -> Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
-        version <= 11,
+        version <= 12,
         "unsupported Runner database version {version}"
     );
     if version >= 1 {
@@ -65,6 +65,9 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
         }
         if version < 11 {
             super::issue_steer::create_tables(db)?;
+        }
+        if version < 12 {
+            coordination::migrate_input_order(db)?;
         }
         return Ok(());
     }
@@ -130,6 +133,7 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
     migrate_native_handoff(db)?;
     migrate_category_choices(db)?;
     super::issue_steer::create_tables(db)?;
+    coordination::migrate_input_order(db)?;
     Ok(())
 }
 
@@ -366,10 +370,9 @@ impl Store {
             "INSERT INTO local_runs (id, assignment_id, state) VALUES (?1, ?2, 'prepared')",
             params![id, assignment_id],
         )?;
+        // Claim the entire pending set. load_run reads it in Server intake order.
         tx.execute(
-            "UPDATE local_issue_inputs SET run_id = ?1 WHERE id IN (
-                 SELECT id FROM local_issue_inputs WHERE assignment_id = ?2 AND run_id IS NULL
-             )",
+            "UPDATE local_issue_inputs SET run_id = ?1 WHERE assignment_id = ?2 AND run_id IS NULL",
             params![id, assignment_id],
         )?;
         tx.commit()?;

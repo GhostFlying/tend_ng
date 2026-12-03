@@ -34,7 +34,29 @@ pub(crate) enum Admission {
 }
 
 impl Store {
-    pub(crate) fn create_issue(&mut self, mut input: CreateIssue) -> Result<Admission> {
+    pub(crate) fn create_issue(&mut self, input: CreateIssue) -> Result<Admission> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::create_issue_in_tx(&tx, input)?;
+        if matches!(result, Admission::Created(_)) {
+            super::board::commit(tx)?;
+        }
+        Ok(result)
+    }
+
+    pub(super) fn create_issue_in_tx(
+        tx: &Transaction<'_>,
+        input: CreateIssue,
+    ) -> Result<Admission> {
+        Self::create_issue_with_source(tx, input, |_| Ok(()))
+    }
+
+    pub(super) fn create_issue_with_source(
+        tx: &Transaction<'_>,
+        mut input: CreateIssue,
+        bind_source: impl FnOnce(&CreateIssueReceipt) -> Result<()>,
+    ) -> Result<Admission> {
         if !protocol::valid_id(&input.operation_id) {
             return Ok(Admission::Invalid("invalid operation ID".into()));
         }
@@ -50,29 +72,12 @@ impl Store {
             };
             title.to_owned()
         } else {
-            let collapsed = input
-                .prompt
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .filter(|c| !c.is_control() || c.is_whitespace())
-                .collect::<String>();
-            let title = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
-            let title: String = title.chars().take(80).collect();
-            if title.trim().is_empty() {
-                "New Issue".into()
-            } else {
-                title.trim_end().to_owned()
-            }
+            super::interactive_title(&input.prompt, "New Issue")
         };
         input.title = Some(title.clone());
         let mut seen = HashSet::new();
         input.repo_ids.retain(|id| seen.insert(id.clone()));
 
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior: Option<(String, String)> = tx
             .query_row(
                 "SELECT normalized,receipt FROM direct_issue_admissions WHERE operation_id=?1",
@@ -92,7 +97,7 @@ impl Store {
             });
         }
 
-        let catalogue = super::categories::read(&tx)?;
+        let catalogue = super::categories::read(tx)?;
         let work = DispatchIssue {
             title: title.clone(),
             objective: input.prompt.clone(),
@@ -130,7 +135,7 @@ impl Store {
                     "no enabled top-level Agent category".into(),
                 ));
             };
-            super::runner::preferred_registered_category(&tx, &catalogue, &preferred, &work)?
+            super::runner::preferred_registered_category(tx, &catalogue, &preferred, &work)?
                 .unwrap_or(fallback)
         };
         input.category = Some(category.id.clone());
@@ -199,10 +204,10 @@ impl Store {
                 serde_json::to_string(&receipt)?
             ],
         )?;
+        bind_source(&receipt)?;
         if let Some(task) = &receipt.task_id {
-            work::start_first_task(&tx, &receipt.issue_id, &dispatch, task)?;
+            work::start_first_task(tx, &receipt.issue_id, &dispatch, task)?;
         }
-        super::board::commit(tx)?;
         Ok(Admission::Created(receipt))
     }
 
@@ -247,7 +252,9 @@ impl Store {
 
 pub(super) fn is_origin(db: &Connection, chat: &str) -> Result<bool> {
     let Some(issue) = chat.strip_prefix(ORIGIN_PREFIX) else {
-        return Ok(false);
+        return Ok(db
+            .prepare_cached("SELECT 1 FROM issue_group_origins WHERE legacy_origin=?")?
+            .exists([chat])?);
     };
     Ok(db
         .prepare_cached(

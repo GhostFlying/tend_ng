@@ -1,8 +1,6 @@
 //! Recognition and the static Web credential policy share one endpoint.
 //! Query semantics and body-dependent permissions belong to the selected handler.
-use crate::{
-    artifacts, discussion, feishu, maintenance, retention_api, token_usage_api, web_session,
-};
+use crate::{artifacts, feishu, maintenance, retention_api, token_usage_api, web_session};
 use protocol::valid_id;
 use tiny_http::Method;
 
@@ -16,7 +14,6 @@ pub enum Endpoint<'a> {
     Pull(&'a str),
     Stats,
     TokenMaintenance,
-    Discussion(discussion::api::Endpoint),
     Maintenance(maintenance::Endpoint),
     Feishu(feishu::api::Endpoint),
     Rollout(&'a str),
@@ -87,9 +84,6 @@ impl<'a> Route<'a> {
         };
         let (endpoint, cookie) = if path == web_session::PATH {
             (Session, false)
-        } else if let Some(rest) = family(protocol::DISCUSSIONS_PATH) {
-            let (e, c) = discussion::api::Endpoint::parse(method, rest);
-            (Discussion(e), c)
         } else if let Some(rest) = family(protocol::FEISHU_SUGGESTIONS_PATH) {
             let (e, c) = feishu::api::Endpoint::parse(method, rest);
             (Feishu(e), c)

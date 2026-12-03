@@ -10,7 +10,7 @@ import time
 
 from chat import server, wait_for
 from child_windows import expire_child_window
-from discussions import sql
+from fixture_sql import sql
 from issue_chat import REQUEST, free_port, prepare
 from issue_feishu_groups import running_runner, setup_provider
 

@@ -43,12 +43,6 @@ def seed_archives(root):
         db.execute("INSERT INTO chat_messages(id,chat_id,text) VALUES ('other-original','legacy-b','旧会话中的历史消息')")
         db.execute("INSERT INTO chat_messages(id,chat_id,text,reply_to) VALUES "
                    "('old-reply','legacy-a','原有交付与附件。','original')")
-        for id, name, archived in (
-            ("saved-discussion", "正式讨论", 0),
-            ("filed-discussion", "已归档的正式讨论", 1),
-        ):
-            db.execute("INSERT INTO discussions(chat_id,operation_id,creation,title,archived) VALUES(?,?,?,?,?)",
-                       (id, f"create-{id}", "{}", name, archived))
         for issue, source in (("legacy-issue", "original"), ("issue-only", "main-source")):
             db.execute("INSERT INTO issues(id,source_seq,title,objective,state) "
                        "SELECT ?,seq,'示例 Issue','整理历史交付','closed' FROM chat_messages WHERE id=?",
@@ -107,7 +101,7 @@ def exercise(root, args, pass_fds):
         with closing(sqlite3.connect(root / "server.sqlite")) as db:
             return [db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
                     for table in ("archived_chats", "chat_messages", "router_inputs", "router_threads",
-                                  "discussions", "issue_messages", "chat_artifacts")]
+                                  "issue_messages", "chat_artifacts")]
 
     with server(args.server, root, env, pass_fds=pass_fds, web_dir=WEB / "dist" if args.web else None) as address:
         archive_list = {"chat_ids": ARCHIVED}
@@ -115,7 +109,8 @@ def exercise(root, args, pass_fds):
         assert all(read(id)["chat_kind"] == "archived" for id in ARCHIVED)
         assert cli("chat", "read", "legacy-a")["chat_kind"] == "archived"
         assert read("main")["chat_kind"] == "main"
-        assert read("saved-discussion")["chat_kind"] == read("filed-discussion")["chat_kind"] == "discussion"
+        assert read("saved-discussion", 404)["error"].startswith("Chat not found")
+        call("discussions", expect=404)
         assert read("issue-only", 404)["error"].startswith("Chat not found")
         assert call("issues/issue-only/messages")["messages"][0]["source_message_id"] == "main-source"
 
@@ -165,14 +160,6 @@ def exercise(root, args, pass_fds):
         main = cli("chat", "send", "main", "Hello, Tend.", "default-send")
         wait_for(lambda: read("main")["messages"],
                  lambda rows: rows[-1].get("reply_to") == main["message_id"])
-        # Archived Discussions retain their separate, list-only archive contract.
-        for id in ("saved-discussion", "filed-discussion"):
-            receipt = cli("chat", "send", id, "A registered Discussion still accepts input.")
-            # The fixture accepts Discussion input and has no Discussion App Server.
-            # Let its recorded outcome settle before taking the restart snapshot.
-            wait_for(lambda: read(id)["messages"],
-                     lambda rows: any(row["id"] == receipt["message_id"] and row.get("router_state") == "failed"
-                                      for row in rows))
 
     with server(args.server, root, env, pass_fds=pass_fds) as address:
         assert call("chats/archived") == archive_list

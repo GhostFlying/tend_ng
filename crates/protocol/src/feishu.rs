@@ -228,16 +228,8 @@ pub struct FeishuSuggestionEvidence {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FeishuDiscussionRequest {
-    pub revision: i64,
-    pub chat_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FeishuHandoffRequest {
     pub revision: i64,
-    pub retry_generation: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]

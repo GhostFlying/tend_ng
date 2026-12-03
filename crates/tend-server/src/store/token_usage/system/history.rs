@@ -51,16 +51,12 @@ pub(in crate::store) fn backfill_status(db: &Connection, job: &str) -> Result<Va
     Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
 }
 
-pub(crate) fn spawn_history(
-    db: &Path,
-    router_home: PathBuf,
-    discussion_home: Option<PathBuf>,
-) -> Result<SyncSender<()>> {
+pub(crate) fn spawn_history(db: &Path, router_home: PathBuf) -> Result<SyncSender<()>> {
     let mut store = Store::open(db)?;
     let (wake, pending) = sync_channel(1);
     thread::spawn(move || {
         for () in pending {
-            if let Err(error) = drain(&mut store, &router_home, discussion_home.as_deref()) {
+            if let Err(error) = drain(&mut store, &router_home) {
                 eprintln!("Server model usage history: {error:#}");
             }
         }
@@ -289,7 +285,7 @@ fn repair_feishu_turn(
     Ok(())
 }
 
-pub(super) fn drain(store: &mut Store, router: &Path, discussion: Option<&Path>) -> Result<()> {
+pub(super) fn drain(store: &mut Store, router: &Path) -> Result<()> {
     let mut indexes = Indexes::new();
     let mut children = HashMap::<PathBuf, ChildRollouts>::new();
     let mut previous = String::new();
@@ -311,7 +307,7 @@ pub(super) fn drain(store: &mut Store, router: &Path, discussion: Option<&Path>)
         let configured_home = match item.source.as_str() {
             source if source == Source::Feishu.key() => item.codex_home.as_deref(),
             source if source == Source::Router.key() => Some(router),
-            _ => discussion,
+            _ => None, // Historical sources use the path persisted on the attempt.
         };
         let home = match original_home(&item, configured_home) {
             Ok(home) => home.to_owned(),

@@ -189,12 +189,7 @@ def original_store(binary, root, redefine):
 
 
 def inherited_home(binary, root):
-    # Discussion reserves both explicit and service-inherited homes before issuing read grants.
-    discussion = root / "discussion.json"
-    for path in ("discussion-home", "discussion-cwd", "fallback"):
-        (root / path).mkdir()
-    discussion.write_text(json.dumps(dict(host_id="local", program="/bin/false",
-        codex_home="discussion-home", cwd="discussion-cwd", repos={})))
+    (root / "fallback").mkdir()
     path = root / "router.json"
     app = {"program":sys.executable, "args":[str(FIXTURE),str(root / "native.sqlite")]}
     data = {"router":{"app_server":"ark"}, "app_servers":{"ark":{**app,"codex_home":"ark-home"}, "default":app}}
@@ -202,7 +197,7 @@ def inherited_home(binary, root):
     env = {**os.environ, "TEND_TOKEN":"fixture-local", "CODEX_HOME":str(root / "fallback")}
     pid = root / "pid"
     log = root / "server.log"
-    with server(binary, root, env, router_file=path, discussion_config=discussion, pid_file=pid, log_file=log) as addr:
+    with server(binary, root, env, router_file=path, pid_file=pid, log_file=log) as addr:
         def active():
             return (api(addr, "/api/v1/agents")["router"] or {}).get("app_server")
         wait_for(active, lambda value: value == "ark")
@@ -210,13 +205,7 @@ def inherited_home(binary, root):
         path.write_text(json.dumps(data))
         os.kill(int(pid.read_text()), signal.SIGHUP)
         wait_for(active, lambda value: value == "default")
-        data["app_servers"]["default"]["codex_home"] = "discussion-cwd/mistyped"
-        path.write_text(json.dumps(data))
-        os.kill(int(pid.read_text()), signal.SIGHUP)
-        wait_for(lambda: "Main Router reload failed" in log.read_text(), bool)
-        assert not any((root / "discussion-cwd").iterdir())
-        assert active() == "default"
-    print("PASS Discussion reservation for the named launcher's inherited home")
+    print("PASS named Router launcher reload can use the service-inherited home")
 
 
 def cutover(binary, previous, root):

@@ -349,22 +349,6 @@ def seed(root: Path, address: str) -> None:
             "VALUES ('run-1', 'native-report', '[]', 'design-report-op')"
         )
 
-        db.execute(
-            "INSERT INTO discussions (chat_id, operation_id, creation, title, archived) "
-            "VALUES ('discussion-image', 'discussion-image-op', '{}', "
-            "'图片预览讨论', 0)"
-        )
-        db.execute(
-            "INSERT INTO chat_messages (seq, id, chat_id, text) "
-            "VALUES (?, 'discussion-artifact', 'discussion-image', ?)",
-            (
-                HISTORY_IMAGES + 4,
-                "讨论里的设计稿：\n\n![设计稿](/api/v1/artifacts/design-png)",
-            ),
-        )
-        db.execute(
-            "INSERT INTO chat_artifacts VALUES ('discussion-artifact', 'design-png')"
-        )
 
 
 def main():

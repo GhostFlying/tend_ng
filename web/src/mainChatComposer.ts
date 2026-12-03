@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useRef } from "react";
 import type { RefObject } from "react";
 
 const phone = "(max-width: 760px)";
-// Keep the latest-row threshold and short gesture window aligned with Discussion.
+// Latest-row threshold and short gesture window.
 const latestZone = 24;
 const bottomZone = 2;
 const gestureWindow = 350;

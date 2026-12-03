@@ -443,7 +443,7 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
             Vec::new()
         };
         let feishu_group_source = dispatch.chat_id != "main" && db.prepare_cached(
-            "SELECT 1 FROM feishu_group_discussions g JOIN issue_group_bindings b ON b.id=g.binding WHERE b.issue_id=? AND b.state='active'"
+            "SELECT 1 FROM issue_group_origins g JOIN issue_group_bindings b ON b.id=g.binding WHERE b.issue_id=? AND b.state='active'"
         )?.exists([&dispatch.issue_id])?;
         let scheduled = if let Some((name, planned, objective)) = db
             .query_row(

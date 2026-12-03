@@ -76,7 +76,7 @@ impl Store {
                  WHERE a.id=?1 AND a.thread_id=?2 AND a.turn_id=?3 AND i.outcome IS NULL
                    AND i.chat_id='main' AND m.chat_id=i.chat_id
                    AND i.is_request
-                   AND NOT EXISTS(SELECT 1 FROM discussion_handoffs h WHERE h.message_id=m.id)",
+                   AND NOT EXISTS(SELECT 1 FROM legacy_chat_handoffs h WHERE h.message_id=m.id)",
                 params![attempt, call.thread_id, call.turn_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )

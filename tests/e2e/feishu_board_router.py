@@ -9,24 +9,13 @@ import sys
 import tempfile
 
 from chat import lose_first_response, server, wait_for
-from discussions import sql
+from fixture_sql import sql
 from issue_chat import TESTS, free_port
 
 
-def run(binary, cli, baseline, root, web_dir=None):
+def run(binary, cli, root, web_dir=None):
     address = free_port()
     db = root / "server.sqlite"
-    home = root / "discussion-home"
-    home.mkdir()
-    (home / "synthetic-key").write_text("configured-discussion-key")
-    (root / "empty").mkdir()
-    program = root / "discussion-app"
-    program.write_text(f"#!{sys.executable}\n" + (TESTS / "fixtures/discussion_app_server.py").read_text())
-    program.chmod(0o700)
-    discussion = root / "discussion.json"
-    discussion.write_text(json.dumps({"host_id": "fixture", "program": str(program),
-        "codex_home": str(home), "cwd": str(root / "empty"),
-        "model_api_keys": {"FIXTURE_API_KEY": str(home / "synthetic-key")}}))
     feishu = root / "feishu.json"
     owner, group, item = "ou_fixture_owner", "oc_board", "frame"
     provider = root / "source-cli"
@@ -34,7 +23,7 @@ def run(binary, cli, baseline, root, web_dir=None):
     provider.chmod(0o700)
     feishu.write_text(json.dumps({"owner_open_id": owner, "cli": str(provider)}))
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "CODEX_HOME": str(root / "router-home"), "TEND_TOKEN": "board-fixture"}
-    options = dict(listen=address, web_dir=web_dir, feishu_config=feishu, discussion_config=discussion)
+    options = dict(listen=address, web_dir=web_dir, feishu_config=feishu)
 
     def call(*words, at=address, fail=False):
         res = subprocess.run([cli, *map(str, words)], capture_output=True, text=True, timeout=20,
@@ -48,12 +37,10 @@ def run(binary, cli, baseline, root, web_dir=None):
     def board(*words, **opts):
         return call("feishu-suggestions", *words, **opts)
 
-    source = {"id": item, "revision": 1, "title": "首屏核对", "evidence": [
-        {"id": "om_qa_anchor", "text": "fixture-original", "href": "https://applink.feishu.cn/fixture"}]}
-    legacy_tools = home / "legacy-read-only-tools"
-    if baseline:
-        legacy_tools.touch()
-    with server(baseline or binary, root, env, legacy_server=bool(baseline), **options):
+    source = {"id": item, "revision": 1, "title": "首屏核对", "background": "冻结候选背景",
+              "evidence": [{"id": "om_synthetic", "text": "fixture-original"}],
+              "todos": [{"id": "recover", "text": "Recover this selection", "status": "open", "assignee": "me"}]}
+    with server(binary, root, env, **options):
         call("chat", "send", "main", "Hello, Tend.")
         wait_for(lambda: call("chat", "read", "main")["messages"],
                  lambda rows: any(r["text"] == "Hello from the Router." for r in rows))
@@ -64,79 +51,68 @@ def run(binary, cli, baseline, root, web_dir=None):
                 (owner, group))
             ledger.execute("INSERT INTO feishu_board_items VALUES(?,?,?,1,?,0)",
                            (owner, group, item, json.dumps(source)))
-    # The old binary exercises the actual restricted config/read rejection.
-    # CI injects the equivalent pre-attempt failure into the current binary.
-    (root / ("app.configured-mcp" if baseline else "app.startup-failure")).touch()
-    with server(baseline or binary, root, env, legacy_server=bool(baseline), **options):
-        job = board("handoff", group, item, 1)["operation_id"]
-        sent = wait_for(lambda: board("handoff-status", group, item, 1),
-                        lambda r: r and r["request"]["status"] == "sent")
-        message = sent["request"]["message_id"]
-        [(seq, reason)] = wait_for(lambda: sql(db, """SELECT i.seq,i.error FROM router_inputs i
-            JOIN chat_messages m ON m.seq=i.message_seq WHERE m.id=? AND i.outcome='failed'""", message), bool)
-        assert ("restricted Router" if baseline else "main Router") in reason, reason
-        assert sql(db, "SELECT count(*) FROM router_attempts WHERE seq=?", seq) == [(0,)]
+
+    # Whole-item sync is supported even when no Router App Server can start.
+    startup = root / "app.startup-failure"
+    startup.touch()
+    with server(binary, root, env, **options):
+        with lose_first_response(address) as (proxy, posts):
+            sync = board("handoff", group, item, 1, at=proxy)
+            assert len(posts) == 2 and posts[0][0] == posts[1][0]
+        message = sync["message_id"]
+        assert board("handoff-status", group, item, 1) == sync
+        synced = board("input-status", message)
+        assert (synced["state"], synced["attempts"], synced["issues"]) == ("completed", 0, 0)
+        assert synced["snapshot"]["item"] == source
+        work = board("todo-work", group, item, 1, "recover")["message_id"]
+        failed = wait_for(lambda: board("input-status", work), lambda r: r["state"] == "failed")
+        seq = failed["input_seq"]
+        assert failed["attempts"] == 0 and failed["retryable"]
         sql(db, "UPDATE feishu_board_items SET revision=2,body='{}' WHERE id=?", item)
 
-    legacy_tools.unlink(missing_ok=True)
-    (root / "app.startup-failure").unlink(missing_ok=True)
+    startup.unlink()
     (root / "app.configured-mcp").touch()
     failed_turn = root / "app.board-turn-failure"
     failed_turn.touch()
     lost_history = root / "app.lose-board-history"
     lost_history.touch()
     with server(binary, root, env, **options):
-        before = board("input-status", message)
-        assert (before["input_seq"], before["state"], before["generation"], before["attempts"],
-                before["issues"], before["replies"], before["retryable"]) == (seq, "failed", 1, 0, 0, 0, True)
-        assert before["operation_id"] == job and before["snapshot"]["item"] == source
-        assert board("handoff-retry", group, item, 1, 1) == sent
-        board("input-retry", message, seq + 1, 1, fail=True)
+        assert board("input-status", work) == failed
+        assert board("handoff", group, item, 1) == sync
+        board("input-retry", work, seq + 1, 1, fail=True)
         with lose_first_response(address) as (proxy, posts):
-            receipt = board("input-retry", message, seq, 1, at=proxy)
-            assert receipt["generation"] == 2 and len(posts) == 2 and posts[0][0] == posts[1][0]
-        again = board("input-retry", message, seq, 1)
-        assert again["generation"] == 2
-        native = wait_for(lambda: board("input-status", message), lambda r: r["state"] == "failed")
+            receipt = board("input-retry", work, seq, 1, at=proxy)
+            assert receipt["generation"] == 2 and len(posts) == 2
+        native = wait_for(lambda: board("input-status", work), lambda r: r["state"] == "failed")
         assert not lost_history.exists()
         assert native["retryable"] and native["attempts"] == 1 and native["error"] == "fixture native failure"
     failed_turn.unlink()
     with server(binary, root, env, **options):
-        assert board("input-retry", message, seq, 1) == native
-        board("input-retry", message, seq, 2)
-        done = wait_for(lambda: board("input-status", message), lambda r: r["state"] == "completed")
+        assert board("input-retry", work, seq, 1) == native
+        board("input-retry", work, seq, 2)
+        done = wait_for(lambda: board("input-status", work), lambda r: r["state"] == "completed")
         assert done["generation"] == 3 and done["replies"] == 1 and done["issues"] == 0
         assert done["attempts"] == 2 and not done["retryable"]
-        assert board("input-retry", message, seq, 2) == done
-        board("input-retry", message, seq, 3, fail=True)
-        assert board("handoff", group, item, 1) == sent
-        assert sql(db, "SELECT count(*) FROM discussion_handoffs") == [(1,)]
-        assert sql(home / "fixture.sqlite", "SELECT count(*) FROM input_history") == [(1,)]
-        assert sql(db, "SELECT count(*) FROM router_dispatches") == [(0,)]
+        assert board("input-retry", work, seq, 2) == done
+        board("input-retry", work, seq, 3, fail=True)
+        assert sql(db, "SELECT count(*) FROM feishu_item_syncs") == [(1,)]
         [(active_thread,)] = sql(db, "SELECT thread_id FROM router_threads WHERE chat_id='main'")
-        if not baseline:
-            assert active_thread == thread
-        assert sql(root / "app.sqlite", """SELECT thread_id,routing_only FROM start_requests
-                   WHERE input LIKE 'Tend Discussion handoff summary%'""") == [(active_thread, 0)] * 2
-        # A completion notification can hide a tool call present in full
-        # history. That operation cannot be replayed from a failure receipt.
+        assert active_thread == thread
+
+        # A tool call present only in full history still forbids replay.
         failed_turn.touch()
         (root / "app.board-tool-history").touch()
         for revision in (2, 3):
             if revision == 3:
-                # The provider silently returns a prefix without confirming
-                # itemsView=full. The omitted tool call is still in the ledger.
                 (root / "app.partial-board-history").touch()
             source["revision"] = revision
+            source["todos"][0]["text"] = f"Recover selection version {revision}"
             sql(db, "UPDATE feishu_board_items SET revision=?,body=? WHERE id=?",
                 revision, json.dumps(source), item)
-            board("handoff", group, item, revision)
-            other = wait_for(lambda: board("handoff-status", group, item, revision),
-                             lambda r: r and r["request"]["status"] == "sent")["request"]["message_id"]
+            other = board("todo-work", group, item, revision, "recover")["message_id"]
             unsafe = wait_for(lambda: board("input-status", other), lambda r: r["state"] == "failed")
             assert unsafe["attempts"] == 1 and not unsafe["retryable"]
             board("input-retry", other, unsafe["input_seq"], 1, fail=True)
-            assert board("input-status", other) == unsafe
 
         # The new product path uses only the selected row. Exercise the public
         # board entry, durable Router input and real dispatch tool in this store.
@@ -157,7 +133,7 @@ def run(binary, cli, baseline, root, web_dir=None):
         preview = board("todo-preview", *args, "investigate")
         assert preview["todo"]["text"] == source["todos"][0]["text"]
         assert "sibling-only" not in str(preview)
-        assert sql(db, "SELECT count(*) FROM feishu_todo_deliveries") == [(0,)]
+        assert sql(db, "SELECT count(*) FROM feishu_todo_deliveries WHERE revision=4") == [(0,)]
         if web_dir:
             subprocess.run(["node", "tests/board-todo-delivery.mjs"], cwd=TESTS.parent/"web",
                            env={**env,"TEND_URL":f"http://{address}"}, check=True, timeout=90)
@@ -171,7 +147,7 @@ def run(binary, cli, baseline, root, web_dir=None):
             mid = board("todo-work", *args, tid)["message_id"]
             status = wait_for(lambda: board("input-status",mid), lambda r:r["state"]=="completed")
             assert status["attempts"] == 1 and status["issues"] == int(tid!="format")
-        deliveries = board("item",group,item)["todo_deliveries"]
+        deliveries = [d for d in board("item",group,item)["todo_deliveries"] if d["revision"] == 4]
         assert len(deliveries) == 4
         for d in deliveries:
             if d["issue_id"]:
@@ -304,8 +280,8 @@ def run(binary, cli, baseline, root, web_dir=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("server", "cli", "--baseline-server", "--web-dir"):
+    for arg in ("server", "cli", "--web-dir"):
         parser.add_argument(arg, type=lambda s: Path(s).resolve())
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tend-board-router-") as folder:
-        run(args.server, args.cli, args.baseline_server, Path(folder), args.web_dir)
+        run(args.server, args.cli, Path(folder), args.web_dir)

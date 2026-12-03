@@ -9,12 +9,6 @@ import {
 import type { ReactNode } from "react";
 import { NavIcon } from "./ResourceNavigation";
 import {
-  discussionLink,
-  listDiscussions,
-  notifyDiscussionChanged,
-} from "./discussionApi";
-import type { Discussion } from "./discussionApi";
-import {
   feishuBoard,
   muteBoard,
   getNameRules,
@@ -23,7 +17,7 @@ import {
   removeTodo,
   setMemberThreshold,
   feishuItem,
-  feishuDiscuss,
+  feishuOpenIssue,
   feishuFeed,
   feishuHandoff,
   previewTodo,
@@ -31,6 +25,7 @@ import {
   feishuIgnore,
   feishuIgnoreChat,
   feishuSync,
+  CancelledSuggestionIssue,
 } from "./feishuApi";
 import type {
   FeishuAssessmentUsage,
@@ -1234,13 +1229,10 @@ function ItemCard({
 }) {
   const { id, revision } = item;
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [choice, setChoice] = useState<{
-    title: string;
-    revision: number;
+  const [error, setError] = useState<{
+    message: string;
+    reopen?: number;
   } | null>(null);
-  const [choices, setChoices] = useState<Discussion[] | null>(null);
-  const [target, setTarget] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [preview, setPreview] = useState<TodoPreview | null>(null);
   function confirmTodo(mode: "work" | "sync") {
@@ -1250,43 +1242,30 @@ function ItemCard({
       setPreview(null);
     });
   }
-  const current = item.handoffs?.find((h) => h.revision === revision)?.handoff
-    .request;
+  const current = item.handoffs?.find((h) => h.revision === revision);
+  const linkedIssue = item.issues?.[0];
   async function act(fn: () => Promise<unknown>) {
     setBusy(true);
-    setError("");
+    setError(null);
     try {
       await fn();
     } catch (e) {
-      setError(errorText(e));
+      setError({
+        message: errorText(e),
+        reopen:
+          e instanceof CancelledSuggestionIssue ? e.shortNumber : undefined,
+      });
     } finally {
       setBusy(false);
       refresh();
     }
   }
-  async function chooseDiscussion() {
-    setChoice({ title: item.title, revision });
-    setChoices(null);
-    setError("");
-    try {
-      const signal = new AbortController().signal;
-      const lists = await Promise.all([
-        listDiscussions(false, signal),
-        listDiscussions(true, signal),
-      ]);
-      setChoices(lists.flatMap((l) => l.discussions));
-    } catch (e) {
-      setError(errorText(e));
-    }
-  }
-  function discuss(existing?: string) {
-    if (!choice) return;
+  function openIssue() {
     return act(async () => {
       const stayed = trackPageVisit();
       try {
-        const result = await feishuDiscuss(chat, id, choice.revision, existing);
-        notifyDiscussionChanged(result.chat_id);
-        if (stayed()) navigate(discussionLink(result.chat_id));
+        const result = await feishuOpenIssue(chat, id, revision);
+        if (stayed()) navigate(result.href);
       } finally {
         stayed();
       }
@@ -1391,43 +1370,35 @@ function ItemCard({
         </details>
       )}
       <div className="fs-actions">
-        <button
-          className="fs-button"
-          disabled={busy}
-          onClick={() => void chooseDiscussion()}
-        >
-          带入讨论
-        </button>
-        {current?.message_id ? (
-          <a className="fs-button" href={`/#message-${current.message_id}`}>
-            查看转交 ↗
+        {linkedIssue?.revision === revision ? (
+          <a className="fs-button" href={`/issues/${linkedIssue.short_number}`}>
+            打开 Issue #{linkedIssue.short_number} ↗
           </a>
         ) : (
           <button
             className="fs-button"
-            disabled={busy || current?.status === "queued"}
-            onClick={() =>
-              void act(() =>
-                feishuHandoff(
-                  chat,
-                  id,
-                  revision,
-                  current?.status === "failed" ? current.generation : undefined,
-                ),
-              )
-            }
+            disabled={busy}
+            onClick={() => void openIssue()}
           >
-            {current?.status === "queued"
-              ? "正在转交…"
-              : current?.status === "failed"
-                ? "重试转交"
-                : "仅同步整项到主对话"}
+            {linkedIssue
+              ? `将新版带入 Issue #${linkedIssue.short_number}`
+              : "新建 Issue 探讨"}
+          </button>
+        )}
+        {current ? (
+          <a className="fs-button" href={`/#message-${current.message_id}`}>
+            查看同步 ↗
+          </a>
+        ) : (
+          <button
+            className="fs-button"
+            disabled={busy}
+            onClick={() => void act(() => feishuHandoff(chat, id, revision))}
+          >
+            仅同步整项到主对话
           </button>
         )}
       </div>
-      {current?.status === "failed" && (
-        <p className="fs-gap">转交未送达。{current.error}</p>
-      )}
       <div className="fs-links">
         {item.todo_deliveries?.map((d) => (
           <a
@@ -1451,38 +1422,18 @@ function ItemCard({
             {d.text}（第 {d.revision} 版）
           </a>
         ))}
-        {item.discussions?.map((d) => (
-          <a
-            key={d.chat_id + ":" + d.revision}
-            href={discussionLink(d.chat_id)}
-          >
-            {d.title} · 第 {d.revision} 版{d.archived ? " · 已归档" : ""}
+        {linkedIssue && linkedIssue.revision !== revision && (
+          <a href={`/issues/${linkedIssue.short_number}`}>
+            Issue #{linkedIssue.short_number} · 第 {linkedIssue.revision} 版
           </a>
-        ))}
+        )}
         {item.handoffs
-          ?.filter((h) => h.revision !== revision && h.handoff.request)
-          .map(({ revision: v, handoff: h }) =>
-            h.request?.message_id ? (
-              <a key={v} href={`/#message-${h.request.message_id}`}>
-                查看第 {v} 版转交
-              </a>
-            ) : h.request?.status === "failed" ? (
-              <button
-                key={v}
-                className="fs-button"
-                disabled={busy}
-                onClick={() =>
-                  void act(() =>
-                    feishuHandoff(chat, id, v, h.request!.generation),
-                  )
-                }
-              >
-                重试第 {v} 版转交
-              </button>
-            ) : (
-              <span key={v}>第 {v} 版正在转交</span>
-            ),
-          )}
+          ?.filter((h) => h.revision !== revision)
+          .map((h) => (
+            <a key={h.revision} href={`/#message-${h.message_id}`}>
+              查看第 {h.revision} 版同步
+            </a>
+          ))}
       </div>
       {preview && (
         <Dialog title="预览待办" close={() => setPreview(null)}>
@@ -1519,57 +1470,7 @@ function ItemCard({
                 仅同步这条待办
               </button>
             </div>
-            {error && <p role="alert">{error}</p>}
-          </div>
-        </Dialog>
-      )}
-      {choice && (
-        <Dialog title="带入讨论" close={() => setChoice(null)}>
-          <div className="fs-picker">
-            <p>
-              {choice.title} · 第 {choice.revision} 版
-            </p>
-            <button
-              className="fs-button"
-              disabled={busy}
-              onClick={() => void discuss()}
-            >
-              新建或继续讨论
-            </button>
-            <label>
-              已有讨论
-              <select
-                value={target}
-                disabled={!choices?.length || busy}
-                onChange={(e) => setTarget(e.target.value)}
-              >
-                <option value="">
-                  {choices
-                    ? choices.length
-                      ? "选择讨论"
-                      : "暂无已有讨论"
-                    : "正在读取…"}
-                </option>
-                {choices?.map((c) => (
-                  <option key={c.chat_id} value={c.chat_id}>
-                    {c.title}
-                    {c.archived ? "（已归档）" : ""}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              className="fs-button"
-              disabled={!target || busy}
-              onClick={() => void discuss(target)}
-            >
-              附到所选讨论
-            </button>
-            {error && (
-              <p role="alert" className="fs-gap">
-                {error}
-              </p>
-            )}
+            {error && <p role="alert">{error.message}</p>}
           </div>
         </Dialog>
       )}
@@ -1579,9 +1480,17 @@ function ItemCard({
           <ItemHistory chat={chat} id={id} revision={revision} />
         </Dialog>
       )}
-      {error && !historyOpen && !choice && (
+      {error && !historyOpen && (
         <p className="fs-gap" role="alert">
-          {error}
+          {error.message}
+          {error.reopen !== undefined && (
+            <>
+              {" "}
+              <a href={`/issues/${error.reopen}`}>
+                打开 Issue #{error.reopen} ↗
+              </a>
+            </>
+          )}
         </p>
       )}
     </section>

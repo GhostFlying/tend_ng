@@ -1,5 +1,5 @@
 //! Main Router delivery is a separate operation from generating/sending a handoff.
-use super::super::{Store, discussion::Change, timing};
+use super::super::{Change, Store, timing};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -23,6 +23,8 @@ pub struct BoardInput {
     pub replies: i64,
     pub issues: i64,
     pub retryable: bool,
+    #[serde(skip)]
+    retired: bool,
 }
 
 // Match the original authenticated board action and frozen version, even if
@@ -32,13 +34,8 @@ fn lookup(db: &Connection, message: &str, owner: Option<&str>) -> Result<Option<
              SELECT NULL,revision,snapshot,mode FROM feishu_todo_deliveries
               WHERE message_id=?1 AND (?2 IS NULL OR owner=?2)
              UNION ALL
-             SELECT b.chat_id,b.revision,s.evidence,NULL FROM discussion_handoffs h
-             JOIN chat_messages m ON m.id=h.message_id AND m.operation_id=h.operation_id
-             JOIN discussion_quick_handoffs q ON q.draft_id=h.draft_id AND q.operation_id=h.operation_id
-             JOIN feishu_handoff_bridges b ON b.chat_id=h.chat_id AND h.operation_id='discussion-handoff-'||b.chat_id
-             JOIN feishu_discussion_snapshots s ON s.chat_id=b.chat_id AND s.suggestion_id=b.suggestion_id AND s.revision=b.revision
-             WHERE h.message_id=?1 AND (?2 IS NULL OR b.owner=?2)
-               AND json_extract(h.intent,'$.route_with_source') IS 1 AND b.suggestion_id GLOB 'board:*'
+             SELECT NULL,revision,snapshot,'sync' FROM feishu_item_syncs
+              WHERE message_id=?1 AND (?2 IS NULL OR owner=?2)
          )
          SELECT i.seq,s.bridge,m.operation_id,s.revision,s.snapshot,coalesce(i.outcome,'pending'),i.error,
             coalesce((SELECT max(generation) FROM feishu_board_router_failures WHERE input=i.seq AND retried),0)+1,
@@ -47,7 +44,8 @@ fn lookup(db: &Connection, message: &str, owner: Option<&str>) -> Result<Option<
             (SELECT count(*) FROM chat_messages WHERE reply_to=m.id AND operation_id IS NULL),
             (SELECT count(*) FROM issues WHERE source_seq=m.seq),
             (SELECT after_attempt FROM feishu_board_router_failures WHERE input=i.seq AND NOT retried),
-            (SELECT id FROM router_attempts WHERE seq=i.seq ORDER BY number DESC LIMIT 1),s.mode
+            (SELECT id FROM router_attempts WHERE seq=i.seq ORDER BY number DESC LIMIT 1),s.mode,
+            EXISTS(SELECT 1 FROM legacy_chat_handoffs h WHERE h.message_id=m.id)
          FROM source s, chat_messages m JOIN router_inputs i ON i.message_seq=m.seq AND i.chat_id='main'
          WHERE m.id=?1 AND m.chat_id='main' AND i.is_request";
     let row = db
@@ -58,7 +56,9 @@ fn lookup(db: &Connection, message: &str, owner: Option<&str>) -> Result<Option<
             let replies = r.get(10)?;
             let issues = r.get(11)?;
             let state: String = r.get(5)?;
+            let retired: bool = r.get(15)?;
             let retryable = state == "failed"
+                && !retired
                 && replies == 0
                 && issues == 0
                 && (attempts == after_attempt || r.get::<_, Option<i64>>(12)? == Some(attempts));
@@ -80,6 +80,7 @@ fn lookup(db: &Connection, message: &str, owner: Option<&str>) -> Result<Option<
                     replies,
                     issues,
                     retryable,
+                    retired,
                 },
                 snapshot,
             ))
@@ -112,6 +113,9 @@ impl Store {
         let Some(input) = lookup(&tx, message, Some(owner))? else {
             return Ok(Change::Missing);
         };
+        if input.retired {
+            return Err(super::BoardActionConflict::HandoffRetired.into());
+        }
         if input.input_seq != seq || generation > input.generation {
             return Ok(Change::Conflict);
         }

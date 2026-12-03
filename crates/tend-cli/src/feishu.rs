@@ -22,13 +22,12 @@ const USAGE: &str = "Usage:
   tend feishu-suggestions ignore-chat <oc_chat_id>
   tend feishu-suggestions ignored-chats
   tend feishu-suggestions restore-chat <oc_chat_id>
-  tend feishu-suggestions discuss <oc_chat_id> <item> <revision> [existing-chat]
+  tend feishu-suggestions open-issue <oc_chat_id> <item> <revision>
   tend feishu-suggestions handoff <oc_chat_id> <item> <revision>
   tend feishu-suggestions todo-preview|todo-work|todo-sync <oc_chat_id> <item> <revision> <todo>
   tend feishu-suggestions input-status <main-message-id>
   tend feishu-suggestions input-retry <main-message-id> <input-seq> <failed-generation>
   tend feishu-suggestions handoff-status <oc_chat_id> <item> <revision>
-  tend feishu-suggestions handoff-retry <oc_chat_id> <item> <revision> <failed-generation>
 
 Discuss attaches a reference without posting a message.
 The whole-item handoff and todo-sync share context. todo-preview reads the frozen selection.
@@ -197,12 +196,12 @@ pub fn run(args: &[String]) -> Result<()> {
                     &auth,
                     &json!({"revision":version,"ignored":*command=="ignore"}),
                 ),
-                ("discuss", [] | [_]) if rest.first().is_none_or(|chat| valid_id(chat)) => {
+                ("open-issue", []) => {
                     super::send(
                         &http,
-                        &format!("{path}/discussions"),
+                        &format!("{path}/issues"),
                         &auth,
-                        &json!({"revision":version,"chat_id":rest.first()}),
+                        &json!({"revision":version}),
                     )
                 }
                 ("todo-preview", [todo]) if valid_id(todo) => super::checked(
@@ -223,12 +222,6 @@ pub fn run(args: &[String]) -> Result<()> {
                         .set("Authorization", &auth)
                         .query("revision", revision)
                         .call(),
-                ),
-                ("handoff-retry", [generation]) => super::send(
-                    &http,
-                    &format!("{path}/handoff"),
-                    &auth,
-                    &json!({"revision":version,"retry_generation":positive(generation)?}),
                 ),
                 _ => bail!("{USAGE}"),
             })

@@ -112,8 +112,14 @@ if start["method"] == "thread/turns/list":
     sys.exit(0)
 assert start["method"] in {"thread/start", "thread/resume"}, start
 thread = start["params"].get("threadId") or str(uuid.uuid4())
+source_schema = {}
 if start["method"] == "thread/start":
+    if (root / "reject-group-start").exists():
+        send(id=start["id"], error={"code": -32000, "message": "Fixture group thread rejected"})
+        sys.exit(0)
     assert "tend_manage_feishu_group" in {tool["name"] for tool in start["params"]["dynamicTools"]}
+    source_schema = next((tool["inputSchema"]["properties"] for tool in
+                          start["params"]["dynamicTools"] if tool["name"] == "tend_read_group_source"), {})
     if (root / "report-mirror.txt").exists():
         [post_tool] = [t for t in start["params"]["dynamicTools"] if t["name"] == "tend_post_issue_message"]
         assert "independent" in post_tool["inputSchema"]["properties"]
@@ -129,49 +135,50 @@ items = request["params"]["input"]
 assignment = work_assignment(items)
 inputs = work_context(items)["child_inputs"] if len(items) > 1 else []
 messages = [i for i in inputs if i["kind"] == "issue_message"]
-if (root / "verify-group-source").exists() and not (root / "owner-read-original").exists():
-    # Local claims can start before the Server receives the accepted assignment.
+direct_group = (root / "verify-group-source").exists()
+if direct_group and not (root / "owner-read-original").exists():
     until = time.monotonic() + 20
-    while not (history := call("tend_read_group_source", {"source":"history"}, allow_unavailable=True)):
+    while not (page := call("tend_read_group_source", {"source":"history"}, allow_unavailable=True)):
         assert time.monotonic() < until, "Server never accepted the source read"
         time.sleep(0.25)
-    def originals(source, page):
-        result = []
-        chunks = bytearray()
-        cursors = set()
+    chunks = bytearray()
+    if page.get("fragment"):
         while True:
-            assert page["chat_id"] == "oc_group"
-            result.extend(page["items"])
-            if part := page["fragment"]:
-                assert len(chunks) == part["offset"]
-                chunks.extend(part["text"].encode())
-                if len(chunks) == part["total_bytes"]:
-                    result.append(json.loads(chunks))
-                    chunks.clear()
-            if page["next_before"] is None:
-                assert not chunks
-                return result
-            cursor = (page["next_before"], page["next_offset"] or 0)
-            assert cursor not in cursors
-            cursors.add(cursor)
-            page = call("tend_read_group_source", {"source":source,"before":cursor[0],"offset":cursor[1]})
-
-    records = [row["original"] for row in originals("history", history)]
-    by_id = {r["message_id"]:r for r in records}
-    assert len(by_id) == len(records) == 12
-    assert by_id["om_prejoin"]["body"]["content"] == "exact second-page evidence"
-    assert by_id["om_prejoin"]["sender"]["id"] == "ou_historic"
-    assert by_id["om_root"]["thread_id"] == "omt_prior"
+            part = page["fragment"]
+            assert len(chunks) == part["offset"]
+            chunks.extend(part["text"].encode())
+            if len(chunks) == part["total_bytes"]:
+                resume = page["next_before"]
+                page = json.loads(chunks)
+                assert resume == page["next_before"]
+                break
+            page = call("tend_read_group_source", {"source":"history","before":page["next_before"],
+                                                   "offset":page["next_offset"]})
+    else:
+        raise AssertionError("large page must be byte-bounded")
+    by_id = {r["message_id"]:r for r in page["items"]}
     assert by_id["om_filler_0"]["body"]["content"] == "数据" * 50000
-    assert all(by_id[f"om_filler_{n}"]["body"]["content"] == "x" * 140000 for n in range(1,8))
-    discussion = originals("discussion", call("tend_read_group_source", {"source":"discussion"}))
-    mentions = {r["owner_mention"]["id"]:r for r in discussion if r.get("owner_mention")}
-    assert mentions["om_assign"]["owner_mention"]["parent"] == "om_reply"
-    assert mentions["om_revoked"]["text"].endswith("d" * 140000)
+    assert by_id["om_root"]["thread_id"] == "omt_prior"
+    # This is the complete predecessor tool argument set. The second page
+    # must be available even when no provider token can be sent by the Runner.
+    numeric = call("tend_read_group_source", {"source":"history","before":page["next_before"]})
+    assert numeric["items"][0]["body"]["content"] == "exact second-page evidence"
+    if "page_token" in source_schema:
+        older = call("tend_read_group_source", {"source":"history","page_token":page["next_page_token"]})
+        assert older == numeric
+        prior = call("tend_read_group_source", {"source":"history","thread_id":"omt_prior"})
+        assert prior["items"][0]["parent_id"] == "om_root"
+        assert not call("tend_read_group_source", {"source":"history","thread_id":"omt_not_in_group"},
+                        allow_unavailable=True)
+    (root / "group-source-arguments.json").write_text(json.dumps(list(source_schema)))
+    mounted = Path(call("tend_mount_repo", {"repo_id": "example"})["path"])
+    assert (mounted / "README.md").read_text() == "Fixture quickstart repository.\n"
     (root / "owner-read-original").touch()
 terminal = {}
 native_items = []
-if (root / "race-group-create").exists():
+if direct_group:
+    terminal, native_items = native_reply("OWNER-NEXT-ANSWER" if messages else "OWNER-FIRST-ANSWER")
+elif (root / "race-group-create").exists():
     assert not inputs
     (root / "owner-ready").touch()
     wait_file("release-owner-create")

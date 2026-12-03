@@ -409,24 +409,12 @@ impl Store {
         if platform != "telegram" || !matches!(m.author, Author::User) {
             return Ok(None);
         }
-        if m.discussion_id.is_some()
-            && let Some(source) = self.discussion_handoff_source(&m.id)?
+        if self
+            .db
+            .prepare_cached("SELECT 1 FROM legacy_chat_handoffs WHERE message_id=? AND generated")?
+            .exists([&m.id])?
         {
-            use super::discussion::HandoffMode;
-            return Ok(Some(match source {
-                HandoffMode::Manual(_)
-                | HandoffMode::WithSource {
-                    source: super::discussion::HandoffSource { reviewed: true, .. },
-                    ..
-                } => "你 · 来自讨论",
-                HandoffMode::WithSource {
-                    feishu_bridge: true,
-                    ..
-                } => "你 · 来自飞书建议 · Codex 代转",
-                HandoffMode::WithSource { .. } | HandoffMode::LegacyQuick(_) => {
-                    "你 · 来自讨论 · Codex 代转"
-                }
-            }));
+            return Ok(Some("Codex 代转".into()));
         }
         Ok(Some(match m.channel_origin.as_deref() {
             Some("web") => "你 · 来自 Web",

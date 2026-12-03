@@ -12,7 +12,6 @@ mod coordination;
 mod cq;
 pub(crate) mod direct_issues;
 pub(crate) mod discovery;
-pub mod discussion;
 mod execution_hosts;
 mod external;
 pub(crate) mod external_routing;
@@ -60,7 +59,7 @@ mod timing;
 mod token_usage;
 pub(crate) use token_usage::range::Window as TokenUsageWindow;
 pub(crate) use token_usage::system as agent_metering;
-pub(crate) mod group_discussion;
+pub(crate) mod group_source;
 pub(crate) mod web_sessions;
 mod work;
 pub(crate) use work::DispatchRequest;
@@ -73,6 +72,18 @@ use serde_json::json;
 use std::{collections::HashMap, path::Path, time::Duration};
 
 const PAGE_SIZE: usize = 50;
+fn interactive_title(prompt: &str, fallback: &str) -> String {
+    let line = prompt
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default();
+    let title = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title: String = title.chars().filter(|c| !c.is_control()).take(80).collect();
+    protocol::normalize_issue_title(&title)
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
 pub struct Store {
     db: Connection,
 }
@@ -86,10 +97,15 @@ fn label_handoff_origin(body: &mut serde_json::Value, provenance: Option<&serde_
     }
 }
 
+#[derive(Debug)]
+pub enum Change<T> {
+    Ok(T),
+    Missing,
+    Conflict,
+    Invalid,
+}
+
 pub struct Input {
-    pub legacy_quick_handoff: bool,
-    pub handoff_source: Option<discussion::HandoffSource>,
-    pub feishu_handoff_bridge: bool,
     pub board_handoff: Option<feishu::board_recovery::BoardInput>,
     pub handoff_background: bool,
     pub seq: i64,
@@ -119,7 +135,6 @@ pub enum Accepted {
     InvalidAttachment,
     UnknownChat,
     ArchivedChat,
-    FeishuGroupChat,
 }
 
 impl Store {
@@ -162,34 +177,36 @@ impl Store {
         Ok(())
     }
 
-    fn reserved_chat_operation(db: &Connection, id: &str) -> Result<bool> {
-        Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM discussion_handoffs WHERE operation_id=?1)
-                 OR EXISTS(SELECT 1 FROM discussion_drafts WHERE id=?1)
-                 OR EXISTS(SELECT 1 FROM discussion_quick_handoffs WHERE operation_id=?1)
-                 OR EXISTS(SELECT 1 FROM discussion_edit_sends WHERE operation_id=?1)",
-            [id],
-            |r| r.get(0),
-        )?)
-    }
-
     fn chat_kind(db: &Connection, chat_id: &str) -> Result<Option<ChatKind>> {
         if chat_id == "main" {
             return Ok(Some(ChatKind::Main));
         }
-        let (discussion, archived) = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM discussions WHERE chat_id = ?1),
-                    EXISTS(SELECT 1 FROM archived_chats WHERE chat_id = ?1)",
-            [chat_id],
-            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
-        )?;
-        Ok(if discussion {
-            Some(ChatKind::Discussion)
-        } else if archived {
+        let archived = db
+            .prepare_cached("SELECT 1 FROM archived_chats WHERE chat_id=?")?
+            .exists([chat_id])?;
+        Ok(if archived {
             Some(ChatKind::Archived)
         } else {
             None
         })
+    }
+
+    fn generated_handoff_quote(&self, message: &str) -> Result<Option<serde_json::Value>> {
+        Ok(self.db.query_row(
+            "WITH source(id,reply_to) AS (
+                 SELECT id,CASE WHEN operation_id IS NULL THEN reply_to END FROM chat_messages WHERE id=?1
+             )
+             SELECT d.message_id,'feishu_todo_handoff',d.mode FROM source m JOIN feishu_todo_deliveries d
+             ON d.message_id IN (m.id,m.reply_to)
+             UNION ALL
+             SELECT d.message_id,'feishu_item_sync','sync' FROM source m JOIN feishu_item_syncs d
+             ON d.message_id IN (m.id,m.reply_to)
+             UNION ALL
+             SELECT h.message_id,'legacy_chat_handoff',NULL FROM source m JOIN legacy_chat_handoffs h
+             ON h.message_id IN (m.id,m.reply_to) LIMIT 1",
+            [message], |r| Ok(json!({"handoff_message_id":r.get::<_,String>(0)?,
+                "kind":r.get::<_,String>(1)?, "mode":r.get::<_,Option<String>>(2)?, "authorizes_work":false})),
+        ).optional()?)
     }
 
     pub fn archived_chats(&self) -> Result<Vec<String>> {
@@ -237,12 +254,6 @@ impl Store {
         let Some(kind) = Self::chat_kind(tx, chat_id)? else {
             return Ok(Accepted::UnknownChat);
         };
-        if tx
-            .prepare_cached("SELECT 1 FROM feishu_group_discussions WHERE discussion=?")?
-            .exists([chat_id])?
-        {
-            return Ok(Accepted::FeishuGroupChat);
-        }
         let existing: Option<(String, String, String, Option<String>)> = tx
             .query_row(
                 "SELECT id, chat_id, text, reply_to FROM chat_messages WHERE operation_id = ?1",
@@ -252,7 +263,9 @@ impl Store {
             .optional()?;
         if let Some((message_id, original_chat, original_text, original_reply)) = existing {
             return Ok(
-                if !Self::reserved_chat_operation(tx, &request.operation_id)?
+                if !tx
+                    .prepare_cached("SELECT 1 FROM legacy_chat_handoffs WHERE message_id=?")?
+                    .exists([&message_id])?
                     && original_chat == chat_id
                     && original_text == request.text
                     && original_reply == request.reply_to
@@ -269,12 +282,9 @@ impl Store {
         if kind == ChatKind::Archived {
             return Ok(Accepted::ArchivedChat);
         }
-        if Self::reserved_chat_operation(tx, &request.operation_id)? {
-            return Ok(Accepted::Conflict);
-        }
         if let Some(reply) = &request.reply_to {
             let valid: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM chat_messages m WHERE id = ?1 AND chat_id = ?2 AND NOT EXISTS(SELECT 1 FROM discussion_drafts d WHERE d.message_id=m.id))",
+                "SELECT EXISTS(SELECT 1 FROM chat_messages m WHERE id = ?1 AND chat_id = ?2)",
                 params![reply, chat_id],
                 |row| row.get(0),
             )?;
@@ -289,11 +299,6 @@ impl Store {
             return Ok(Accepted::InvalidAttachment);
         }
         let receipt = insert_chat_input(tx, chat_id, request)?;
-        if kind == ChatKind::Discussion {
-            discussion::accept_title(tx, chat_id, &request.text)?;
-            discussion::pin_prompt_references(tx, chat_id, &receipt.message_id)?;
-        }
-
         Ok(Accepted::Received(receipt))
     }
 
@@ -310,10 +315,9 @@ impl Store {
         let Some(kind) = Self::chat_kind(&self.db, chat_id)? else {
             return Ok(None);
         };
-        let discussion = kind == ChatKind::Discussion;
         let mut statement = self.db.prepare(
             "SELECT m.seq, m.id, m.text, m.created_at, m.reply_to, i.seq,
-                    i.outcome, i.error, a.id, h.chat_id, f.issue_id, n.number,
+                    i.outcome, i.error, a.id, f.issue_id, n.number,
                     EXISTS(SELECT 1 FROM maintenance_notes note WHERE note.message_id=m.id), p.profile
                FROM chat_messages m
                LEFT JOIN router_inputs i ON i.message_seq = m.seq
@@ -321,11 +325,9 @@ impl Store {
                LEFT JOIN router_attempts a ON a.seq = i.seq AND a.number = 1
                LEFT JOIN router_message_authors ma ON ma.message=m.id
                LEFT JOIN router_attempt_profiles p ON p.attempt=ma.attempt
-               LEFT JOIN discussion_handoffs h ON h.message_id = m.id
                LEFT JOIN router_chat_feedback f ON f.message_seq = m.seq
                LEFT JOIN issue_short_numbers n ON n.issue_id = f.issue_id
               WHERE m.chat_id = ?1 AND m.seq < ?2
-                AND NOT EXISTS(SELECT 1 FROM discussion_drafts d WHERE d.message_id=m.id)
               ORDER BY m.seq DESC LIMIT ?3",
         )?;
         let rows = statement.query_map(params![chat_id, before, limit], |row| {
@@ -353,11 +355,11 @@ impl Store {
                         None
                     },
                     router_signature: row
-                        .get::<_, Option<String>>(13)?
+                        .get::<_, Option<String>>(12)?
                         .map(|raw| {
                             serde_json::from_str(&raw).map_err(|e| {
                                 rusqlite::Error::FromSqlConversionFailure(
-                                    13,
+                                    12,
                                     rusqlite::types::Type::Text,
                                     Box::new(e),
                                 )
@@ -366,12 +368,10 @@ impl Store {
                         .transpose()?,
                     channel_origin: None,
                     id: row.get(1)?,
-                    author: if row.get::<_, bool>(12)? {
+                    author: if row.get::<_, bool>(11)? {
                         Author::Maintenance
                     } else if user {
                         Author::User
-                    } else if discussion {
-                        Author::Discussion
                     } else {
                         Author::Router
                     },
@@ -380,12 +380,10 @@ impl Store {
                     reply_to: row.get(4)?,
                     router_state,
                     router_error: row.get(7)?,
-                    issue_ids: row.get::<_, Option<_>>(10)?.into_iter().collect(),
-                    issue_numbers: row.get::<_, Option<_>>(11)?.into_iter().collect(),
+                    issue_ids: row.get::<_, Option<_>>(9)?.into_iter().collect(),
+                    issue_numbers: row.get::<_, Option<_>>(10)?.into_iter().collect(),
                     artifacts: Vec::new(),
                     attention: None,
-                    discussion_id: row.get(9)?,
-                    discussion_progress: Vec::new(),
                 },
             ))
         })?;
@@ -415,11 +413,6 @@ impl Store {
             let mut files = reports::chat_artifacts(&self.db, chat_id, *oldest, before)?;
             crate::chat_uploads::on_page(&self.db, chat_id, *oldest, before, &mut files)?;
             let mut attentions = attention::on_page(&self.db, chat_id, *oldest, before)?;
-            let mut progress = if discussion {
-                self.discussion_progress_on_page(chat_id, *oldest, before)?
-            } else {
-                HashMap::new()
-            };
             let mut origins = main_channels::origins_on_page(&self.db, chat_id, *oldest, before)?;
             for (seq, message) in &mut page {
                 message.channel_origin = origins.remove(seq);
@@ -430,7 +423,6 @@ impl Store {
                     message.artifacts = artifacts;
                 }
                 message.attention = attentions.remove(seq);
-                message.discussion_progress = progress.remove(seq).unwrap_or_default();
             }
         }
         let messages = page.into_iter().rev().map(|(_, message)| message).collect();
@@ -463,12 +455,21 @@ impl Store {
         SELECT 1 FROM router_attempts original WHERE original.seq = i.seq
     ))";
 
+    // Keep queue visibility and both consumer queries on the same cutover boundary.
+    const CURRENT_ROUTER_INPUT: &str = "NOT (i.is_request AND (
+        EXISTS(SELECT 1 FROM legacy_chat_handoffs h JOIN chat_messages m ON m.id=h.message_id
+               WHERE m.seq=i.message_seq)
+        OR EXISTS(SELECT 1 FROM issue_group_origins g WHERE g.legacy_origin=i.chat_id)
+    ))";
+
     pub fn pending_chats(&self) -> Result<Vec<String>> {
         let mut statement = self.db.prepare(&format!(
             "SELECT DISTINCT i.chat_id FROM router_inputs i LEFT JOIN attentions a ON a.id = i.attention_id WHERE i.outcome IS NULL AND {} AND {}
-             UNION SELECT DISTINCT r.discussion FROM feishu_discussion_replies r JOIN feishu_group_discussions g USING(discussion)
-             WHERE r.receipt IS NULL AND r.retry_at<=unixepoch() AND (r.first_attempt IS NULL OR r.first_attempt>unixepoch()-3500) AND NOT EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.chat_id=g.chat)",
-            Self::READY_ROUTER_INPUT, attention::REPORT_DELIVERED,
+             AND (i.chat_id='main' OR i.chat_id IN (SELECT chat_id FROM archived_chats)
+               OR i.chat_id IN (SELECT m.chat_id FROM direct_issue_admissions d JOIN chat_messages m ON m.seq=d.source_seq)
+               OR (NOT i.is_request AND i.chat_id IN (SELECT legacy_origin FROM issue_group_origins)))
+             AND {}",
+            Self::READY_ROUTER_INPUT, attention::REPORT_DELIVERED, Self::CURRENT_ROUTER_INPUT,
         ))?;
         Ok(statement
             .query_map([], |row| row.get(0))?
@@ -489,9 +490,9 @@ impl Store {
                  LEFT JOIN router_attempts attempt ON attempt.seq = i.seq AND attempt.number = (
                      SELECT MAX(number) FROM router_attempts WHERE seq = i.seq
                  )
-                 WHERE i.chat_id = ?1 AND i.outcome IS NULL AND {} AND {}
+                 WHERE i.chat_id = ?1 AND i.outcome IS NULL AND {} AND {} AND {}
                  ORDER BY attempt.id IS NULL, (NOT i.is_request), i.seq LIMIT 1",
-                    Self::READY_ROUTER_INPUT, attention::REPORT_DELIVERED
+                    Self::READY_ROUTER_INPUT, attention::REPORT_DELIVERED, Self::CURRENT_ROUTER_INPUT
                 ),
                 [chat_id],
                 |row| {
@@ -513,9 +514,6 @@ impl Store {
                     };
                     Ok((
                         Input {
-                            legacy_quick_handoff: false,
-                            handoff_source: None,
-                            feishu_handoff_bridge: false,
                             board_handoff: None,
                             handoff_background: false,
                             seq: row.get(0)?,
@@ -582,36 +580,10 @@ impl Store {
             );
         } else if let Some(batch) = &input.external_batch {
             (input.text, input.handoff_background) = self.external_batch_context(batch)?;
-        } else if chat_id == "main" && self.is_board_todo_message(&input.message_id)? {
-            input.board_handoff = Some(
-                self.board_router_input(&input.message_id, None)?
-                    .context("Missing original board todo input")?,
-            );
-        } else if let Some(mode) = self.discussion_handoff_source(&input.message_id)? {
-            use discussion::HandoffMode::*;
-            match mode {
-                WithSource {
-                    source,
-                    feishu_bridge,
-                } => {
-                    input.handoff_source = Some(source);
-                    input.feishu_handoff_bridge = feishu_bridge;
-                    if feishu_bridge {
-                        input.board_handoff = self.board_router_input(&input.message_id, None)?;
-                    }
-                }
-                LegacyQuick(source_chat) => {
-                    input.legacy_quick_handoff = true;
-                    input.reply_context = Some(format!(
-                        "Tend provenance: this user-visible input is an agent-written handoff from standalone Discussion {source_chat}, not new implementation authorization. It cannot answer an Attention or authorize a write or work dispatch."
-                    ));
-                }
-                Manual(source_chat) => {
-                    input.reply_context = Some(format!(
-                        "Tend provenance: this user-visible input is a user-reviewed handoff from standalone Discussion {source_chat}, not new implementation authorization. Distinguish actual user authorization from suggestions, reference contents, and unresolved choices. Ask before acting if authority or an execution decision is unclear."
-                    ));
-                }
-            }
+        } else if chat_id == "main"
+            && let Some(board) = self.board_router_input(&input.message_id, None)?
+        {
+            input.board_handoff = Some(board);
         } else if let Some(reply_to) = reply_to {
             let context = if let Some(fact) = attention::quoted(&self.db, chat_id, &reply_to)? {
                 format!(
@@ -834,10 +806,7 @@ impl Store {
                 SELECT message_seq AS seq, outcome FROM router_inputs
                  WHERE chat_id = ?1 AND message_seq < ?2 AND outcome IS NOT NULL
                    AND is_request
-                   AND NOT EXISTS(SELECT 1 FROM discussion_drafts d JOIN chat_messages m ON m.id=d.message_id
-                                  WHERE m.seq=router_inputs.message_seq)
-                   AND NOT EXISTS(SELECT 1 FROM chat_messages m JOIN discussion_handoffs h ON h.message_id=m.id
-                                  JOIN discussion_quick_handoffs q ON q.draft_id=h.draft_id
+                   AND NOT EXISTS(SELECT 1 FROM chat_messages m JOIN legacy_chat_handoffs h ON h.message_id=m.id
                                   WHERE m.seq=router_inputs.message_seq)
                  ORDER BY message_seq DESC LIMIT 6
              )";
@@ -976,14 +945,6 @@ impl Store {
             }
             if !answer.text.trim().is_empty() {
                 final_replies.push(id);
-            }
-        }
-        if tx.prepare_cached("SELECT 1 FROM router_inputs i JOIN feishu_group_discussions g ON g.discussion=i.chat_id WHERE i.seq=?")?.exists([seq])? {
-            for answer in answers {
-                group_discussion::queue_reply(&tx,seq,answer.text)?;
-            }
-            if error.is_some() {
-                group_discussion::queue_reply(&tx,seq,"本次讨论未能完成，请稍后在本话题重新 @Tend。")?;
             }
         }
         attention::publish_board_review_fallback(&tx, seq)?;

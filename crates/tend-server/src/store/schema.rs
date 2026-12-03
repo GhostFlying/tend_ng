@@ -10,13 +10,70 @@ const MIGRATIONS: &[Migration] = &[
     restricted_router_threads,
     startup_failure_inputs,
     activity_order,
-    super::group_discussion::migrate,
-    super::group_discussion::migrate_delivery,
-    super::group_discussion::migrate_reads,
+    migrate_group_discussion,
+    migrate_group_discussion_delivery,
+    migrate_group_discussion_reads,
     super::schedules::migrate,
     super::direct_issues::migrate,
     super::run_commentary::migrate,
+    retire_discussions,
 ];
+
+fn migrate_group_discussion(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "
+        CREATE TABLE feishu_group_discussions(
+            chat TEXT PRIMARY KEY, discussion TEXT NOT NULL UNIQUE REFERENCES discussions(chat_id),
+            app TEXT NOT NULL, owner TEXT NOT NULL, bot TEXT NOT NULL,
+            binding TEXT UNIQUE REFERENCES issue_group_bindings(id), handoff_ms INTEGER);
+        CREATE TABLE feishu_discussion_mentions(
+            chat TEXT NOT NULL REFERENCES feishu_group_discussions(chat), provider_id TEXT NOT NULL,
+            message TEXT NOT NULL UNIQUE REFERENCES chat_messages(id), fact TEXT NOT NULL,
+            PRIMARY KEY(chat,provider_id));
+        CREATE TABLE feishu_discussion_history_keys(
+            chat TEXT NOT NULL REFERENCES feishu_group_discussions(chat), container TEXT NOT NULL,
+            token TEXT NOT NULL, PRIMARY KEY(chat,container,token));
+        CREATE TABLE feishu_discussion_replies(
+            seq INTEGER PRIMARY KEY, discussion TEXT NOT NULL REFERENCES discussions(chat_id),
+            target TEXT NOT NULL, text TEXT NOT NULL, send_key TEXT UNIQUE NOT NULL,
+            first_attempt INTEGER, receipt TEXT);
+        CREATE INDEX feishu_discussion_pending ON feishu_discussion_replies(discussion,seq)
+            WHERE receipt IS NULL;
+    ",
+    )?;
+    Ok(())
+}
+
+fn migrate_group_discussion_delivery(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("
+        ALTER TABLE feishu_discussion_replies ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE feishu_discussion_notice_attempts(seq INTEGER PRIMARY KEY REFERENCES issue_group_outbox(seq) ON DELETE CASCADE, first_attempt INTEGER NOT NULL);
+        CREATE TABLE feishu_discussion_decisions(
+            message_seq INTEGER PRIMARY KEY REFERENCES chat_messages(seq), proposal TEXT NOT NULL,
+            verifier_thread TEXT NOT NULL, verifier_turn TEXT NOT NULL, authorized INTEGER NOT NULL);
+        CREATE TABLE feishu_discussion_originals(
+            seq INTEGER PRIMARY KEY, chat TEXT NOT NULL REFERENCES feishu_group_discussions(chat),
+            provider_id TEXT NOT NULL, container TEXT NOT NULL, body TEXT NOT NULL,
+            digest BLOB NOT NULL, UNIQUE(chat,provider_id,digest));
+        CREATE INDEX feishu_originals_page ON feishu_discussion_originals(chat,seq);
+    ")?;
+    Ok(())
+}
+
+fn migrate_group_discussion_reads(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE feishu_discussion_reads(
+        message_seq INTEGER NOT NULL REFERENCES chat_messages(seq), provider_id TEXT NOT NULL,
+        original_seq INTEGER NOT NULL REFERENCES feishu_discussion_originals(seq),
+        container TEXT NOT NULL, PRIMARY KEY(message_seq, provider_id))",
+    )?;
+    Ok(())
+}
+
+fn retire_discussions(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("retire_discussions.sql"))?;
+    Ok(())
+}
 
 fn activity_order(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(include_str!("activity/order.sql"))?;

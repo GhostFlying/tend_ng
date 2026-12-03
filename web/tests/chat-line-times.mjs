@@ -1373,18 +1373,6 @@ async function verifyIssue(page, size) {
   );
 }
 
-async function verifyDiscussion(page) {
-  await page.goto(`${url}/discussions?chat=layout-fixture`);
-  const user = page.locator(".chat .message-user").first();
-  await user.waitFor();
-  assert.equal(await page.locator(".chat-line-time").count(), 0);
-  assert.equal(await page.locator("main.timeline[data-line-times]").count(), 0);
-  const author = await user.locator(".author").boundingBox();
-  const bubble = await user.locator(".markdown").boundingBox();
-  assert(author && bubble);
-  assert(author.x > bubble.x + bubble.width / 2);
-}
-
 async function verifyUnstartedIssue(page, size) {
   awaitingStart = true;
   await page.goto(`${url}/issues/217`);
@@ -1517,70 +1505,6 @@ try {
           }),
         });
       }
-      if (path === "/api/v1/discussions/layout-fixture") {
-        return route.fulfill({
-          status: 200,
-          contentType: "application/json",
-          body: JSON.stringify({
-            chat_id: "layout-fixture",
-            title: "独立讨论布局",
-            updated_at: at("2026-11-30T03:00:00Z"),
-            archived: false,
-            origin: null,
-            references: [],
-            handoffs: [],
-            execution_configured: true,
-          }),
-        });
-      }
-      if (path === "/api/v1/discussions") {
-        return route.fulfill({
-          status: 200,
-          contentType: "application/json",
-          body: JSON.stringify({ discussions: [] }),
-        });
-      }
-      if (path === "/api/v1/chats/layout-fixture/messages") {
-        return route.fulfill({
-          status: 200,
-          contentType: "application/json",
-          body: JSON.stringify({
-            chat_id: "layout-fixture",
-            chat_kind: "discussion",
-            next_before: null,
-            messages: [
-              {
-                id: "discussion-question",
-                text: "保留讨论里的用户署名位置。",
-                author: "user",
-                reply_to: null,
-                router_state: "completed",
-                router_error: null,
-              },
-              {
-                id: "discussion-answer",
-                text: "讨论助手回复。",
-                author: "discussion",
-                reply_to: "discussion-question",
-                router_state: null,
-                router_error: null,
-              },
-            ],
-          }),
-        });
-      }
-      if (
-        path.endsWith("/discussions/layout-fixture/handoff") ||
-        path.endsWith("/discussions/layout-fixture/draft")
-      ) {
-        return route.fulfill({
-          status: 200,
-          contentType: "application/json",
-          body: path.endsWith("/handoff")
-            ? JSON.stringify({ operation_id: null, request: null })
-            : JSON.stringify({ draft_request: null }),
-        });
-      }
       if (method === "GET" && path === "/api/v1/issues/217") {
         return route.fulfill({
           status: 404,
@@ -1601,7 +1525,6 @@ try {
     await page.goto(`${url}/issues/217`);
     await verifyIssue(page, size);
     await verifyUnstartedIssue(page, size);
-    await verifyDiscussion(page);
     await context.close();
   }
   assert.deepEqual(errors, []);

@@ -14,6 +14,7 @@ import time
 from chat import lose_first_response, server, wait_for
 from issue_chat import TESTS, WEB, free_port, prepare
 from issue_token_usage import runner_process
+from uuid import uuid4
 
 
 def main():
@@ -30,14 +31,13 @@ def main():
 def run(args, root):
     addr = free_port()
     prepare(root, free_port())
-    discussion_home, discussion_cwd, assessor_home, assessor_cwd, router_home, runner_home = (
-        root / name for name in ("discussion-home", "discussion-cwd", "assessor-home",
+    discussion_home, assessor_home, assessor_cwd, router_home, runner_home = (
+        root / name for name in ("discussion-home", "assessor-home",
                                 "assessor-cwd", "router-home", "runner-home"))
-    for path in (discussion_home, discussion_cwd, assessor_home, assessor_cwd, router_home, runner_home):
+    for path in (discussion_home, assessor_home, assessor_cwd, router_home, runner_home):
         path.mkdir()
-    for path in (root, discussion_home, assessor_home):
+    for path in (root, assessor_home):
         (path / "system-meter-fixture").touch()
-    (discussion_home / "synthetic-key").write_text("configured-discussion-key\n")
 
     def install(name, source):
         file = root / name
@@ -45,12 +45,6 @@ def run(args, root):
         file.chmod(0o700)
         return str(file)
 
-    discussion = root / "discussion.json"
-    discussion.write_text(json.dumps({
-        "host_id": "fixture-host", "program": install("discussion-app", "discussion_app_server.py"),
-        "codex_home": str(discussion_home), "cwd": str(discussion_cwd),
-        "model_api_keys": {"FIXTURE_API_KEY": "discussion-home/synthetic-key"},
-    }))
     feishu = root / "feishu.json"
     feishu.write_text(json.dumps({
         "owner_open_id": "ou_fixture_owner", "profile": "fixture-user",
@@ -62,7 +56,7 @@ def run(args, root):
     (root / "feishu-scenario.json").write_text(json.dumps({"mode": "empty", "at": date}))
     env = {**os.environ, "CODEX_HOME": str(router_home), "TEND_TOKEN": "isolated-system-usage",
            "TEND_URL": f"http://{addr}"}
-    options = dict(listen=addr, discussion_config=discussion, feishu_config=feishu,
+    options = dict(listen=addr, feishu_config=feishu,
                    web_dir=WEB / "dist" if args.screenshots else None)
     command = [args.runner, "--config", root / "runner.json", "--db", root / "runner.sqlite",
                "--app-server", sys.executable, TESTS / "fixtures/system_meter_runner.py"]
@@ -97,6 +91,33 @@ def run(args, root):
         assert receipt["job"]["job_id"] == job_id
         return wait_for(lambda: cli("token-usage", "status", job_id),
                         lambda result: result["state"].startswith("finished"))
+
+    # A settled pre-upgrade Discussion with its original attempt and rollout.
+    # Seed the released baseline so the real Server upgrades it on first open.
+    legacy_thread, legacy_turn = str(uuid4()), str(uuid4())
+    (discussion_home / "sessions").mkdir()
+    original_rollout = discussion_home / "sessions" / f"rollout-2026-01-02T03-04-05-{legacy_thread}.jsonl"
+    original_rollout.write_text("".join(json.dumps(row) + "\n" for row in [
+        {"type":"session_meta", "payload":{"id":legacy_thread}},
+        {"type":"turn_context", "payload":{"turn_id":legacy_turn,"model":"gpt-6.2-sol"}},
+        {"type":"token_usage_record", "payload":{"thread_id":legacy_thread,"turn_id":legacy_turn,
+         "response_id":"historical-discussion-response","thread_token_usage":{"total_tokens":40},"usage":{"input_tokens":31,"output_tokens":9,"total_tokens":40}}},
+    ]))
+    with sqlite3.connect(root / "server.sqlite") as old:
+        baseline = TESTS.parent / "crates/tend-server/src/store/baseline_v97.sql"
+        old.executescript(baseline.read_text())
+        old.execute("PRAGMA user_version=97")
+        old.execute("INSERT INTO discussions(chat_id,operation_id,creation,title) VALUES('legacy','legacy-create','{}','Historical')")
+        source = old.execute("INSERT INTO chat_messages(id,chat_id,text,operation_id) VALUES('legacy-message','legacy','Historical owner question','legacy-op')").lastrowid
+        seq = old.execute("INSERT INTO router_inputs(chat_id,message_seq,outcome) VALUES('legacy',?,'completed')", (source,)).lastrowid
+        old.execute("INSERT INTO router_attempts(seq,number,id,thread_id,turn_id) VALUES(?,1,'legacy-attempt',?,?)",
+                    (seq,legacy_thread,legacy_turn))
+        old.execute("INSERT INTO token_agent_attempts(id,source,thread,turn,rollout) VALUES('legacy-attempt','discussion',?,?,?)",
+                    (legacy_thread,legacy_turn,str(original_rollout)))
+        old.execute("INSERT INTO token_agent_turns(thread,turn,source,attempt,observed,legacy) VALUES(?,?,'discussion','legacy-attempt',1,0)",
+                    (legacy_thread,legacy_turn))
+    history_sql = "SELECT * FROM token_agent_attempts WHERE source='discussion'"
+    old_attempts = sql(history_sql)
 
     with lose_first_response(addr, drop_when=lambda _: False,
                              hold_response=lambda _, reply: bool(reply.get("token_backfill"))) as (proxy, posted), \
@@ -173,20 +194,10 @@ def run(args, root):
             assert sql("SELECT id FROM token_backfill_jobs") == [(job_id,)]
             assert cli("issue", "token-usage", issue) == original
 
-            discussion_id = cli("discussion", "create")["chat_id"]
-            speak(discussion_id, "Compare two local export formats.")
-            speak(discussion_id, "Discussion with unavailable counts.")
-            assert requests("discussion") == 2
-            assert sources()["discussion"]["responses_without_usage"] == 1
-
-            # Old quick receipts intentionally use the separate restricted
-            # receiving entry point. The normal summary still has its own source.
-            sql("""CREATE TRIGGER use_legacy_receiver AFTER INSERT ON discussion_handoffs
-                   WHEN json_extract(NEW.intent, '$.mode')='quick'
-                   BEGIN UPDATE discussion_handoffs SET intent='{"mode":"quick"}'
-                    WHERE message_id=NEW.message_id; END""")
-            cli("discussion", "handoff-now", discussion_id)
-            wait_for(lambda: (requests("discussion_summary"), requests("handoff_receiver")), lambda pair: pair == (1, 1))
+            assert sql(history_sql) == old_attempts
+            assert sql("SELECT text FROM chat_messages WHERE id='legacy-message'") == [("Historical owner question",)]
+            assert not sql("SELECT name FROM sqlite_schema WHERE name='discussions'")
+            assert requests("discussion") == 0
 
             # Only the isolated fixture clock is advanced. All four @ messages
             # occur after the start of this inbox generation.
@@ -259,6 +270,9 @@ def run(args, root):
                        and r["attempts"] == 4 for r in rows), rows
             assert requests("feishu") == 4
             assert requests("router") == before_recovery + 1
+            assert requests("discussion") == 1 and sql(history_sql) == old_attempts, (rows, sql(history_sql))
+            assert any(r["source"] == "discussion" and r["state"] == "scanned" and r["native_keys"] == 1
+                       for r in rows), rows
             assert sources()["discussion"]["responses_without_usage"] == 0
             assert sources()["discussion"]["usage"]["cache_write_input_tokens"] == {
                 "tokens": None, "reported_requests": 0,

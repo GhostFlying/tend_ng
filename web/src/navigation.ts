@@ -5,7 +5,6 @@ export const issuePath =
 
 const pages = new Set([
   "/",
-  "/discussions",
   "/feishu-suggestions",
   "/maintenance-suggestions",
   "/issues",

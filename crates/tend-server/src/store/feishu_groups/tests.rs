@@ -73,6 +73,128 @@ fn count(db: &Connection, sql: &str) -> Result<i64> {
     Ok(db.query_row(sql, [], |r| r.get(0))?)
 }
 
+fn verified_mention(store: &mut Store, chat: &str, id: &str, text: &str) -> Result<()> {
+    use crate::store::group_source::{Group, Mention};
+    store.accept_group_mention(
+        &Group {
+            binding: String::new(),
+            chat: chat.into(),
+            app: "cli_fixture".into(),
+            owner: "ou_owner".into(),
+            bot: "ou_bot".into(),
+        },
+        &Mention {
+            id: id.into(),
+            text: text.into(),
+            created_ms: 42000,
+            parent: None,
+            root: None,
+            thread: None,
+        },
+    )
+}
+
+#[test]
+fn callback_and_poll_share_provider_message_identity_on_existing_work_group() -> Result<()> {
+    let (mut store, binding) = setup()?;
+    for (id, poll_first) in [("om_callback_first", false), ("om_poll_first", true)] {
+        let poll = |store: &mut Store| {
+            store.ingest_group_message(&binding, "oc_test", input(id, true, "Same request", None))
+        };
+        if poll_first {
+            poll(&mut store)?;
+        }
+        verified_mention(&mut store, "oc_test", id, "Same request")?;
+        poll(&mut store)?;
+        verified_mention(&mut store, "oc_test", id, "Same request")?;
+    }
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_bindings")?,
+        1
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_group_inbox f JOIN issue_messages m ON m.id=f.local_id WHERE m.issue_id='issue'"
+        )?,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn callback_leaves_a_manual_binding_pending_after_provider_rejection() -> Result<()> {
+    let (mut store, _) = setup()?;
+    let binding = store.change_group("child", "bind-public", "bind", Some("oc_public"))?;
+    let id = binding["binding_id"].as_str().unwrap();
+    store.group_error(id, Some("group_setup_failed"))?;
+    verified_mention(
+        &mut store,
+        "oc_public",
+        "om_public",
+        "Cannot activate a manual bind",
+    )?;
+    let status = store.group_status("child")?.unwrap();
+    assert_eq!(status["binding_id"], id);
+    assert_eq!(status["state"], "pending");
+    assert_eq!(status["last_error"], "group_setup_failed");
+    assert_eq!(count(&store.db, "SELECT count(*) FROM issues")?, 2);
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn stopped_external_group_ignores_mentions_until_explicit_resume_in_place() -> Result<()> {
+    let (mut store, binding) = setup()?;
+    store.db.execute(
+        "INSERT INTO issue_group_origins(binding,app,owner,bot,first_ms)
+         VALUES(?,'cli_fixture','ou_owner','ou_bot',42000)",
+        [&binding.id],
+    )?;
+    for (stop, resume, action, chat, message) in [
+        ("stop1", "resume1", "bind", Some("oc_test"), "om_new1"),
+        ("stop2", "resume2", "create", None, "om_new2"),
+    ] {
+        assert_eq!(
+            store.change_group("issue", stop, "stop", None)?["state"],
+            "stopped"
+        );
+        verified_mention(
+            &mut store,
+            "oc_test",
+            "om_while_stopped",
+            "Leave it stopped",
+        )?;
+        assert_eq!(store.group_status("issue")?.unwrap()["state"], "stopped");
+        assert_eq!(
+            count(&store.db, "SELECT count(*) FROM issue_group_bindings")?,
+            1
+        );
+        assert_eq!(
+            count(
+                &store.db,
+                "SELECT count(*) FROM issue_group_inbox WHERE provider_id='om_while_stopped'"
+            )?,
+            0
+        );
+        let resumed = store.change_group("issue", resume, action, chat)?;
+        assert_eq!(resumed["state"], "pending");
+        assert_eq!(resumed["binding_id"], binding.id);
+        verified_mention(&mut store, "oc_test", message, "After explicit resume")?;
+        let [active]: [Binding; 1] = store.active_groups()?.try_into().ok().unwrap();
+        assert_eq!(active.external_since_ms, Some(42000));
+        assert!(active.active);
+    }
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
+        2
+    );
+    Ok(())
+}
+
 #[test]
 fn create_does_not_release_delayed_owner_work() -> Result<()> {
     let (mut store, binding) = setup()?;
@@ -1106,6 +1228,33 @@ fn review_binding(store: &mut Store, issue: &str, number: i64, chat: &str) -> Re
     )?;
     store.activate_group(&binding.id, chat)?;
     Ok(binding)
+}
+
+#[test]
+fn review_only_group_retains_its_poll_route_when_callback_arrives() -> Result<()> {
+    let (mut store, _) = setup()?;
+    let chat = "oc_review";
+    let review = review_binding(&mut store, "issue", 17, chat)?;
+    let request = "Could you explain this review?";
+    verified_mention(&mut store, chat, "om_review", request)?;
+    store.ingest_group_message(&review, chat, input("om_review", true, request, None))?;
+    verified_mention(&mut store, chat, "om_review", request)?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_group_bindings WHERE chat_id='oc_review'"
+        )?,
+        1
+    );
+    assert_eq!(
+        store.db.query_row(
+            "SELECT binding FROM issue_group_inbox WHERE provider_id='om_review'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        review.id
+    );
+    Ok(())
 }
 
 #[test]

@@ -204,7 +204,7 @@ elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bo
             data = {"has_more": True, "page_token": "older", "items": [
                 {"message_id": "om_root", "thread_id": "omt_prior", "sender": {"id": "ou_other"}},
                 {"message_id": "om_limited", "thread_id": "omt_denied"},
-                *({"message_id": f"om_filler_{n}", "body":{"content": ("数据" * 50000 if n == 0 else "x" * 140000)}} for n in range(8))]}
+                *({"message_id": f"om_filler_{n}", "body":{"content": ("数据" * 50000 if n == 0 else "x" * 500)}} for n in range(8))]}
 elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1/messages/mget"):
     assert identity == "user"
     if path.endswith("mget"):

@@ -22,19 +22,8 @@ def quoted(fields):
 def exercise(root, args, tg):
     config = configure(root, tg)
     env = {**os.environ, "TEND_TOKEN": "fixture-local", "CODEX_HOME": str(root / "codex")}
-    home = root / "discussion-home"
-    home.mkdir()
-    (home / "key").write_text("configured-discussion-key")
-    cwd = root / "discussion-cwd"
-    cwd.mkdir()
-    app = root / "discussion-fixture"
-    app.write_text(f"#!{sys.executable}\n" + (FIXTURES / "discussion_app_server.py").read_text())
-    app.chmod(0o700)
-    discussion = root / "discussion.json"
-    discussion.write_text(json.dumps({"host_id": "fixture-host", "program": str(app), "cwd": str(cwd),
-                                      "codex_home": str(home), "model_api_keys": {"FIXTURE_API_KEY": str(home / "key")}}))
     path = "/api/v1/chats/main/messages"
-    with server(args.server, root, env, main_channels_config=config, discussion_config=discussion) as address:
+    with server(args.server, root, env, main_channels_config=config) as address:
         def cli(*words):
             return json.loads(subprocess.check_output([args.cli, *words], env={**env, "TEND_URL": f"http://{address}"}))
 
@@ -62,21 +51,6 @@ def exercise(root, args, tg):
         local = "Storage measurement [本地预览](http://localhost:5173/) http://intranet/test"
         [(_, fields)] = copies(cli("chat", "send", "main", local)["message_id"])
         assert quoted(fields) == [("bold", header, None), ("blockquote", local, None)]
-
-        chat = cli("discussion", "create")["chat_id"]
-        cli("chat", "send", chat, "Compare a local CSV export. No implementation.")
-        cli("discussion", "handoff-now", chat)
-        status = eventually(lambda: (cli("discussion", "handoff-status", chat).get("request") or {}).get("message_id"))
-        [(_, fields)] = copies(status)
-        assert quoted(fields)[0] == ("bold", "你 · 来自讨论 · Codex 代转", None)
-        assert "不是新的实施授权" in quoted(fields)[1][1]
-
-        draft = cli("discussion", "draft-manual", chat)["id"]
-        manual = cli("discussion", "handoff", chat, json.dumps({
-            "draft_id": draft, "goal": "Codex 代转", "decisions": "", "constraints": "", "authorization_end": "",
-        }))["message_id"]
-        [(_, fields)] = copies(manual)
-        assert quoted(fields)[0] == ("bold", "你 · 来自讨论", None)
 
         header = "你 · 来自 Web"
         url = "https://example.org/preview?id=7&lang=zh"

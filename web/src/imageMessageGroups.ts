@@ -29,8 +29,7 @@ export function isImageOnlyDelivery(message: Message) {
   if (message.text.trim() || message.router_state !== null) return false;
   if (message.router_error || message.attention || message.approval)
     return false;
-  if (message.issue_ids?.length || message.discussion_progress?.length)
-    return false;
+  if (message.issue_ids?.length) return false;
   const artifacts = message.artifacts ?? [];
   if (!artifacts.length || imageFiles(message).length !== artifacts.length)
     return false;
@@ -42,7 +41,7 @@ export function isImageOnlyDelivery(message: Message) {
 
 export function imageMessageSource(message: Message) {
   const issue = message.issue;
-  if (!issue) return [message.author, message.discussion_id ?? ""].join("\0");
+  if (!issue) return message.author;
   return [
     issue.issue_id,
     issue.kind,
@@ -50,7 +49,6 @@ export function imageMessageSource(message: Message) {
     JSON.stringify(issue.agent_link ?? null),
     issue.source_message_id ?? "",
     issue.forwarded_from ?? "",
-    message.discussion_id ?? "",
   ].join("\0");
 }
 

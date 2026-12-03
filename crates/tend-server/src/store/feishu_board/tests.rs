@@ -227,7 +227,7 @@ fn individual_tracking_survives_reassessment_and_releases_the_last_wake() -> Res
     let run = s.board_claim(OWNER, 501)?.unwrap();
     assert!(matches!(
         s.board_remove_todo(OWNER, CHAT, "app-capacity", "bundle", 1)?,
-        super::super::discussion::Change::Ok(())
+        super::super::Change::Ok(())
     ));
     assert!(!s.board_current(&run)?);
     assert!(s.board_finish(&run, &[], &[]).is_err());
@@ -298,7 +298,7 @@ fn individual_tracking_survives_reassessment_and_releases_the_last_wake() -> Res
     assert!(detail["items"][0]["todos"][0]["removed_at_ms"].is_null());
     assert!(matches!(
         s.board_remove_todo(OWNER, CHAT, "app-capacity", "bundle", 3)?,
-        super::super::discussion::Change::Ok(())
+        super::super::Change::Ok(())
     ));
     let history = s
         .board_item_history(OWNER, CHAT, "app-capacity", None, 10)?

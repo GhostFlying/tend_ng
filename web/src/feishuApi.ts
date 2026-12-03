@@ -1,4 +1,4 @@
-import type { QuickHandoff } from "./discussionApi";
+import type { SuggestionIssue } from "./api";
 import { sessionFetch } from "./webSession";
 
 export type FeishuMessage = {
@@ -69,13 +69,10 @@ export type BoardItem = {
   evidence_ids: string[];
   evidence: FeishuMessage[];
   ignored: boolean;
-  discussions?: {
-    chat_id: string;
+  issues?: (Omit<SuggestionIssue, "href"> & {
     revision: number;
     title: string;
-    archived: boolean;
-    attached: boolean;
-  }[];
+  })[];
   todo_deliveries?: {
     todo_id: string;
     revision: number;
@@ -87,7 +84,7 @@ export type BoardItem = {
     short_number: number | null;
     reply_id: string | null;
   }[];
-  handoffs?: { revision: number; handoff: QuickHandoff }[];
+  handoffs?: { revision: number; message_id: string }[];
 };
 
 export type BoardDetail = BoardSummary & {
@@ -131,6 +128,12 @@ export type FeishuFeed = {
 
 const root = "/api/v1/feishu-suggestions";
 
+export class CancelledSuggestionIssue extends Error {
+  constructor(readonly shortNumber: number) {
+    super(`Issue #${shortNumber} 已取消。请重开后再带入新版。`);
+  }
+}
+
 async function request<T>(
   path = "",
   { signal, body }: { signal?: AbortSignal; body?: unknown } = {},
@@ -145,11 +148,19 @@ async function request<T>(
   if (!response.ok) {
     const result = (await response.json().catch(() => ({}))) as {
       error?: string;
+      code?: string;
+      short_number?: number;
     };
+    if (
+      response.status === 409 &&
+      result.code === "issue_cancelled" &&
+      typeof result.short_number === "number"
+    )
+      throw new CancelledSuggestionIssue(result.short_number);
     if (response.status === 409)
       throw new Error("事项或扫描状态已变化，请刷新后再试。");
     if (response.status === 404)
-      throw new Error("未找到对应的群、事项或讨论。");
+      throw new Error("未找到对应的群、事项或 Issue。");
     throw new Error(result.error || "暂时无法读取飞书建议。");
   }
   return (await response.json()) as T;
@@ -204,23 +215,13 @@ export const feishuIgnoreChat = (chat_id: string, ignored: boolean) =>
   request<{ chat_id: string; ignored: boolean }>("/ignored-chats", {
     body: { chat_id, ignored },
   });
-export const feishuDiscuss = (
-  chat: string,
-  id: string,
-  revision: number,
-  chat_id?: string,
-) =>
-  request<{ chat_id: string }>(itemPath(chat, id) + "/discussions", {
-    body: { revision, chat_id },
+export const feishuOpenIssue = (chat: string, id: string, revision: number) =>
+  request<SuggestionIssue>(itemPath(chat, id) + "/issues", {
+    body: { revision },
   });
-export const feishuHandoff = (
-  chat: string,
-  id: string,
-  revision: number,
-  retry_generation?: number,
-) =>
-  request<QuickHandoff>(itemPath(chat, id) + "/handoff", {
-    body: { revision, retry_generation },
+export const feishuHandoff = (chat: string, id: string, revision: number) =>
+  request<{ message_id: string }>(itemPath(chat, id) + "/handoff", {
+    body: { revision },
   });
 
 const todoHandoffPath = (chat: string, item: string, todo: string) =>

@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from chat import lose_first_response, server
-from discussions import sql
+from fixture_sql import sql
 from issue_chat import TESTS, WEB, free_port
 from web_session import call, login, web_headers
 
@@ -191,13 +191,16 @@ def run(args, root, *, restart_age=None):
             ("failed-task", "failed"), ("queue-task", "awaiting_assignment"),
             ("waiting-task", "waiting"), ("working-task", "running"),
         ]
-        existing = api("POST", "/api/v1/discussions", {
-            "operation_id": "fixture-discussion", "title": "已有的合成维护讨论",
-        })["chat_id"]
 
     mode("stalled")
     with server(args.server, root, env, feishu_config=config, **options):
-        baseline = business()
+        # Observe that the two actions leave the original Issues/Tasks alone.
+        def original_business():
+            issues, tasks, runs, router, inputs = business()
+            return [list(row for row in issues if row[0] in {"failed","waiting","queue","working"}),
+                    list(row for row in tasks if row[0] in {"failed-task","waiting-task","queue-task","working-task"}),
+                    runs, router, inputs]
+        baseline = original_business()
         assert api("GET", "/health") == {"status": "ok"}
         cards = until(feed, lambda page: len(page["suggestions"]) == 2)["suggestions"]
         scan = next(card for card in cards if card["kind"] == "feishu_scan_stalled")
@@ -242,11 +245,10 @@ def run(args, root, *, restart_age=None):
         print("PASS original ignored scan through held retry and the same terminal failure", flush=True)
 
         if args.screenshots:
-            subprocess.run(["node", WEB / "tests" / "maintenance-suggestions.mjs"], env={
-                **env, "TEND_SCREENSHOTS": str(args.screenshots), "TEND_CASE_SCAN": scan_id,
-                "TEND_CASE_TASK": task_id, "TEND_EXISTING_DISCUSSION": existing,
-                "TEND_MAINTENANCE_FEISHU_SCENARIO": str(root / "maintenance-feishu.json"),
-            }, check=True, timeout=150, cwd=WEB)
+            subprocess.run(["node", WEB / "tests/suggestion-issues.mjs", "maintenance",
+                            f"/maintenance-suggestions?id={task_id}"],
+                           env={**env, "TEND_SCREENSHOTS": str(args.screenshots)},
+                           check=True, timeout=90, cwd=WEB)
 
         # Replay after a response was lost, including across the case revision.
         task = detail(task_id)
@@ -259,23 +261,27 @@ def run(args, root, *, restart_age=None):
             )
         main = cli("maintenance-suggestions", "handoff", task_id, rev)
         assert main == posted[0][2]
-        new = cli("maintenance-suggestions", "discuss", task_id, rev)
-        applied = cli("maintenance-suggestions", "discuss", task_id, rev, existing)
-        assert new["chat_id"] != existing and applied["chat_id"] == existing
-        for receipt in [main, new, applied]:
-            messages = api("GET", f"/api/v1/chats/{receipt['chat_id']}/messages")["messages"]
-            note, = [row for row in messages if row["id"] == receipt["message_id"]]
-            assert note["author"] == "maintenance" and note["router_state"] is None
-            assert all(part in note["text"] for part in [
-                "影响", "证据", "已知", "未知", "不授权", f"/maintenance-suggestions?id={task_id}",
-            ])
+        new = cli("maintenance-suggestions", "open-issue", task_id, rev)
+        assert new == cli("maintenance-suggestions", "open-issue", task_id, rev)
+        assert new == api("GET", f"{ROOT}/{task_id}")["issue"]
+        number = new["short_number"]
+        assert new["href"] == f"/issues/{number}"
+        issue = api("GET", f"/api/v1/issues/{number}/messages")
+        assert issue["direct_origin"] and any("不改变或唤醒原工作" in row["text"] for row in issue["messages"])
+        assert sql(db, "SELECT repo_ids FROM tasks WHERE issue_id=?", new["issue_id"]) == [("[]",)]
+        messages = api("GET", "/api/v1/chats/main/messages")["messages"]
+        note, = [row for row in messages if row["id"] == main["message_id"]]
+        assert note["author"] == "maintenance" and note["router_state"] is None
+        assert all(part in note["text"] for part in [
+            "影响", "证据", "已知", "未知", "不授权", f"/maintenance-suggestions?id={task_id}",
+        ])
         cli("maintenance-suggestions", "ignore", task_id, rev)
         assert [row["id"] for row in feed("ignored")["suggestions"]] == [task_id]
         assert all(row["id"] != task_id for row in feed()["suggestions"])
         cli("maintenance-suggestions", "restore", task_id, rev)
         assert not feed("ignored")["suggestions"]
 
-        assert business() == baseline, "manual actions cannot change issues, tasks, runs or agent queues"
+        assert original_business() == baseline, "manual actions cannot change original issues, tasks, runs or agent queues"
         old_note = api("GET", "/api/v1/chats/main/messages")["messages"]
         initial_scan = detail(scan_id)
         mode("partial")
@@ -289,14 +295,14 @@ def run(args, root, *, restart_age=None):
         recovered = until(lambda: detail(scan_id), lambda card: card["status"] == "recovered")
         assert recovered["revision"] > partial["revision"] > initial_scan["revision"]
         assert api("GET", "/api/v1/chats/main/messages")["messages"] == old_note
-        assert business() == baseline
+        assert original_business() == baseline
         assert sql(db, "SELECT count(*) FROM maintenance_cases") == [(2,)]
 
     with server(args.server, root, env, feishu_config=config, **options):
         assert detail(scan_id)["status"] == "recovered"
         assert cli("maintenance-suggestions", "handoff", task_id, rev) == main
         assert api("GET", "/api/v1/chats/main/messages")["messages"] == old_note
-        assert business() == baseline
+        assert original_business() == baseline
     print("PASS real observer, backlog vs stall, proof-based recovery, auth, manual receipts and unchanged business state")
 
 
