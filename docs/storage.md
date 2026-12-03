@@ -109,7 +109,7 @@ Server 迁移 38 为已接受的原生 Run Start 初始化覆盖分母，不回�
 
 迁移 51 只为模型 attempt 增加新研判的原 Codex home 与本次所选模型，不迁移原件或推断旧型号。
 
-`token_runs` 记录的 Run 身份和覆盖分母、`token_requests` 的逐请求事实、`token_agent_attempts`/`token_agent_turns`/`token_agent_requests` 的 Server 尝试和逐请求事实，以及回填审计证据，是权威记录；`token_run_tallies`、`token_issue_rollups`、`token_global_rollup`、`token_agent_rollups` 及模型和时间范围小计是派生投影。派生投影允许短时落后于原始记录，但必须能从原始记录重建；迁移、回填、重建和普通写入不得为了调整汇总而删除或改写原始记录，不得以零补齐未知字段、缺失请求或覆盖缺口，冲突和归属裁决仍按现有规则保留证据。新增持久汇总或其他持久状态时，变更和评审须说明它解决的用户可见错误，以及为什么仅靠现有原始数据重算不够。 [Token 用量契约](token-usage.md)
+`token_runs` 记录的 Run 身份和覆盖分母、`token_requests` 的逐请求事实、`token_agent_attempts`/`token_agent_turns`/`token_agent_requests` 的 Server 尝试和逐请求事实，以及回填审计证据，是权威记录；`token_run_tallies`、`token_issue_rollups`、`token_global_rollup`、`token_agent_rollups` 及模型和时间范围小计是派生投影。派生投影允许短时落后于原始记录，且原则上必须能从原始记录重算；现行 `rebuild` 只覆盖 Runner 和 Issue 投影，定向重建会复用范围外投影，Server Agent 来源使用各自的回填路径。迁移、回填、重建和普通写入不得为了调整汇总而删除或改写原始记录，不得以零补齐未知字段、缺失请求或覆盖缺口，冲突和归属裁决仍按现有规则保留证据。新增持久汇总或其他持久状态时，变更和评审须说明它解决的用户可见错误，以及为什么仅靠现有原始数据重算不够。 [Token 用量契约](token-usage.md)
 
 ## 飞书建议
 
