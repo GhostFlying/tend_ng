@@ -1,5 +1,5 @@
 use super::{Store, feishu, timing};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use protocol::FeishuEvidence;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -349,26 +349,26 @@ impl Store {
         else {
             return Ok(None);
         };
-        let (previous_checkpoint, previous_error, batch_limit) = if let Some(id) = &previous {
+        let (previous_checkpoint, previous_error, split_batch) = if let Some(id) = &previous {
             let (checkpoint, error, multiple_triggers) = tx.query_row(
                 "SELECT read_checkpoint,error,json_array_length(triggers)>1 FROM feishu_board_runs WHERE id=?1 AND rule_version=?2",
                 params![id, rule], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?)),
             ).optional()?.unwrap_or_default();
-            if repeated_assessment_failure(&tx, id)? {
+            if multiple_triggers && repeated_assessment_failure(&tx, id)? {
                 // A cursor from the combined batch may describe a sibling's source.
-                (if multiple_triggers { None } else { checkpoint }, error, 1)
+                (None, error, true)
             } else {
-                (checkpoint, error, 64)
+                (checkpoint, error, false)
             }
         } else {
-            (None, None, 64)
+            (None, None, false)
         };
-        let batch = tx
+        let mut batch = tx
             .prepare_cached(
                 "SELECT seq,message_id,cause FROM feishu_board_inputs
-            WHERE owner_identity=?1 AND chat_id=?2 AND state='queued' AND source_at<?3 AND run_id IS ?4 AND due_at<=?3 AND (cause='mention' OR EXISTS(SELECT 1 FROM feishu_small_groups WHERE owner_identity=?1 AND chat_id=?2)) ORDER BY seq LIMIT ?5",
+            WHERE owner_identity=?1 AND chat_id=?2 AND state='queued' AND source_at<?3 AND run_id IS ?4 AND due_at<=?3 AND (cause='mention' OR EXISTS(SELECT 1 FROM feishu_small_groups WHERE owner_identity=?1 AND chat_id=?2)) ORDER BY seq LIMIT 64",
             )?
-            .query_map(params![owner, chat_id, now, previous, batch_limit], |r| {
+            .query_map(params![owner, chat_id, now, previous], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -376,6 +376,16 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if split_batch {
+            // A native read is by message ID. Keep every accepted version of
+            // the same trigger in this retry's atomic receipt.
+            let first = batch
+                .first()
+                .context("missing queued board input")?
+                .1
+                .clone();
+            batch.retain(|entry| entry.1 == first);
+        }
         let id = protocol::new_id();
         let through = now;
         let mut seen = HashSet::new();
@@ -480,15 +490,20 @@ impl Store {
                 "UPDATE feishu_board_runs SET state='failed',error=?2,finished_at=?3 WHERE id=?1",
                 params![run.id, reason, now],
             )?;
-            // Give the original batch its first retry in order. On repeated
-            // failure, back off only these inputs and isolate them on retry.
+            // A failing batch can contain healthy older inputs. Split it
+            // immediately, and only move a failing singleton behind its peers.
             let repeated = repeated_assessment_failure(&tx, &run.id)?;
             let retry_at = now + 300;
             tx.execute(
-                "UPDATE feishu_board_inputs SET state='queued',due_at=CASE WHEN ?2 THEN ?3 ELSE due_at END
-                 WHERE run_id=?1 AND state='running'",
-                params![run.id, repeated, retry_at],
+                "UPDATE feishu_board_inputs SET state='queued' WHERE run_id=?1 AND state='running'",
+                [&run.id],
             )?;
+            if repeated && run.triggers.len() == 1 {
+                tx.execute(
+                    "UPDATE feishu_board_inputs SET due_at=?2 WHERE run_id=?1 AND state='queued'",
+                    params![run.id, retry_at],
+                )?;
+            }
             tx.execute("UPDATE feishu_boards SET retry_at=?3,last_error=?4 WHERE owner_identity=?1 AND chat_id=?2",
                 params![run.owner,run.chat_id,if repeated { 0 } else { retry_at },reason])?;
         }
