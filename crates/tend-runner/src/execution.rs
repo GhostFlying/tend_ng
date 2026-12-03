@@ -1,6 +1,9 @@
 use crate::{
     config::{AppServer, Config},
-    store::{Store, run::LocalRun},
+    store::{
+        Store,
+        run::{GuardedNativeSource, LocalRun},
+    },
 };
 use crate::{tools, workspace};
 use anyhow::{Context, Result};
@@ -398,23 +401,7 @@ fn verify_guarded_context_drift(
         );
         return store.retry_resume(&run.id);
     };
-    let identity = (|| {
-        anyhow::ensure!(
-            source.execution.host_id == run.assignment.placement.host_id,
-            "original native thread belongs to another Host"
-        );
-        anyhow::ensure!(
-            workspace::stamp(cwd)? == source.execution.workspace,
-            "original native thread workspace identity changed"
-        );
-        let home = codex_app::validate_home(&source.execution.codex_home.path)?;
-        anyhow::ensure!(
-            workspace::stamp(&home)? == source.execution.codex_home,
-            "original native thread Codex home identity changed"
-        );
-        Ok::<_, anyhow::Error>(home)
-    })();
-    let home = match identity {
+    let home = match verify_guarded_source(&source, &run.assignment.placement.host_id, cwd) {
         Ok(home) => home,
         Err(error) => {
             eprintln!(
@@ -424,7 +411,10 @@ fn verify_guarded_context_drift(
             return store.retry_resume(&run.id);
         }
     };
-    let mut launch = source.app_server.unwrap_or_else(|| fallback_launch.clone());
+    let mut launch = source
+        .app_server
+        .clone()
+        .unwrap_or_else(|| fallback_launch.clone());
     launch.codex_home = Some(home.clone());
     let mut app = match client(runtime, cwd, Some(&launch)) {
         Ok(app) => app,
@@ -444,6 +434,15 @@ fn verify_guarded_context_drift(
         }
         Ok(WorkThreadResume::Ready) => {
             app.stop()?;
+            if let Err(error) =
+                verify_guarded_source(&source, &run.assignment.placement.host_id, cwd)
+            {
+                eprintln!(
+                    "Task {} lost the verified source of guarded native thread {thread} after an idle probe: {error:#}; keeping the resume guard",
+                    run.assignment.task_id
+                );
+                return store.retry_resume(&run.id);
+            }
             eprintln!(
                 "Task {} confirmed its guarded native thread idle after execution context changed; starting a compatible new thread",
                 run.assignment.task_id
@@ -452,8 +451,26 @@ fn verify_guarded_context_drift(
         }
         Ok(WorkThreadResume::Unavailable) => {
             app.stop()?;
+            if let Err(error) =
+                verify_guarded_source(&source, &run.assignment.placement.host_id, cwd)
+            {
+                eprintln!(
+                    "Task {} lost the verified source of guarded native thread {thread} after a missing probe: {error:#}; keeping the resume guard",
+                    run.assignment.task_id
+                );
+                return store.retry_resume(&run.id);
+            }
             match codex_app::usage::rollout_index(&home) {
                 Ok(rollouts) if !rollouts.contains_key(thread) => {
+                    if let Err(error) =
+                        verify_guarded_source(&source, &run.assignment.placement.host_id, cwd)
+                    {
+                        eprintln!(
+                            "Task {} changed the source of guarded native thread {thread} during the missing-rollout scan: {error:#}; keeping the resume guard",
+                            run.assignment.task_id
+                        );
+                        return store.retry_resume(&run.id);
+                    }
                     eprintln!(
                         "Task {} confirmed its guarded native thread missing from the original home; starting a fresh thread",
                         run.assignment.task_id
@@ -478,6 +495,27 @@ fn verify_guarded_context_drift(
             store.retry_resume(&run.id)
         }
     }
+}
+
+fn verify_guarded_source(
+    source: &GuardedNativeSource,
+    host_id: &str,
+    cwd: &Path,
+) -> Result<PathBuf> {
+    anyhow::ensure!(
+        source.execution.host_id == host_id,
+        "original native thread belongs to another Host"
+    );
+    anyhow::ensure!(
+        workspace::stamp(cwd)? == source.execution.workspace,
+        "original native thread workspace identity changed"
+    );
+    let home = codex_app::validate_home(&source.execution.codex_home.path)?;
+    anyhow::ensure!(
+        workspace::stamp(&home)? == source.execution.codex_home,
+        "original native thread Codex home identity changed"
+    );
+    Ok(home)
 }
 
 fn log_handoff_fallback(run: &LocalRun, original_run: &str, reason: &str) {
