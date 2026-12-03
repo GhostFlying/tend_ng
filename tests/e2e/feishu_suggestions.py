@@ -17,7 +17,7 @@ from feishu_board_scan import run as scan_replay
 from issue_chat import TESTS, WEB, free_port
 
 
-def run(binary, cli, root, screenshots):
+def board_fixture(root, screenshots=None):
     group = "oc_capacity"
     owner = "ou_fixture_owner"
     address = free_port()
@@ -35,6 +35,12 @@ def run(binary, cli, root, screenshots):
                                  "agent": {"id": "FeishuFixture", "home": "./assessor-home",
                                            "cwd": "./assessor-cwd", "timeout_seconds": 15}}))
     options = dict(listen=address, feishu_config=config, web_dir=WEB / "dist" if screenshots else None)
+    return group, db, env, options
+
+
+def run(binary, cli, root, screenshots):
+    group, db, env, options = board_fixture(root, screenshots)
+    owner = "ou_fixture_owner"
     with server(binary, root, env):
         # Advance the fixture clock nine days between the package answer and its
         # reopening, without retaining a live fixture process for nine days.
@@ -246,6 +252,85 @@ def run(binary, cli, root, screenshots):
     print("PASS personal tracking, manual removal, six completed assessments, one interrupted by mute, membership boundary and independent source history")
 
 
+def verify_session_recovery(binary, cli, root):
+    group, db, env, options = board_fixture(root)
+    private = root / "assessor-home"
+    sessions = private / ".codex-ark" / "sessions"
+    epoch = int(time.time()) - 300
+    rows = []
+
+    def publish(*ids):
+        for message in ids:
+            rows.append({"chat": group, "id": message, "at": epoch + len(rows),
+                         "text": "读取本轮触发", "mention": True})
+        (root / "feishu-scenario.json").write_text(json.dumps({"members": 30, "rows": rows}))
+
+    def inputs():
+        return sql(db, "SELECT seq,message_id,version_key,state FROM feishu_board_inputs ORDER BY seq")
+
+    def failures():
+        return sql(db, "SELECT error FROM feishu_board_runs WHERE state='failed' ORDER BY rowid")
+
+    with server(binary, root, env):
+        sql(db, "UPDATE feishu_board_epoch SET cutover=?", epoch)
+    (private / "reject-first-turn").touch()
+    publish("om_first")
+    with server(binary, root, env, **options):
+        wait_for(failures, lambda r: r == [("board_turn_ack (turn/start RPC -32602)",)])
+        [(task, first, old, turn)] = sql(db, "SELECT task_id,id,session,turn FROM feishu_board_runs")
+        assert turn is None
+        [original] = sessions.glob(f"*-{old}.jsonl")
+        assert original.stat().st_size == 0
+        publish("om_second", "om_third")
+        # The later mentions are already accepted when the Server restarts.
+        subprocess.run([cli, "feishu-suggestions", "sync"], env=env,
+                       check=True, capture_output=True)
+        accepted = wait_for(inputs, lambda r: len(r) == 3)
+        assert [r[1] for r in accepted] == ["om_first", "om_second", "om_third"]
+        assert all(r[3] == "queued" for r in accepted)
+
+    # Model a surviving previous launcher after restart. A failed run with a
+    # known live PID/start pair must still fence this group's new turn.
+    with subprocess.Popen(["sleep", "60"]) as previous_process:
+        try:
+            started = subprocess.check_output(
+                ["ps", "-p", str(previous_process.pid), "-o", "lstart="], text=True,
+                env={**os.environ, "TZ": "UTC", "LC_ALL": "C"}).strip()
+            sql(db, "UPDATE token_agent_attempts SET process_pid=?,process_start=? WHERE id=?",
+                previous_process.pid, started, first)
+            sql(db, "UPDATE feishu_boards SET retry_at=0")
+            with server(binary, root, env, **options):
+                wait_for(failures, lambda r: len(r) == 2)
+                assert failures()[-1] == ("previous_board_app_server_still_running",)
+                assert list(sessions.glob("*.jsonl")) == [original]
+                assert inputs() == accepted
+        finally:
+            previous_process.terminate()
+
+    # Only advance the five-minute clock in this isolated fixture.
+    (private / "resume-disconnect").touch()
+    sql(db, "UPDATE feishu_boards SET retry_at=0")
+    with server(binary, root, env, **options):
+        wait_for(failures, lambda r: len(r) == 3)
+        assert failures()[-1] == ("board_session_resume_unavailable (App Server stream Disconnected)",)
+        assert list(sessions.glob("*.jsonl")) == [original]
+        assert inputs() == accepted
+    (private / "resume-disconnect").unlink()
+    sql(db, "UPDATE feishu_boards SET retry_at=0")
+    with server(binary, root, env, **options):
+        done = wait_for(inputs, lambda r: all(row[3] == "done" for row in r))
+        assert [r[:3] for r in done] == [r[:3] for r in accepted]
+        history = sql(db, "SELECT task_id,session,triggers FROM feishu_board_runs WHERE state='done' ORDER BY rowid")
+        assert len(history) == 2
+        replacement = history[0][1]
+        assert replacement != old and history == [
+            (task, replacement, '["om_first"]'), (task, replacement, '["om_second","om_third"]')]
+        assert sql(db, "SELECT count(*) FROM feishu_board_versions") == [(2,)]
+        assert sql(db, "SELECT count(*) FROM feishu_board_runs WHERE previous_run=?", first) == [(1,)]
+        assert original.stat().st_size == 0
+    print("PASS first-turn rejection, empty original, transient disconnect and ordered backlog recovery after restart")
+
+
 def verify_provider_shutdown(binary, root, stop):
     provider = root / "provider"
     provider.write_text(f"#!{sys.executable}\n" + (TESTS / "fixtures/feishu_board_cli.py").read_text())
@@ -293,6 +378,8 @@ if __name__ == "__main__":
         scan_replay(args.server, Path(directory))
     with tempfile.TemporaryDirectory(prefix="feishu-board-end-to-end-") as directory:
         run(args.server, args.cli, Path(directory), args.screenshots)
+    with tempfile.TemporaryDirectory(prefix="feishu-session-recovery-") as directory:
+        verify_session_recovery(args.server, args.cli, Path(directory))
     if sys.platform == "linux":
         def shutdown(stop):
             with tempfile.TemporaryDirectory(prefix="feishu-board-provider-") as directory:

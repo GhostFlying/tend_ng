@@ -255,6 +255,61 @@ fn missing_work_rollout(error: &anyhow::Error, thread_id: &str) -> bool {
         })
 }
 
+/// Only a native negative lookup corroborated by the bound service home can
+/// retire a board thread. Transport errors, active writers and unreadable or
+/// ambiguous originals must keep their binding for the next reconciliation.
+fn analysis_rollout_unavailable(error: &anyhow::Error, home: &Path, thread: &str) -> bool {
+    let missing = missing_work_rollout(error, thread);
+    let empty_path = error.downcast_ref::<RpcError>().and_then(|rpc| {
+        if rpc.method != "thread/resume" || rpc.code != -32603 {
+            return None;
+        }
+        let (metadata, rollout) = rpc.message
+            .strip_prefix("failed to read thread: thread-store internal error: failed to read session metadata ")?
+            .strip_suffix(" is empty")?
+            .split_once(": rollout at ")?;
+        (metadata == rollout).then_some(Path::new(rollout))
+    });
+    if !missing && empty_path.is_none() {
+        return false;
+    }
+    let Ok(files) = usage::rollout_index(home) else {
+        return false;
+    };
+    match files.get(thread) {
+        None => missing,
+        Some(Some(path)) => {
+            (missing || empty_path == Some(path.as_path()))
+                && path.canonicalize().is_ok_and(|actual| actual == *path)
+                && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0)
+        }
+        Some(None) => false,
+    }
+}
+
+/// Safe to persist with an assessment failure. Provider-controlled error text
+/// can contain source messages or credentials, so keep protocol and OS facts.
+pub fn failure_reason(error: &anyhow::Error) -> String {
+    if let Some(rpc) = error.downcast_ref::<RpcError>() {
+        return format!("{} RPC {}", rpc.method, rpc.code);
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        return format!("I/O {:?}", io.kind());
+    }
+    if let Some(channel) = error.downcast_ref::<RecvTimeoutError>() {
+        return format!("App Server stream {channel:?}");
+    }
+    if let Some(json) = error.downcast_ref::<serde_json::Error>() {
+        return format!(
+            "JSON {:?} at {}:{}",
+            json.classify(),
+            json.line(),
+            json.column()
+        );
+    }
+    "local protocol or state check failed".to_owned()
+}
+
 /// These JSON-RPC errors reject the method or its parameters before a turn
 /// can be accepted. Other errors (including an absent response) are not proof.
 pub fn rejected_turn_start(error: &anyhow::Error) -> bool {
@@ -480,10 +535,11 @@ impl Client {
     }
 
     /// Resume the exact restricted analysis thread. Only an explicit missing
-    /// rollout permits the caller to start a new thread.
+    /// or empty rollout confirmed in the same home permits a new thread.
     pub fn resume_analysis(
         &mut self,
         thread_id: &str,
+        home: &Path,
         instructions: &str,
         model: &str,
     ) -> Result<Option<String>> {
@@ -498,7 +554,7 @@ impl Client {
         routing_thread_scope(&mut params, cwd);
         let response = match self.call("thread/resume", params) {
             Ok(response) => response,
-            Err(error) if missing_work_rollout(&error, thread_id) => return Ok(None),
+            Err(error) if analysis_rollout_unavailable(&error, home, thread_id) => return Ok(None),
             Err(error) => return Err(error),
         };
         verify_persistent_thread(&response)?;
@@ -1645,6 +1701,56 @@ mod discussion_tests {
         assert!(verify_discussion_permissions(&response, &BTreeSet::from([cwd])).is_err());
         response["sandbox"]["networkAccess"] = json!(true);
         assert!(verify_discussion_permissions(&response, &expected).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod analysis_recovery_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn native_negative_lookup_must_agree_with_the_original_home() -> Result<()> {
+        let home = std::env::temp_dir().join(protocol::new_id());
+        let sessions = home.join("sessions");
+        let archive = home.join("archived_sessions");
+        fs::create_dir_all(&sessions)?;
+        fs::create_dir(&archive)?;
+        let thread = protocol::new_id();
+        let name = format!("rollout-2026-12-03T08-42-51-{thread}.jsonl");
+        let path = sessions.join(&name);
+        let rpc = |code, message| {
+            anyhow::Error::new(RpcError {
+                method: "thread/resume".to_owned(),
+                code,
+                message,
+            })
+        };
+        let missing = rpc(-32600, format!("no rollout found for thread id {thread}"));
+        let empty = |path: &Path| {
+            let p = path.display();
+            rpc(
+                -32603,
+                format!(
+                    "failed to read thread: thread-store internal error: failed to read session metadata {p}: rollout at {p} is empty"
+                ),
+            )
+        };
+        let unavailable =
+            |error: &anyhow::Error| analysis_rollout_unavailable(error, &home, &thread);
+        assert!(unavailable(&missing));
+        assert!(!unavailable(&empty(&path)));
+        fs::write(&path, b"")?;
+        assert!(unavailable(&empty(&path)));
+        assert!(!unavailable(&empty(&archive.join(&name))));
+        assert!(!unavailable(&rpc(-32603, "busy".into())));
+        fs::write(archive.join(&name), b"retained original")?;
+        assert!(!unavailable(&empty(&path)));
+        assert!(!unavailable(&missing));
+        fs::remove_file(&path)?;
+        assert!(!unavailable(&missing));
+        fs::remove_dir_all(home)?;
         Ok(())
     }
 }

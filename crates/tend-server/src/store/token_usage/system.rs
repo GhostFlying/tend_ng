@@ -172,6 +172,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn bind_feishu_metering(&self, id: &str, turn: &str) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         bind(&tx, id, turn)?;

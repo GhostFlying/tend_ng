@@ -103,6 +103,16 @@ fn current(db: &Connection, run: &BoardRun) -> Result<bool> {
         params![run.id,run.owner,run.chat_id], |r| r.get(0))?)
 }
 
+// Session-level failures keep their place until the group can actually run
+// again. Two consecutive failed assessments can be isolated per input.
+fn repeated_assessment_failure(db: &Connection, run_id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM feishu_board_runs r JOIN feishu_board_runs prev ON prev.id=r.previous_run
+         WHERE r.id=?1 AND r.state='failed' AND prev.state='failed' AND r.session IS NOT NULL AND prev.session IS NOT NULL)",
+        [run_id], |row| row.get(0),
+    )?)
+}
+
 // All writers that can remove the last personal action retire ordinary inputs in
 // their transaction. Mention inputs keep their independent discovery right.
 fn retire_untracked(db: &Connection, owner: &str, chat: &str) -> Result<()> {
@@ -326,34 +336,39 @@ impl Store {
         if !feishu::name_rules::queued_names_ready(&tx, owner, chat)? {
             return Ok(None);
         }
-        let group=tx.query_row("SELECT b.chat_id,b.task_id,b.processed_at,b.session,b.session_home,g.resumed_at_ms,COALESCE(g.version,0),b.last_error,p.run_id
+        let group=tx.query_row("SELECT b.chat_id,b.task_id,b.processed_at,b.session,b.session_home,g.resumed_at_ms,COALESCE(g.version,0),p.run_id
             FROM feishu_board_inputs p JOIN feishu_boards b USING(owner_identity,chat_id)
             LEFT JOIN feishu_board_rules g ON g.owner=b.owner_identity AND g.chat_id=b.chat_id
             WHERE p.owner_identity=?1 AND p.chat_id=?3 AND p.state='queued' AND p.due_at<=?2 AND p.source_at<?2 AND b.retry_at<=?2 AND NOT coalesce(g.blocked,0)
             AND (p.cause='mention' OR EXISTS(SELECT 1 FROM feishu_small_groups s WHERE s.owner_identity=p.owner_identity AND s.chat_id=p.chat_id))
             AND NOT EXISTS(SELECT 1 FROM feishu_board_runs r WHERE r.owner_identity=b.owner_identity AND r.chat_id=b.chat_id AND r.state='running')
             ORDER BY COALESCE(b.last_assessed_at,0),p.due_at,p.seq LIMIT 1",params![owner,now,chat],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,
-                r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,i64>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,Option<String>>(8)?))).optional()?;
-        let Some((
-            chat_id,
-            task_id,
-            from,
-            session,
-            session_home,
-            resumed_at_ms,
-            rule,
-            previous_error,
-            previous,
-        )) = group
+                r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,i64>(6)?,r.get::<_,Option<String>>(7)?))).optional()?;
+        let Some((chat_id, task_id, from, session, session_home, resumed_at_ms, rule, previous)) =
+            group
         else {
             return Ok(None);
+        };
+        let (previous_checkpoint, previous_error, batch_limit) = if let Some(id) = &previous {
+            let (checkpoint, error, multiple_triggers) = tx.query_row(
+                "SELECT read_checkpoint,error,json_array_length(triggers)>1 FROM feishu_board_runs WHERE id=?1 AND rule_version=?2",
+                params![id, rule], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?)),
+            ).optional()?.unwrap_or_default();
+            if repeated_assessment_failure(&tx, id)? {
+                // A cursor from the combined batch may describe a sibling's source.
+                (if multiple_triggers { None } else { checkpoint }, error, 1)
+            } else {
+                (checkpoint, error, 64)
+            }
+        } else {
+            (None, None, 64)
         };
         let batch = tx
             .prepare_cached(
                 "SELECT seq,message_id,cause FROM feishu_board_inputs
-            WHERE owner_identity=?1 AND chat_id=?2 AND state='queued' AND source_at<?3 AND run_id IS ?4 AND due_at<=?3 AND (cause='mention' OR EXISTS(SELECT 1 FROM feishu_small_groups WHERE owner_identity=?1 AND chat_id=?2)) ORDER BY seq LIMIT 64",
+            WHERE owner_identity=?1 AND chat_id=?2 AND state='queued' AND source_at<?3 AND run_id IS ?4 AND due_at<=?3 AND (cause='mention' OR EXISTS(SELECT 1 FROM feishu_small_groups WHERE owner_identity=?1 AND chat_id=?2)) ORDER BY seq LIMIT ?5",
             )?
-            .query_map(params![owner, chat_id, now, previous], |r| {
+            .query_map(params![owner, chat_id, now, previous, batch_limit], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -369,17 +384,6 @@ impl Store {
             .filter(|entry| seen.insert(&entry.1))
             .map(|entry| (entry.1.clone(), entry.2.clone()))
             .unzip();
-        let previous_checkpoint = if let Some(previous) = &previous {
-            tx.query_row(
-                "SELECT read_checkpoint FROM feishu_board_runs WHERE id=?1 AND rule_version=?2",
-                params![previous, rule],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten()
-        } else {
-            None
-        };
         tx.execute("INSERT INTO feishu_board_runs(id,owner_identity,chat_id,task_id,started_at,from_at,through_at,triggers,rule_version,state,previous_run)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'running',?10)",params![id,owner,chat_id,task_id,now,from,through,serde_json::to_string(&triggers)?,rule,previous])?;
         for entry in &batch {
@@ -418,6 +422,9 @@ impl Store {
             rusqlite::TransactionBehavior::Immediate,
         )?;
         ensure!(current(&tx, run)?, "Board run superseded");
+        if let Some(turn) = turn {
+            super::token_usage::system::bind(&tx, &run.id, turn)?;
+        }
         tx.execute("UPDATE feishu_board_runs SET session=?2,turn=COALESCE(?3,turn),session_home=?4 WHERE id=?1",params![run.id,thread,turn,home])?;
         tx.execute("UPDATE feishu_boards SET session=?3,session_home=?4 WHERE owner_identity=?1 AND chat_id=?2",params![run.owner,run.chat_id,thread,home])?;
         tx.commit()?;
@@ -473,11 +480,17 @@ impl Store {
                 "UPDATE feishu_board_runs SET state='failed',error=?2,finished_at=?3 WHERE id=?1",
                 params![run.id, reason, now],
             )?;
+            // Give the original batch its first retry in order. On repeated
+            // failure, back off only these inputs and isolate them on retry.
+            let repeated = repeated_assessment_failure(&tx, &run.id)?;
+            let retry_at = now + 300;
             tx.execute(
-                "UPDATE feishu_board_inputs SET state='queued' WHERE run_id=?1 AND state='running'",
-                [&run.id],
+                "UPDATE feishu_board_inputs SET state='queued',due_at=CASE WHEN ?2 THEN ?3 ELSE due_at END
+                 WHERE run_id=?1 AND state='running'",
+                params![run.id, repeated, retry_at],
             )?;
-            tx.execute("UPDATE feishu_boards SET retry_at=?3,last_error=?4 WHERE owner_identity=?1 AND chat_id=?2",params![run.owner,run.chat_id,now+300,reason])?;
+            tx.execute("UPDATE feishu_boards SET retry_at=?3,last_error=?4 WHERE owner_identity=?1 AND chat_id=?2",
+                params![run.owner,run.chat_id,if repeated { 0 } else { retry_at },reason])?;
         }
         timing::commit(tx, clock)?;
         Ok(())
@@ -632,7 +645,9 @@ impl Store {
         tx.execute("UPDATE feishu_board_runs SET state='done',result_key=?2,finished_at=unixepoch() WHERE id=?1",params![run.id,result_key])?;
         tx.execute("UPDATE feishu_boards SET last_assessed_at=unixepoch(),processed_at=max(processed_at,min(?3,scanned_at,
             COALESCE((SELECT min(source_at)-1 FROM feishu_board_inputs WHERE owner_identity=?1 AND chat_id=?2 AND state='queued'),?3))),source_at=max(source_at,?4),
-            last_error=NULL,retry_at=0 WHERE owner_identity=?1 AND chat_id=?2",params![run.owner,run.chat_id,run.through,relevant_at])?;
+            last_error=(SELECT r.error FROM feishu_board_inputs p JOIN feishu_board_runs r ON r.id=p.run_id
+                WHERE p.owner_identity=?1 AND p.chat_id=?2 AND p.state='queued' AND r.state='failed'
+                ORDER BY p.seq LIMIT 1),retry_at=0 WHERE owner_identity=?1 AND chat_id=?2",params![run.owner,run.chat_id,run.through,relevant_at])?;
         retire_untracked(&tx, &run.owner, &run.chat_id)?;
         timing::commit(tx, clock)?;
         Ok(())

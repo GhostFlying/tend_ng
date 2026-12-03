@@ -241,12 +241,20 @@ fn short_item(item: &Value) -> Value {
     json!({"id":item["id"],"revision":item["revision"],"title":item["title"],"state":item["state"],"todos":todos})
 }
 
+fn native_failure(stage: &str, error: anyhow::Error) -> anyhow::Error {
+    let reason = match error.downcast_ref::<rusqlite::Error>() {
+        Some(rusqlite::Error::SqliteFailure(code, _)) => format!("SQLite {}", code.extended_code),
+        _ => codex_app::failure_reason(&error),
+    };
+    anyhow::anyhow!("{stage} ({reason})")
+}
+
 fn assess(store: &mut Store, reader: &Reader, config: &Config, run: &BoardRun) -> Result<()> {
     ensure!(
         run.owner == reader.owner_open_id && store.board_current(run)?,
         "board_run_stale"
     );
-    if let Some(process) = store.board_interrupted_process(run)? {
+    if let Some(process) = store.board_previous_process(run)? {
         ensure!(
             process.is_stopped()?,
             "previous_board_app_server_still_running"
@@ -306,7 +314,7 @@ fn assess(store: &mut Store, reader: &Reader, config: &Config, run: &BoardRun) -
         &config.cwd,
         Duration::from_secs(config.timeout_seconds),
     )
-    .context("board_app_server_unavailable")?;
+    .map_err(|error| native_failure("board_app_server_unavailable", error))?;
     ensure!(
         assessment_home_stamp(&config.codex_home)? == home_stamp,
         "board_private_home_changed"
@@ -315,8 +323,8 @@ fn assess(store: &mut Store, reader: &Reader, config: &Config, run: &BoardRun) -
         && let Some(thread) = &run.session
     {
         client
-            .resume_analysis(thread, INSTRUCTIONS, &config.model)
-            .context("board_session_resume_unavailable")?
+            .resume_analysis(thread, &config.codex_home, INSTRUCTIONS, &config.model)
+            .map_err(|error| native_failure("board_session_resume_unavailable", error))?
             .map(|model| (thread.clone(), model))
     } else {
         None
@@ -325,8 +333,12 @@ fn assess(store: &mut Store, reader: &Reader, config: &Config, run: &BoardRun) -
         Some(existing) => existing,
         None => client
             .start_analysis(&config.cwd, INSTRUCTIONS, &config.model, &tools)
-            .context("board_session_start_failed")?,
+            .map_err(|error| native_failure("board_session_start_failed", error))?,
     };
+    ensure!(
+        assessment_home_stamp(&config.codex_home)? == home_stamp,
+        "board_private_home_changed"
+    );
     store.board_session(run, &thread, None, &binding)?;
     let open = store.board_open_items(&run.owner, &run.chat_id, 21)?;
     let open_items: Vec<_> = open.iter().take(20).map(short_item).collect();
@@ -350,6 +362,7 @@ fn assess(store: &mut Store, reader: &Reader, config: &Config, run: &BoardRun) -
         home_stamp: &home_stamp,
         reader: &reader,
         reads,
+        stage: "board_turn_send",
     };
     store.record_board_meter_proof(
         run,
@@ -378,12 +391,11 @@ fn assess(store: &mut Store, reader: &Reader, config: &Config, run: &BoardRun) -
             },
             &mut handler,
         )
-        .context("board_native_turn_failed")?;
+        .map_err(|error| native_failure(handler.stage, error))?;
     ensure!(
         turn.status == TurnStatus::Completed,
         "board_native_turn_incomplete"
     );
-    store.bind_feishu_metering(&run.id, &turn.id)?;
     store.complete_feishu_metering(&run.id)?;
     let answers = turn.answers().context("board_answer_missing")?;
     let answer = parse_answer(answers.last().context("board_answer_missing")?.text)?;
@@ -424,6 +436,7 @@ struct BoardTurn<'a> {
     home_stamp: &'a WorkspaceStamp,
     reader: &'a Reader,
     reads: board_reads::Reads<'a>,
+    stage: &'static str,
 }
 
 impl TurnHandler for BoardTurn<'_> {
@@ -439,6 +452,7 @@ impl TurnHandler for BoardTurn<'_> {
     }
 
     fn turn_start_sent(&mut self, millis: i64) {
+        self.stage = "board_turn_ack";
         if self
             .store
             .record_feishu_turn_sent(&self.run.id, millis)
@@ -470,9 +484,10 @@ impl TurnHandler for BoardTurn<'_> {
         result
     }
     fn started(&mut self, turn: &str) -> Result<()> {
-        self.store.bind_feishu_metering(&self.run.id, turn)?;
+        self.stage = "board_turn_bind";
         self.store
             .board_session(self.run, self.thread, Some(turn), self.binding)?;
+        self.stage = "board_turn_execution";
         Ok(())
     }
     fn request_usage(&mut self, thread: &str, turn: &str, response: codex_app::usage::Response) {

@@ -5,35 +5,27 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
 impl Store {
-    pub(crate) fn board_interrupted_process(
+    pub(crate) fn board_previous_process(
         &self,
         run: &BoardRun,
     ) -> Result<Option<codex_app::ProcessIdentity>> {
-        let last = self
+        // A run can fail before its turn acknowledgement. The launch identity
+        // precedes every turn/start, regardless of the board run's final state.
+        Ok(self
             .db
             .query_row(
-                "SELECT r.state,a.process_pid,a.process_start FROM feishu_board_runs r
+                "SELECT a.process_pid,a.process_start FROM feishu_board_runs r
              JOIN token_agent_attempts a ON a.id=r.id AND a.source='feishu'
              WHERE r.owner_identity=?1 AND r.chat_id=?2 ORDER BY a.rowid DESC LIMIT 1",
                 params![run.owner, run.chat_id],
                 |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        codex_app::ProcessIdentity {
-                            pid: r.get(1)?,
-                            started_at: r.get(2)?,
-                        },
-                    ))
+                    Ok(codex_app::ProcessIdentity {
+                        pid: r.get(0)?,
+                        started_at: r.get(1)?,
+                    })
                 },
             )
-            .optional()?;
-        Ok(last.and_then(|(state, process)| {
-            matches!(
-                state.as_str(),
-                "interrupted" | "superseded" | "untracked" | "muted" | "ignored"
-            )
-            .then_some(process)
-        }))
+            .optional()?)
     }
 
     pub(crate) fn record_board_meter_proof(
