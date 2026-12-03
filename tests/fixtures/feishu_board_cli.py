@@ -31,15 +31,19 @@ def make(raw):
         return {**raw["native"], "chat_id": chat, "message_id": i, "create_time": str(at * 1000),
                 "update_time": str(at * 1000)}
     text = raw["text"]
+    target = raw.get("mention_target", owner)
     m = {"message_id": i, "chat_id": chat, "create_time": str(at * 1000),
          "update_time": str(at * 1000), "updated": False, "deleted": False,
          "msg_type": "text", "message_position": str(raw.get("pos", 1)),
          "body": {"content": json.dumps({"text": text})},
-         "mentions": [{"id": {"open_id": owner}, "key": "@_user_1", "name": "本人"}] if raw.get("mention") else [],
+         "mentions": [{"id": {"open_id": target}, "key": "@_user_1",
+                       "name": "本人" if target == owner else "同事"}] if raw.get("mention") else [],
          "sender": {"id_type": "open_id", "id": raw.get("sender", "ou_peer"),
                     "sender_type": "user", "sender_name": "小林" if raw.get("sender") == owner else "同事"}}
     if raw.get("thread"):
         m.update(thread_id=raw["thread"], root_id=raw.get("root", i))
+    if raw.get("parent_id"):
+        m["parent_id"] = raw["parent_id"]
     return m
 
 
