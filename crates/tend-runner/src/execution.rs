@@ -382,6 +382,58 @@ fn incompatible_handoff(
     }
 }
 
+fn verify_guarded_context_drift(
+    store: &mut Store,
+    runtime: &Runtime,
+    run: &LocalRun,
+    launch: &AppServer,
+    cwd: &Path,
+    model: Option<&str>,
+    thread: &str,
+) -> Result<()> {
+    let mut app = match client(runtime, cwd, Some(launch)) {
+        Ok(app) => app,
+        Err(error) => {
+            eprintln!(
+                "Retry guarded native thread check for Run {}: {error:#}",
+                run.id
+            );
+            return store.retry_resume(&run.id);
+        }
+    };
+    match app.resume_work_thread(thread, cwd, model, true, true) {
+        Ok(WorkThreadResume::Active) => {
+            store.defer_active_resume(&run.id, thread)?;
+            app.stop()?;
+            Ok(())
+        }
+        Ok(WorkThreadResume::Ready) => {
+            app.stop()?;
+            eprintln!(
+                "Task {} confirmed its guarded native thread idle after execution context changed; starting a compatible new thread",
+                run.assignment.task_id
+            );
+            store.release_guarded_resume(&run.id, thread)
+        }
+        Ok(WorkThreadResume::Unavailable) => {
+            app.stop()?;
+            eprintln!(
+                "Task {} confirmed its guarded native thread unavailable; starting a fresh thread",
+                run.assignment.task_id
+            );
+            store.release_guarded_resume(&run.id, thread)
+        }
+        Err(error) => {
+            app.stop()?;
+            eprintln!(
+                "Retry guarded native thread check for Run {}: {error:#}",
+                run.id
+            );
+            store.retry_resume(&run.id)
+        }
+    }
+}
+
 fn log_handoff_fallback(run: &LocalRun, original_run: &str, reason: &str) {
     eprintln!(
         "Native thread handoff fallback for Task {}, Run {} (original Run {original_run}): {reason}",
@@ -507,7 +559,17 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         && previous.as_ref() != Some(guarded)
     {
         // Configuration drift cannot clear an unresolved active-thread fence.
-        return store.defer_active_resume(&run.id, guarded);
+        // Ask the App Server about that exact thread before continuing or
+        // starting a compatible replacement.
+        return verify_guarded_context_drift(
+            store,
+            runtime,
+            run,
+            &launch,
+            &cwd,
+            agent.model.as_deref(),
+            guarded,
+        );
     }
     let app_server = Some(&launch);
     let mut app = match client(runtime, &cwd, app_server) {

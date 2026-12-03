@@ -193,7 +193,7 @@ def exercise(args, root):
             if not fallback:
                 assert delayed() == before
             deliver_review(1)
-            if args.mode == "active":
+            if args.mode in {"active", "guard-drift"}:
                 def guarded():
                     return sql("runner", "SELECT r.id, r.resume_guard, r.turn_id FROM local_runs r "
                                          "JOIN received_assignments a ON a.id = r.assignment_id "
@@ -202,6 +202,10 @@ def exercise(args, root):
 
                 [blocked] = wait_for(guarded, bool)
                 assert blocked[2] is None
+                if args.mode == "guard-drift":
+                    sql("runner", "UPDATE local_runs SET native_context = 'legacy-tools' "
+                                  "WHERE assignment_id = (SELECT id FROM received_assignments WHERE task_id = ?) "
+                                  "AND state = 'stopped'", author_task)
                 assert sql("server", "SELECT run_id FROM issue_inputs WHERE task_id = ?", author_task) == [(None,)]
                 assert cli("issue", "read", author)["status"] == "waiting"
                 processes.close()
@@ -212,6 +216,8 @@ def exercise(args, root):
                 assert guarded() == [blocked]
                 assert sql("server", "SELECT run_id FROM issue_inputs WHERE task_id = ?", author_task) == [(None,)]
                 mark("allow-resume")
+                if args.mode == "guard-drift":
+                    gate("guarded-idle-checked")
             if two_rounds:
                 second = stop_author(2, 1)
                 assert second[:4] == first[:4] and second[-1] == first[-1]
@@ -276,7 +282,10 @@ def exercise(args, root):
             author_runs = sql("runner", "SELECT count(*), count(DISTINCT r.thread_id) FROM local_runs r "
                                         "JOIN received_assignments a ON a.id = r.assignment_id WHERE a.task_id = ?",
                               author_task)
-            assert author_runs == [(rounds + 1, 2 if args.mode in {"missing", "broken", "drift"} else 1)]
+            assert author_runs == [(rounds + 1, 2 if args.mode in {"missing", "broken", "drift", "guard-drift"} else 1)]
+            if args.mode == "guard-drift":
+                assert sql("runner", "SELECT resume_guard FROM local_runs WHERE assignment_id = "
+                                     "(SELECT id FROM received_assignments WHERE task_id = ?)", author_task) == [(None,), (None,)]
             if fallback:
                 print("PASS fallback: single slot, original tasks/<author_task_id>, immutable artifact and handoff in both directions")
                 return
@@ -315,7 +324,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for executable in ("server", "cli", "runner"):
         parser.add_argument(executable, type=lambda value: Path(value).resolve())
-    parser.add_argument("--mode", choices=("resume", "missing", "broken", "drift", "probe", "active", "fallback", "workspace-missing", "workspace-replaced", "review-missing", "review-unknown"), default="resume")
+    parser.add_argument("--mode", choices=("resume", "missing", "broken", "drift", "probe", "active", "guard-drift", "fallback", "workspace-missing", "workspace-replaced", "review-missing", "review-unknown"), default="resume")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tend-execution-continuity-") as directory:
         root = Path(directory)
