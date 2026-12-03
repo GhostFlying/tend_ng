@@ -89,6 +89,14 @@ def meter_path(thread):
 
 
 def meter(thread, turn, receiver, text):
+    if text.startswith('{"current":') and receiver:
+        source = json.loads(text)["current"]["id"]
+        if source == "om_ambiguous":
+            return  # Confirmed native turn with no response evidence.
+        if source == "om_expanded":
+            event("rawResponse/completed", threadId=thread, turnId=turn,
+                  responseId="unpriced-check", usage=None)
+            return
     path = meter_path(thread)
     path.parent.mkdir(exist_ok=True)
     counts = {"total_tokens": 920, "input_tokens": 840, "cached_input_tokens": 280,

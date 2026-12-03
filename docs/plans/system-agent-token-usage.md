@@ -22,7 +22,7 @@ Token 统计是 [个人参考面板](../token-usage.md)，不是供应商账单�
 | --- | --- | --- |
 | Issue Agent | 原 Runner Started 及本地持久的逐请求事件，包含同根 turn 的原生子 Agent | 原 Run / 原 Issue |
 | 主 Chat Router | 开始并确认的 Server 尝试，包括接收正常转交 | Router |
-| 讨论回复 | 普通讨论回合 | Discussion |
+| 讨论回复 | 普通讨论回合、群交办的独立无工具核验回合 | Discussion |
 | 讨论转交总结 | 自动草稿或一键转交的总结回合 | Discussion summary |
 | 隔离转交接收 | 旧一键转交的隔离接收回合 | Handoff receiver |
 | 飞书研判 | 隔离、持久化的模型回合 | Feishu assessor |
