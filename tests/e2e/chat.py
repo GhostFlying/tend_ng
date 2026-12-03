@@ -3,9 +3,11 @@ import argparse
 from contextlib import contextmanager
 import http.client
 import http.server
+import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -15,6 +17,23 @@ import time
 import uuid
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "chat_app_server.py"
+
+
+def listening_address(path):
+    with path.open(errors="replace", newline="") as stream:
+        for line in stream:
+            match = re.fullmatch(r"Tend Server listening on (\[([^\]]+)\]|([0-9.]+)):([0-9]{1,5})\r?\n", line)
+            if match:
+                try:
+                    if match[2]:
+                        ipaddress.IPv6Address(match[2])
+                    else:
+                        ipaddress.IPv4Address(match[3])
+                except ValueError:
+                    continue
+                if 0 < int(match[4]) <= 65535:
+                    return f"{match[1]}:{match[4]}"
+    return None
 
 
 @contextmanager
@@ -53,11 +72,10 @@ def server(binary, root, env, listen="127.0.0.1:0", web_dir=None, github_cli=Non
     )
     try:
         # Router startup can report progress before HTTP workers start listening.
-        line = wait_for(lambda: next((s for s in path.read_text(errors="replace").splitlines()
-                                      if s.startswith("Tend Server listening on ")), ""), bool)
+        address = wait_for(lambda: listening_address(path), bool)
         if pid_file is not None:
             pid_file.write_text(str(process.pid))
-        yield line.rsplit(" ", 1)[1]
+        yield address
     finally:
         process.terminate()
         try:
@@ -189,6 +207,17 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tend-chat-") as temp:
         root = Path(temp)
+        probe = root / "readiness.log"
+        for address in ("127.0.0.1:27521", "[::1]:27521"):
+            with probe.open("w") as stream:
+                stream.write("Main Router configuration reloaded\nTend Server listening on 127.0.0.1:0\n")
+                for char in "Tend Server listening on " + address:
+                    stream.write(char)
+                    stream.flush()
+                    assert listening_address(probe) is None
+                stream.write("\n")
+            assert listening_address(probe) == address
+
         env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": "tend-chat-e2e"}
 
         def cli(address, *words, accepts=True, namespace="chat"):
