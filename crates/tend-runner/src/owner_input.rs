@@ -116,7 +116,7 @@ impl History {
 }
 
 impl Server {
-    fn read_owner_input<T: DeserializeOwned>(&self, path: &str) -> Option<T> {
+    pub(crate) fn read_owner_input<T: DeserializeOwned>(&self, path: &str) -> Option<T> {
         fn decode<T: DeserializeOwned>(response: ureq::Response) -> Result<T> {
             // A normal original fits the user request limit plus JSON metadata.
             // Limit the independent read as well as the inline prompt.

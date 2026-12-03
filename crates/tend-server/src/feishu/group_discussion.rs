@@ -64,66 +64,55 @@ impl Gateway {
         }
         let event = &body["event"];
         let accepted = (200, json!({}));
-        let (chat, name, mention) = match header["event_type"].as_str() {
-            Some("im.chat.member.bot.added_v1") => (
-                &event["chat_id"],
-                event["name"].as_str().unwrap_or_default(),
-                None,
-            ),
-            Some("im.message.receive_v1") => {
-                let m = &event["message"];
-                if m["chat_type"] != "group"
-                    || event["sender"]["sender_type"] != "user"
-                    || event["sender"]["sender_id"]["open_id"] != self.reader.owner_open_id
-                    || !m["mentions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|v| v["id"]["open_id"] == self.bot)
-                {
-                    return Ok(accepted);
-                }
-                let id = |field: &str, prefix: &str| {
-                    m[field]
-                        .as_str()
-                        .filter(|s| provider_id(s, prefix))
-                        .map(str::to_owned)
-                };
-                let Some(message_id) = id("message_id", "om_") else {
-                    return Ok(crate::api_error(400, "Missing message ID"));
-                };
-                let Some(created_ms) = m["create_time"]
-                    .as_str()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .filter(|ms| *ms > 0)
-                else {
-                    return Ok(crate::api_error(400, "Missing message time"));
-                };
-                let raw = json!({"msg_type":m["message_type"],"body":{"content":m["content"]},"mentions":m["mentions"]});
-                let text = visible_message_text(&raw).unwrap_or_else(|| {
-                    format!(
-                        "[{}] {}",
-                        m["message_type"].as_str().unwrap_or("message"),
-                        m["content"].as_str().unwrap_or_default()
-                    )
-                });
-                (
-                    &m["chat_id"],
-                    "",
-                    Some(Mention {
-                        id: message_id,
-                        sender: self.reader.owner_open_id.clone(),
-                        text,
-                        created_ms,
-                        parent: id("parent_id", "om_"),
-                        root: id("root_id", "om_"),
-                        thread: id("thread_id", "omt_"),
-                    }),
-                )
-            }
-            _ => return Ok(accepted),
+        if header["event_type"] != "im.message.receive_v1" {
+            return Ok(accepted);
+        }
+        let m = &event["message"];
+        if m["chat_type"] != "group"
+            || event["sender"]["sender_type"] != "user"
+            || event["sender"]["sender_id"]["open_id"] != self.reader.owner_open_id
+            || !m["mentions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|v| v["id"]["open_id"] == self.bot)
+        {
+            return Ok(accepted);
+        }
+        let id = |field: &str, prefix: &str| {
+            m[field]
+                .as_str()
+                .filter(|s| provider_id(s, prefix))
+                .map(str::to_owned)
         };
-        let Some(chat) = chat.as_str().filter(|c| provider_id(c, "oc_")) else {
+        let Some(message_id) = id("message_id", "om_") else {
+            return Ok(crate::api_error(400, "Missing message ID"));
+        };
+        let Some(created_ms) = m["create_time"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|ms| *ms > 0)
+        else {
+            return Ok(crate::api_error(400, "Missing message time"));
+        };
+        let raw = json!({"msg_type":m["message_type"],"body":{"content":m["content"]},"mentions":m["mentions"]});
+        let text = visible_message_text(&raw).unwrap_or_else(|| {
+            format!(
+                "[{}] {}",
+                m["message_type"].as_str().unwrap_or("message"),
+                m["content"].as_str().unwrap_or_default()
+            )
+        });
+        let mention = Mention {
+            id: message_id,
+            sender: self.reader.owner_open_id.clone(),
+            text,
+            created_ms,
+            parent: id("parent_id", "om_"),
+            root: id("root_id", "om_"),
+            thread: id("thread_id", "omt_"),
+        };
+        let Some(chat) = m["chat_id"].as_str().filter(|c| provider_id(c, "oc_")) else {
             return Ok(crate::api_error(400, "Invalid group ID"));
         };
         store.feishu_discussion_event(
@@ -133,8 +122,7 @@ impl Gateway {
                 owner: self.reader.owner_open_id.clone(),
                 bot: self.bot.clone(),
             },
-            name,
-            mention.as_ref(),
+            &mention,
         )?;
         Ok(accepted)
     }

@@ -11,6 +11,7 @@ const MIGRATIONS: &[Migration] = &[
     startup_failure_inputs,
     activity_order,
     super::group_discussion::migrate,
+    super::group_discussion::migrate_delivery,
 ];
 
 fn activity_order(tx: &Transaction<'_>) -> Result<()> {

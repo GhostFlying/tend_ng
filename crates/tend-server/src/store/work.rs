@@ -114,6 +114,11 @@ impl Store {
         )? {
             return Ok(None);
         }
+        let group_source = tx.prepare_cached("SELECT 1 FROM chat_messages c JOIN feishu_discussion_mentions m ON m.message=c.id WHERE c.seq=?")?.exists([source])?;
+        if group_source && (record_only || call.tool != "tend_assign_group_issue" ||
+            !tx.prepare_cached("SELECT 1 FROM feishu_discussion_decisions WHERE message_seq=? AND proposal=? AND authorized=1")?.exists(params![source,call.arguments.to_string()])?) {
+            return Ok(None);
+        }
         let request = serde_json::to_string(dispatch)?;
         let work = &dispatch.work;
         let prior = tx

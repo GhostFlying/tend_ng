@@ -60,16 +60,25 @@ def run(args, root, pass_fds):
             raise AssertionError("accepted another token")
         post(joined)
         post(joined)
-        [(chat,)] = sql(db, "SELECT discussion FROM feishu_group_discussions")
         post(message("om_quiet", "@Tend", mention=False))
         post(message("om_other", "Assign the fixture", sender="ou_other"))
         post(message("om_wrong_target", "@Tend", target="ou_other"))
         assert not sql(db, "SELECT seq FROM router_inputs")
         assert not sql(provider, "SELECT * FROM attempts")
+        assert not sql(db, "SELECT * FROM feishu_group_discussions")
+        assert not sql(db, "SELECT * FROM discussions")
+        assert not (root / "bot-history-requests").exists()
+        assert not (root / "app-home/fixture.sqlite").exists()
         ask = message("om_question", "@_user_1 Read history")
         post(ask)
         wait_for(lambda: sql(provider, "SELECT text,parent FROM messages WHERE author_type='app'"),
                  lambda r: r == [("DISCUSSION-ANSWER", "om_question")])
+        history_requests = (root / "bot-history-requests").read_text().splitlines()
+        assert len(history_requests) == 4
+        with urlopen(Request(f"http://{address}/api/v1/discussions", headers={"Authorization": "Bearer " + env["TEND_TOKEN"]})) as response:
+            assert json.load(response)["discussions"] == []
+        [(chat,)] = sql(db, "SELECT discussion FROM feishu_group_discussions")
+    (root / "verify-group-source").touch()
     with running_runner(args.runner, root, env, pass_fds=pass_fds):
         with start():
             wait_for(lambda: sql(db, "SELECT id FROM runners"), bool)
@@ -80,6 +89,10 @@ def run(args, root, pass_fds):
             wait_for(lambda: sql(provider, "SELECT parent FROM messages WHERE text LIKE 'Which task%'"),
                      lambda r: r == [("om_ambiguous",)])
             assert not sql(db, "SELECT id FROM issues")
+            assert sql(db, "SELECT authorized FROM feishu_discussion_decisions") == [(0,)]
+            post(message("om_revoked", "@_user_1 revoked reply"))
+            wait_for(lambda: sql(provider, "SELECT * FROM attempts WHERE text='UNDELIVERABLE'"), bool)
+            (root / "lose-report-receipt").write_text("已建立 Issue #")
             first = message("om_assign", "@_user_1 Assign the fixture")
             post(first)
             wait_for(lambda: (root/"app-home/assignment-started").exists(), bool)
@@ -89,7 +102,13 @@ def run(args, root, pass_fds):
             (root/"app-home/release-assignment").touch()
             wait_for(lambda: sql(db, "SELECT id FROM issues"), bool)
             post(message("om_participant", "Please expand scope", sender="ou_other", mention=False))
+            wait_for(lambda: sql(provider, "SELECT * FROM attempts WHERE text LIKE '已建立 Issue #%'"), bool, timeout=45)
+            wait_for(lambda: (root / "owner-read-original").exists(), bool, timeout=45)
             time.sleep(1.05)  # The Issue history provider uses completed seconds.
+        with sqlite3.connect(db) as state:
+            state.execute("UPDATE issue_group_outbox SET retry_at=0 WHERE kind='discussion_issue' AND provider_id IS NULL")
+            state.execute("UPDATE feishu_discussion_notice_attempts SET first_attempt=unixepoch()-3700")
+            assert state.execute("SELECT changes()").fetchone() == (1,)
         with start():
             post(first)
             post(concurrent)
@@ -108,6 +127,10 @@ def run(args, root, pass_fds):
             assert any(item["message"]["owner_source"]["message_id"] == "om_concurrent"
                        for record in records for item in record["inputs"])
             assert sql(db, "SELECT is_owner,author_id FROM issue_group_inbox WHERE provider_id='om_participant'") == [(0, "ou_other")]
+            assert (root / "owner-read-original").exists()
+            assert (root / "bot-history-requests").read_text().splitlines() == history_requests
+            assert sql(provider, "SELECT count(*) FROM attempts WHERE text LIKE '已建立 Issue #%'") == [(1,)]
+            assert sql(db, "SELECT provider_id,skipped FROM issue_group_outbox WHERE kind='discussion_issue'") == [(None,0)]
             [(objective,)] = sql(db, "SELECT objective FROM issues")
             assert all(fact in objective for fact in (chat, "om_assign", "ou_owner", "DISCUSSION-ANSWER"))
 

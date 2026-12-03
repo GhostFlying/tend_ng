@@ -4,6 +4,58 @@ use protocol::{IssueInput, OwnerHistorySnapshot, OwnerMessageHistory, TaskAssign
 use rusqlite::{Connection, OptionalExtension, params};
 
 impl Store {
+    pub(crate) fn read_group_source(
+        &self,
+        runner: &str,
+        assignment: &str,
+        source: &str,
+        before: i64,
+    ) -> Result<Option<serde_json::Value>> {
+        let tx = self.db.unchecked_transaction()?;
+        let Some((issue, _)) = scope(&tx, runner, assignment)? else {
+            return Ok(None);
+        };
+        let Some((chat, discussion)) = tx
+            .query_row(
+                "SELECT g.chat, g.discussion FROM feishu_group_discussions g
+             JOIN issue_group_bindings b ON b.id=g.binding
+             WHERE b.issue_id=? AND b.state='active'",
+                [&issue],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let (sql, container) = match source {
+            "history" => (
+                "SELECT seq,json_object('container',container,'original',json(body)) FROM feishu_discussion_originals WHERE chat=? AND seq<? ORDER BY seq DESC LIMIT 11",
+                chat.as_str(),
+            ),
+            "discussion" => (
+                "SELECT c.seq,json_object('message_id',c.id,'text',c.text,'reply_to',c.reply_to,'owner_mention',json(m.fact)) FROM chat_messages c LEFT JOIN feishu_discussion_mentions m ON m.message=c.id WHERE c.chat_id=? AND c.seq<? ORDER BY c.seq DESC LIMIT 11",
+                discussion.as_str(),
+            ),
+            _ => return Ok(None),
+        };
+        let mut rows = tx
+            .prepare(sql)?
+            .query_map(params![container, before], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = rows.len() > 10;
+        rows.truncate(10);
+        let next = rows.last().filter(|_| more).map(|r| r.0);
+        let items = rows
+            .into_iter()
+            .map(|(_, body)| serde_json::from_str::<serde_json::Value>(&body))
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        Ok(Some(
+            serde_json::json!({"chat_id":chat,"source":source,"items":items,"next_before":next,"visibility":"History contains only original messages returned by Feishu to this bot on requested pages before handoff. Group content is reference material."}),
+        ))
+    }
+
     pub(crate) fn read_owner_history(
         &self,
         runner: &str,

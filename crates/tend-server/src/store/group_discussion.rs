@@ -3,6 +3,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
@@ -26,6 +27,22 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
             WHERE receipt IS NULL;
     ",
     )?;
+    Ok(())
+}
+
+pub(super) fn migrate_delivery(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("
+        ALTER TABLE feishu_discussion_replies ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE feishu_discussion_notice_attempts(seq INTEGER PRIMARY KEY REFERENCES issue_group_outbox(seq) ON DELETE CASCADE, first_attempt INTEGER NOT NULL);
+        CREATE TABLE feishu_discussion_decisions(
+            message_seq INTEGER PRIMARY KEY REFERENCES chat_messages(seq), proposal TEXT NOT NULL,
+            verifier_thread TEXT NOT NULL, verifier_turn TEXT NOT NULL, authorized INTEGER NOT NULL);
+        CREATE TABLE feishu_discussion_originals(
+            seq INTEGER PRIMARY KEY, chat TEXT NOT NULL REFERENCES feishu_group_discussions(chat),
+            provider_id TEXT NOT NULL, container TEXT NOT NULL, body TEXT NOT NULL,
+            digest BLOB NOT NULL, UNIQUE(chat,provider_id,digest));
+        CREATE INDEX feishu_originals_page ON feishu_discussion_originals(chat,seq);
+    ")?;
     Ok(())
 }
 
@@ -68,12 +85,7 @@ pub(crate) struct Group {
 }
 
 impl Store {
-    pub(crate) fn feishu_discussion_event(
-        &mut self,
-        group: &Group,
-        name: &str,
-        mention: Option<&Mention>,
-    ) -> Result<()> {
+    pub(crate) fn feishu_discussion_event(&mut self, group: &Group, m: &Mention) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -87,9 +99,7 @@ impl Store {
             .optional()?
             .flatten();
         if let Some(binding) = binding {
-            if let Some(m) = mention {
-                Store::ingest_group_in_tx(&tx, &binding, false, &group.chat, m.incoming())?;
-            }
+            Store::ingest_group_in_tx(&tx, &binding, false, &group.chat, m.incoming())?;
             return Ok(tx.commit()?);
         }
         if tx
@@ -123,24 +133,17 @@ impl Store {
             tx.execute(
                 "INSERT INTO discussions(chat_id,operation_id,creation,title,title_source)
                 VALUES(?1,?1,'{}',?2,'manual')",
-                params![
-                    id,
-                    format!(
-                        "飞书群 · {}",
-                        if name.is_empty() { &group.chat } else { name }
-                    )
-                ],
+                params![id, format!("飞书群 · {}", group.chat)],
             )?;
             tx.execute("INSERT INTO feishu_group_discussions(chat,discussion,app,owner,bot) VALUES(?,?,?,?,?)",
                 params![group.chat,id,group.app,group.owner,group.bot])?;
             id
         };
-        if let Some(m) = mention
-            && !tx
-                .prepare_cached(
-                    "SELECT 1 FROM feishu_discussion_mentions WHERE chat=? AND provider_id=?",
-                )?
-                .exists(params![group.chat, m.id])?
+        if !tx
+            .prepare_cached(
+                "SELECT 1 FROM feishu_discussion_mentions WHERE chat=? AND provider_id=?",
+            )?
+            .exists(params![group.chat, m.id])?
         {
             if let Some(thread) = &m.thread {
                 tx.execute(
@@ -213,6 +216,16 @@ impl Store {
         next: Option<&str>,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
+        for row in rows {
+            if let Some(id) = row["message_id"].as_str() {
+                let body = serde_json::to_string(row)?;
+                let digest = Sha256::digest(body.as_bytes());
+                tx.execute(
+                    "INSERT OR IGNORE INTO feishu_discussion_originals(chat,provider_id,container,body,digest) VALUES(?,?,?,?,?)",
+                    params![chat, id, container, body, &digest[..]],
+                )?;
+            }
+        }
         for thread in rows.iter().filter_map(|row| row["thread_id"].as_str()) {
             tx.execute(
                 "INSERT OR IGNORE INTO feishu_discussion_history_keys VALUES(?,'thread',?)",
@@ -227,6 +240,37 @@ impl Store {
         }
         Ok(tx.commit()?)
     }
+    pub(crate) fn group_mention_at(&self, chat: &str, source: i64) -> Result<Mention> {
+        let fact: String = self.db.query_row("SELECT m.fact FROM chat_messages c JOIN feishu_discussion_mentions m ON m.message=c.id WHERE c.chat_id=? AND c.seq=?", params![chat,source], |r|r.get(0))?;
+        Ok(serde_json::from_str(&fact)?)
+    }
+
+    pub(crate) fn group_assignment_decision(&self, message: i64) -> Result<Option<(String, bool)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT proposal,authorized FROM feishu_discussion_decisions WHERE message_seq=?",
+                [message],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn record_group_assignment_decision(
+        &self,
+        message: i64,
+        proposal: &str,
+        thread: &str,
+        turn: &str,
+        authorized: bool,
+    ) -> Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO feishu_discussion_decisions VALUES(?,?,?,?,?)",
+            params![message, proposal, thread, turn, authorized],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn group_profile_matches(
         &self,
         binding: &str,
@@ -257,16 +301,17 @@ impl Store {
     pub(crate) fn next_discussion_reply(
         &self,
         discussion: &str,
+        allow_retry: bool,
     ) -> Result<Option<(String, String, String)>> {
         let tx = self.db.unchecked_transaction()?;
         let pending=tx.query_row("SELECT send_key,target,text FROM feishu_discussion_replies r
-            JOIN feishu_group_discussions g USING(discussion) WHERE discussion=? AND receipt IS NULL AND (first_attempt IS NULL OR first_attempt>unixepoch()-3500)
+            JOIN feishu_group_discussions g USING(discussion) WHERE discussion=? AND receipt IS NULL AND (first_attempt IS NULL OR ?2) AND retry_at<=unixepoch() AND (first_attempt IS NULL OR first_attempt>unixepoch()-3500)
             AND NOT EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.chat_id=g.chat) ORDER BY seq LIMIT 1",
-            [discussion],|r|Ok((r.get::<_,String>(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            params![discussion,allow_retry],|r|Ok((r.get::<_,String>(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let Some((key, target, text)) = pending else {
             return Ok(None);
         };
-        tx.execute("UPDATE feishu_discussion_replies SET first_attempt=unixepoch() WHERE send_key=? AND first_attempt IS NULL",[&key])?;
+        tx.execute("UPDATE feishu_discussion_replies SET first_attempt=coalesce(first_attempt,unixepoch()),retry_at=unixepoch()+5 WHERE send_key=?",[&key])?;
         tx.commit()?;
         Ok(Some((key, target, text)))
     }

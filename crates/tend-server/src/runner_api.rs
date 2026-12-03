@@ -24,6 +24,7 @@ pub struct Endpoint {
     task: Option<String>,
     retention: bool,
     owner_history: Option<(String, Option<String>)>,
+    group_source: Option<(String, String, i64)>,
 }
 
 impl Endpoint {
@@ -35,6 +36,7 @@ impl Endpoint {
                 task: None,
                 retention: false,
                 owner_history: None,
+                group_source: None,
             });
         }
         if let Some(runner) = path
@@ -46,7 +48,28 @@ impl Endpoint {
                 task: None,
                 retention: true,
                 owner_history: None,
+                group_source: None,
             });
+        }
+        if let Some((runner, rest)) = path.split_once("/group-source/") {
+            let mut parts = rest.split('/');
+            let (assignment, source, before) = (
+                parts.next()?,
+                parts.next()?,
+                parts.next()?.parse::<i64>().ok()?,
+            );
+            return (parts.next().is_none()
+                && valid_id(runner)
+                && valid_id(assignment)
+                && matches!(source, "history" | "discussion")
+                && before > 0)
+                .then(|| Self {
+                    runner: runner.to_owned(),
+                    task: None,
+                    retention: false,
+                    owner_history: None,
+                    group_source: Some((assignment.to_owned(), source.to_owned(), before)),
+                });
         }
         if let Some((runner, path)) = path.split_once("/owner-history/") {
             let (assignment, input) = path
@@ -58,6 +81,7 @@ impl Endpoint {
                     task: None,
                     retention: false,
                     owner_history: Some((assignment.to_owned(), input.map(str::to_owned))),
+                    group_source: None,
                 },
             );
         }
@@ -67,6 +91,7 @@ impl Endpoint {
             task: Some(task.to_owned()),
             retention: false,
             owner_history: None,
+            group_source: None,
         })
     }
 }
@@ -120,6 +145,17 @@ fn handle(
     retention: crate::store::retention::Policy,
 ) -> Result<(u16, Value)> {
     let runner_id = &endpoint.runner;
+    if let Some((assignment, source, before)) = &endpoint.group_source {
+        if request.method() != &Method::Get {
+            return Ok(api_error(405, "method not allowed"));
+        }
+        return Ok(store
+            .read_group_source(runner_id, assignment, source, *before)?
+            .map(|page| (200, page))
+            .unwrap_or_else(|| {
+                api_error(404, "No active source group under this Owner assignment")
+            }));
+    }
     if let Some((assignment, input)) = &endpoint.owner_history {
         if request.method() != &Method::Get {
             return Ok(api_error(405, "method not allowed"));

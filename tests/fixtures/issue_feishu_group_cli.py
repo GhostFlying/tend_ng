@@ -151,6 +151,10 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
     if (root / "report-case.json").exists() and text.startswith("交付报告"):
         assert body["msg_type"] == "post" and 0 < len(key) <= 50
         assert len(args[args.index("--data") + 1].encode("utf-8")) < 30_000
+    if parent == "om_revoked":
+        with db:
+            db.execute("INSERT INTO attempts VALUES(?,?)", (key, text))
+        sys.exit(1)
     with db:
         db.execute("INSERT INTO attempts VALUES(?,?)", (key, text))
         db.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?,?,?,?,?,?)",
@@ -182,6 +186,8 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
         sys.exit(4)
     data = {"message_id": mid}
 elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bot":
+    with (root / "bot-history-requests").open("a") as log:
+        log.write(json.dumps(params) + "\n")
     container = params["container_id"]
     assert "start_time" not in params and "end_time" not in params
     if container == "omt_denied":
@@ -192,11 +198,12 @@ elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bo
     else:
         assert container == "oc_group" and params["container_id_type"] == "chat"
         if params.get("page_token") == "older":
-            data = {"has_more": False, "items": [{"message_id": "om_prejoin"}]}
+            data = {"has_more": False, "items": [{"message_id": "om_prejoin", "sender":{"id":"ou_historic"}, "body":{"content":"exact second-page evidence"}}]}
         else:
             data = {"has_more": True, "page_token": "older", "items": [
                 {"message_id": "om_root", "thread_id": "omt_prior", "sender": {"id": "ou_other"}},
-                {"message_id": "om_limited", "thread_id": "omt_denied"}]}
+                {"message_id": "om_limited", "thread_id": "omt_denied"},
+                *({"message_id": f"om_filler_{n}"} for n in range(8))]}
 elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1/messages/mget"):
     assert identity == "user"
     if path.endswith("mget"):
