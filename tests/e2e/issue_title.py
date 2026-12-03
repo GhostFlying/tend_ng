@@ -356,12 +356,16 @@ def exercise_budget(f, *, full):
             "SELECT id FROM runner_operations WHERE json_extract(operation, '$.run_id')=? ORDER BY rowid",
             run,
         )] == ids
-        sent_pages = [
-            ([record["data"]["operation_id"] for record in request.get("records", [])
-              if record["kind"] == "operation" and record["data"]["operation_id"] in ids], status)
-            for request, status, _ in posted
-        ]
-        sent_pages = [(page, status) for page, status in sent_pages if page]
+        # The Server may commit the last page before the proxy records its response.
+        def observed_pages():
+            pages = [
+                ([record["data"]["operation_id"] for record in request.get("records", [])
+                  if record["kind"] == "operation" and record["data"]["operation_id"] in ids], status)
+                for request, status, _ in list(posted)
+            ]
+            return [(page, status) for page, status in pages if page]
+
+        sent_pages = wait_for(observed_pages, lambda pages: any(ids[-1] in page for page, _ in pages))
         assert len(sent_pages) >= 2 and all(status == 200 for _, status in sent_pages), sent_pages
         assert [op for page, _ in sent_pages for op in page] == ids, sent_pages
         f.reconcile(task)

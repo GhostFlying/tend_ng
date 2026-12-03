@@ -20,7 +20,7 @@ pub(super) struct RouterApp {
     prepared_new: Option<(String, Option<PathBuf>)>,
     missing_thread: Option<String>,
     pub restricted: bool,
-    pinned_files: bool,
+    view: Option<super::config_view::ViewDirectory>,
 }
 
 fn resolve_program(program: &OsStr, cwd: &Path) -> Result<PathBuf> {
@@ -98,7 +98,7 @@ impl RouterApp {
             prepared_new: None,
             missing_thread: None,
             restricted,
-            pinned_files: false,
+            view: None,
         }
     }
 
@@ -192,7 +192,7 @@ impl RouterApp {
     }
 
     fn check_main_config(&mut self, config: &Config) -> Result<()> {
-        let files = self.pinned_files.then_some(&self.session.config_layers);
+        let files = self.view.is_some().then_some(&self.session.config_layers);
         let current = Self::capture(&mut self.client, config, "main", files)?;
         ensure!(
             self.session.same_launch(&current),
@@ -254,13 +254,12 @@ impl MainSession {
         }
         let mut app = if let Some(active) = &state.snapshot {
             let view = super::config_view::connect(config, &active.config_layers)?;
-            let pinned = view.is_some();
-            let client = match view {
-                Some(client) => client,
-                None => open_router_app(config, false)?,
+            let (client, view) = match view {
+                Some((client, directory)) => (client, Some(directory)),
+                None => (open_router_app(config, false)?, None),
             };
             let mut app = RouterApp::from_client(client, Arc::clone(active), false);
-            app.pinned_files = pinned;
+            app.view = view;
             app.check_main_config(config)?;
             app
         } else {
@@ -284,10 +283,11 @@ impl MainSession {
             // An idle worker also owns a native writer lease. Prepare on a fresh
             // thread before releasing either an idle writer or a running turn.
             let first = state.snapshot.is_none();
-            if let Some(client) = super::config_view::connect(config, &next.session.config_layers)?
+            if let Some((client, directory)) =
+                super::config_view::connect(config, &next.session.config_layers)?
             {
                 next.client = client;
-                next.pinned_files = true;
+                next.view = Some(directory);
             }
             next.prepare_main(config, store, first)?;
             state.snapshot = Some(next.session.clone());
