@@ -200,11 +200,16 @@ jobs:
           cache: false
       - run: go test ./...
       - run: go build -o tend-tsnet .
+      - name: Build the Router configuration view
+        working-directory: crates/tend-server/config-view
+        run: go build -buildvcs=false -mod=readonly -o ../../../transport/tsnet/tend-router-view .
       - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main'
         with:
           name: ci-tsnet
-          path: transport/tsnet/tend-tsnet
+          path: |
+            transport/tsnet/tend-tsnet
+            transport/tsnet/tend-router-view
           if-no-files-found: error
           retention-days: 7
           overwrite: true
