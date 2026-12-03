@@ -608,6 +608,7 @@ impl RunObservation {
 pub enum StartupRetry {
     NotRetried,
     Retried { first_error: String },
+    Interrupted { first_error: String },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

@@ -554,7 +554,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         let directory = if is_review {
             workspace::verify_review(&runtime.root, run, &config.repos)
         } else {
-            workspace::prepare(&runtime.root, run, &mut || {
+            workspace::prepare(&runtime.root, run, store, &mut || {
                 if store.has_stop(&run.assignment.placement.assignment_id)? {
                     return Err(StopRequested(None).into());
                 }
@@ -580,12 +580,6 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         Err(error) => {
             if let Some(thread) = &run.resume_guard {
                 return store.defer_active_resume(&run.id, thread);
-            }
-            if error.is::<workspace::RefValueChanged>() {
-                if store.reserve_fetch_retry(&run.id, &format!("{error:#}"))? {
-                    return Ok(());
-                }
-                return settle(store, run, &planned_cwd, Err(error), false);
             }
             if has_resume_candidate && is_review {
                 eprintln!(

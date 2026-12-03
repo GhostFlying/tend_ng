@@ -664,12 +664,44 @@ impl Store {
             .transpose()
     }
 
-    pub fn reserve_fetch_retry(&self, run: &str, first_error: &str) -> Result<bool> {
+    pub fn completed_fetch_retry(&self, run: &str, repo: &str) -> Result<bool> {
+        let result: Option<Option<String>> = self
+            .0
+            .query_row(
+                "SELECT result FROM local_fetch_retries WHERE run_id=?1 AND repo_id=?2",
+                params![run, repo],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match result {
+            None => Ok(false),
+            Some(None) => {
+                anyhow::bail!("Runner stopped before the reserved fetch retry result was saved")
+            }
+            Some(Some(error)) => {
+                ensure!(error.is_empty(), "{error}");
+                Ok(true)
+            }
+        }
+    }
+
+    pub fn reserve_fetch_retry(&self, run: &str, repo: &str, first_error: &str) -> Result<bool> {
         Ok(self.0.execute(
-            "INSERT INTO local_fetch_retries(run_id, first_error) VALUES (?1, ?2)
+            "INSERT INTO local_fetch_retries(run_id, repo_id, first_error) VALUES (?1, ?2, ?3)
              ON CONFLICT(run_id) DO NOTHING",
-            params![run, first_error],
+            params![run, repo, first_error],
         )? == 1)
+    }
+
+    pub fn finish_fetch_retry(&self, run: &str, result: &str) -> Result<()> {
+        ensure!(
+            self.0.execute(
+                "UPDATE local_fetch_retries SET result=?2 WHERE run_id=?1 AND result IS NULL",
+                params![run, result]
+            )? == 1,
+            "missing fetch retry reservation"
+        );
+        Ok(())
     }
 
     pub fn retry_resume(&self, run_id: &str) -> Result<()> {
@@ -1013,15 +1045,16 @@ fn save_event(
                 ..
             }
         ) {
-        let first: Option<String> = db
+        let first: Option<(String, bool)> = db
             .query_row(
-                "SELECT first_error FROM local_fetch_retries WHERE run_id=?1",
+                "SELECT first_error, result IS NULL FROM local_fetch_retries WHERE run_id=?1",
                 [&run.id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         Some(match first {
-            Some(first_error) => protocol::StartupRetry::Retried { first_error },
+            Some((first_error, true)) => protocol::StartupRetry::Interrupted { first_error },
+            Some((first_error, false)) => protocol::StartupRetry::Retried { first_error },
             None => protocol::StartupRetry::NotRetried,
         })
     } else {

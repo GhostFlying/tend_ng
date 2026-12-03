@@ -37,7 +37,7 @@ PARK_FOREIGN_ISSUE = "Reject parking foreign fixture Issue "
 REGISTERED_REVIEW = "review Lynx MR !75573"
 DIRECT_CASES = {
     **{f"Start the {case} fetch fixture.": ("fetch", "implementation")
-       for case in ("transient", "persistent", "cancelled")},
+       for case in ("transient", "persistent", "cancelled", "interrupted")},
     **{prompt: (title, "implementation") for prompt, title in PRICING_CASES.items()},
     "Merge the example change and stop at remote main.": ("merge", "implementation"),
     "Watch the two example CQ builds.": ("cq", "implementation"),

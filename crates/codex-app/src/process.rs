@@ -1,19 +1,49 @@
 use anyhow::{Context, Result, bail};
 use std::process::Command;
 
+pub struct CapturedCommand {
+    pub status: std::process::ExitStatus,
+    pub stdout: std::fs::File,
+    pub stderr: std::fs::File,
+}
+
+impl CapturedCommand {
+    pub fn output(self) -> Result<std::process::Output> {
+        use std::io::Read;
+        fn read(file: std::fs::File) -> Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            file.take(128 * 1024).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
+        Ok(std::process::Output {
+            status: self.status,
+            stdout: read(self.stdout)?,
+            stderr: read(self.stderr)?,
+        })
+    }
+}
+
+pub fn supervised_output(
+    command: Command,
+    deadline: impl Into<Option<std::time::Instant>>,
+    poll: impl FnMut() -> Result<()>,
+) -> Result<std::process::Output> {
+    supervised_capture(command, deadline, poll)?.output()
+}
+
 /// Drive a supervisor while servicing the caller's controls. Closing its
 /// stdin cancels the command and the supervisor retains its resource fence
 /// until the command group exits. File-backed capture cannot hold up exit.
 #[cfg(unix)]
-pub fn supervised_output(
+pub fn supervised_capture(
     mut command: Command,
     deadline: impl Into<Option<std::time::Instant>>,
     mut poll: impl FnMut() -> Result<()>,
-) -> Result<std::process::Output> {
+) -> Result<CapturedCommand> {
     use std::fs::{self, File};
-    use std::io::{Read, Seek};
+    use std::io::Seek;
     use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
-    use std::process::{Output, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     fn capture() -> Result<File> {
@@ -69,16 +99,12 @@ pub fn supervised_output(
             }
         }
     };
-    fn read(file: &mut File) -> Result<Vec<u8>> {
-        file.rewind()?;
-        let mut bytes = Vec::new();
-        file.take(128 * 1024).read_to_end(&mut bytes)?;
-        Ok(bytes)
-    }
-    Ok(Output {
+    stdout.rewind()?;
+    stderr.rewind()?;
+    Ok(CapturedCommand {
         status,
-        stdout: read(&mut stdout)?,
-        stderr: read(&mut stderr)?,
+        stdout,
+        stderr,
     })
 }
 
