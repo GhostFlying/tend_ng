@@ -303,8 +303,17 @@ impl Client {
         for field in ["http_headers", "env_http_headers"] {
             if let Some(headers) = settings[field].as_object() {
                 start["config"]["model_providers"][provider][field] = json!(headers);
+                // Codex inserts this table into a case-insensitive HTTP HeaderMap
+                // in unspecified order. Every alias must select the same value.
+                let mut aliases = BTreeMap::new();
                 for (name, value) in headers {
                     let name = name.to_ascii_lowercase();
+                    ensure!(
+                        aliases
+                            .insert(name.clone(), value)
+                            .is_none_or(|old| old == value),
+                        "conflicting case-insensitive header names in provider {field}"
+                    );
                     if credentials.contains(&name) {
                         continue;
                     }
