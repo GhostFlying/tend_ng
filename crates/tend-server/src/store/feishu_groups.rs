@@ -253,6 +253,9 @@ impl Store {
         let mut group = status(&tx, issue, None)?;
         group["creation_enabled"] = json!(enabled(&tx)?);
         group["review_groups"] = review::status(&tx, issue)?;
+        if let Some(notice) = tx.query_row("SELECT o.reply_id,o.provider_id,n.first_attempt,CASE WHEN o.provider_id IS NOT NULL THEN 'delivered' WHEN n.first_attempt<=unixepoch()-3500 THEN 'unknown' ELSE 'pending' END FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding LEFT JOIN feishu_discussion_notice_attempts n ON n.seq=o.seq WHERE b.issue_id=? AND o.kind='discussion_issue'",[issue],|r|Ok(json!({"reply_to":r.get::<_,String>(0)?,"provider_id":r.get::<_,Option<String>>(1)?,"first_attempt":r.get::<_,Option<i64>>(2)?,"state":r.get::<_,String>(3)?}))).optional()? {
+            group["handoff_notice"]=notice;
+        }
         tx.commit()?;
         Ok(group)
     }
@@ -526,7 +529,7 @@ impl Store {
             .query_row(
                 "SELECT o.seq,send_key,kind,source,reply_id,d.run_id FROM issue_group_outbox o
             LEFT JOIN issue_group_post_decisions d ON d.seq=o.seq
-            WHERE binding=? AND provider_id IS NULL AND skipped=0 AND (retry_at IS NULL OR retry_at<=unixepoch())
+            WHERE binding=? AND provider_id IS NULL AND skipped=0 AND NOT EXISTS(SELECT 1 FROM feishu_discussion_notice_attempts n WHERE n.seq=o.seq AND n.first_attempt<=unixepoch()-3500) AND (retry_at IS NULL OR retry_at<=unixepoch())
             AND (d.seq IS NULL OR (SELECT observation->>'$.phase.state' FROM task_runs WHERE id=d.run_id)='stopped')
             AND (reply_thread IS NULL OR NOT EXISTS(SELECT 1 FROM issue_group_outbox earlier
                 WHERE earlier.binding=o.binding AND earlier.reply_thread=o.reply_thread AND earlier.provider_id IS NULL
@@ -548,6 +551,17 @@ impl Store {
         let Some((seq, key, kind, source, reply_id, candidate_run)) = next else {
             return Ok(None);
         };
+        if kind == "discussion_issue" {
+            // Start the provider UUID window before issuing the first request. An
+            // expired unconfirmed notice remains inspectable and cannot be resent.
+            self.db.execute(
+                "INSERT OR IGNORE INTO feishu_discussion_notice_attempts VALUES(?,unixepoch())",
+                [seq],
+            )?;
+            if !self.db.prepare_cached("SELECT 1 FROM feishu_discussion_notice_attempts WHERE seq=? AND first_attempt>unixepoch()-3500")?.exists([seq])? {
+                return Ok(None);
+            }
+        }
         if let Some(run) = candidate_run
             && let Some(report) = report_copies::classify(&self.db, seq, &run)?
         {

@@ -125,6 +125,9 @@ pub struct Placement {
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TaskAssignment {
+    /// This Issue took over its existing Feishu group after an owner mention.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub feishu_group_source: bool,
     pub placement: Placement,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub issue_cancelled_at_assignment: bool,

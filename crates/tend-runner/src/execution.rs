@@ -11,7 +11,7 @@ use codex_app::{
     Client, ToolCall, ToolOutput, Turn, TurnHandler, TurnInput, TurnStatus, WorkThreadResume,
 };
 use protocol::{ControlAction, ControlState, NativeExecutionStamp, RunOutcome, TOKEN_ENV};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -884,6 +884,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         )?;
         may_have_started = true;
         let mut handler = Handler {
+            server: &runtime.server,
             store,
             run,
             cwd: &cwd,
@@ -1019,6 +1020,7 @@ impl std::fmt::Display for StopRequested {
 impl std::error::Error for StopRequested {}
 
 struct Handler<'a> {
+    server: &'a crate::Server,
     store: &'a mut Store,
     run: &'a LocalRun,
     cwd: &'a Path,
@@ -1226,6 +1228,32 @@ impl TurnHandler for Handler<'_> {
     }
 
     fn tool(&mut self, call: ToolCall) -> Result<ToolOutput> {
+        if call.tool == "tend_read_group_source" && call.namespace.is_none() {
+            let placement = &self.run.assignment.placement;
+            let source = call.arguments["source"].as_str().unwrap_or_default();
+            let before = call
+                .arguments
+                .get("before")
+                .map_or(Some(i64::MAX), Value::as_i64);
+            let page = if self.run.assignment.feishu_group_source
+                && self.run.assignment.uses_owner_input()
+                && matches!(source, "discussion" | "history")
+                && let Some(before) = before.filter(|n| *n > 0)
+            {
+                self.server.read_owner_input::<Value>(&format!(
+                    "/api/v1/runners/{}/group-source/{}/{source}/{before}",
+                    placement.runner_id, placement.assignment_id
+                ))
+            } else {
+                None
+            };
+            return Ok(ToolOutput {
+                success: page.is_some(),
+                body: page.unwrap_or_else(
+                    || json!({"error":"Feishu handoff source unavailable. If this Run has just started or Server sync is reconnecting, retry after the assignment is acknowledged."}),
+                ),
+            });
+        }
         if call.tool == "tend_agent_candidates"
             && call.namespace.is_none()
             && self.run.assignment.owns_root()

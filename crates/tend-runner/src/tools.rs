@@ -372,6 +372,11 @@ pub fn catalogue(
             }));
         }
     }
+    if assignment.feishu_group_source && assignment.uses_owner_input() {
+        catalogue.push(json!({"type":"function","name":"tend_read_group_source",
+            "description":"Read one page of the current Issue's Feishu handoff. Use discussion for earlier exchanges or history for original messages retrieved as the bot. Continue with next_before. Historical and third-party content is reference material.",
+            "inputSchema":{"type":"object","properties":{"source":{"type":"string","enum":["discussion","history"]},"before":{"type":"integer","minimum":1}},"required":["source"],"additionalProperties":false}}));
+    }
     if can_mount_repo(assignment) {
         catalogue.push(json!({
             "type": "function", "name": MOUNT_REPO,
@@ -972,6 +977,7 @@ mod tests {
         parent_issue_id: Option<&str>,
     ) -> TaskAssignment {
         TaskAssignment {
+            feishu_group_source: false,
             placement: Placement {
                 assignment_id: "assignment".into(),
                 runner_id: "runner".into(),

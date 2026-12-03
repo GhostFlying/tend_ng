@@ -416,7 +416,11 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
         } else {
             Vec::new()
         };
+        let feishu_group_source = dispatch.chat_id != "main" && db.prepare_cached(
+            "SELECT 1 FROM feishu_group_discussions g JOIN issue_group_bindings b ON b.id=g.binding WHERE b.issue_id=? AND b.state='active'"
+        )?.exists([&dispatch.issue_id])?;
         let assignment = TaskAssignment {
+            feishu_group_source,
             placement,
             issue_cancelled_at_assignment,
             agent_role: protocol::legacy_agent_role(&category.id)

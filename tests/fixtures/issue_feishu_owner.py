@@ -25,13 +25,15 @@ def respond(request, result):
     send(id=request["id"], result=result)
 
 
-def call(tool, arguments, call_id=None):
+def call(tool, arguments, call_id=None, allow_unavailable=False):
     request_id = str(uuid.uuid4())
     send(id=request_id, method="item/tool/call", params={
         "threadId": thread, "turnId": turn, "callId": call_id or request_id,
         "tool": tool, "arguments": arguments,
     })
     reply = read()["result"]
+    if allow_unavailable and not reply["success"]:
+        return None
     assert reply["success"], reply
     return json.loads(reply["contentItems"][0]["text"])
 
@@ -127,6 +129,23 @@ items = request["params"]["input"]
 assignment = work_assignment(items)
 inputs = work_context(items)["child_inputs"] if len(items) > 1 else []
 messages = [i for i in inputs if i["kind"] == "issue_message"]
+if (root / "verify-group-source").exists():
+    # Local claims can start before the Server receives the accepted assignment.
+    until = time.monotonic() + 20
+    while not (history := call("tend_read_group_source", {"source":"history"}, allow_unavailable=True)):
+        assert time.monotonic() < until, "Server never accepted the source read"
+        time.sleep(0.25)
+    assert history["chat_id"] == "oc_group"
+    assert any(row["original"].get("body", {}).get("content") == "exact second-page evidence"
+               and row["original"]["sender"]["id"] == "ou_historic" for row in history["items"])
+    assert history["next_before"]
+    older = call("tend_read_group_source", {"source":"history", "before":history["next_before"]})
+    assert any(row["original"]["message_id"] == "om_root" for row in older["items"])
+    assert older["next_before"] is None
+    discussion = call("tend_read_group_source", {"source":"discussion"})
+    assert any(row.get("owner_mention") and row["owner_mention"]["id"] == "om_assign"
+               for row in discussion["items"])
+    (root / "owner-read-original").touch()
 terminal = {}
 native_items = []
 if (root / "race-group-create").exists():

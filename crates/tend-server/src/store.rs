@@ -450,7 +450,7 @@ impl Store {
         let mut statement = self.db.prepare(&format!(
             "SELECT DISTINCT i.chat_id FROM router_inputs i LEFT JOIN attentions a ON a.id = i.attention_id WHERE i.outcome IS NULL AND {} AND {}
              UNION SELECT DISTINCT r.discussion FROM feishu_discussion_replies r JOIN feishu_group_discussions g USING(discussion)
-             WHERE r.receipt IS NULL AND (r.first_attempt IS NULL OR r.first_attempt>unixepoch()-3500) AND NOT EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.chat_id=g.chat)",
+             WHERE r.receipt IS NULL AND r.retry_at<=unixepoch() AND (r.first_attempt IS NULL OR r.first_attempt>unixepoch()-3500) AND NOT EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.chat_id=g.chat)",
             Self::READY_ROUTER_INPUT, attention::REPORT_DELIVERED,
         ))?;
         Ok(statement

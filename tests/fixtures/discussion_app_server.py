@@ -157,6 +157,8 @@ for line in sys.stdin:
                     assert config[f"features.{key}"] == "false", config
                 assert config["tools.experimental_request_user_input.enabled"] == "false"
                 assert config["web_search"] == '"disabled"' and config["mcp_servers"] == "{}"
+            elif "Independently assess a proposed Feishu assignment" in params["developerInstructions"]:
+                assert not roots and params["dynamicTools"] == [] and config["features.shell_tool"] == "false"
             elif "assistant in this Feishu group" in params["developerInstructions"]:
                 assert not roots and config["features.shell_tool"] == "false"
                 assert {tool["name"] for tool in params["dynamicTools"]} == {
@@ -231,7 +233,12 @@ for line in sys.stdin:
             answer = "可以。先区分要讨论的想法与之后可能交给 Router 的工作。"
             progress_history = []
             respond(request, {"turn": {"id": turn, "status": "inProgress", "items": []}})
-            if "Verified source group oc_group." in context:
+            if text.startswith('{"current":') and receiver:
+                candidate = json.loads(text)
+                message = candidate["current"]
+                assert candidate["proposal"]["objective"] == "Check the fixture as requested."
+                answer = json.dumps({"message_id": message["id"], "authorized": message["id"] == "om_assign"})
+            elif "Verified source group oc_group." in context:
                 assert not roots and "ou_owner" in context and receiver
                 def group_tool(tool, args, expected=True):
                     reply = read(request, thread, turn, str(uuid.uuid4()), tool, args)
@@ -245,7 +252,12 @@ for line in sys.stdin:
                                "category": "implementation"})
                     answer = "SUPPRESS after takeover"
                 elif "What do you think about assigning" in text:
+                    group_tool("tend_assign_group_issue", {"title": "Fixture task",
+                               "objective": "Check the fixture as requested.", "repo_ids": ["example"],
+                               "category": "implementation"}, False)
                     answer = "Which task would you like me to take on?"
+                elif "revoked reply" in text:
+                    answer = "UNDELIVERABLE"
                 else:
                     assert "Read history" in text
                     history = "tend_read_group_history"
