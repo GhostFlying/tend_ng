@@ -141,6 +141,13 @@ FROM owner_timers s
 JOIN tasks t ON t.id=s.task_id
 WHERE $row AND s.state!='active';
 
+-- source owner_timers timer_prior_fire history
+SELECT 'activity',json_array('timer_state',s.id,'fired'),t.issue_id,'owner_timers',
+    s.fired_ms,1,
+    json_object('type','timer_state','watch',s.id,'task',s.task_id,'state','fired','reason',s.timer->>'reason')
+FROM owner_timers s JOIN tasks t ON t.id=s.task_id
+WHERE $row AND s.state='withdrawn' AND s.fired_ms IS NOT NULL;
+
 -- source codebase_comment_links legacy_link_time history
 SELECT 'activity',json_array('pull_link',s.issue_id,s.url),s.issue_id,'codebase_comment_links',
     s.linked_at_ms,1,json_object('type','pull_link','url',s.url)

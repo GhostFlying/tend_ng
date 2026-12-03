@@ -44,6 +44,9 @@ def seed(db):
     db.execute("INSERT INTO issue_transitions VALUES('user-cancel','case-250','cancelled','用户要求结束每小时复查。')")
     db.execute("INSERT INTO task_controls VALUES('stop-control','task-250','claim-task-250',NULL,'{\"kind\":\"stop\"}','stopped')")
     db.execute("UPDATE tasks SET status='cancelled' WHERE id='task-250'")
+    db.execute("INSERT INTO owner_timers(id,task_id,timer,deadline_ms,fired_ms,state) "
+               "VALUES('unread-timer','task-250',?,1796198500000,1796198500123,'withdrawn')",
+               (json.dumps(dict(due_at="2026-12-02T08:01:40Z", reason="定时复查")),))
     db.execute("INSERT INTO issue_title_changes(issue_id,operation_id,old_title,new_title,changed_at) "
                "VALUES('case-250','user-rename','定时检查','取消定时复查',1796198600)")
 
@@ -213,6 +216,13 @@ def exercise(binary, screenshots):
             assert any(f.get("reason")=="用户要求结束每小时复查。" for f in facts)
             assert any(f.get("type")=="control_result" and f["state"]=="stopped" for f in facts)
             assert sum(f.get("type")=="rename" for f in facts)==1
+            timer_rows = [r for r in rows(250) if r["event"] and r["event"]["fact"].get("watch") == "unread-timer"]
+            [registration] = [r for r in timer_rows if r["event"]["fact"]["type"] == "timer"]
+            assert len(timer_rows) == 3
+            states = {r["event"]["fact"]["state"]: r for r in timer_rows if r is not registration}
+            assert set(states) == {"withdrawn", "fired"}
+            assert states["fired"]["recorded_ms"] == 1796198500123
+            assert all(r["event"]["fact"]["watch_anchor"] == f"delivery-{registration['seq']}" for r in states.values())
             facts=events(278)
             assert {(f["sha"],f["mode"]) for f in facts if f.get("type")=="watch"}=={(SHA_WAIT,"wait"),(SHA_REQUIRED,"required")}
             assert {(f["sha"],f["run"]) for f in facts if f.get("type")=="received"}=={(SHA_REQUIRED,"ci-run-0"),(SHA_WAIT,"ci-run-1")}

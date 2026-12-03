@@ -116,12 +116,13 @@ pub(super) fn original(
         }
     }
     if fact["type"] != "watch"
+        && fact["type"] != "timer"
         && let Some(watch) = fact["watch"].as_str()
     {
         let seq: Option<i64> = db
             .prepare_cached(
                 "SELECT seq FROM issue_delivery_entries
-            WHERE kind='activity' AND source_key=json_array('watch',?1)",
+            WHERE kind='activity' AND source_key IN (json_array('watch',?1),json_array('timer',?1))",
             )?
             .query_row([watch], |r| r.get(0))
             .optional()?;
