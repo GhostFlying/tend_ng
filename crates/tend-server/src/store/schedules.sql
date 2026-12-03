@@ -22,6 +22,16 @@ CREATE INDEX schedule_queue ON schedule_occurrences(seq) WHERE state='queued';
 -- including a queued Task stopped before it could claim the Issue.
 CREATE VIEW admitted_tasks AS SELECT t.rowid AS rowid,t.* FROM tasks t
     WHERE NOT EXISTS(SELECT 1 FROM schedule_occurrences o WHERE o.task_id=t.id AND o.admitted=0);
+-- Dispatch and board readiness share the same Issue queue head.
+CREATE VIEW ready_schedule_tasks AS SELECT o.seq,o.task_id,s.issue_id
+FROM schedule_occurrences o JOIN issue_schedules s ON s.seq=o.schedule
+    WHERE o.state='queued' AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=s.issue_id)
+    AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.issue_id=s.issue_id
+        AND t.status NOT IN ('schedule_queued','completed','failed','cancelled'))
+    AND NOT EXISTS(SELECT 1 FROM tasks t JOIN task_controls c ON c.task_id=t.id
+        WHERE t.issue_id=s.issue_id AND c.state='pending')
+    AND NOT EXISTS(SELECT 1 FROM schedule_occurrences earlier JOIN issue_schedules es ON es.seq=earlier.schedule
+        WHERE earlier.state='queued' AND es.issue_id=s.issue_id AND earlier.seq<o.seq);
 CREATE TABLE schedule_operations (
     id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), actor TEXT NOT NULL,
     request TEXT NOT NULL, result TEXT NOT NULL

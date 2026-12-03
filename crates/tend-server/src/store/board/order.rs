@@ -47,6 +47,20 @@ pub(crate) fn install_tracking(db: &Connection) -> Result<()> {
          WHEN OLD.status IS NOT NEW.status OR OLD.workspace_key IS NOT NEW.workspace_key BEGIN
              INSERT INTO board_dirty(id) VALUES (NEW.issue_id) ON CONFLICT(id) DO NOTHING;
          END;
+         CREATE TEMP TRIGGER board_schedule_control_insert AFTER INSERT ON main.task_controls
+         WHEN NEW.state='pending' BEGIN
+             INSERT INTO board_dirty(id) SELECT owner.issue_id FROM tasks owner
+             WHERE owner.id=NEW.task_id AND EXISTS(SELECT 1 FROM tasks q
+                 WHERE q.issue_id=owner.issue_id AND q.status='schedule_queued')
+             ON CONFLICT(id) DO NOTHING;
+         END;
+         CREATE TEMP TRIGGER board_schedule_control_ack AFTER UPDATE OF state ON main.task_controls
+         WHEN OLD.state='pending' AND NEW.state!='pending' BEGIN
+             INSERT INTO board_dirty(id) SELECT owner.issue_id FROM tasks owner
+             WHERE owner.id=NEW.task_id AND EXISTS(SELECT 1 FROM tasks q
+                 WHERE q.issue_id=owner.issue_id AND q.status='schedule_queued')
+             ON CONFLICT(id) DO NOTHING;
+         END;
          CREATE TEMP TRIGGER board_new_run AFTER INSERT ON main.task_runs BEGIN
              INSERT INTO board_dirty(id) SELECT issue_id FROM tasks WHERE id = NEW.task_id AND status = 'waiting'
              ON CONFLICT(id) DO NOTHING;

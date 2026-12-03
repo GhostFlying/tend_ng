@@ -194,7 +194,8 @@ impl Store {
                 "{TREE} SELECT EXISTS(SELECT 1 FROM tasks t JOIN tree ON tree.id = t.issue_id
                  LEFT JOIN parked_tasks p ON p.task_id = t.id
                  LEFT JOIN task_controls c ON c.id = p.control_id
-                 WHERE t.status NOT IN ('completed','failed','cancelled') OR c.state = 'pending')"),
+                 WHERE (t.status NOT IN ('completed','failed','cancelled') AND
+                    (t.status!='schedule_queued' OR p.task_id IS NOT NULL)) OR c.state='pending')"),
                 [issue], |r| r.get::<_, bool>(0),
             )? {
                 return Ok(ResultState::Conflict);

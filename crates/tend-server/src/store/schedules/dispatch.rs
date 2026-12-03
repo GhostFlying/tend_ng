@@ -32,16 +32,6 @@ pub(super) fn occur(
     Ok(())
 }
 
-// Only the head of each Issue queue can take over after its current Task settles.
-const READY: &str = "FROM schedule_occurrences o JOIN issue_schedules s ON s.seq=o.schedule
-    WHERE o.state='queued' AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=s.issue_id)
-    AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.issue_id=s.issue_id
-        AND t.status NOT IN ('schedule_queued','completed','failed','cancelled'))
-    AND NOT EXISTS(SELECT 1 FROM tasks t JOIN task_controls c ON c.task_id=t.id
-        WHERE t.issue_id=s.issue_id AND c.state='pending')
-    AND NOT EXISTS(SELECT 1 FROM schedule_occurrences earlier JOIN issue_schedules es ON es.seq=earlier.schedule
-        WHERE earlier.state='queued' AND es.issue_id=s.issue_id AND earlier.seq<o.seq)";
-
 impl Store {
     pub fn release_due_schedules(&mut self) -> Result<()> {
         let now = clock(&self.db)?;
@@ -49,10 +39,8 @@ impl Store {
     }
     pub(super) fn release_schedules_at(&mut self, now: i64) -> Result<()> {
         if !self.db.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM issue_schedules WHERE state='active' AND next_ms<=?)
-            OR EXISTS(SELECT 1 {READY})"
-            ),
+            "SELECT EXISTS(SELECT 1 FROM issue_schedules WHERE state='active' AND next_ms<=?)
+            OR EXISTS(SELECT 1 FROM ready_schedule_tasks)",
             [now],
             |r| r.get::<_, bool>(0),
         )? {
@@ -80,9 +68,7 @@ impl Store {
             tx.execute("UPDATE issue_schedules SET last_ms=?2,next_ms=?3,state=CASE WHEN ?3 IS NULL THEN 'finished' ELSE 'active' END WHERE seq=?1",params![seq,planned,next])?;
         }
         let ready = tx
-            .prepare(&format!(
-                "SELECT o.task_id,s.issue_id {READY} ORDER BY o.seq LIMIT 64"
-            ))?
+            .prepare("SELECT task_id,issue_id FROM ready_schedule_tasks ORDER BY seq LIMIT 64")?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (task, issue) in ready {

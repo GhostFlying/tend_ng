@@ -27,7 +27,10 @@ const TREE: &str =
 const REPLY_PAGE_SIZE: usize = 5;
 
 const CARD_FIELDS: &str = "i.id, i.parent_issue_id, i.title, i.state,
-    COALESCE(t.status, 'backlog'),
+    CASE WHEN EXISTS(SELECT 1 FROM schedule_occurrences o WHERE o.task_id=t.id AND o.admitted=0)
+        THEN coalesce((SELECT status FROM admitted_tasks WHERE issue_id=i.id
+            AND status NOT IN ('completed','failed','cancelled') ORDER BY rowid DESC LIMIT 1),t.status)
+        ELSE coalesce(t.status,'backlog') END,
     COALESCE(t.repo_ids, json_extract(d.request, '$.repo_ids'), '[]'), n.number";
 const CARD_JOINS: &str = "FROM issues i JOIN chat_messages source ON source.seq = i.source_seq
     JOIN issue_short_numbers n ON n.issue_id = i.id
@@ -436,6 +439,7 @@ fn read_progress(db: &Connection, roots: &str) -> Result<HashMap<String, Progres
          )
          SELECT w.root, SUM(w.status = 'running'),
                 MIN(CASE WHEN w.status IN ('schedule_queued','awaiting_assignment','reserved','awaiting_receipt','accepted','waiting')
+                    AND (w.status!='schedule_queued' OR EXISTS(SELECT 1 FROM ready_schedule_tasks q WHERE q.task_id=w.id))
                     AND NOT w.parked
                     AND NOT EXISTS (
                         SELECT 1 FROM work holder WHERE holder.root = w.root AND holder.id != w.id
