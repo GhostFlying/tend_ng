@@ -12,6 +12,7 @@ import type {
   PointerEvent,
 } from "react";
 import { createPortal } from "react-dom";
+import { runtimeName } from "./api";
 import type { AgentNamePreview, AgentPreviewConfig } from "./api";
 import "./agent-name-preview.css";
 
@@ -19,7 +20,7 @@ function configFacts(config: AgentPreviewConfig, historical: boolean) {
   const missing = historical ? "未记录" : "未指定";
   return [
     ["Category", config.category || missing],
-    ["CLI / harness", `Codex · ${config.app_server || "app-server"}`],
+    ["CLI / harness", runtimeName(config)],
     ["模型", config.model || missing],
     ["Thinking effort", config.reasoning_effort || missing],
   ];
