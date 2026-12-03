@@ -294,6 +294,30 @@ def default_case(root, binaries):
         tracked = f.worktree("tracked")
         (tracked[2] / "tracked.md").write_text("protected tracked data\n")
         f.git(tracked[1], "add", "-f", "target/tracked.md")
+        f.issue("head-only", 30)
+        head = f.worktree("head-only")
+        (head[2] / "notes.md").write_text("tracked in HEAD\n")
+        f.git(head[1], "add", "-f", "target/notes.md")
+        f.commit(head[1], "protect notes in HEAD")
+        f.git(head[1], "rm", "--cached", "target/notes.md")
+        f.issue("invalid-tag", 30)
+        invalid = f.worktree("invalid-tag")
+        (invalid[2] / "CACHEDIR.TAG").write_text("not a cache tag\n")
+        f.issue("historical-default", 30)
+        old_default = f.worktree("historical-default")
+        (old_default[1] / ".cargo").mkdir()
+        (old_default[1] / ".cargo/config.toml").write_text('[build]\ntarget-dir = "new-output"\n')
+        f.issue("other-cache", 30)
+        other = f.worktree("other-cache", custom=True)
+        other_cache = other[1] / "target"
+        other_cache.mkdir()
+        (other_cache / "CACHEDIR.TAG").write_bytes((other[2] / "CACHEDIR.TAG").read_bytes())
+        f.issue("changed-mount", 30)
+        changed = f.worktree("changed-mount")
+        manifest = changed[0] / "mounts.json"
+        mounts = json.loads(manifest.read_text())
+        mounts[0]["directory"]["inode"] += 1
+        manifest.write_text(json.dumps(mounts))
         f.issue("nested", 30)
         nested = f.worktree("nested")
         f.git(nested[2], "init", "--quiet")
@@ -308,9 +332,14 @@ def default_case(root, binaries):
         outside_dir.mkdir()
         (outside_dir / "sentinel").write_text("must survive")
         symlink_root[2].symlink_to(outside_dir, target_is_directory=True)
-        f.issue("ignored-draft", 30)
-        draft = f.worktree("ignored-draft")
-        (draft[2] / "debug/draft.rlib").write_text("an ordinary draft with an artifact-like name\n")
+        f.issue("untracked-notes", 30)
+        draft = f.worktree("untracked-notes")
+        (draft[2] / ".rustc_info.json").unlink()
+        (draft[2] / "CACHEDIR.TAG").write_bytes(
+            b"Signature: 8a477f597d28d172789f06886806bc55\n# local comment\n")
+        (draft[1] / ".gitignore").write_text("")
+        (draft[2] / "notes.md").write_text("only untracked copy\n")
+        assert f.git(draft[1], "ls-files", "--others", "--exclude-standard", "target/notes.md")
         f.issue("opaque-build", 30)
         opaque = f.worktree("opaque-build", build=False)
         (opaque[1] / "build.rs").write_text('fn main() { eprintln!("compiler output"); }\n')
@@ -388,7 +417,9 @@ def default_case(root, binaries):
         f.seed_process("demo-runner")
 
         for issue, paths in (("ordinary", ordinary), ("isolated", isolated),
-                             ("custom", custom), ("fallback", fallback),
+                             ("custom", custom), ("fallback", fallback), ("untracked-notes", draft),
+                             ("opaque-build", opaque), ("historical-default", old_default),
+                             ("other-cache", other),
                              ("lost-authorization", replay), ("lost-finish", finish)):
             scan = f.receipt(issue)
             assert any(row["state"] == "detached" for row in scan["directories"]), (issue, scan)
@@ -410,11 +441,12 @@ def default_case(root, binaries):
         assert outside.read_text() == "outside workspace\n" and (symlink[2] / "outside").is_symlink()
         assert {row["reason"] for row in f.receipt("marker")["directories"]} == {"no_cargo_cache_markers"}
         for issue, paths, reason in (
-            ("tracked", tracked, "tracked_or_unignored_files"),
+            ("tracked", tracked, "tracked_in_index"),
+            ("head-only", head, "tracked_in_head"),
+            ("invalid-tag", invalid, "invalid_cargo_cache_tag"),
             ("nested", nested, "nested_repository"),
             ("symlink", symlink, "symlink_in_target"),
             ("symlink-root", symlink_root, "symlink_or_non_directory_target"),
-            ("ignored-draft", draft, "unrecognized_file_in_cargo_target"),
         ):
             assert paths[2].is_dir(), issue
             assert reason in {row["reason"] for row in f.receipt(issue)["directories"]}, issue
@@ -436,7 +468,6 @@ def default_case(root, binaries):
         assert alias.is_symlink() and aliased[2].is_dir()
         assert not f.proxy.grants.get("workspaces/aliased")
         for issue, paths, reason in (
-            ("opaque-build", opaque, "opaque_cargo_build_script_output"),
             ("historical-canonical", historical, "workspace_has_recorded_server_alias"),
             ("late-tree-change", late_tree, "cargo_tree_changed_since_probe"),
             ("late-tree-at-move", late_move, "cargo_tree_changed_restored"),
@@ -446,7 +477,9 @@ def default_case(root, binaries):
             assert reason in {row["reason"] for row in data["directories"]} and paths[2].is_dir(), (issue, data)
         assert index_marker.is_file()
         assert f.git(late_index[1], "ls-files", "target/CACHEDIR.TAG") == "target/CACHEDIR.TAG"
-        assert build_stderr.read_text() == "ordinary local notes in a generated directory\n"
+        assert not build_stderr.exists()
+        assert (other_cache / "CACHEDIR.TAG").is_file()
+        assert changed[2].is_dir() and f.receipt("changed-mount")["reason"] == "workspace mount directory was replaced"
         assert note.read_text() == "draft received after the initial probe\n"
         assert late_tree[2].stat().st_ino == inode
         assert last_note.read_text() == "draft written immediately before the final grant\n"
@@ -461,6 +494,72 @@ def default_case(root, binaries):
         assert len(set(f.proxy.finishes["workspaces/lost-finish"])) == 1
         assert (outside_dir / "sentinel").read_text() == "must survive"
         print("default, recent/activity, shared/isolated/review, Git/Cargo boundaries, input/reopen, lost grant/finish: passed")
+
+
+def tend_build_case(root, binaries):
+    with ExitStack() as stack:
+        f = Fixture(stack, root, binaries)
+        # Import only the committed Tend source into the fixture repository.
+        source = root / "example"
+        f.git(source, "fetch", "--quiet", str(Path(__file__).resolve().parents[2]), "HEAD")
+        f.base = f.git(source, "rev-parse", "FETCH_HEAD")
+        f.issue("tend-build", 31)
+        stage, tree, target = f.worktree("tend-build", build=False)
+        build = ["cargo", "build", "--workspace", "--locked", "--offline"]
+        executables = [target / "debug" / name for name in ("tend", "tend-server", "tend-runner")]
+
+        def build_tend():
+            subprocess.run(build, cwd=tree, env=f.env, check=True)
+            assert all(os.access(file, os.X_OK) for file in executables)
+            assert any((target / "debug/build").glob("*/output"))
+
+        build_tend()
+        notes = target / "notes.md"
+        notes.write_text("the only hand-written copy\n")
+        path = "workspaces/tend-build"
+        f.proxy.drop_finish.add(path)
+        runner = f.seed_process("demo-runner")
+        scan = f.receipt("tend-build")
+        assert scan["directories"] == [{"path": "repos/example/target", "state": "detached", "reason": None}], scan
+        wait_for(lambda: path in f.proxy.finishes, bool)
+        runner.terminate()
+        runner.wait(timeout=10)
+        [operation] = f.proxy.finishes[path]
+        journal = f.workspace / ".tend-host/demo-host/workspace-retention" / operation
+        assert (journal / "cache-0/notes.md").read_text() == "the only hand-written copy\n"
+        assert stage.is_dir() and tree.is_dir() and not target.exists()
+        build_tend()
+        regenerated = target.stat().st_ino
+        assert regenerated != (journal / "cache-0").stat().st_ino
+        f.seed_process("demo-runner")
+        wait_for(lambda: not journal.exists(), bool, timeout=30)
+        assert f.proxy.finishes[path] == [operation, operation]
+        assert target.stat().st_ino == regenerated and not notes.exists()
+        for executable in executables:
+            subprocess.run([executable, "--help"], env=f.env, stdout=subprocess.DEVNULL, check=True)
+        print(f"Tend {f.base}: {' '.join(build)} twice; detached and erased build/ and notes.md; "
+              f"receipt {operation} replayed; rebuilt inode {regenerated} and all three binaries survived")
+
+
+def bind_mount_case(root, binaries):
+    # Explicit scenario for a private mount namespace with bind-mount support.
+    with ExitStack() as stack:
+        f = Fixture(stack, root, binaries)
+        f.issue("mounted", 31)
+        _, _, target = f.worktree("mounted")
+        external = root / "mounted-source"
+        external.mkdir()
+        (external / "notes.md").write_text("mounted notes\n")
+        mountpoint = target / "mounted"
+        mountpoint.mkdir()
+        subprocess.run(["mount", "--bind", external, mountpoint], check=True)
+        stack.callback(subprocess.run, ["umount", mountpoint], check=True)
+        f.seed_process("demo-runner")
+        scan = f.receipt("mounted")
+        assert {row["reason"] for row in scan["directories"]} == {"target_mount_boundary"}, scan
+        assert (mountpoint / "notes.md").read_text() == "mounted notes\n"
+        assert not f.proxy.grants.get("workspaces/mounted")
+        print("same-device bind mount inside target: skipped before grant")
 
 
 def stats_case(root, binaries):
@@ -616,15 +715,20 @@ def stats_load_case(root, binaries):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", nargs=3, type=lambda value: Path(value).resolve())
-    parser.add_argument("--scenario", choices=("default", "stats", "handoff", "interrupted", "missing", "stats-load"))
+    routine = {
+        "default": default_case,
+        "stats": stats_case,
+        "handoff": handoff_case,
+        "interrupted": interrupted_case,
+        "missing": lambda root, binaries: interrupted_case(root, binaries, missing=True),
+        "stats-load": stats_load_case,
+    }
+    scenarios = {**routine, "tend-build": tend_build_case, "bind-mount": bind_mount_case}
+    parser.add_argument("--scenario", choices=scenarios)
     args = parser.parse_args()
-    for name, scenario in (("default", default_case), ("stats", stats_case),
-                           ("handoff", handoff_case), ("interrupted", interrupted_case),
-                           ("missing", lambda root, binaries: interrupted_case(root, binaries, missing=True)),
-                           ("stats-load", stats_load_case)):
-        if args.scenario is None or args.scenario == name:
-            with tempfile.TemporaryDirectory(prefix=f"workspace-retention-{name}-") as directory:
-                scenario(Path(directory), args.binaries)
+    for name in ([args.scenario] if args.scenario else routine):
+        with tempfile.TemporaryDirectory(prefix=f"workspace-retention-{name}-") as directory:
+            scenarios[name](Path(directory), args.binaries)
 
 
 if __name__ == "__main__":

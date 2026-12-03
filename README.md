@@ -286,7 +286,9 @@ To inspect automatic Cargo cache retention without changing a workspace, run
 `tend workspace preview <issue-id|#number>`. `tend workspace stats` reports
 180-day idle workspace counts and measured allocation. The Server's
 `TEND_WORKSPACE_RETENTION_DAYS` defaults to 30. Automatic retention preserves
-worktrees and ordinary files. `tend workspace reclaim` is still an explicit
+worktrees and files outside verified Cargo targets. Inside a verified target,
+the entire cache is eligible, including build-script output and hand-written
+untracked files. Git index or HEAD entries protect the whole target. `tend workspace reclaim` is still an explicit
 request for the separate whole-workspace operation.
 
 The [Server and Runner contract](docs/server-runner.md) covers reconnects, original Run history, and same-host replacement. See the [phase-one acceptance log](docs/plans/phase-one-closeout.md) for fixture entry points, native Codex checks, and SQLite diagnostics. The [product design](docs/design.md) and [engineering guide](docs/engineering.md) describe the implementation boundaries.
