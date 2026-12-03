@@ -7,6 +7,7 @@ pub(crate) mod evidence;
 mod issue_group_provider;
 pub(crate) use issue_group_provider::{page_rows, request_key};
 mod board_reads;
+pub(crate) mod handoff_history;
 mod issue_groups;
 pub(crate) mod locator;
 pub(crate) mod provider_process;
@@ -34,7 +35,7 @@ const DAY: i64 = 86_400;
 const OVERLAP: i64 = 15 * 60;
 const SCAN_INTERVAL: Duration = Duration::from_secs(180);
 
-type RuleGate = Arc<Mutex<()>>;
+pub(crate) type RuleGate = Arc<Mutex<()>>;
 
 fn lock_rules(gate: &RuleGate) -> Result<MutexGuard<'_, ()>> {
     gate.lock()
@@ -96,12 +97,12 @@ impl Config {
 
 pub fn serve(
     mut config: Option<Config>,
+    gate: RuleGate,
     groups_config: Option<&Path>,
     db: &Path,
     web_origin: Option<&str>,
 ) -> Result<SyncSender<(Request, api::Endpoint)>> {
     spawn_retention(db)?;
-    let gate = RuleGate::default();
     let (group_reader, group_app, cq_cli) = if let Some(path) = groups_config {
         let (reader, app, cli) = issue_groups::load(path)?;
         (Some(reader), Some(app), Some(cli))
@@ -175,6 +176,7 @@ fn spawn_scanner(db: &Path, reader: Reader) -> Result<SyncSender<()>> {
 enum ScanError {
     Identity,
     Provider,
+    Permission,
     Coverage,
     Storage,
     NotCurrent,
@@ -184,6 +186,7 @@ impl ScanError {
     fn category(self) -> &'static str {
         match self {
             Self::Identity => "identity",
+            Self::Permission => "permission_denied",
             Self::Provider | Self::NotCurrent => "provider_unavailable",
             Self::Coverage => "incomplete_search",
             Self::Storage => "storage",
@@ -198,7 +201,7 @@ fn provider_id(value: &str, prefix: &str) -> bool {
 }
 
 #[derive(Clone)]
-struct Reader {
+pub(crate) struct Reader {
     deadline: Option<Instant>,
     owner_open_id: String,
     cli: PathBuf,
@@ -207,7 +210,7 @@ struct Reader {
 }
 
 impl Config {
-    fn reader(&self, gate: &RuleGate) -> Reader {
+    pub(crate) fn reader(&self, gate: &RuleGate) -> Reader {
         Reader {
             deadline: None,
             owner_open_id: self.owner_open_id.clone(),
@@ -335,6 +338,7 @@ impl Access<'_> {
     // use the default visible card representation on both mget and list.
     fn message_api(&self, path: &str, params: Value) -> ScanResult<Value> {
         self.messages(&[
+            provider_process::USER_ERROR_CODE,
             "api",
             "GET",
             path,
@@ -355,6 +359,15 @@ impl Access<'_> {
 
     fn messages(&self, args: &[&str]) -> ScanResult<Value> {
         let response = self.read(args)?;
+        if response["ok"] == false
+            && response["identity"] == "user"
+            && matches!(
+                response["error"]["code"].as_i64(),
+                Some(99991672 | 99991679)
+            )
+        {
+            return Err(ScanError::Permission);
+        }
         if response["ok"] != true || response["identity"] != "user" {
             return Err(ScanError::Provider);
         }

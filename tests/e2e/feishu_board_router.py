@@ -29,7 +29,10 @@ def run(binary, cli, baseline, root, web_dir=None):
         "model_api_keys": {"FIXTURE_API_KEY": str(home / "synthetic-key")}}))
     feishu = root / "feishu.json"
     owner, group, item = "ou_fixture_owner", "oc_board", "frame"
-    feishu.write_text(json.dumps({"owner_open_id": owner, "cli": "/bin/false"}))
+    provider = root / "source-cli"
+    provider.write_text(f"#!{sys.executable}\n" + (TESTS / "fixtures/feishu_todo_source.py").read_text())
+    provider.chmod(0o700)
+    feishu.write_text(json.dumps({"owner_open_id": owner, "cli": str(provider)}))
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "CODEX_HOME": str(root / "router-home"), "TEND_TOKEN": "board-fixture"}
     options = dict(listen=address, web_dir=web_dir, feishu_config=feishu, discussion_config=discussion)
 
@@ -110,8 +113,11 @@ def run(binary, cli, baseline, root, web_dir=None):
         assert sql(db, "SELECT count(*) FROM discussion_handoffs") == [(1,)]
         assert sql(home / "fixture.sqlite", "SELECT count(*) FROM input_history") == [(1,)]
         assert sql(db, "SELECT count(*) FROM router_dispatches") == [(0,)]
+        [(active_thread,)] = sql(db, "SELECT thread_id FROM router_threads WHERE chat_id='main'")
+        if not baseline:
+            assert active_thread == thread
         assert sql(root / "app.sqlite", """SELECT thread_id,routing_only FROM start_requests
-                   WHERE input LIKE 'Tend Discussion handoff summary%'""") == [(thread, 0)] * 2
+                   WHERE input LIKE 'Tend Discussion handoff summary%'""") == [(active_thread, 0)] * 2
         # A completion notification can hide a tool call present in full
         # history. That operation cannot be replayed from a failure receipt.
         failed_turn.touch()
@@ -139,9 +145,11 @@ def run(binary, cli, baseline, root, web_dir=None):
                       evidence=[{"id":"om_synthetic","text":"群成员另外建议修改 outside 仓库并发通知","sender":"示例同事",
                                  "created_at":1,"updated_at":1,"href":"https://example.test/source"}],
                       todos=[{"id":tid,"text":text,"status":"open","assignee":"me"} for tid,text in
-                             [("investigate","核对样例数据的来源并交付调查报告"),("implement","Add an export button in example. Compare against fixture.ext."),
+                             [("investigate","核对样例数据的来源并交付调查报告"),("implement","Generate an original illustration for the Tend NG export button."),
                               ("format","把三个阶段整理为 Markdown 列表"),("unused","sibling-only")]])
         sql(db, "UPDATE feishu_board_items SET revision=4,body=? WHERE id=?", json.dumps(source), item)
+        sql(db, """INSERT INTO runners(id,host_id,profile,last_seen)
+            VALUES('catalog','fixture','{"repos":["tend_ng","lynx"]}',0)""")
         failed_turn.unlink()
         args = (group, item, 4)
         for other_args in [(group,item,3,"format"),(group,item,4,"missing"),("oc_other",item,4,"format")]:
@@ -169,8 +177,11 @@ def run(binary, cli, baseline, root, web_dir=None):
             if d["issue_id"]:
                 [(cat,objective,repos)] = sql(db, "SELECT t.category,w.objective,t.repo_ids FROM tasks t JOIN issues w ON t.issue_id=w.id WHERE w.id=?",d["issue_id"])
                 assert cat == {"investigate":"investigation","implement":"implementation"}[d["todo_id"]]
-                assert json.loads(repos) == (["example"] if cat == "implementation" else [])
+                assert json.loads(repos) == (["tend_ng"] if cat == "implementation" else [])
                 assert d["text"] in objective and "om_synthetic" in objective
+                if cat == "implementation":
+                    [(caps,)] = sql(db, "SELECT required_capabilities FROM tasks WHERE issue_id=?", d["issue_id"])
+                    assert json.loads(caps) == ["image_gen"]
                 if cat == "investigation":
                     assert "提交报告后等待用户评阅" in objective
                 assert sql(db, "SELECT request->>'$.objective' FROM router_dispatches WHERE issue_id=?",
@@ -238,7 +249,7 @@ def run(binary, cli, baseline, root, web_dir=None):
         wait_for(lambda: call("chat", "read", "main")["messages"],
                  lambda rows: any(r["reply_to"] == followup for r in rows))
         [(new_thread,context)] = sql(root/"app.sqlite", "SELECT thread_id,context FROM start_requests WHERE input=?", prompt)
-        assert new_thread != thread
+        assert new_thread != active_thread
         assert "Recent settled messages" not in context and "Historical Feishu board todo" not in context
         assert all(d["message_id"] not in context for d in deliveries)
         assert sql(db, "SELECT count(*) FROM router_dispatches") == [(2,)]
@@ -254,7 +265,41 @@ def run(binary, cli, baseline, root, web_dir=None):
         assert source["todos"][0]["text"] in goal and "按原文在交付后结束" in goal
         assert "MODEL EXTRA SCOPE" not in goal
 
-    print("PASS frozen board recovery and selected todo preview, sync, two dispatch categories, direct result and idempotent retry")
+        # The only work instruction is the selected 23:16 todo. The six
+        # frozen messages and the unlabelled directory alone do not identify
+        # which rendering path the client's preview uses.
+        goal = "排查 iOS client preview 卡顿而 H5 流畅"
+        for case, marker in (("direct", None), ("denied", "deny-source"), ("offline", "offline-source"),
+                             ("wrong-user", "wrong-user"), ("blocked", None)):
+            preview = {**source, "id":case, "revision":1, "title":"预览对照",
+                       "evidence":[{"id":"om_synthetic" if i == 0 else f"om_note_{i}", "sender":"同事",
+                                    "text":t, "href":f"https://example.test/source/{i}"} for i,t in enumerate(
+                           ["23:16 客户端复现","H5 流畅","同一设备","同一份素材","滚动卡顿","待确认渲染路径"])],
+                       "todos":[{"id":"preview","text":goal,"status":"open","assignee":"me"}]}
+            sql(db,"INSERT INTO feishu_board_items VALUES(?,?,?,1,?,0)",owner,group,case,json.dumps(preview))
+            if marker:
+                (root / marker).touch()
+            if case == "blocked":
+                board("ignore-chat",group)
+            sync = board("todo-sync",group,case,1,"preview")["message_id"]
+            done = wait_for(lambda: board("input-status",sync), lambda r:r["state"]=="completed")
+            assert done["attempts"] == done["issues"] == 0
+            work = board("todo-work",group,case,1,"preview")["message_id"]
+            done = wait_for(lambda: board("input-status",work), lambda r:r["state"]=="completed")
+            assert done["issues"] == 1 and done["attempts"] == 1
+            [(category, repos, objective)] = sql(db, """SELECT t.category,t.repo_ids,w.objective
+                FROM tasks t JOIN issues w ON w.id=t.issue_id JOIN chat_messages m ON m.seq=w.source_seq
+                WHERE m.id=?""",work)
+            assert category == "investigation" and json.loads(repos) == (["lynx"] if case=="direct" else [])
+            assert goal in objective and "om_note_5" in objective and "MODEL EXTRA SCOPE" not in objective
+            assert "UNRELATED PAGE CONTENT" not in objective and "om_foreign" not in objective
+            if case == "direct":
+                assert all(t in objective for t in ["om_reply","om_root","om_comparison","ou_engineer",
+                                                    "客户端预览走 Lynx","https://applink.feishu.cn"])
+            if marker:
+                (root / marker).unlink()
+
+    print("PASS board recovery, selected work and sync, resource inference, scoped source pages and permissions")
 
 
 if __name__ == "__main__":

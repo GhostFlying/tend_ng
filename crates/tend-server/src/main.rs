@@ -247,8 +247,11 @@ fn main() -> Result<()> {
         discussion.protect_feishu_home(home.to_owned())?;
     }
     let feishu_owner = feishu.as_ref().map(|config| config.owner().to_owned());
+    let rule_gate = feishu::RuleGate::default();
+    let feishu_reader = feishu.as_ref().map(|c| c.reader(&rule_gate));
     let feishu_api = feishu::serve(
         feishu,
+        rule_gate,
         feishu_groups_config.as_deref(),
         &db,
         web_origin.as_deref(),
@@ -296,6 +299,7 @@ fn main() -> Result<()> {
         cwd,
         codex_home: router_home,
         program,
+        feishu_reader,
         args: app_args,
         effort: router_effort,
         model: router_model,

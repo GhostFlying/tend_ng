@@ -16,6 +16,7 @@ pub(super) fn version_visible(e: &FeishuEvidence, through: i64) -> bool {
 
 pub(super) fn gap(error: ScanError) -> &'static str {
     match error {
+        ScanError::Permission => "permission_denied",
         ScanError::Identity => "identity_unavailable",
         ScanError::Coverage => "page_incomplete",
         ScanError::Provider | ScanError::NotCurrent => "source_unavailable",

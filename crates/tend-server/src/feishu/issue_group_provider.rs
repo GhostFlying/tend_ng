@@ -262,7 +262,7 @@ impl Reader {
             let body = json!({"id_list":[app]}).to_string();
             let result = access
                 .read(&[
-                    provider_process::MEMBERSHIP_ERROR_CODE,
+                    provider_process::USER_ERROR_CODE,
                     "api",
                     "POST",
                     &members,
