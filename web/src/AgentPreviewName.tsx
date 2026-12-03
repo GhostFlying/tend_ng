@@ -26,7 +26,16 @@ function configFacts(config: AgentPreviewConfig, historical: boolean) {
   ];
 }
 
-function previewFacts(preview: AgentNamePreview) {
+type Preview =
+  AgentNamePreview | { kind: "router_turn"; source: AgentPreviewConfig };
+
+function previewFacts(preview: Preview) {
+  if (preview.kind === "router_turn")
+    return {
+      location: [["运行位置", "Server 本机"]],
+      sections: [["本轮配置", configFacts(preview.source, true)]] as const,
+      note: "",
+    };
   if (preview.kind === "router") {
     return {
       location: [["运行位置", "Server 本机"]],
@@ -91,7 +100,7 @@ export function AgentPreviewName({
 }: {
   name: string;
   href?: string;
-  preview: AgentNamePreview;
+  preview: Preview;
 }) {
   const descriptionId = useId();
   const [anchor, setAnchor] = useState<HTMLElement>();

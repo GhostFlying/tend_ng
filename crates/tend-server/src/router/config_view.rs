@@ -106,7 +106,7 @@ pub(super) fn connect(
         .arg(std::env::current_exe()?.with_file_name("tend-router-view"))
         .arg(layers.len().to_string())
         .args(layers.keys())
-        .arg(&config.program);
+        .arg(&config.launch.program);
     // SAFETY: files owns these descriptors through spawn; only async-signal-safe
     // fcntl runs in the child. Other concurrently spawned processes keep CLOEXEC.
     unsafe {

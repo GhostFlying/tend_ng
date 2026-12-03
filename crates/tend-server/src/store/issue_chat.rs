@@ -670,6 +670,7 @@ impl Store {
         enqueue(&tx, &task, &task, &saved)?;
         super::router_feedback::accept_work(
             &tx,
+            attempt,
             &source,
             issue,
             "已将这条补充加入 Issue 的处理队列。",

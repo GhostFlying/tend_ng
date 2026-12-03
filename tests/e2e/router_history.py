@@ -48,7 +48,7 @@ def exercise(args, root, tg):
         wait_for(lambda: expected.encode() in logs.read_bytes()[start:], bool)
     (root/"legacy-phase").touch()
     case = json.loads((FIXTURES/"router_feedback.json").read_text())
-    with server(args.baseline_server or args.server,root,env,**opts) as addr:
+    with server(args.baseline_server or args.server,root,env,legacy_server=bool(args.baseline_server),**opts) as addr:
         f = root/"scope.txt"
         f.write_text("人工核对分块边界")
         upload = cli("chat","upload","main",str(f))["id"]

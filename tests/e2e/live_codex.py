@@ -1,5 +1,7 @@
 """Exercise the live Tend conversation using a dedicated Codex home."""
 
+from chat import router_config
+
 import argparse
 import contextlib
 import json
@@ -81,7 +83,8 @@ def main():
 
         try:
             for name, arguments in [
-                ("server", ["--listen", addr, "--db", root / "server.sqlite", "--router-cwd", root, "--router-effort", "low"]),
+                ("server", ["--listen", addr, "--db", root / "server.sqlite", "--router-cwd", root, "--router-effort", "low",
+                            "--router-config", router_config(root, "codex", "app-server", "--listen", "stdio://")]),
                 ("runner", ["--config", root / "runner.json", "--db", root / "runner.sqlite"]),
             ]:
                 with (root / f"{name}.log").open("w") as stderr:

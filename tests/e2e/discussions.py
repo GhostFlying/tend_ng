@@ -1,4 +1,6 @@
 """Exercise Discussion API, the actual Runner inspection, and the Web end to end."""
+from chat import router_config
+
 import argparse
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -110,7 +112,7 @@ def check_discussion_home(server_binary, root, config, env):
         invalid.write_text(json.dumps({**settings, "codex_home": str(home)}))
         ready = subprocess.run(
             [server_binary, "--db", root / "invalid-home.sqlite", "--listen", "127.0.0.1:0",
-             "--router-cwd", root, "--discussion-config", invalid, "--app-server", "/bin/false"],
+             "--router-cwd", root, "--discussion-config", invalid, "--router-config", router_config(root, "/bin/false")],
             env={**env, "HOME": str(user)}, text=True, capture_output=True, timeout=10,
         )
         assert ready.returncode and message in ready.stderr, ready.stderr

@@ -25,6 +25,19 @@ fn activity_order(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+fn router_signatures(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS router_attempt_profiles (
+        attempt TEXT PRIMARY KEY REFERENCES router_attempts(id), profile TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS router_message_authors (
+        message TEXT PRIMARY KEY REFERENCES chat_messages(id),
+        attempt TEXT NOT NULL REFERENCES router_attempt_profiles(attempt)
+    );",
+    )?;
+    Ok(())
+}
+
 fn router_session_bindings(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("CREATE TABLE router_session_bindings (
         thread_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, home TEXT NOT NULL, backend TEXT NOT NULL
@@ -59,7 +72,10 @@ fn startup_failure_inputs(tx: &Transaction<'_>) -> Result<()> {
 pub(crate) const SCHEMA_VERSION: i64 = BASELINE + MIGRATIONS.len() as i64;
 
 pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {
-    apply(tx, MIGRATIONS)
+    apply(tx, MIGRATIONS)?;
+    // Independent attribution tables leave all predecessor read/write contracts
+    // intact. The matching previous Server can reopen this DB on rollback.
+    router_signatures(tx)
 }
 
 fn apply(tx: &Transaction<'_>, migrations: &[Migration]) -> Result<()> {

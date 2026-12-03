@@ -1,3 +1,4 @@
+import { AgentPreviewName } from "./AgentPreviewName";
 import { addActivityRange } from "./activityRanges";
 import { IssueActivityRow, routineActivity } from "./IssueActivityRow";
 import { RunProgress } from "./RunProgress";
@@ -455,6 +456,15 @@ function MessageHeading({
               name={detail.author}
               link={detail.agent_link}
               preview={detail.agent_preview}
+            />
+          ) : message.router_signature ? (
+            <AgentPreviewName
+              name={message.router_signature.name}
+              href="/agents?selected=router"
+              preview={{
+                kind: "router_turn",
+                source: message.router_signature.config,
+              }}
             />
           ) : message.author === "discussion" ? (
             "讨论助手"

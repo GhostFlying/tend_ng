@@ -105,3 +105,10 @@ Agents 页由 `GET /api/v1/agents` 同时读取目录和实际 Agent。筛选使
 内置默认类别的适用范围写在各自默认 description 中。常规实施类别承接未匹配更具体实施说明的直接交付；经济实施类别承接复用已有模式且位置、做法和验收均明确的小改动。部署自定义、停用或替换类别后，相应决策只使用运行时目录提供的 ID 和 description，公共提示不写死本部署的档位口径。没有目标使用比例。小追加沿原 Task 和 session 推进。只有新增工作有独立验收边界且当前档不合适时，才由顶层 Work Owner 决定是否创建新子委派，并在 `tend_delegate_work` 的 `additional_work_reason` 说明难点及验收。普通拆分不加标记，子 Work Agent 可向上级报告新难点。原 Task 不因追加自动换档、换 Agent 或另开会话。
 
 Agents 的「追加后重新委派」是独立的领取指标。Server 从原 Run、原已领取 Work assignment 和带追加理由的普通子派发确定来源，只在实际接手的原子 Task 获得 Work 领取时记一次。拒领、尚未领取、普通拆分、独立复审、重送和续 Run 不产生额外记录。历史无可信标记不补计。该指标不改变原 Router / Owner 首派统计。下钻使用领取时间和独立序列上界，可打开原 Issue 和接手 Issue。同档不算上调，经济、常规和复杂约定 ID 可比较，其他跨 ID 的档位顺序显示未知。CLI 使用 `tend agent implementation-usage --source additional` 查询明细。
+
+
+### 主 Router 的本机启动定义
+
+Server 以 `--router-config` 指定本机文件，Router 以其中的 `router.app_server` 选择 `app_servers`；Runner 的 Agent 继续从 Runner 配置作同样选择。两端共用启动定义的解析与相对路径规则，各自保管凭据。主 Chat 在原生配置捕获与 thread 准备成功后发布目录身份，启动期间无已接受配置时 `router` 为空。SIGHUP 验证期间继续显示上次接受的身份。后台 provider、模型与 effort 可以在多个 launcher 间相同。原生 thread 沿原配置兼容指纹接续。
+
+主 Chat 的原生回复及 Router 主动进展、受理回执携带该 attempt 的公开署名。悬停显示本轮选择的 ID、模型和 effort；点击进入当前目录。在途旧回合和恢复后补写的回复保留原来源。没有当轮来源的历史消息保留已有署名。Issue 时间线的具名 Router 派发仍按 #285 查看现行定义。[部署说明](router-ark-cutover.md)

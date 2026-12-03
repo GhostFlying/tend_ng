@@ -6,8 +6,14 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 // The caller owns the dispatch or relay transaction and its replay identity.
 // A committed acceptance does not imply a Runner claimed the work.
-pub(super) fn accept_work(db: &Connection, source: &str, issue: &str, text: &str) -> Result<()> {
-    if let Some((seq, reply)) = insert_reply(db, source, text)? {
+pub(super) fn accept_work(
+    db: &Connection,
+    attempt: &str,
+    source: &str,
+    issue: &str,
+    text: &str,
+) -> Result<()> {
+    if let Some((seq, reply)) = insert_reply(db, attempt, source, text)? {
         db.execute(
             "INSERT INTO router_chat_feedback(message_seq, issue_id) VALUES (?1, ?2)",
             params![seq, issue],
@@ -17,8 +23,13 @@ pub(super) fn accept_work(db: &Connection, source: &str, issue: &str, text: &str
     Ok(())
 }
 
-fn insert_reply(db: &Connection, source: &str, text: &str) -> Result<Option<(i64, String)>> {
-    Ok(db
+fn insert_reply(
+    db: &Connection,
+    attempt: &str,
+    source: &str,
+    text: &str,
+) -> Result<Option<(i64, String)>> {
+    let reply = db
         .query_row(
             "INSERT INTO chat_messages(id, chat_id, text, reply_to)
              SELECT ?2, chat_id, ?3, id FROM chat_messages WHERE id=?1 AND chat_id='main'
@@ -26,7 +37,11 @@ fn insert_reply(db: &Connection, source: &str, text: &str) -> Result<Option<(i64
             params![source, protocol::new_id(), text],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?)
+        .optional()?;
+    if let Some((_, id)) = &reply {
+        db.execute("INSERT INTO router_message_authors(message,attempt) SELECT ?1,attempt FROM router_attempt_profiles WHERE attempt=?2", params![id, attempt])?;
+    }
+    Ok(reply)
 }
 
 impl Store {
@@ -80,7 +95,7 @@ impl Store {
         {
             return Ok(Some(Receipt { message_id }));
         }
-        let Some((seq, message_id)) = insert_reply(&tx, &source, text)? else {
+        let Some((seq, message_id)) = insert_reply(&tx, attempt, &source, text)? else {
             return Ok(None);
         };
         tx.execute(

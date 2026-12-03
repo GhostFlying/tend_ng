@@ -91,6 +91,10 @@ impl Config {
         &self.owner_open_id
     }
 
+    pub fn private_paths(&self) -> Option<[PathBuf; 2]> {
+        self.agent.as_ref().map(agent::Config::private_paths)
+    }
+
     pub fn private_home(&self) -> Option<&Path> {
         self.agent.as_ref().map(agent::Config::private_home)
     }

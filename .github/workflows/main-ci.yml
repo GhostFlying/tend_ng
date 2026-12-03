@@ -127,8 +127,9 @@ jobs:
         run: |
           python3 -B tests/e2e/resources.py target/release/tend-server target/release/tend target/release/tend-runner
           python3 -B tests/e2e/named_agent_links.py target/release/tend-server
-          python3 -B tests/e2e/router_launcher.py target/release/tend-server
           cargo test --release --locked -p tend-server store::agent_links
+      - name: Check named Router launchers, reload and historical signatures
+        run: python3 -B tests/e2e/router_launcher.py target/release/tend-server
       - name: Check terminal workspace Cargo retention
         run: |
           cargo test --release --locked -p tend-server workspace_retention

@@ -47,7 +47,7 @@ def exercise(args, root):
             TESTS / "fixtures/direct_owner_app_server.py", root,
         ], env=env, stderr=log)
         try:
-            with server(args.legacy_server, root, env, listen=address):
+            with server(args.legacy_server, root, env, listen=address, legacy_server=True):
                 [registered] = wait_for(lambda: cli("runner", "list"), bool)
                 assert registered["protocol"] == 2
                 receipt = cli("chat", "send", "main", "Check stage support across a Server upgrade.")

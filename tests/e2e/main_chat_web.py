@@ -122,10 +122,10 @@ def assert_http(address, root, dist):
 
 
 @contextmanager
-def instance(binary, dist, root):
+def instance(binary, dist, root, *, legacy=False):
     root.mkdir()
     env = {**os.environ, "TEND_TOKEN": TOKEN, "CODEX_HOME": str(root / "codex"), "PYTHONDONTWRITEBYTECODE": "1"}
-    with server(binary, root, env, web_dir=dist) as address:
+    with server(binary, root, env, web_dir=dist, legacy_server=legacy) as address:
         seed(root)
         yield address
 
@@ -160,7 +160,7 @@ def main():
                        "TEND_SCREENSHOTS": str(args.screenshots), "TEND_FIXTURE_ROOT": str(root / "new")}
                 command = [args.node, WEB / "tests/main-chat-web.mjs"]
                 if args.baseline_server and args.baseline_dist:
-                    with instance(args.baseline_server, args.baseline_dist, root / "old") as baseline:
+                    with instance(args.baseline_server, args.baseline_dist, root / "old", legacy=True) as baseline:
                         subprocess.run(command, env={**env, "TEND_BASELINE_URL": f"http://{baseline}"},
                                        check=True, timeout=100)
                 else:

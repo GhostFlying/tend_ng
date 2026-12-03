@@ -137,7 +137,7 @@ def main():
             instances = {r["profile"]["runner_id"]: r for r in roster}
             assert {rid for rid, r in instances.items() if r["online"]} == {"current-runner", "previous-runner", "idle-runner"}
             directory = cli("agent", "list")
-            assert directory["router"] == {"id": "router", "model": None, "reasoning_effort": None}
+            assert directory["router"] == {"id": "router", "app_server": "default", "model": "fixture-model", "reasoning_effort": "low"}
             assert directory["runners"] == roster and directory["activity"] == []
             assert directory["categories"] == cli("agent", "categories")["categories"]
             assert next(row for row in directory["categories"] if row["id"] == DYNAMIC_CATEGORY["id"]) == DYNAMIC_CATEGORY

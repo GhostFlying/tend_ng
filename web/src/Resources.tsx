@@ -85,7 +85,9 @@ function entries(data: AgentDirectory): Entry[] {
         )?.running ?? 0,
     })),
   );
-  const all: Entry[] = [{ key: "router", agent: data.router }, ...work];
+  const all: Entry[] = data.router
+    ? [{ key: "router", agent: data.router }, ...work]
+    : work;
   const busy = (entry: Entry) =>
     Number(!!entry.runner?.online && (entry.running ?? 0) > 0);
   return all.sort((a, b) => busy(b) - busy(a));

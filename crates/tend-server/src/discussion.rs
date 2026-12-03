@@ -55,6 +55,7 @@ pub struct Service {
     group_gateway: Option<crate::feishu::group_discussion::Gateway>,
     settings: Option<Settings>,
     protected: Vec<PathBuf>,
+    router_homes: Vec<PathBuf>,
     artifact_root: PathBuf,
     github: OsString,
     auth: String,
@@ -167,6 +168,7 @@ impl Service {
             group_gateway: None,
             settings,
             protected,
+            router_homes: Vec::new(),
             artifact_root,
             github,
             auth,
@@ -200,6 +202,40 @@ impl Service {
         );
         self.protected.push(profile.canonicalize()?);
         self.group_gateway = Some(gateway);
+        Ok(())
+    }
+
+    // Native Discussion turns can retain a read grant across a Router reload.
+    // Reserve all declared launcher homes before serving Discussion requests.
+    pub(crate) fn protect_router_homes(
+        &mut self,
+        selected: &Path,
+        homes: &[PathBuf],
+    ) -> Result<()> {
+        let Some(settings) = &self.settings else {
+            return Ok(());
+        };
+        for path in homes
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(std::iter::once(selected))
+        {
+            let path = codex_app::service_home_path(path)?;
+            ensure!(
+                disjoint(&path, &settings.codex_home) && disjoint(&path, &settings.cwd),
+                "Router home must be separate from Discussion home and cwd"
+            );
+            self.protected.push(path.clone());
+            self.router_homes.push(path);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_router_home(&self, home: &Path) -> Result<()> {
+        ensure!(
+            self.settings.is_none() || self.router_homes.iter().any(|p| home.starts_with(p)),
+            "restart Server to reserve a new private Router home for Discussion"
+        );
         Ok(())
     }
 
@@ -574,6 +610,7 @@ impl Service {
             &process,
             metering_source,
             client.work_rollout(&thread),
+            None,
         )?;
         let turn = client.run_metered_turn(
             TurnInput {
@@ -668,6 +705,7 @@ impl Service {
             &client.process_identity()?,
             crate::store::agent_metering::Source::HandoffReceiver,
             client.work_rollout(&thread),
+            None,
         )?;
         let turn = client.run_metered_turn(
             TurnInput {

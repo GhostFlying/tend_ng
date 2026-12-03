@@ -96,12 +96,14 @@ export type AgentCategory = {
 
 export type AgentDirectory = {
   categories?: AgentCategory[];
-  router: Pick<
-    AgentProfile,
-    "id" | "app_server" | "model" | "reasoning_effort"
-  > & {
-    name?: string;
-  };
+  router:
+    | null
+    | (Pick<
+        AgentProfile,
+        "id" | "app_server" | "model" | "reasoning_effort"
+      > & {
+        name?: string;
+      });
   source_assignment?: AgentAssignmentSnapshot;
   runners: RunnerInstance[];
   activity: {
@@ -296,6 +298,7 @@ export type NotificationPage = {
 };
 
 export type Message = {
+  router_signature?: { name: string; config: AgentPreviewConfig };
   channel_origin?: string | null;
   id: string;
   text: string;
