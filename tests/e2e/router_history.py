@@ -39,13 +39,12 @@ def exercise(args, root, tg):
     def message_id(text):
         return eventually(lambda: sql("SELECT id FROM chat_messages WHERE text=?",text))[0][0]
     def reload(config):
-        logs.write_text("")
+        start = logs.stat().st_size
         settings.write_text(json.dumps(config))
         os.kill(int(pid.read_text()),signal.SIGHUP)
         # The server writes this line only after accepting/rejecting the candidate.
         expected = "Main Router configuration reloaded" if config else "Main Router reload failed"
-        wait_for(lambda: expected in logs.read_text(), bool)
-        logs.write_text("")
+        wait_for(lambda: expected.encode() in logs.read_bytes()[start:], bool)
     (root/"legacy-phase").touch()
     case = json.loads((FIXTURES/"router_feedback.json").read_text())
     with server(args.baseline_server or args.server,root,env,**opts) as addr:
@@ -115,8 +114,33 @@ def exercise(args, root, tg):
         assert after_prompt != after_reload
         assert json.loads((root/f"launch-{after_prompt}.json").read_text())["baseInstructions"] == "Frozen base prompt v2"
         base.write_text("Frozen base prompt v2")
-    with server(args.server,root,env,**opts) as addr:
+    with server(args.server,root,env,**opts,log_file=logs) as addr:
         assert settled(send(sample.FILLER+"等效重启")) == after_prompt
+        tool = {"name":"lookup","description":"Read an original","inputSchema":{"type":"object"}}
+        tool_file = root/"tool-contract.json"
+        tool_file.write_text(json.dumps(tool))
+        config["mcp_servers"] = {"fixture-mcp":{}}
+        reload(config)
+        tool_v1 = settled(send(sample.FILLER+"工具上线"))
+        tool["description"] = "Read an original with its channel"
+        tool_file.write_text(json.dumps(tool))
+        reload(config)
+        tool_v2 = settled(send(sample.FILLER+"只改工具契约"))
+        assert after_prompt != tool_v1 != tool_v2
+        for marker in ("dispatch-held","release-dispatch"):
+            (root/marker).unlink()
+        interrupted = send(case["dispatch_request"])
+        eventually((root/"dispatch-held").exists)
+    (root/"release-dispatch").touch()
+    settings.write_text(json.dumps({**config,"sqlite_home":str(root/"other-store")}))
+    with server(args.server,root,env,**opts,log_file=logs) as addr:
+        wait_for(lambda: "cannot reconcile this attempt on a different Router backend" in logs.read_text(), bool)
+        assert sql("""SELECT a.number FROM router_attempts a JOIN router_inputs i ON i.seq=a.seq
+                    JOIN chat_messages m ON m.seq=i.message_seq WHERE m.id=?""",interrupted) == [(1,)]
+        reload(config)
+        settled(interrupted)
+        assert sql("SELECT count(*) FROM issues") == [(3,)]
+
 
 
 if __name__ == "__main__":

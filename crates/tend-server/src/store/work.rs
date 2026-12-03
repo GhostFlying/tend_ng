@@ -149,6 +149,30 @@ impl Store {
             return Ok(Some(receipt(&tx, &operation)?));
         }
 
+        if attempt_number > 1 {
+            let mut stmt = tx.prepare(
+                "SELECT d.operation_id FROM router_attempts a JOIN router_inputs i ON i.seq=a.seq
+                 JOIN router_dispatches d ON d.attempt_id=a.id
+                 WHERE i.chat_id='main' AND i.seq=?1 AND a.number<?2",
+            )?;
+            let prior = stmt
+                .query_map(params![input_seq, attempt_number], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+            if !prior.is_empty() {
+                let acknowledged = call
+                    .arguments
+                    .get("remaining_after")
+                    .cloned()
+                    .and_then(|ids| {
+                        serde_json::from_value::<std::collections::BTreeSet<String>>(ids).ok()
+                    });
+                if acknowledged.as_ref() != Some(&prior) {
+                    return Ok(None);
+                }
+            }
+        }
         if record_only {
             // A backlog record has no Task yet. Check enablement on explicit start.
             protocol::admitted_agent_category(

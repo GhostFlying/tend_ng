@@ -12,6 +12,7 @@ protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url = "2.5"
+sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

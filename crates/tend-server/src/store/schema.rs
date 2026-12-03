@@ -8,7 +8,7 @@ const MIGRATIONS: &[Migration] = &[super::reports::migrate_investigations, route
 
 fn router_session_bindings(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("CREATE TABLE router_session_bindings (
-        thread_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, home TEXT NOT NULL
+        thread_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, home TEXT NOT NULL, backend TEXT NOT NULL
     )")?;
     Ok(())
 }
