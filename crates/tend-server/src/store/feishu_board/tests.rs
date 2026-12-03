@@ -628,7 +628,10 @@ fn delayed_names_honor_rule_release_and_newer_samples() -> Result<()> {
 #[test]
 fn repeated_failure_retries_inputs_individually_and_keeps_success_receipts() -> Result<()> {
     let mut store = db()?;
-    for (n, id) in ["om_bad", "om_good"].into_iter().enumerate() {
+    for (n, id) in ["om_bad", "om_good", "om_bad", "om_good"]
+        .into_iter()
+        .enumerate()
+    {
         store.board_observe(
             OWNER,
             CHAT,
@@ -649,22 +652,32 @@ fn repeated_failure_retries_inputs_individually_and_keeps_success_receipts() -> 
     let retry = store.board_claim(OWNER, 422)?.unwrap();
     assert_eq!(batch.triggers, retry.triggers);
     fail(&mut store, &retry, 422)?;
+    let bad = store.board_claim(OWNER, 422)?.unwrap();
+    assert_eq!(bad.triggers, ["om_bad"]);
+    fail(&mut store, &bad, 422)?;
+    let good = store.board_claim(OWNER, 423)?.unwrap();
+    assert_eq!(good.triggers, ["om_good"]);
+    let versions: i64 = store.db.query_row(
+        "SELECT count(DISTINCT version_key) FROM feishu_board_inputs WHERE run_id=?1 AND state='running'",
+        [&good.id], |r| r.get(0),
+    )?;
+    assert_eq!(versions, 2);
+    store.board_finish(&good, &[], &[])?;
     let next = store.board_claim(OWNER, 423)?.unwrap();
     assert_eq!(next.triggers, ["om_later"]);
     assert!(next.previous_error.is_none());
     store.board_finish(&next, &[change(&later, 0)], std::slice::from_ref(&later))?;
     let page = store.board_detail(false, OWNER, CHAT, None, 10)?.unwrap();
     assert_eq!(page["error"], "board_answer_schema");
+    store.board_recover(OWNER, 700)?;
     assert!(store.board_claim(OWNER, 721)?.is_none());
-    let bad = store.board_claim(OWNER, 722)?.unwrap();
-    assert_eq!(bad.triggers, ["om_bad"]);
-    fail(&mut store, &bad, 722)?;
-    let good = store.board_claim(OWNER, 723)?.unwrap();
-    assert_eq!(good.triggers, ["om_good"]);
-    store.board_finish(&good, &[], &[])?;
-    store.board_recover(OWNER, 900)?;
-    let last = store.board_claim(OWNER, 1022)?.unwrap();
+    let last = store.board_claim(OWNER, 722)?.unwrap();
     assert_eq!(last.task_id, batch.task_id);
+    let versions: i64 = store.db.query_row(
+        "SELECT count(DISTINCT version_key) FROM feishu_board_inputs WHERE run_id=?1 AND state='running'",
+        [&last.id], |r| r.get(0),
+    )?;
+    assert_eq!(versions, 2);
     assert_eq!(last.triggers, ["om_bad"]);
     assert_eq!(last.previous_error.as_deref(), Some("board_answer_schema"));
     store.board_finish(&last, &[], &[])?;
