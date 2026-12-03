@@ -185,7 +185,7 @@ mod tests {
     fn ambiguous_first_block_waits_for_its_original_channel_receipt() -> Result<()> {
         let root = super::super::feishu_usage::tests::TempDir::new()?;
         let path = root.0.join("channels.sqlite");
-        let mut store = Store::initialize(&path)?;
+        let mut store = Store::test_fixture(&path)?;
         let binding = "telegram:fixture";
         store.configure_main_channels(&[("telegram", binding.into())])?;
         store.accept_from_client(

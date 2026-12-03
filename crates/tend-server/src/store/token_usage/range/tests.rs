@@ -58,7 +58,7 @@ fn row<'a>(page: &'a Value, collection: &str, field: &str, key: &str) -> &'a Val
 #[test]
 fn date_range_reports_request_totals_sources_prices_tree_and_legacy_gaps() -> Result<()> {
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "root", None)?;
     issue(&store.db, "child", Some("root"))?;
@@ -255,7 +255,7 @@ fn overlapping_keys_keep_issue_ownership_and_one_effective_time() -> Result<()> 
             (None, time(false, true), false, None),
         ] {
             let fixture = Fixture::new()?;
-            let mut store = Store::initialize(&fixture.file())?;
+            let mut store = Store::test_fixture(&fixture.file())?;
             base(&store.db)?;
             issue(&store.db, "root", None)?;
             issue(&store.db, "child", Some("root"))?;
@@ -386,7 +386,7 @@ fn overlapping_keys_keep_issue_ownership_and_one_effective_time() -> Result<()> 
 #[test]
 fn sql_plans_seek_on_the_time_and_issue_indexes() -> Result<()> {
     let fixture = Fixture::new()?;
-    let store = Store::initialize(&fixture.file())?;
+    let store = Store::test_fixture(&fixture.file())?;
     let explain = |sql: &str, params| -> Result<String> {
         let mut query = store.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
         let lines = query
@@ -530,7 +530,7 @@ fn branch_lookup_steps_do_not_grow_with_unrelated_or_out_of_window_overlaps() ->
     use rusqlite::StatementStatus::VmStep;
 
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "root", None)?;
     for issue_id in ["target", "unrelated"] {

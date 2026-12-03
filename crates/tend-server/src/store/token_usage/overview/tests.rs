@@ -114,7 +114,7 @@ fn global_counts_direct_contributions_exactly_once_and_seeds_from_existing_rollu
 #[test]
 fn keyset_pages_roots_and_direct_children_with_indexed_bounds() -> Result<()> {
     let file = Fixture::new()?;
-    let store = Store::initialize(&file.file())?;
+    let store = Store::test_fixture(&file.file())?;
     base(&store.db)?;
     store.db.execute("INSERT INTO chat_messages (seq, id, chat_id, text) VALUES (2, 'new-source', 'fixture', 'New')", [])?;
     for n in 0..70 {
@@ -214,7 +214,7 @@ fn dated_page(
 fn finite_pages_are_filled_with_matches_and_continue_from_last_returned_key() -> Result<()> {
     use protocol::{RequestOccurrence, TokenRange};
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "z-parent", None)?;
     // The two levels reuse the same source_seq, testing the Issue ID tie-break.
@@ -297,7 +297,7 @@ fn finite_ranges_keep_matching_paths_and_requests_without_tokens_or_price() -> R
     use crate::store::token_usage::system::{self, Source};
     use protocol::{RequestOccurrence, TokenCounts, TokenRange};
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     for (id, parent) in [
         ("root", None),

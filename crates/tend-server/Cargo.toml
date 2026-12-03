@@ -25,3 +25,6 @@ url = "2.5"
 linkify = "0.10"
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
+
+[dev-dependencies]
+rusqlite = { workspace = true, features = ["backup", "functions"] }

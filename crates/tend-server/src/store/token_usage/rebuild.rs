@@ -679,7 +679,7 @@ mod tests {
     #[test]
     fn scoped_rebuild_copies_unrelated_corrupt_tallies_without_decoding() -> Result<()> {
         let file = Fixture::new()?;
-        let mut writer = Store::initialize(&file.file())?;
+        let mut writer = Store::test_fixture(&file.file())?;
         base(&writer.db)?;
         issue(&writer.db, "left", None)?;
         issue(&writer.db, "right", None)?;
@@ -715,7 +715,7 @@ mod tests {
     #[test]
     fn catchup_commits_fanout_in_chunks_and_acks_only_after_all_shadow_rows() -> Result<()> {
         let file = Fixture::new()?;
-        let mut writer = Store::initialize(&file.file())?;
+        let mut writer = Store::test_fixture(&file.file())?;
         base(&writer.db)?;
         issue(&writer.db, "root", None)?;
         let mut runs = Vec::new();

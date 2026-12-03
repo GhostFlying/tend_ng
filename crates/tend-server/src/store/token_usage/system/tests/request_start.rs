@@ -76,7 +76,7 @@ fn feishu_request_start_needs_one_confirmed_request_and_loses_to_exact_evidence(
     use protocol::{RequestOccurrence, RequestStartSource::*};
 
     let file = Fixture::new()?;
-    let mut store = Store::initialize(&file.file())?;
+    let mut store = Store::test_fixture(&file.file())?;
     let process = codex_app::ProcessIdentity {
         pid: 11,
         started_at: "Mon Nov 23 15:59:59 2026".into(),

@@ -738,7 +738,7 @@ mod budget_tests {
 
     #[test]
     fn budget_is_frozen_and_released_monotonically_until_drain() -> Result<()> {
-        let mut store = Store::initialize(Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
         register(&store, "old", 3, false)?;
         let new = register(&store, "new", 5, true)?;
         register(&store, "third", 5, true)?;

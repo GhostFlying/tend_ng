@@ -5,7 +5,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 fn fixture(path: &Path) -> Result<Store> {
-    let store = Store::initialize(path)?;
+    let store = Store::test_fixture(path)?;
     store.db.execute_batch(
         "INSERT INTO chat_messages (seq, id, chat_id, text) VALUES (1, 'source', 'main', 'Request');
          INSERT INTO router_inputs (seq, message_seq, chat_id) VALUES (1, 1, 'main');
@@ -199,7 +199,9 @@ fn equal_load_rotates_across_reopen_and_ignores_pinned_assignments() -> Result<(
     let dir = TempDir(std::env::temp_dir().join(format!("tend-rotation-{}", protocol::new_id())));
     std::fs::create_dir(&dir.0)?;
     let db = dir.0.join("fixture.db");
+    const HEARTBEAT: i64 = 1_000;
     let mut store = fixture(&db)?;
+    store.set_test_now(HEARTBEAT)?;
     announce(&mut store, runner("a", 6, 6), 2)?;
     announce(&mut store, runner("b", 6, 6), 2)?;
     // Reconstruct a v34 fixture with intact runner registrations.
@@ -215,6 +217,7 @@ fn equal_load_rotates_across_reopen_and_ignores_pinned_assignments() -> Result<(
     )?;
     drop(store);
     let mut store = Store::initialize(&db)?;
+    store.set_test_now(HEARTBEAT + 1)?;
     for (call, expected) in [
         ("first", "a"),
         ("second", "b"),
@@ -238,6 +241,7 @@ fn equal_load_rotates_across_reopen_and_ignores_pinned_assignments() -> Result<(
             finish(&store, &pinned.task_id)?;
             drop(store);
             store = Store::initialize(&db)?;
+            store.set_test_now(HEARTBEAT + 2)?;
             // Refresh both profiles through the upsert path, retaining equal load.
             announce(&mut store, runner("a", 6, 5), 2)?;
             announce(&mut store, runner("b", 6, 5), 2)?;

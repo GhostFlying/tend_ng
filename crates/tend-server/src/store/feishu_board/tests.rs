@@ -4,7 +4,7 @@ use std::path::Path;
 const OWNER: &str = "ou_test";
 const CHAT: &str = "oc_test";
 fn db() -> Result<Store> {
-    let db = Store::initialize(Path::new(":memory:"))?;
+    let db = Store::test_fixture(Path::new(":memory:"))?;
     db.db
         .execute("UPDATE feishu_board_epoch SET cutover=100", [])?;
     db.db.execute(
@@ -418,7 +418,8 @@ fn individual_tracking_survives_reassessment_and_releases_the_last_wake() -> Res
 #[test]
 fn legacy_other_only_and_timed_mute_are_independent_of_archiving() -> Result<()> {
     let mut s = db()?;
-    let ts = crate::feishu::now();
+    let ts = 1_000;
+    s.set_test_now(ts)?;
     let ask = message("om_legacy", ts - 4);
     s.board_observe(OWNER, CHAT, "test", &ask, true, ts - 3)?;
     let first = s.board_claim(OWNER, ts - 2)?.unwrap();
@@ -441,21 +442,11 @@ fn legacy_other_only_and_timed_mute_are_independent_of_archiving() -> Result<()>
         CHAT
     );
     assert!(s.feishu_ignored_chats(OWNER)?.is_empty());
-    s.set_feishu_chat_ignored(OWNER, CHAT, true)?;
-    assert_eq!(s.board_list(false, OWNER, None, 4)?["boards"], json!([]));
-    s.set_feishu_chat_ignored(OWNER, CHAT, false)?;
-    assert!(s.board_list(true, OWNER, None, 4)?["boards"][0]["mute_until_ms"].is_number());
     s.board_observe(OWNER, CHAT, "test", &message("om_during", ts), true, ts + 1)?;
     assert!(s.board_claim(OWNER, ts + 3)?.is_none());
+    s.set_test_now(ts + 2)?;
     s.board_mute(OWNER, CHAT, None)?;
-    s.board_observe(
-        OWNER,
-        CHAT,
-        "test",
-        &message("om_during", ts - 1),
-        true,
-        ts + 4,
-    )?;
+    s.board_observe(OWNER, CHAT, "test", &message("om_during", ts), true, ts + 4)?;
     assert!(s.board_claim(OWNER, ts + 4)?.is_none());
     let mention = message("om_after", ts + 2);
     s.board_observe(OWNER, CHAT, "test", &mention, true, ts + 4)?;
@@ -463,33 +454,37 @@ fn legacy_other_only_and_timed_mute_are_independent_of_archiving() -> Result<()>
     s.board_mute(OWNER, CHAT, Some((ts + 3600) * 1000))?;
     assert!(!s.board_current(&active)?);
     assert!(s.board_finish(&active, &[], &[]).is_err());
-    // Set the persisted deadline in the past; expiry has no timer worker.
-    s.db.execute(
-        "UPDATE feishu_chat_rules SET mute_until_ms=?1",
-        [(ts - 1) * 1000],
-    )?;
+    let expiry = ts + 3600;
+    s.set_test_now(expiry - 1)?;
+    assert!(s.feishu_chat_rule(OWNER, CHAT)?.blocked);
+    s.set_test_now(expiry)?;
     assert!(!s.feishu_chat_rule(OWNER, CHAT)?.blocked);
     s.board_observe(
         OWNER,
         CHAT,
         "test",
-        &message("om_missed", ts - 2),
+        &message("om_missed", expiry - 1),
         true,
-        ts + 6,
+        expiry,
     )?;
-    assert!(s.board_claim(OWNER, ts + 7)?.is_none());
+    assert!(s.board_claim(OWNER, expiry)?.is_none());
     s.board_observe(
         OWNER,
         CHAT,
         "test",
-        &message("om_after_expiry", ts + 3),
+        &message("om_after_expiry", expiry),
         true,
-        ts + 6,
+        expiry,
     )?;
     assert_eq!(
-        s.board_claim(OWNER, ts + 7)?.unwrap().triggers,
+        s.board_claim(OWNER, expiry + 1)?.unwrap().triggers,
         vec!["om_after_expiry"]
     );
+    s.board_mute(OWNER, CHAT, Some((expiry + 3600) * 1000))?;
+    s.set_feishu_chat_ignored(OWNER, CHAT, true)?;
+    assert_eq!(s.board_list(false, OWNER, None, 4)?["boards"], json!([]));
+    s.set_feishu_chat_ignored(OWNER, CHAT, false)?;
+    assert!(s.board_list(true, OWNER, None, 4)?["boards"][0]["mute_until_ms"].is_number());
     Ok(())
 }
 

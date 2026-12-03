@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn runner_activity_uses_the_active_partial_index_not_run_history() -> Result<()> {
-        let store = crate::store::Store::initialize(Path::new(":memory:"))?;
+        let store = crate::store::Store::test_fixture(Path::new(":memory:"))?;
         let query = format!("EXPLAIN QUERY PLAN {CURRENT_RUNS}");
         let mut plan = store.db.prepare(&query)?;
         let lines = plan

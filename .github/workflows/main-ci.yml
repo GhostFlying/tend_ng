@@ -11,6 +11,19 @@ permissions:
   contents: read
 
 jobs:
+  workspace-tests:
+    name: Locked Rust workspace tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: rust:1.91.1-bookworm
+    env:
+      RUSTUP_TOOLCHAIN: 1.91.1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo test --workspace --locked
+
   rust:
     name: Rust release and protocol window
     runs-on: ubuntu-24.04
@@ -222,15 +235,17 @@ jobs:
   verify:
     name: Tend NG CI gate
     if: always()
-    needs: [rust, tsnet, web]
+    needs: [workspace-tests, rust, tsnet, web]
     runs-on: ubuntu-24.04
     steps:
       - name: Require all validation jobs to succeed
         env:
+          TEST_RESULT: ${{ needs.workspace-tests.result }}
           RUST_RESULT: ${{ needs.rust.result }}
           TSNET_RESULT: ${{ needs.tsnet.result }}
           WEB_RESULT: ${{ needs.web.result }}
         run: |
+          test "$TEST_RESULT" = success
           test "$RUST_RESULT" = success
           test "$TSNET_RESULT" = success
           test "$WEB_RESULT" = success
@@ -238,7 +253,7 @@ jobs:
   package:
     name: Package Linux deployment artifacts
     if: github.ref == 'refs/heads/main'
-    needs: [rust, tsnet, web]
+    needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -763,7 +763,7 @@ mod tests {
 
     #[test]
     fn failed_original_run_cannot_spawn_a_successor_for_an_issue_reply() -> Result<()> {
-        let mut store = Store::initialize(Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
         let tx = store.db.transaction()?;
         tx.execute_batch(
             r#"INSERT INTO chat_messages (seq, id, chat_id, text) VALUES

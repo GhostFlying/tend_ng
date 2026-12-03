@@ -441,7 +441,7 @@ mod tests {
 
     #[test]
     fn direct_report_waits_for_its_original_without_blocking_chat() -> Result<()> {
-        let mut store = Store::initialize(Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
         store.db.execute_batch(
             "INSERT INTO chat_messages(seq,id,chat_id,text) VALUES
                 (1,'original','main','Deliver the file'), (2,'unrelated','main','Continue chatting');
@@ -492,7 +492,7 @@ mod tests {
 
     #[test]
     fn issue_details_only_promote_proven_reports_and_keep_historical_sources() -> Result<()> {
-        let mut store = Store::initialize(Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
         store.db.execute_batch(
             "INSERT INTO chat_messages (seq, id, chat_id, text, operation_id) VALUES
                  (1, 'request', 'main', 'Plan and design', 'send'),
@@ -642,7 +642,7 @@ mod tests {
 
     #[test]
     fn issue_reports_keep_backfilled_versions_and_exclude_proposal_candidates() -> Result<()> {
-        let mut store = Store::initialize(Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
         store.db.execute_batch(
             "INSERT INTO chat_messages (seq, id, chat_id, text, operation_id) VALUES
                  (1, 'request', 'main', 'Review request', 'send');

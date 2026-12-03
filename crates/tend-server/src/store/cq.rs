@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn one_scope_distributes_once_to_each_recipient_and_discards_withdrawn_reads() -> Result<()> {
-        let mut store = Store::initialize(Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
         store.db.execute_batch(
             "INSERT INTO chat_messages(id,chat_id,text) VALUES ('source','main','test');
             INSERT INTO issues(id,source_seq,title,objective) VALUES ('a',1,'A',''),('b',1,'B','');

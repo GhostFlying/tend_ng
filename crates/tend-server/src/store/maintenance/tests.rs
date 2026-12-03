@@ -9,7 +9,7 @@ fn scan_case(store: &Store) -> Result<Case> {
 }
 
 fn store() -> Result<Store> {
-    Store::initialize(std::path::Path::new(":memory:"))
+    Store::test_fixture(std::path::Path::new(":memory:"))
 }
 
 #[test]

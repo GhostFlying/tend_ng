@@ -1008,7 +1008,7 @@ mod tests {
 
     #[test]
     fn handoff_source_checks_exact_user_identity_and_click_boundary() -> Result<()> {
-        let mut store = Store::initialize(std::path::Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(std::path::Path::new(":memory:"))?;
         let chat = new_discussion(&mut store, None)?;
         let other = new_discussion(&mut store, None)?;
         let raw = "  Implement just the fixture.\n Do not deploy.  ";
@@ -1081,7 +1081,7 @@ mod tests {
 
     #[test]
     fn complete_unicode_title_comes_only_from_first_prompt() -> Result<()> {
-        let mut store = Store::initialize(std::path::Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(std::path::Path::new(":memory:"))?;
         let chat = new_discussion(&mut store, None)?;
         assert_eq!(title(&store, &chat)?, UNTITLED_DISCUSSION);
         store.request_discussion_draft(&chat, "hidden", true, None)?;
@@ -1171,7 +1171,7 @@ mod tests {
     #[test]
     fn simultaneous_prompts_and_replays_use_acceptance_order() -> Result<()> {
         let workspace = TempDb::new()?;
-        let mut store = Store::initialize(&workspace.path)?;
+        let mut store = Store::test_fixture(&workspace.path)?;
         let chat = new_discussion(&mut store, None)?;
         let operations = [
             ("op-one", "First concurrent prompt"),
@@ -1305,7 +1305,7 @@ mod tests {
 
     #[test]
     fn archive_is_a_replayable_list_move_not_a_new_discussion() -> Result<()> {
-        let mut store = Store::initialize(std::path::Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(std::path::Path::new(":memory:"))?;
         let request = CreateDiscussion {
             operation_id: "create-discussion".into(),
             title: None,

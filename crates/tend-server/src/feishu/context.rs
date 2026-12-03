@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn direct_read_proves_same_chat_and_can_return_original_older_than_a_week() -> anyhow::Result<()>
     {
-        let store = Store::initialize(Path::new(":memory:"))?;
+        let store = Store::test_fixture(Path::new(":memory:"))?;
         let mut raw = json!({"message_id":"om_before","chat_id":"oc_a","create_time":"1710000000000","msg_type":"text","body":{"content":"{\"text\":\"测试应用只有 100 台\"}"}});
         let old = parse_exact(&store, &raw, "oc_a", 1000).unwrap();
         assert_eq!(old.text, "测试应用只有 100 台");

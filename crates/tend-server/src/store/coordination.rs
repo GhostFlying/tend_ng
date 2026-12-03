@@ -1520,7 +1520,7 @@ mod tests {
 
     #[test]
     fn offline_child_uses_locally_admitted_version_after_disable() -> Result<()> {
-        let store = Store::initialize(std::path::Path::new(":memory:"))?;
+        let store = Store::test_fixture(std::path::Path::new(":memory:"))?;
         let db = store.db;
         db.execute_batch(r#"
             INSERT INTO chat_messages (id, chat_id, text) VALUES ('source','main','Fixture');
@@ -1591,7 +1591,7 @@ mod tests {
 
     #[test]
     fn codebase_comment_batches_require_an_advertising_runner() -> Result<()> {
-        let store = Store::initialize(std::path::Path::new(":memory:"))?;
+        let store = Store::test_fixture(std::path::Path::new(":memory:"))?;
         let db = store.db;
         db.execute_batch(
             "INSERT INTO chat_messages (id, chat_id, text) VALUES ('source','main','Fixture');
@@ -1688,7 +1688,7 @@ mod tests {
 
     #[test]
     fn ordinary_window_is_fixed_atomic_and_cut_by_immediate_inputs() -> Result<()> {
-        let store = Store::initialize(std::path::Path::new(":memory:"))?;
+        let store = Store::test_fixture(std::path::Path::new(":memory:"))?;
         let db = store.db;
         db.execute_batch(
             "INSERT INTO chat_messages (id, chat_id, text) VALUES ('source', 'main', 'Fixture');

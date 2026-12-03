@@ -894,7 +894,7 @@ mod tests {
     fn claimed_album_restarts_as_one_unconfirmed_delivery() -> Result<()> {
         let root = super::super::feishu_usage::tests::TempDir::new()?;
         let path = root.0.join("channels.sqlite");
-        let mut store = Store::initialize(&path)?;
+        let mut store = Store::test_fixture(&path)?;
         let binding = "telegram:fixture";
         store.configure_main_channels(&[("telegram", binding.into())])?;
         let ids = (0..11)
@@ -969,7 +969,7 @@ mod tests {
     fn missing_external_receipt_does_not_duplicate_or_hold_later_messages() -> Result<()> {
         let root = super::super::feishu_usage::tests::TempDir::new()?;
         let path = root.0.join("channels.sqlite");
-        let mut store = Store::initialize(&path)?;
+        let mut store = Store::test_fixture(&path)?;
         let binding = "telegram:fixture";
         store.configure_main_channels(&[("telegram", binding.into())])?;
         for key in ["first", "second"] {
@@ -1033,7 +1033,7 @@ mod tests {
     #[test]
     fn restart_preserves_cursor_and_reenable_starts_a_fresh_window() -> Result<()> {
         let root = super::super::feishu_usage::tests::TempDir::new()?;
-        let mut store = Store::initialize(&root.0.join("channels.sqlite"))?;
+        let mut store = Store::test_fixture(&root.0.join("channels.sqlite"))?;
         let active = [("feishu", "feishu:fixture".to_owned())];
         store.configure_main_channels(&active)?;
         let event = Incoming {

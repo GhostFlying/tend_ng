@@ -777,7 +777,7 @@ mod tests {
     #[test]
     fn canonical_turns_cross_source_and_issue_keys_do_not_double_count() -> Result<()> {
         let file = Fixture::new()?;
-        let mut store = Store::initialize(&file.file())?;
+        let mut store = Store::test_fixture(&file.file())?;
         base(&store.db)?;
         issue(&store.db, "issue", None)?;
         assignment(&store.db, "task", "issue", "runner")?;
@@ -1012,7 +1012,7 @@ mod tests {
     #[test]
     fn conflicting_values_leave_one_identity_with_unknown_usage() -> Result<()> {
         let file = Fixture::new()?;
-        let store = Store::initialize(&file.file())?;
+        let store = Store::test_fixture(&file.file())?;
         attempt(&store, "a", Source::Feishu, "thread", "turn")?;
         for value in [Some(0), Some(500), Some(0), None] {
             store.record_agent_response("a", "thread", "turn", response("one", value));
@@ -1182,7 +1182,7 @@ mod tests {
     fn feishu_native_turn_model_supersedes_launch_selection_in_both_arrival_orders() -> Result<()> {
         for live_first in [true, false] {
             let file = Fixture::new()?;
-            let mut store = Store::initialize(&file.file())?;
+            let mut store = Store::test_fixture(&file.file())?;
             let home = file.file().with_file_name("feishu");
             let sessions = home.join("sessions");
             std::fs::create_dir_all(&sessions)?;
@@ -1304,7 +1304,7 @@ mod tests {
     fn shared_request_uses_compatible_model_in_both_arrival_orders_and_rebuild() -> Result<()> {
         for agent_first in [true, false] {
             let file = Fixture::new()?;
-            let mut store = Store::initialize(&file.file())?;
+            let mut store = Store::test_fixture(&file.file())?;
             base(&store.db)?;
             issue(&store.db, "root", None)?;
             issue(&store.db, "issue", Some("root"))?;
@@ -1399,7 +1399,7 @@ mod tests {
     #[test]
     fn native_server_rescan_replaces_only_a_reproduced_legacy_placeholder() -> Result<()> {
         let file = Fixture::new()?;
-        let store = Store::initialize(&file.file())?;
+        let store = Store::test_fixture(&file.file())?;
         attempt(&store, "a", Source::Router, "thread", "turn")?;
         let rescan = |model| {
             let counts =

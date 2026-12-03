@@ -440,7 +440,7 @@ mod tests {
     }
     #[test]
     fn report_revision_cannot_claim_an_earlier_reply_while_publication_is_pending() -> Result<()> {
-        let mut store = Store::initialize(std::path::Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(std::path::Path::new(":memory:"))?;
         store.db.execute_batch(
             "INSERT INTO chat_messages (seq, id, chat_id, text, operation_id) VALUES
                  (1, 'request', 'main', 'Synthetic request', 'send');

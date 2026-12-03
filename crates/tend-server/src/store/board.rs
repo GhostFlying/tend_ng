@@ -565,7 +565,7 @@ mod tests {
 
     #[test]
     fn issue_overview_keeps_the_last_accepted_owner_without_a_run() -> Result<()> {
-        let store = Store::initialize(Path::new(":memory:"))?;
+        let store = Store::test_fixture(Path::new(":memory:"))?;
         store.db.execute_batch(
             r#"INSERT INTO chat_messages (id, chat_id, text) VALUES ('source', 'main', 'Fixture');
                INSERT INTO issues (id, source_seq, title, objective, parent_issue_id) VALUES

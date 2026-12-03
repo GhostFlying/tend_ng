@@ -1259,7 +1259,7 @@ mod tests {
 
     #[test]
     fn takeover_is_atomic_with_accepted_receipt_and_replay_is_idempotent() -> Result<()> {
-        let mut store = Store::initialize(Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
         store.db.execute_batch(
             r#"INSERT INTO chat_messages (seq,id,chat_id,text) VALUES (1,'source','main','Request');
                INSERT INTO issues (id,source_seq,title,objective) VALUES ('issue',1,'Test issue','Test objective');

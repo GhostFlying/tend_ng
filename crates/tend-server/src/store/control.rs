@@ -471,7 +471,7 @@ mod tests {
 
     #[test]
     fn unstarted_bound_review_only_wakes_its_direct_author_with_the_review_result() -> Result<()> {
-        let store = Store::initialize(std::path::Path::new(":memory:"))?;
+        let store = Store::test_fixture(std::path::Path::new(":memory:"))?;
         store.db.execute_batch(
             "INSERT INTO chat_messages(seq,id,chat_id,text) VALUES (1,'source','main','Review');
              INSERT INTO runners(id,host_id,profile,last_seen) VALUES ('runner','host','{}',0);
