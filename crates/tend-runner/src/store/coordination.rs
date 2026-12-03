@@ -774,10 +774,7 @@ impl Store {
         // A replacement native turn can rephrase the review or supply a new call ID.
         // Keep this identity local to admission: the Server already reconciles the
         // returned operation ID and publishes it after the referenced report.
-        if let WorkAction::AskStageAttention {
-            report_id,
-            request: question,
-        } = &operation.action
+        if let WorkAction::AskStageAttention { report_id, .. } = &operation.action
             && call.arguments["report_review"] == true
             && let Some(original) = tx
                 .query_row(
@@ -785,10 +782,9 @@ impl Store {
                  JOIN received_assignments a ON a.id=o.assignment_id
                  WHERE a.task_id=?1 AND o.operation->>'$.action.kind'='ask_stage_attention'
                    AND o.operation->>'$.action.report_id'=?2
-                   AND o.operation->>'$.action.request.reply_to' IS ?3
                    AND json_extract(o.request, '$[1].report_review')=1
                  ORDER BY o.rowid LIMIT 1",
-                    params![run.assignment.task_id, report_id, question.reply_to],
+                    params![run.assignment.task_id, report_id],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?
@@ -1337,8 +1333,7 @@ mod feishu_group_tests {
         Ok(())
     }
 
-    #[test]
-    fn claimed_turn_gates_and_replays_offline_group_operations() -> Result<()> {
+    fn claimed_owner() -> Result<(std::path::PathBuf, Config, Store, LocalRun)> {
         let root = std::env::temp_dir().join(protocol::new_id());
         std::fs::create_dir(&root)?;
         let path = root.join("runner.json");
@@ -1357,7 +1352,7 @@ mod feishu_group_tests {
             codex_home: None,
         };
         let config = Config::load(&path, &db_path, launcher, None)?;
-        let mut store = Store::open(&db_path, &config)?;
+        let store = Store::open(&db_path, &config)?;
         let contract = json!({
             "placement":{"assignment_id":"assignment","host_id":"test-host","runner_id":"test-runner",
                 "agent":{"id":"Pine","category":"implementation","revision":"v1"}},
@@ -1375,6 +1370,54 @@ mod feishu_group_tests {
             [],
         )?;
         let run = store.load_run("run")?;
+        Ok((root, config, store, run))
+    }
+
+    #[test]
+    fn report_review_retry_inherits_the_original_reply_destination() -> Result<()> {
+        let (root, config, mut store, run) = claimed_owner()?;
+        let features = serde_json::from_value(json!({
+            "assignments":[], "confirmed_receipts":[], "review_group_replies":true
+        }))?;
+        store.apply_sync(&config, features, true)?;
+        let input =
+            json!({"message":{"id":"comment","issue_id":"issue","feishu_review_source":{}}});
+        store.0.execute(
+            "INSERT INTO local_issue_inputs(id,assignment_id,child_issue_id,payload)
+             VALUES ('input','assignment','issue',?1)",
+            [input.to_string()],
+        )?;
+        let mut call = ToolCall {
+            call_id: "report".into(),
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            namespace: None,
+            tool: "tend_report_result".into(),
+            arguments: json!({"summary":"Investigation evidence", "reply_to":"comment"}),
+        };
+        let mut accept = |call: &ToolCall| -> Result<WorkOperation> {
+            Ok(store
+                .accept_operation(&run, call, &config, |id| {
+                    tools::action(&run, call, Path::new("."), Path::new("."), id, false, true)
+                })?
+                .expect("expected an accepted operation"))
+        };
+        let report = accept(&call)?;
+        call.call_id = "first".into();
+        call.tool = "tend_request_attention".into();
+        call.arguments = json!({"after_report_id":report.operation_id, "report_review":true,
+                                "reply_to":"comment", "question":"Accept the report?"});
+        let first = accept(&call)?;
+        call.call_id = "retry".into();
+        call.arguments.as_object_mut().unwrap().remove("reply_to");
+        assert_eq!(accept(&call)?, first);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn claimed_turn_gates_and_replays_offline_group_operations() -> Result<()> {
+        let (root, config, mut store, run) = claimed_owner()?;
         let mut call = ToolCall {
             call_id: "call".into(),
             thread_id: "thread".into(),
