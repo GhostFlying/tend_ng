@@ -386,12 +386,47 @@ fn verify_guarded_context_drift(
     store: &mut Store,
     runtime: &Runtime,
     run: &LocalRun,
-    launch: &AppServer,
+    fallback_launch: &AppServer,
     cwd: &Path,
     model: Option<&str>,
     thread: &str,
 ) -> Result<()> {
-    let mut app = match client(runtime, cwd, Some(launch)) {
+    let Some(source) = store.guarded_native_source(run, thread)? else {
+        eprintln!(
+            "Task {} cannot verify the source of guarded native thread {thread}; keeping the resume guard",
+            run.assignment.task_id
+        );
+        return store.retry_resume(&run.id);
+    };
+    let identity = (|| {
+        anyhow::ensure!(
+            source.execution.host_id == run.assignment.placement.host_id,
+            "original native thread belongs to another Host"
+        );
+        anyhow::ensure!(
+            workspace::stamp(cwd)? == source.execution.workspace,
+            "original native thread workspace identity changed"
+        );
+        let home = codex_app::validate_home(&source.execution.codex_home.path)?;
+        anyhow::ensure!(
+            workspace::stamp(&home)? == source.execution.codex_home,
+            "original native thread Codex home identity changed"
+        );
+        Ok::<_, anyhow::Error>(home)
+    })();
+    let home = match identity {
+        Ok(home) => home,
+        Err(error) => {
+            eprintln!(
+                "Task {} cannot verify the source of guarded native thread {thread}: {error:#}; keeping the resume guard",
+                run.assignment.task_id
+            );
+            return store.retry_resume(&run.id);
+        }
+    };
+    let mut launch = source.app_server.unwrap_or_else(|| fallback_launch.clone());
+    launch.codex_home = Some(home.clone());
+    let mut app = match client(runtime, cwd, Some(&launch)) {
         Ok(app) => app,
         Err(error) => {
             eprintln!(
@@ -417,11 +452,22 @@ fn verify_guarded_context_drift(
         }
         Ok(WorkThreadResume::Unavailable) => {
             app.stop()?;
-            eprintln!(
-                "Task {} confirmed its guarded native thread unavailable; starting a fresh thread",
-                run.assignment.task_id
-            );
-            store.release_guarded_resume(&run.id, thread)
+            match codex_app::usage::rollout_index(&home) {
+                Ok(rollouts) if !rollouts.contains_key(thread) => {
+                    eprintln!(
+                        "Task {} confirmed its guarded native thread missing from the original home; starting a fresh thread",
+                        run.assignment.task_id
+                    );
+                    store.release_guarded_resume(&run.id, thread)
+                }
+                _ => {
+                    eprintln!(
+                        "Task {} could not corroborate the missing guarded native thread from its original home; keeping the resume guard",
+                        run.assignment.task_id
+                    );
+                    store.retry_resume(&run.id)
+                }
+            }
         }
         Err(error) => {
             app.stop()?;

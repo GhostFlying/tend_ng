@@ -75,6 +75,7 @@ jobs:
         run: |
           python3 -B tests/e2e/execution_continuity.py target/release/tend-server target/release/tend target/release/tend-runner --mode active
           python3 -B tests/e2e/execution_continuity.py target/release/tend-server target/release/tend target/release/tend-runner --mode guard-drift
+          python3 -B tests/e2e/execution_continuity.py target/release/tend-server target/release/tend target/release/tend-runner --mode guard-unverified
       - name: Check implementation selection history and drill-down
         run: python3 -B tests/e2e/implementation_usage.py target/release/tend-server target/release/tend
       - name: Check decision snapshots and supplemental delegation claims
