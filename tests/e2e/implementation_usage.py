@@ -14,6 +14,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from chat import server, wait_for
 from issue_chat import WEB, free_port
+from issue_feishu_groups import fixture_process_lifetime
 
 DAY = 86400
 REGULAR = "implementation"
@@ -119,13 +120,13 @@ def declare(id, name, enabled=True):
                 role="work", top_level=True, delegated=True, enabled=enabled)
 
 
-def exercise(server_bin, cli_bin, root, screenshots):
+def exercise(server_bin, cli_bin, root, screenshots, pass_fds):
     env = {**os.environ, "CODEX_HOME": str(root / "codex"), "TEND_TOKEN": "implementation-usage-fixture"}
     path = root / "server.sqlite"
     config = path.with_suffix(".agent-categories.json")
     config.write_text(json.dumps([declare(COMPLEX, "Implementation Complex")]))
     # Seed durable selections alongside their original dispatch and claim rows.
-    with server(server_bin, root, env):
+    with server(server_bin, root, env, pass_fds=pass_fds):
         pass
     now = int(datetime.now().timestamp())
     with sqlite3.connect(path) as db:
@@ -149,7 +150,7 @@ def exercise(server_bin, cli_bin, root, screenshots):
         return json.loads(subprocess.check_output([cli_bin, "agent", "implementation-usage", *words],
                                                   env=env, timeout=5))
 
-    with server(server_bin, root, env, listen=address, web_dir=WEB / "dist" if screenshots else None):
+    with server(server_bin, root, env, pass_fds=pass_fds, listen=address, web_dir=WEB / "dist" if screenshots else None):
         get(auth=False, status=401)
         get(status=400, range="week")
         get(status=400, source="router")
@@ -225,7 +226,7 @@ def exercise(server_bin, cli_bin, root, screenshots):
         assert len(get(**recent_query, source="owner", category=REGULAR)["issues"]) == 18
         assert counts(get(range="last_7_days"))[REGULAR] == (12, 19)
         assert counts(get(range="all"))[REGULAR] == (24, 46)
-    with server(server_bin, root, env, listen=address):
+    with server(server_bin, root, env, pass_fds=pass_fds, listen=address):
         assert counts(get(range="all"))[REGULAR] == (24, 46)
     print("PASS persisted selections, exclusions, range edges, percentages, pagination, indexed reads, snapshot, auth, CLI and live catalogue")
 
@@ -236,5 +237,5 @@ if __name__ == "__main__":
     parser.add_argument("cli", type=lambda p: Path(p).resolve())
     parser.add_argument("--screenshots", type=lambda p: Path(p).resolve())
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="tend-implementation-usage-") as temp:
-        exercise(args.server, args.cli, Path(temp), args.screenshots)
+    with tempfile.TemporaryDirectory(prefix="tend-implementation-usage-") as temp, fixture_process_lifetime() as pass_fds:
+        exercise(args.server, args.cli, Path(temp), args.screenshots, pass_fds)
