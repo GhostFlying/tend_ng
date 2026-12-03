@@ -290,3 +290,5 @@ Web 和 CLI 共用 `/api/v1/feishu-suggestions/boards/<group>/items/<item>/todos
 顶层调查通过 `tend_publish_investigation` 在 Issue 讨论中发表完整正文。原 Chat 收到同 ID 的正文，工作群按原绑定和线程收到正式报告投递。评阅引用原结论。普通追问在原渠道直接答复，追加或续跑沿用既有登记。
 
 专属 Bot 入群及群内普通聊天均保持安静。首次收到部署者本人的飞书结构化提及时才按 chat_id 保存这次交流，回复引用原群消息。明确交办在 Issue 派发事务内绑定已有群，将未完成的后续提及移交 Owner。群历史按当前 Bot 实际可见范围逐页获取。 [群 Discussion 契约](plans/feishu-group-discussion.md)
+
+主 Chat 在部署者直接要求时可管理已有 Issue 的定时。普通后台输入、讨论转交和飞书建议投递沿用各自的授权范围。Server 到期直接向原 Issue 安排工作，每次结果按排程通知偏好投影到通知流。 [排程管理](agent-tools.md#管理-issue-定时)

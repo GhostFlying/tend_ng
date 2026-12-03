@@ -28,6 +28,23 @@ const issue: BoardIssue = {
 };
 
 describe("board card status", () => {
+  it.each([
+    [undefined, "", ""],
+    [{ next_ms: 0, paused: 0 }, "下次执行", "暂停"],
+    [{ next_ms: 0, paused: 2 }, "另有 2 项暂停", ""],
+    [{ next_ms: null, paused: 1 }, "定时已暂停", "下次执行"],
+    [{ next_ms: null, paused: 3 }, "3 项定时已暂停", "下次执行"],
+  ] as const)(
+    "renders schedule hints for %j",
+    (schedule, included, excluded) => {
+      const html = renderToStaticMarkup(
+        <Card issue={{ ...issue, schedule }} />,
+      );
+      if (included) expect(html).toContain(included);
+      if (excluded) expect(html).not.toContain(excluded);
+      if (!schedule) expect(html).not.toContain("board-schedule");
+    },
+  );
   it("omits badges on cancelled cards but preserves their links and repositories", () => {
     const html = renderToStaticMarkup(<Card issue={issue} />);
 

@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+croner = "5.0.1"
 chrono.workspace = true
 chrono-tz.workspace = true
 anyhow.workspace = true

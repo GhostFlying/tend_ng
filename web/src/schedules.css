@@ -1,0 +1,88 @@
+.schedule-list {
+  display: grid;
+  gap: 1rem;
+}
+.schedules-page {
+  padding: 1rem;
+}
+.schedules-page .schedule-list {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+  align-items: start;
+}
+.schedule-row {
+  min-width: 0;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1rem 1.15rem;
+  overflow-wrap: anywhere;
+}
+.schedule-row-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.schedule-row h3 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+.schedule-row a {
+  display: inline-block;
+  margin-top: 0.4rem;
+}
+.schedule-state {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.schedule-state[data-state="active"] {
+  color: var(--resource-online);
+}
+.schedule-objective {
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+.schedule-row dl {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.7rem 1rem;
+  margin: 1rem 0;
+}
+.schedule-row dt,
+.schedule-history small {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.schedule-row dd {
+  margin: 0.15rem 0 0;
+  font-size: 0.9rem;
+}
+.schedule-row details {
+  border-top: 1px solid var(--border);
+  padding-top: 0.6rem;
+}
+.schedule-row summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.schedule-history ol {
+  list-style: none;
+  padding: 0;
+}
+.schedule-history li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.3rem 0.8rem;
+  margin: 0.6rem 0;
+  font-size: 0.85rem;
+}
+.schedule-history small {
+  width: 100%;
+}
+.board-schedule {
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  margin-top: 0.4rem;
+}

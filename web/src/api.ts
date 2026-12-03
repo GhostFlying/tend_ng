@@ -136,7 +136,51 @@ export const issueStageLabels: Record<BoardStage, string> = {
   cancelled: "已取消",
 };
 
+export type ScheduleSummary = { next_ms: number | null; paused: number };
+export type Schedule = {
+  id: string;
+  issue_id: string;
+  title: string;
+  number: number;
+  objective: string;
+  timezone: string;
+  rule: string;
+  notify: string;
+  creator: string;
+  creator_ref: string;
+  state: string;
+  next_ms: number | null;
+  latest_seq: number | null;
+  last_ms: number | null;
+  latest: string | null;
+};
+export type ScheduleHistoryItem = {
+  seq: number;
+  planned_ms: number;
+  manual: boolean;
+  task_id: string | null;
+  result: string;
+  objective: string;
+};
+export async function readSchedules(signal: AbortSignal): Promise<Schedule[]> {
+  return (await request("/api/v1/schedules", { signal })).json();
+}
+export async function readScheduleHistory(
+  issue: string,
+  name: string,
+  before: number | null,
+  signal: AbortSignal,
+): Promise<{ items: ScheduleHistoryItem[]; next_before: number | null }> {
+  return (
+    await request(
+      `/api/v1/issues/${encodeURIComponent(issue)}/schedules/${encodeURIComponent(name)}/history` +
+        (before === null ? "" : `?before=${before}`),
+      { signal },
+    )
+  ).json();
+}
 export type BoardIssue = {
+  schedule?: ScheduleSummary;
   id: string;
   short_number?: number;
   parent_issue_id: string | null;
@@ -161,6 +205,7 @@ export type BoardFilters = {
 };
 export type BoardCounts = Record<BoardStage, number>;
 export type BoardSearchIssue = IssueReference & {
+  schedule?: ScheduleSummary;
   stage: BoardStage;
   repo_ids: string[];
   parent: IssueReference | null;
@@ -257,6 +302,7 @@ export type IssueTitleHistory = {
 };
 
 export type IssueOverviewData = {
+  schedules?: Schedule[];
   id: string;
   short_number?: number;
   title: string;

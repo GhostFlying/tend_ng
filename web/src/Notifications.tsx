@@ -6,6 +6,9 @@ import type { Activity, NotificationPage } from "./api";
 const labels: Record<string, string> = {
   open: "已重开",
   closed: "已结案",
+  schedule_failed: "定时任务准入失败",
+  schedule_cancelled: "定时任务已取消",
+  schedule_overlap: "定时任务重叠，已跳过",
   running: "开始执行",
   waiting: "等待接续",
   completed: "执行完成",

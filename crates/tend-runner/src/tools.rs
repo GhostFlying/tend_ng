@@ -798,6 +798,13 @@ pub fn action(
             ensure!(change.valid(), "Supply a Feishu chat ID only for bind");
             Ok(WorkAction::ManageFeishuGroup { change })
         }
+        protocol::SCHEDULE_TOOL
+            if call.namespace.is_none() && run.assignment.uses_owner_input() =>
+        {
+            Ok(WorkAction::ManageSchedule {
+                change: serde_json::from_value(call.arguments.clone())?,
+            })
+        }
         RENAME if call.namespace.is_none() => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -978,6 +985,7 @@ mod tests {
     ) -> TaskAssignment {
         TaskAssignment {
             feishu_group_source: false,
+            scheduled: None,
             placement: Placement {
                 assignment_id: "assignment".into(),
                 runner_id: "runner".into(),

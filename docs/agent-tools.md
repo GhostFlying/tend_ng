@@ -122,3 +122,9 @@ Server 前沿之后如果存在本地已送入但来源仍未核实的旧转达�
 GitHub PR 查询沿 Server 的只读凭据。受支持格式的 Codebase 或 GitLab MR 规范化并保留来源链接，目前没有内置 MR 读取 provider，显示不可读原因。已附加 Issue 的作用域不会改变 Router 工具原有的 Chat 检查。 [讨论与转交](chat-routing.md#独立讨论与显式转交)
 
 顶层 Owner 的 `tend_publish_investigation(text, corrects?, artifact_ids?)` 返回已保存消息和正式结论共用的操作 ID。评阅以此 ID 调用 `tend_request_attention(after_report_id, report_review=true, question)`。首发及每一条被更正消息分别只接受一份结论。子调查通过原责任链向父 Owner 交付。
+
+### 管理 Issue 定时
+
+主 Chat 的 `tend_manage_schedule` 接受已有 Issue 的 ID 或编号，核对当前直接部署者输入及其原生 turn。Owner 的同名工具由已领取的 Run 调用，目标由所属 Issue 决定，Server 对账时验证当前 Owner。Runner 本地受理后同步。创建保留具名创建者及来源消息或 assignment 身份。排程管理支持 create、reschedule、pause、resume、pause_all、resume_all 和 run_now。create 使用 Issue 内稳定的 schedule_id、固定 objective、timezone、rule 和 notify。通知可选每次完成或仅异常，失败、取消、周期重叠进入通知流。主 Chat 通过 tend_read_issue 查看定义。
+
+Web 在全局定时页、Issue 详情与看板提供只读视图。看板显示启用项中最近的下次时间和暂停数量。详情按排程时区展示规则、创建者、状态、下次时间、最近结果和可翻页的执行历史。CLI 可使用 `tend schedule list`、`tend issue schedules <issue>` 和 `tend issue schedule-history <issue> <schedule-id> [before]` 查询。

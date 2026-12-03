@@ -194,6 +194,7 @@ impl Store {
         if ordered {
             for (name, advertised) in [
                 ("issue_rename", reply.issue_rename),
+                ("issue_schedules", reply.issue_schedules),
                 ("attention_withdrawal", reply.attention_withdrawal),
                 ("issue_feishu_group", reply.issue_feishu_group),
                 ("review_group_replies", reply.review_group_replies),

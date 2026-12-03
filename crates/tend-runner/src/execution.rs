@@ -593,7 +593,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
     };
     let branches = workspace::branches(run, &cwd);
     let additional_work_delegation = store.server_feature("additional_work_delegation")?;
-    let (instructions, tools) = tools::catalogue(
+    let (instructions, mut tools) = tools::catalogue(
         &run.assignment,
         runtime.proposal_approval.load(Ordering::Relaxed),
         runtime.stage_attention.load(Ordering::Relaxed),
@@ -607,6 +607,9 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         store.server_feature("cq_watches")?,
         store.server_feature("timer_waits")?,
     );
+    if run.assignment.uses_owner_input() && store.server_feature("issue_schedules")? {
+        tools.push(protocol::schedule_tool(false));
+    }
     let native_context =
         native_context(runtime, run, agent, app_server, &cwd, instructions, &tools)?;
     let local = store.reusable_thread(run, &native_context)?;
@@ -789,7 +792,11 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         }
         let owner = run.assignment.uses_owner_input();
         if owner {
-            input["work_objective_kind"] = json!("initial_dispatch");
+            input["work_objective_kind"] = json!(if run.assignment.scheduled.is_some() {
+                "scheduled_occurrence"
+            } else {
+                "initial_dispatch"
+            });
             input
                 .as_object_mut()
                 .expect("assignment object")

@@ -221,6 +221,8 @@ pub struct BoardAttention {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct IssueCard {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<crate::ScheduleSummary>,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_number: Option<i64>,

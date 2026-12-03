@@ -25,6 +25,7 @@ pub enum Endpoint<'a> {
 }
 
 pub enum User<'a> {
+    Schedules,
     BoardView,
     Board {
         chat: Option<&'a str>,
@@ -55,6 +56,8 @@ pub enum Issue<'a> {
     GroupStatus,
     ChangeGroup,
     MethodNotAllowed,
+    Schedules,
+    ScheduleHistory(&'a str),
     TitleHistory,
     State,
     Usage,
@@ -134,6 +137,7 @@ impl<'a> User<'a> {
             }
         };
         let fixed = match path {
+            "/api/v1/schedules" => Some(Schedules),
             protocol::ISSUE_BOARD_VIEW_PATH => Some(BoardView),
             protocol::TOP_LEVEL_BOARD_PATH | protocol::ISSUE_BOARD_PATH => Some(Board {
                 chat: None,
@@ -195,6 +199,10 @@ impl<'a> User<'a> {
                     ["feishu-group"] if get => return (Issue(id, I::GroupStatus), false),
                     ["feishu-group"] => (I::ChangeGroup, post),
                     ["overview"] => (I::Overview, get),
+                    ["schedules"] => (I::Schedules, get),
+                    ["schedules", name, "history"] if valid_id(name) => {
+                        (I::ScheduleHistory(name), get)
+                    }
                     ["title-history"] => (I::TitleHistory, get),
                     ["state"] => (I::State, post),
                     ["token-usage"] => (I::Usage, get),

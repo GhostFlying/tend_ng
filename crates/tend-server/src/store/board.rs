@@ -375,6 +375,7 @@ fn reply_history(
 
 fn read_card(row: &Row<'_>) -> rusqlite::Result<IssueCard> {
     Ok(IssueCard {
+        schedule: None,
         id: row.get(0)?,
         parent_issue_id: row.get(1)?,
         title: row.get(2)?,
@@ -398,11 +399,13 @@ fn enrich_cards(
     aggregate_pulls: bool,
     now: i64,
 ) -> Result<()> {
+    let mut summaries = super::schedules::summaries(db, roots)?;
     let mut progress = read_progress(db, roots)?;
     let mut attentions = read_attentions(db, roots)?;
     for card in &mut *page {
         let progress = progress.remove(&card.id).unwrap_or_default();
         card.attention = attentions.remove(&card.id);
+        card.schedule = summaries.remove(&card.id);
         card.running = progress.running;
         card.stage = progress.stage(
             &card.issue_state,

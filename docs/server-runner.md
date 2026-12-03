@@ -247,3 +247,5 @@ Issue 即时留言随原有序输入带可选 `steer_run_id`；旧 Runner 忽略
 用户先在 Issue 树选择具体 Task 及 repo。Server 从该 Task 当前已确认的 assignment 读取权威 Runner 和 Host，再沿已配置的 Runner inspection HTTP 通道查询 `/api/v1/inspect/discussion-workspaces/<issue>/<task>/<assignment>`。该查询只承载路径身份和不可用原因，复用已有鉴权，不改变同步协议版本或兼容窗口。不联系异机 Runner；旧 Runner 返回缺路径，Server 标为不支持。
 
 Runner 从该 assignment 的实际 workspace 路径、Run 记录或同机接替 stamp 检查当前目录，并核实其 mount 清单、repo 登记和真实 Git root。目录查找兼容共用目录、隔离 worktree、绑定作者 workspace 和 Task fallback。查询不准入目录、不创建或刷新 worktree、不获取写入权、不 fetch，也不传文件内容。Server 收到响应后再次核对 assignment、Runner、Host、规范路径和设备/inode。只有同 Host 且仍存在的登记挂载进入讨论 App Server 的下一回合只读范围；路径不会作为 Web/CLI 的用户字段返回。文件的后续访问仍受原生文件系统当前状态约束，目录消失或挂载变化会在重新检查时反映，已同步交付与讨论历史保持可读。
+
+Issue 排程由 Server 在现有派发循环处理。Runner 按 Server 宣告的 issue_schedules 能力提供本 Issue 管理工具。定时 Task 的 assignment 包含 scheduled（排程 ID、UTC 毫秒计划时刻）和冻结工作指令。Server 选择准入时的 Owner，Runner 沿用当前 Issue 的独占与恢复机制；下一轮不会占住空闲 slot。 [定时契约](task-lifecycle.md#issue-定时任务)

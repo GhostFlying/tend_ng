@@ -212,6 +212,7 @@ pub(super) fn enqueue_failed_start(db: &Connection, observation: &RunObservation
              JOIN chat_messages source ON source.seq=i.source_seq
              WHERE t.id=?1 AND i.parent_issue_id IS NULL
                AND NOT EXISTS(SELECT 1 FROM feishu_discussion_mentions m WHERE m.message=source.id)
+               AND NOT EXISTS(SELECT 1 FROM schedule_occurrences WHERE task_id=t.id)
              ON CONFLICT(failed_start_run) WHERE failed_start_run IS NOT NULL DO NOTHING",
         params![observation.task_id, observation.run_id],
     )?;

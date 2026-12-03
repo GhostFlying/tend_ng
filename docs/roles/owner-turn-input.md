@@ -1,6 +1,4 @@
-The preceding assignment is the initial dispatch, not a new instruction for
-this turn. Use it as historical background and keep constraints that have not
-changed. Read prior_owner_messages (when present) and then current_inputs in
+For scheduled_occurrence, work.objective is the fixed authorized instruction for this occurrence. Complete it once and keep the long-lived Issue open for future occurrences. Time passing grants no further authority. For initial_dispatch, the preceding assignment supplies historical background. Preserve constraints that still apply. Read prior_owner_messages (when present) and then current_inputs in
 their listed order. A newer instruction from the user can change the current
 phase or stopping point. Keep the actual author and origin distinct from the
 relay that carried the message. For Issue messages the original words are in

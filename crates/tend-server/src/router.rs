@@ -384,6 +384,7 @@ fn router_tools(chat: &str) -> Vec<Value> {
     ];
     if chat == "main" {
         tools.push(handoff_history::tool());
+        tools.push(protocol::schedule_tool(true));
         for tool in &mut tools {
             if tool["name"] == "tend_dispatch_issue" {
                 tool["inputSchema"]["properties"]["feishu_evidence_ids"] = json!({
@@ -1076,6 +1077,33 @@ impl TurnHandler for DispatchHandler<'_> {
                     "Progress belongs to a current direct Main Chat user request",
                 )
             }
+            protocol::SCHEDULE_TOOL => {
+                let Some(mut args) = call.arguments.as_object().cloned() else {
+                    return Ok(tool_error("Expected schedule arguments"));
+                };
+                let reference = args.remove("issue_id").unwrap_or_default();
+                let Some(id) = self
+                    .store
+                    .resolve_issue(reference.as_str().unwrap_or_default())?
+                else {
+                    return Ok(tool_error("Issue not found"));
+                };
+                let Ok(change) = serde_json::from_value(json!(args)) else {
+                    return Ok(tool_error("Invalid schedule action or arguments"));
+                };
+                let Some(body) =
+                    self.store
+                        .router_schedule(self.attempt_id, &call, &id, &change)?
+                else {
+                    return Ok(tool_error(
+                        "Schedules require a direct deployer request in Main Chat",
+                    ));
+                };
+                Ok(ToolOutput {
+                    success: body.get("error").is_none(),
+                    body,
+                })
+            }
             "tend_list_issues" | "tend_read_issue" | "tend_start_issue" | "tend_backlog_issue" => {
                 let Some(chat) = self.store.router_chat(self.attempt_id, &call)? else {
                     return Ok(tool_error("Cannot verify the current Chat"));
@@ -1136,6 +1164,7 @@ impl TurnHandler for DispatchHandler<'_> {
                     Some(issue) if issue.chat_id() == chat => {
                         let mut body = serde_json::to_value(issue)?;
                         self.store.include_issue_group(&id, &mut body)?;
+                        body["schedules"] = json!(self.store.schedules(Some(&id))?);
                         Ok(ToolOutput {
                             success: true,
                             body,

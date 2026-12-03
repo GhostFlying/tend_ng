@@ -31,6 +31,7 @@ import { Chat } from "./Chat";
 import { ChatLineTime, useTimeRow } from "./chatTime";
 import { IssueAttention } from "./IssueAttention";
 import { IssueGroupEntry } from "./IssueGroupEntry";
+import { ScheduleList } from "./Schedules";
 import { IssueTitleTimeline } from "./IssueTitleTimeline";
 import { IssueTokenUsage } from "./IssueTokenUsage";
 import { Markdown } from "./Markdown";
@@ -458,6 +459,12 @@ function IssueSummary({
           />
         )}
       </header>
+      {!!data.schedules?.length && (
+        <section aria-label="定时任务">
+          <h2>定时任务</h2>
+          <ScheduleList items={data.schedules} />
+        </section>
+      )}
       {data.proposal_requires_chat ? (
         <div className="proposal-approval proposal-choices">
           <strong>待你决定</strong>

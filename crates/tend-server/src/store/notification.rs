@@ -9,7 +9,7 @@ pub(super) fn reopen_on_start(db: &Connection, task: &str, run: &str) -> Result<
     let issue = db
         .query_row(
             "UPDATE issues SET state = 'open'
-         WHERE state = 'closed' AND id = (SELECT issue_id FROM tasks WHERE id = ?1)
+         WHERE state = 'closed' AND NOT EXISTS (SELECT 1 FROM schedule_occurrences WHERE task_id=?1) AND id = (SELECT issue_id FROM tasks WHERE id = ?1)
          RETURNING id",
             [task],
             |row| row.get::<_, String>(0),
@@ -37,7 +37,9 @@ impl Store {
              FROM issue_activity a JOIN issues i ON i.id = a.issue_id
              JOIN issue_short_numbers n ON n.issue_id = i.id
              LEFT JOIN issue_run_reopens reopened ON reopened.activity_seq = a.seq
-             WHERE a.chat_id = ?1 AND a.seq < ?2 ORDER BY a.seq DESC LIMIT ?3",
+             LEFT JOIN schedule_occurrences scheduled ON scheduled.task_id=a.task_id
+             WHERE (scheduled.task_id IS NULL OR a.current IN ('failed','cancelled') OR
+                (scheduled.notify='each' AND a.current='completed')) AND a.chat_id = ?1 AND a.seq < ?2 ORDER BY a.seq DESC LIMIT ?3",
         )?;
         let mut activities = query
             .query_map(params![chat, before, PAGE_SIZE + 1], |row| {

@@ -1,0 +1,182 @@
+use super::*;
+use crate::store::feishu_usage::tests::TempDir;
+
+fn ms(date: &str) -> i64 {
+    DateTime::parse_from_rfc3339(date)
+        .unwrap()
+        .timestamp_millis()
+}
+fn create(name: &str, rule: &str) -> ScheduleChange {
+    ScheduleChange::Create {
+        schedule_id: name.into(),
+        objective: "Summarize CI in this Issue".into(),
+        timezone: "Asia/Shanghai".into(),
+        rule: rule.into(),
+        notify: ScheduleNotify::Exceptions,
+    }
+}
+fn seed(store: &Store) -> Result<()> {
+    store.db.execute_batch(r#"INSERT INTO chat_messages(id,chat_id,text) VALUES ('source','main','Weekday CI');
+    INSERT INTO router_inputs(seq,chat_id,message_seq) VALUES (1,'main',1);
+    INSERT INTO router_attempts(seq,number,id,thread_id,turn_id) VALUES (1,1,'attempt','thread','turn');
+    INSERT INTO issues(id,source_seq,title,objective) VALUES('ci',1,'Weekday CI','Keep the issue open');
+    INSERT INTO router_dispatches(operation_id,issue_id,attempt_id,call_id,request,recorded) VALUES
+    ('record','ci','attempt','call','{"title":"Long-lived CI","objective":"Keep the issue open","category":"implementation"}',1);"#)?;
+    Ok(())
+}
+fn count(db: &Connection, table: &str) -> i64 {
+    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn catchup_restart_overlap_fifo_and_terminal() -> Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.0.join("schedules.db");
+    let mut s = Store::test_fixture(&path)?;
+    seed(&s)?;
+    let friday = ms("2026-12-04T09:00:00+08:00");
+    let day = 86_400_000;
+    let receipt = manage(
+        &s.db,
+        "ci",
+        "router",
+        "source",
+        "create",
+        &create("digest", "weekdays"),
+        friday - day * 3,
+    )?;
+    assert!(receipt["error"].is_null());
+    assert_eq!(count(&s.db, "tasks"), 0);
+    s.release_schedules_at(friday + 1)?;
+    let row = &s.schedule_history("ci", "digest", i64::MAX)?["items"][0];
+    let first = row["task_id"].as_str().unwrap().to_owned();
+    assert_eq!(row["planned_ms"], friday);
+    assert_eq!(row["result"], "awaiting_assignment");
+    drop(s);
+    let mut s = Store::initialize(&path)?;
+    s.release_schedules_at(friday + 1)?;
+    assert_eq!(count(&s.db, "schedule_occurrences"), 1);
+    s.release_schedules_at(friday + 3 * day)?;
+    let history = s.schedule_history("ci", "digest", i64::MAX)?;
+    assert_eq!(history["items"][0]["result"], "overlap");
+    assert_eq!(count(&s.db, "tasks"), 1);
+    let now = friday + 3 * day;
+    manage(
+        &s.db,
+        "ci",
+        "router",
+        "source",
+        "one",
+        &create("check", "2026-12-07T10:00:00+08:00"),
+        now,
+    )?;
+    s.release_schedules_at(now + 3_600_000)?;
+    let queued = s.schedule_history("ci", "check", i64::MAX)?["items"][0]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(queued, first);
+    assert_eq!(count(&s.db, "task_runs"), 0);
+    manage(
+        &s.db,
+        "ci",
+        "router",
+        "source",
+        "pause",
+        &ScheduleChange::PauseAll {},
+        now,
+    )?;
+    assert_eq!(s.schedules(Some("ci"))?[0]["next_ms"], Value::Null);
+    s.db.execute("UPDATE tasks SET status='completed' WHERE id=?", [&first])?;
+    s.release_schedules_at(now + day)?;
+    assert_eq!(
+        s.db.query_row(
+            "SELECT previous_task_id FROM tasks WHERE id=?",
+            [&queued],
+            |r| r.get::<_, String>(0)
+        )?,
+        first
+    );
+    manage(
+        &s.db,
+        "ci",
+        "router",
+        "source",
+        "resume",
+        &ScheduleChange::ResumeAll {},
+        now + day,
+    )?;
+    assert_eq!(s.schedules(Some("ci"))?[0]["next_ms"], now + 2 * day);
+    s.db.execute("UPDATE issues SET state='closed' WHERE id='ci'", [])?;
+    s.db.execute("UPDATE issues SET state='open' WHERE id='ci'", [])?;
+    s.release_schedules_at(now + 8 * day)?;
+    assert_eq!(count(&s.db, "schedule_occurrences"), 3);
+    assert_eq!(count(&s.db, "router_inputs"), 1);
+    assert_eq!(
+        s.db.query_row(
+            "SELECT state FROM issue_schedules WHERE name='digest'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "paused"
+    );
+    Ok(())
+}
+
+#[test]
+fn direct_turn_authorization_and_idempotence() -> Result<()> {
+    let mut s = Store::test_fixture(std::path::Path::new(":memory:"))?;
+    seed(&s)?;
+    let mut call = ToolCall {
+        thread_id: "thread".into(),
+        turn_id: "wrong".into(),
+        call_id: "operation".into(),
+        namespace: None,
+        tool: protocol::SCHEDULE_TOOL.into(),
+        arguments: json!({}),
+    };
+    let change = create("daily", "daily");
+    assert!(
+        s.router_schedule("attempt", &call, "ci", &change)?
+            .is_none()
+    );
+    call.turn_id = "turn".into();
+    let result = s.router_schedule("attempt", &call, "ci", &change)?;
+    assert!(result.as_ref().unwrap()["error"].is_null());
+    call.call_id = "retry".into();
+    assert_eq!(s.router_schedule("attempt", &call, "ci", &change)?, result);
+    let run = ScheduleChange::RunNow {
+        schedule_id: "daily".into(),
+    };
+    s.router_schedule("attempt", &call, "ci", &run)?;
+    s.router_schedule("attempt", &call, "ci", &run)?;
+    assert_eq!(count(&s.db, "schedule_occurrences"), 1);
+    s.db.execute("UPDATE router_inputs SET outcome='completed'", [])?;
+    assert!(s.router_schedule("attempt", &call, "ci", &run)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn ownership_moves_without_transferring_creator_or_prior_authority() -> Result<()> {
+    let s = Store::test_fixture(std::path::Path::new(":memory:"))?;
+    seed(&s)?;
+    s.db.execute_batch(r#"INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
+      INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities) VALUES
+        ('first','ci','implementation','completed','[]','[]'),('next','ci','implementation','accepted','[]','[]');
+      INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at) VALUES
+        ('old','first','runner','{"placement":{"agent":{"id":"old-owner"}}}','accepted',0),
+        ('new','next','runner','{"placement":{"agent":{"id":"new-owner"}}}','issued',0);"#)?;
+    owner(&s.db, "ci", "old", "create", &create("owned", "daily"))?;
+    s.db.execute(
+        "UPDATE runner_assignments SET state='accepted' WHERE id='new'",
+        [],
+    )?;
+    owner(&s.db, "ci", "old", "late", &ScheduleChange::PauseAll {})?;
+    let definitions = s.schedules(Some("ci"))?;
+    assert_eq!(definitions[0]["state"], "active");
+    assert_eq!(definitions[0]["creator"], "old-owner");
+    owner(&s.db, "ci", "new", "pause", &ScheduleChange::PauseAll {})?;
+    assert_eq!(s.schedules(Some("ci"))?[0]["state"], "paused");
+    Ok(())
+}
