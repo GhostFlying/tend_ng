@@ -22,7 +22,8 @@ def exercise(args, root, tg):
                 pid_file=pid)
     path = "/api/v1/chats/main/messages"
     settings = root/"history-settings.json"
-    config = {"model":"fixture-model", "model_provider":"fixture", "model_reasoning_effort":"low"}
+    config = {"model":"fixture-model", "model_provider":"fixture", "model_reasoning_effort":"low",
+              "features":{"network_proxy":None}, "agents":{"enabled":False}}
     settings.write_text(json.dumps(config))
     def sql(query, *params):
         with sqlite3.connect(root/"server.sqlite") as db:
@@ -127,6 +128,23 @@ def exercise(args, root, tg):
         reload(config)
         tool_v2 = settled(send(sample.FILLER+"只改工具契约"))
         assert after_prompt != tool_v1 != tool_v2
+        config["agents"]["enabled"] = True
+        reload(config)
+        agents_enabled = settled(send(sample.FILLER+"启用原生 Agent"))
+        assert agents_enabled != tool_v2
+        params = json.loads((root/f"launch-{agents_enabled}.json").read_text())
+        assert params["config"]["agents"]["enabled"] is True
+        assert "network_proxy" not in params["config"].get("features", {})
+        provider = {"name":"Fixture", "base_url":"https://example.test/v1?api-version=1&key=synthetic"}
+        config["model_providers"] = {"fixture":provider}
+        reload(config)
+        endpoint_v1 = settled(send(sample.FILLER+"固定 provider"))
+        provider["base_url"] = "https://example.test/v1?key=rotated&api-version=1"
+        reload(config)
+        assert settled(send(sample.FILLER+"更新凭据")) == endpoint_v1
+        provider["base_url"] = "https://example.test/v1?api-version=2&key=rotated"
+        reload(config)
+        assert settled(send(sample.FILLER+"更新 provider 协议")) != endpoint_v1
         for marker in ("dispatch-held","release-dispatch"):
             (root/marker).unlink()
         interrupted = send(case["dispatch_request"])

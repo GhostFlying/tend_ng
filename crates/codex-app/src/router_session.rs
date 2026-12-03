@@ -3,7 +3,7 @@
 use super::*;
 use sha2::Digest;
 use std::os::unix::fs::MetadataExt;
-use url::Url;
+use url::{Host, Url};
 
 #[derive(Clone)]
 pub struct RouterSession {
@@ -29,25 +29,25 @@ pub fn directory(path: &Path) -> Result<protocol::WorkspaceStamp> {
 fn endpoint(value: &Value) -> Option<Value> {
     let url = Url::parse(value.as_str()?).ok()?;
     let host = url.host_str()?;
-    let local = host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|a| a.is_loopback());
+    let local = match url.host()? {
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => ip.is_loopback(),
+        Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+    };
+    // These query parameters select a provider deployment or API contract.
+    // Other values may carry transport credentials.
+    let mut routing: Vec<_> = url
+        .query_pairs()
+        .filter(|(key, _)| matches!(key.as_ref(), "api-version" | "deployment" | "region"))
+        .collect();
+    routing.sort();
     Some(json!([
         url.scheme(),
         host,
         (!local).then(|| url.port()).flatten(),
-        url.path().trim_end_matches('/')
+        url.path().trim_end_matches('/'),
+        routing
     ]))
-}
-
-fn public_endpoint(raw: &str) -> bool {
-    Url::parse(raw).is_ok_and(|u| {
-        u.username().is_empty()
-            && u.password().is_none()
-            && u.query().is_none()
-            && u.fragment().is_none()
-    })
 }
 
 impl RouterSession {
@@ -109,7 +109,13 @@ impl Client {
         let provider = config["model_provider"].as_str().unwrap_or("openai");
         start["modelProvider"] = json!(provider);
         let settings = &config["model_providers"][provider];
-        let url = endpoint(&settings["base_url"]).or_else(|| endpoint(&config["openai_base_url"]));
+        let url = endpoint(&settings["base_url"]).or_else(|| {
+            if provider == "openai" {
+                endpoint(&config["openai_base_url"])
+            } else {
+                None
+            }
+        });
         let account = if provider == "openai" || settings["requires_openai_auth"] == true {
             let response = self.call("account/read", json!({"refreshToken":false}))?;
             let account = &response["account"];
@@ -133,14 +139,34 @@ impl Client {
             endpoint(&config["experimental_thread_store_endpoint"])
         ]);
         let capabilities = self.router_capabilities(config, cwd)?;
-        // Forward the same effective, non-secret native policy used below when
-        // starting or resuming. Restricted process values already include our
-        // overrides. Never serialize provider credentials into a thread record.
+        // Forward effective policy on both start and resume. Restricted processes
+        // already have server-enforced overrides in their start parameters.
+        // config/read includes null placeholders for unset native feature tables.
+        // thread/start accepts only configured TOML values. Keep restricted overrides.
+        if let Some(features) = config["features"].as_object() {
+            for (name, value) in features {
+                if !value.is_null() && start["config"]["features"][name].is_null() {
+                    start["config"]["features"][name] = value.clone();
+                }
+            }
+        }
         for key in [
-            "features",
+            "enabled",
+            "max_concurrent_threads_per_session",
+            "max_depth",
+            "default_subagent_model",
+            "default_subagent_reasoning_effort",
+        ] {
+            if !config["agents"][key].is_null() && start["config"]["agents"][key].is_null() {
+                start["config"]["agents"][key] = config["agents"][key].clone();
+            }
+        }
+        for key in [
             "web_search",
             "include_permissions_instructions",
             "include_apps_instructions",
+            "include_environment_context",
+            "include_environment_context_time",
             "include_collaboration_mode_instructions",
             "model_context_window",
             "model_verbosity",
@@ -160,8 +186,10 @@ impl Client {
                 start[field] = config[key].clone();
             }
         }
+        // The effective transport URL goes only to the native process. Its
+        // userinfo and query string never enter the compatibility identity.
         let mut normalized = start.clone();
-        if let Some(base) = settings["base_url"].as_str().filter(|s| public_endpoint(s)) {
+        if let Some(base) = settings["base_url"].as_str() {
             for key in [
                 "name",
                 "wire_api",
@@ -177,12 +205,32 @@ impl Client {
             normalized = start.clone();
             normalized["config"]["model_providers"][provider]["base_url"] = json!(url);
         }
-        let environment = json!([self.harness, store_identity, account, capabilities]);
+        if provider == "openai"
+            && let Some(base) = config["openai_base_url"].as_str()
+        {
+            start["config"]["openai_base_url"] = json!(base);
+            normalized["config"]["openai_base_url"] = endpoint(&json!(base)).unwrap_or(Value::Null);
+        }
+        // A replacement process can only serve a retained snapshot when the
+        // provider it resolves still has the same routing and account identity.
+        let provider_identity = json!([
+            provider,
+            url,
+            settings["wire_api"],
+            settings["env_key"],
+            account
+        ]);
+        let environment = json!([
+            self.harness,
+            store_identity,
+            provider_identity,
+            capabilities
+        ]);
         let identity = json!({
             "protocol":"codex-app-server", "harness":self.harness, "launcher":launcher,
             "workspace":directory(cwd)?, "home":home,
             "storage":[config["sqlite_home"],config["experimental_thread_store"],endpoint(&config["experimental_thread_store_endpoint"])],
-            "provider":[url,settings["wire_api"],settings["env_key"],account],
+            "provider":provider_identity,
             "capabilities":capabilities,
             "start":normalized, "effort":effort
         });

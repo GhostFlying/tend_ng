@@ -803,6 +803,12 @@ impl Client {
                 if self.routing_cwd.is_some() {
                     verify_routing_scope(&response)?;
                 }
+                ensure!(
+                    response["model"]
+                        .as_str()
+                        .is_none_or(|m| Some(m) == session.model()),
+                    "native Router resumed a different model"
+                );
                 self.remember_work_rollout(&response["thread"], thread_id);
                 Ok(true)
             }
