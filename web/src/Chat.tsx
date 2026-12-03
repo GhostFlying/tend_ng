@@ -689,7 +689,7 @@ const MessageRow = memo(function MessageRow({
           onClick={() => void saveFile(file)}
         >
           {!file.available
-            ? `${file.name} · 正在同步`
+            ? `${file.name} · 文件暂不可下载`
             : downloading === file.id
               ? `正在下载 ${file.name}…`
               : `下载 ${file.name}`}

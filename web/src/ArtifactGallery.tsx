@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { download } from "./api";
+import { artifactUnavailableText, download } from "./api";
 import type { Artifact } from "./api";
 import {
   acquireImage,
@@ -154,7 +154,7 @@ function Thumbnail({
       ? "error"
       : available
         ? "loading"
-        : "syncing";
+        : "unavailable";
 
   return (
     <span
@@ -203,7 +203,9 @@ function Thumbnail({
           }
           role={previewError ? "alert" : "status"}
         >
-          {state === "syncing" ? "同步中" : "无法预览"}
+          {state === "unavailable" || previewError === artifactUnavailableText
+            ? artifactUnavailableText
+            : "无法预览"}
         </span>
       )}
       {previewError && available && (
@@ -274,7 +276,7 @@ function GalleryViewer({
     const selected = currentFile.current;
     if (!selected?.available) {
       setSource(undefined);
-      setPreviewError(selected ? "文件暂不可下载" : "");
+      setPreviewError("");
       return;
     }
     let active = true;
@@ -465,7 +467,9 @@ function GalleryViewer({
             className={previewError ? "error" : undefined}
             role={previewError ? "alert" : "status"}
           >
-            {previewError || "文件暂不可下载"}
+            {!file?.available
+              ? artifactUnavailableText
+              : previewError || "正在加载图片…"}
           </span>
         )}
       </div>

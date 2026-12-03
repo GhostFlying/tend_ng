@@ -1,6 +1,11 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { artifactImageMime, download, readArtifactImage } from "./api";
+import {
+  artifactImageMime,
+  artifactUnavailableText,
+  download,
+  readArtifactImage,
+} from "./api";
 import type { Artifact } from "./api";
 
 export type CachedImage = {
@@ -306,8 +311,8 @@ export function ArtifactImage({
       }
       role={previewError ? "alert" : undefined}
     >
-      {!file.available
-        ? "文件暂不可下载"
+      {!file.available || previewError === artifactUnavailableText
+        ? artifactUnavailableText
         : previewError
           ? `${previewError}，可下载原图`
           : "正在加载图片…"}
@@ -386,7 +391,9 @@ export function ArtifactImage({
                   className={previewError ? "error" : undefined}
                   role={previewError ? "alert" : "status"}
                 >
-                  {previewError || "文件暂不可下载"}
+                  {!available
+                    ? artifactUnavailableText
+                    : previewError || "正在加载图片…"}
                 </span>
               )}
             </div>

@@ -579,6 +579,8 @@ export class ApiRequestError extends Error {
   }
 }
 
+export const artifactUnavailableText = "文件暂不可下载";
+
 async function request(path: string, options?: RequestInit) {
   return checkResponse(await sessionFetch(path, options), path);
 }
@@ -587,7 +589,7 @@ async function checkResponse(response: Response, path: string) {
   if (!response.ok) {
     const body: { error?: string } = await response.json().catch(() => ({}));
     if (response.status === 409 && path.startsWith("/api/v1/artifacts/")) {
-      throw new Error("文件正在同步，请稍后重试");
+      throw new Error(artifactUnavailableText);
     }
     throw new ApiRequestError(
       response.status,
