@@ -108,7 +108,14 @@ function tool(item: RolloutItem): TraceCall {
 export function traceSteps(items: RolloutItem[]) {
   const steps: TraceStep[] = [];
   let current: TraceStep | undefined;
-  for (const [index, item] of items.entries()) {
+  // Undated legacy items follow their preceding timed item in source order.
+  let lastTime = 0;
+  const ordered = items.map((item, index) => {
+    lastTime = time(item) ?? lastTime;
+    return { item, index, at: lastTime };
+  });
+  ordered.sort((a, b) => a.at - b.at || a.index - b.index);
+  for (const { index, item } of ordered) {
     if (item.type === "agentMessage") {
       const body = display(item.text).trim();
       if (!body) continue;

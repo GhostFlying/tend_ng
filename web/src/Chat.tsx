@@ -2,7 +2,7 @@ import { addActivityRange } from "./activityRanges";
 import { IssueActivityRow, routineActivity } from "./IssueActivityRow";
 import { RunProgress } from "./RunProgress";
 import { markdownPreview } from "./markdownPreview";
-import type { RunTurn } from "./api";
+import type { ActivityRunClock, RunTurn } from "./api";
 import {
   memo,
   useCallback,
@@ -46,7 +46,12 @@ import type {
 import { AgentName } from "./AgentName";
 import { ArtifactGallery } from "./ArtifactGallery";
 import { ArtifactImage, isImageArtifactName } from "./ArtifactImage";
-import { ChatLineTime, ChatTimeScope, useTimeRow } from "./chatTime";
+import {
+  businessTimeLabel,
+  ChatLineTime,
+  ChatTimeScope,
+  useTimeRow,
+} from "./chatTime";
 import { ChatProposal, DecisionTime } from "./ProposalApproval";
 import { discussionLink } from "./discussionApi";
 import { DiscussionProgress } from "./DiscussionProgress";
@@ -283,6 +288,9 @@ function RunRow({
   agentPreview,
   issue,
   createdAt,
+  clock,
+  evidence,
+  hasTrace = true,
   summary,
   children,
 }: {
@@ -293,6 +301,9 @@ function RunRow({
   agentPreview?: IssueMessage["agent_preview"];
   issue?: string;
   createdAt?: number | null;
+  clock?: ActivityRunClock;
+  evidence?: ReactNode;
+  hasTrace?: boolean;
   summary?: string;
   children?: ReactNode;
 }) {
@@ -302,7 +313,7 @@ function RunRow({
   const [retry, setRetry] = useState(0);
   const timeRow = useTimeRow(`run:${id}`);
   useEffect(() => {
-    if (!open) return;
+    if (!open || !hasTrace) return;
     return pollChat(
       async (signal) => {
         try {
@@ -319,7 +330,7 @@ function RunRow({
       15000,
       true,
     );
-  }, [open, run, retry]);
+  }, [open, run, retry, clock?.outcome, hasTrace]);
   const latest = turn?.items.findLast(
     (item) => item.type === "agentMessage" && typeof item.text === "string",
   )?.text;
@@ -348,7 +359,36 @@ function RunRow({
         {!open && preview && (
           <span className="trace-preview"> · {markdownPreview(preview)}</span>
         )}
-        <ChatLineTime timestamp={createdAt} row={`run:${id}`} />
+        {clock ? (
+          <span className="run-interval">
+            {clock.start_ms == null
+              ? "启动时刻未记录"
+              : businessTimeLabel(clock.start_ms / 1000)}
+            {" — "}
+            {clock.outcome == null ? (
+              "执行中"
+            ) : (
+              <>
+                {clock.stop_ms == null
+                  ? "结束时刻未记录"
+                  : businessTimeLabel(clock.stop_ms / 1000)}
+                {" · "}
+                {(
+                  {
+                    completed: "已完成",
+                    cancelled: "已停妥",
+                    failed: "失败",
+                  } as Record<string, string>
+                )[clock.outcome] ?? clock.outcome}
+                {clock.stop_server_clock === 1 &&
+                  clock.stop_ms != null &&
+                  "（Server 记录）"}
+              </>
+            )}
+          </span>
+        ) : (
+          <ChatLineTime timestamp={createdAt} row={`run:${id}`} />
+        )}
       </div>
       {open && (
         <div id={`run-${run}`} className="run-detail">
@@ -367,10 +407,11 @@ function RunRow({
               </button>
             </div>
           )}
+          {evidence}
           {turn ? (
             <RunProgress turn={turn} />
           ) : (
-            !error && <span role="status">正在读取…</span>
+            hasTrace && !error && <span role="status">正在读取…</span>
           )}
         </div>
       )}
@@ -1326,6 +1367,15 @@ export function Chat({
     !standalone && (issue !== undefined || chatKind === "main");
   const [canonicalIssue, setCanonicalIssue] = useState<string>();
   const issueLoaded = useRef(false);
+  const activitySnapshot = useRef<number | undefined>(undefined);
+  const changeVersion = useRef<number | undefined>(undefined);
+  const removedActivity = useRef(new Set<number>());
+  const visibleHistory = (rows: Message[]) =>
+    rows.filter(
+      ({ delivery }) =>
+        !delivery ||
+        !removedActivity.current.has(delivery.activity_seq ?? delivery.seq),
+    );
   const numericRoute = issue !== undefined && /^#?[1-9][0-9]*$/.test(issue);
   const [awaitingStart, setAwaitingStart] = useState(false);
   const [legacyBefore, setBefore] = useState<number | null | undefined>(
@@ -1470,13 +1520,64 @@ export function Chat({
           if (signal.aborted) return;
           if (issue && page.title_history)
             applyTitlePage(page.title_history, "latest");
+          let incoming = page.messages;
+          const removed = new Set<number>();
+          if (
+            issue &&
+            changeVersion.current != null &&
+            page.activity_version != null
+          ) {
+            if (changeVersion.current !== page.activity_version) {
+              // Apply a whole refresh together: an intermediate delta page can
+              // still describe a Run that stopped before the most recent page.
+              let since = changeVersion.current;
+              const changed = new Map<number, Message>();
+              for (;;) {
+                const delta = await readMessages(
+                  undefined,
+                  signal,
+                  issue,
+                  chatId,
+                  { since },
+                );
+                if (signal.aborted) return;
+                for (const id of delta.removed_entries ?? []) {
+                  changed.delete(id);
+                  removed.add(id);
+                }
+                for (const row of delta.messages) {
+                  const entry = row.delivery!;
+                  const id = entry.activity_seq ?? entry.seq;
+                  changed.set(id, row);
+                  removed.delete(id);
+                }
+                since = delta.activity_version!;
+                if (!delta.more_changes) break;
+              }
+              for (const id of changed.keys())
+                removedActivity.current.delete(id);
+              for (const id of removed) removedActivity.current.add(id);
+              incoming = [...page.messages, ...changed.values()];
+              changeVersion.current = since;
+            }
+          } else if (issue) {
+            setActivityRanges((prior) => addActivityRange(prior, page));
+            activitySnapshot.current = page.activity_version;
+            changeVersion.current = page.activity_version;
+          }
+          const visible = (rows: Message[]) =>
+            removed.size
+              ? rows.filter(
+                  ({ delivery }) =>
+                    !delivery ||
+                    !removed.has(delivery.activity_seq ?? delivery.seq),
+                )
+              : rows;
           setMessages((current) =>
             mainChat
               ? mergeMainChatMessages(current, page.messages)
-              : mergeMessages(current, page.messages),
+              : mergeMessages(visible(current), visible(incoming)),
           );
-          if (issue)
-            setActivityRanges((prior) => addActivityRange(prior, page));
           const observedMs = performance.now();
           setReceiptSnapshot((previous) =>
             reconcileReceipts(previous, page.receipts, observedMs),
@@ -1679,7 +1780,9 @@ export function Chat({
             jumped = true;
           }
           const requested = cursor;
-          const page = await readMessages(cursor, signal, issue, chatId);
+          const page = await readMessages(cursor, signal, issue, chatId, {
+            snapshot: activitySnapshot.current,
+          });
           if (signal.aborted) return;
           history.push(page.messages);
           if (issue)
@@ -1721,7 +1824,9 @@ export function Chat({
               };
             }
             const earlier = history.reverse().flat();
-            setMessages((current) => mergeMessages(current, earlier, true));
+            setMessages((current) =>
+              mergeMessages(current, visibleHistory(earlier), true),
+            );
             if (!middle) setBefore(cursor);
           }
           historyRequest.current = null;
@@ -1881,6 +1986,31 @@ export function Chat({
       );
     }
     const openedIssue = canonicalIssue ?? issue;
+    if (!message.issue && message.delivery?.run_clock && openedIssue) {
+      const { run_clock: clock, event } = message.delivery;
+      return (
+        <RunRow
+          key={message.id}
+          id={message.id}
+          run={clock.run}
+          author={String(event?.fact.agent ?? "Runner")}
+          clock={clock}
+          hasTrace={!event?.fact.thread}
+          evidence={
+            <IssueActivityRow
+              delivery={message.delivery}
+              issue={openedIssue}
+              id={`${message.id}-evidence`}
+              embedded
+            />
+          }
+        >
+          {message.delivery.aliases?.map((alias) => (
+            <span key={alias} id={`message-${alias}`} />
+          ))}
+        </RunRow>
+      );
+    }
     if (
       !message.issue &&
       message.delivery?.event?.kind === "activity" &&
@@ -1923,6 +2053,7 @@ export function Chat({
           key={message.id}
           id={message.id}
           run={detail.run_id}
+          clock={message.delivery?.run_clock}
           summary={runSummaries.get(detail.run_id)}
           author={detail.author}
           agentLink={detail.agent_link}

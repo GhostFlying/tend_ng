@@ -753,6 +753,8 @@ mod tests {
             input_ids: vec![],
             branches: vec![],
             started_at: None,
+            started_ms: None,
+            stopped_ms: None,
             final_reply: None,
             stopped_execution: None,
             phase: RunPhase::Started,

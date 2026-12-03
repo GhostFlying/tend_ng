@@ -69,24 +69,33 @@ fn released_schema_and_populated_database_survive_startup() -> Result<()> {
         .query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, bool>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (name, without_rowid) in tables {
         if name == "router_inputs" {
-            assert_same_rows(
-                &store.db,
-                &name,
-                "rowid, seq, chat_id, message_seq, report_id, outcome, error, attention_id, external_batch",
-            )?;
             assert!(
                 !store
                     .db
                     .prepare("SELECT 1 FROM router_inputs WHERE failed_start_run IS NOT NULL")?
                     .exists([])?
             );
-            continue;
         }
-        assert_same_rows(
-            &store.db,
-            &name,
-            if without_rowid { "*" } else { "rowid, *" },
-        )?;
+        let columns = store
+            .db
+            .prepare("SELECT name FROM pragma_table_info(?1,'released') ORDER BY cid")?
+            .query_map([&name], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join(",");
+        let columns = if without_rowid {
+            columns
+        } else {
+            format!("rowid,{columns}")
+        };
+        // New activity occurrences can add projection rows, never replace a released identity.
+        if matches!(
+            name.as_str(),
+            "issue_delivery_entries" | "activity_originals" | "activity_scope" | "activity_clock"
+        ) {
+            assert!(!store.db.prepare(&format!("SELECT {columns} FROM released.{name} EXCEPT SELECT {columns} FROM main.{name}"))?.exists([])?);
+        } else {
+            assert_same_rows(&store.db, &name, &columns)?;
+        }
     }
     Ok(())
 }

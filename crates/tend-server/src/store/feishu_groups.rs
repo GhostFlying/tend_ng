@@ -400,8 +400,8 @@ impl Store {
             [chat, m.id],
         )?;
         let local = protocol::new_id();
-        tx.execute("INSERT INTO issue_group_inbox(chat,provider_id,binding,local_id,author_id,is_owner,parent_id,thread_id,sender_kind,root_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            params![chat,m.id,binding.id,local,m.author_id,m.owner,m.parent,m.thread,m.sender_kind,m.root])?;
+        tx.execute("INSERT INTO issue_group_inbox(chat,provider_id,binding,local_id,author_id,is_owner,parent_id,thread_id,sender_kind,root_id,sent_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            params![chat,m.id,binding.id,local,m.author_id,m.owner,m.parent,m.thread,m.sender_kind,m.root,m.created_ms])?;
         if binding.review_url.is_some() {
             tx.execute(
                 "INSERT INTO issue_review_routes(source,local_id) VALUES(?1,?1)",
@@ -905,3 +905,6 @@ pub(super) fn deliver_unassigned(db: &Connection, task: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod activity_order_tests;

@@ -165,3 +165,8 @@
 .issue-discussion .messages > .activity-row + .activity-row {
   margin-block-start: -0.65rem;
 }
+.run-interval {
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}

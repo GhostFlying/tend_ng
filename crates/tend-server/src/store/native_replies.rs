@@ -38,6 +38,11 @@ pub(super) fn reconcile_stop(
     if new_retry {
         old.startup_retry.clone_from(&comparable.startup_retry);
     }
+    // Older Servers drop optional evidence when serializing an accepted receipt.
+    // Preserve its first accepted clock and accept the same event from either generation.
+    if old.stopped_ms.is_none() || comparable.stopped_ms.is_none() {
+        comparable.stopped_ms = old.stopped_ms;
+    }
     if comparable.final_reply.is_none() {
         comparable.final_reply.clone_from(&old.final_reply);
     }
@@ -313,6 +318,8 @@ mod tests {
             input_ids,
             branches: vec![],
             started_at: None,
+            started_ms: None,
+            stopped_ms: None,
             final_reply: None,
             stopped_execution: None,
             phase: RunPhase::Started,
@@ -345,6 +352,8 @@ mod tests {
             input_ids: vec![],
             branches: vec![],
             started_at: None,
+            started_ms: None,
+            stopped_ms: None,
             final_reply: None,
             startup_retry: None,
             stopped_execution: None,

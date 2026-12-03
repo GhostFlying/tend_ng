@@ -1,26 +1,3 @@
-CREATE TEMP VIEW activity_intake(kind,identity,issue,source,at_ms,server_clock,detail) AS
-SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL WHERE 0;
--- Reserve a separate occurrence identity if delivery hasn't happened yet.
--- A later enqueue must receive its own normal delivery sequence.
-CREATE TEMP VIEW activity_write AS SELECT * FROM activity_intake;
-CREATE TEMP TRIGGER activity_resolve INSTEAD OF INSERT ON activity_intake BEGIN
-    INSERT INTO activity_write SELECT CASE WHEN NEW.kind='input' AND
-        (EXISTS(SELECT 1 FROM issue_delivery_entries WHERE kind='activity_input' AND source_key=NEW.identity)
-         OR NOT EXISTS(SELECT 1 FROM issue_delivery_entries WHERE kind='input' AND source_key=NEW.identity))
-        THEN 'activity_input' ELSE NEW.kind END, NEW.identity,NEW.issue,NEW.source,NEW.at_ms,NEW.server_clock,NEW.detail;
-END;
-CREATE TEMP TRIGGER activity_record INSTEAD OF INSERT ON activity_write BEGIN
-    INSERT INTO issue_delivery_entries(kind,source_key,recorded_ms)
-    VALUES(NEW.kind,NEW.identity,NULL) ON CONFLICT(kind,source_key) DO NOTHING;
-    INSERT INTO activity_originals
-    SELECT seq,NEW.issue,NEW.source,NEW.at_ms,NEW.server_clock,NEW.detail FROM issue_delivery_entries
-    WHERE kind=NEW.kind AND source_key=NEW.identity ON CONFLICT DO NOTHING;
-    INSERT INTO activity_clock SELECT seq,coalesce(NEW.at_ms,0) FROM issue_delivery_entries
-    WHERE kind=NEW.kind AND source_key=NEW.identity ON CONFLICT DO NOTHING;
-    INSERT INTO activity_scope SELECT NEW.issue,e.seq,c.sort_ms FROM issue_delivery_entries e
-    JOIN activity_clock c ON c.entry=e.seq WHERE e.kind=NEW.kind AND e.source_key=NEW.identity
-    ON CONFLICT DO NOTHING;
-END;
 CREATE TEMP VIEW activity_delivery_keys AS
 SELECT e.seq AS delivery,coalesce(o.seq,e.seq) AS original,e.recorded_ms,
     (SELECT m.created_at*1000 FROM issue_delivery_messages l JOIN issue_messages m ON m.id=l.message_id
@@ -66,4 +43,24 @@ WHEN NEW.facts IS NOT NULL AND (
         'draft',NEW.facts->>'draft','branch',NEW.facts->>'head_branch','repository',NEW.facts->>'head_repository',
         'merge_sha',NEW.facts->>'merge_commit_sha')
     FROM (SELECT lower(hex(randomblob(16))) AS id LIMIT 1) v CROSS JOIN activity_external_objects o WHERE o.url=NEW.url;
+END;
+
+-- Refresh inline evidence on previously loaded originals, even on an old page.
+CREATE TEMP TRIGGER activity_input_evidence AFTER INSERT ON main.activity_originals
+WHEN NEW.detail->>'type' IN ('message_enqueued','received','steer_received') BEGIN
+    INSERT INTO activity_positions(issue,entry,pinned,at_ms,run_clock,received)
+    SELECT p.issue,p.entry,p.pinned,p.at_ms,p.run_clock,p.received FROM issue_delivery_inputs x
+    JOIN activity_delivery_keys k ON k.delivery=x.entry_seq
+    JOIN activity_scope s ON s.entry=k.original AND s.issue_id IN (x.source_issue,x.target_issue,x.original_issue)
+    JOIN activity_positions p ON p.issue=s.issue_id AND p.entry=s.entry AND p.until_version IS NULL AND p.visible
+    WHERE x.input_id=NEW.detail->>'input';
+END;
+
+-- The independent fact may arrive after its delivery already created a scope.
+CREATE TEMP TRIGGER activity_source_clock AFTER INSERT ON main.activity_originals BEGIN
+    INSERT INTO activity_positions(issue,entry,pinned,at_ms,run_clock,received)
+    SELECT s.issue,s.entry,s.pinned,s.at_ms,s.run_clock,s.received FROM activity_position_source s
+    JOIN activity_positions p ON p.issue=s.issue AND p.entry=s.entry AND p.until_version IS NULL
+    WHERE s.issue=NEW.issue_id AND s.entry=NEW.entry AND p.visible
+      AND (s.at_ms IS NOT p.at_ms OR s.run_clock IS NOT p.run_clock OR s.received!=p.received);
 END;

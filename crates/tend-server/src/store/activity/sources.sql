@@ -61,7 +61,7 @@ WHERE $row AND s.action->>'kind'='stop' AND s.state!='pending';
 
 -- source runner_run_events run_stop
 SELECT 'input',json_array('stopped',s.observation->>'run_id'),t.issue_id,'runner_run_events',
-    $now,1,
+    coalesce(s.observation->>'stopped_ms',$now),s.observation->>'stopped_ms' IS NULL,
     json_object('type','run_stop','run',s.observation->>'run_id','task',t.id,'assignment',s.observation->>'assignment_id','outcome',s.observation->'phase'->>'outcome','thread',CASE WHEN s.observation->>'thread_id' IS NULL THEN '无原生线程记录' END,
         'reason',CASE WHEN s.observation->'phase'->>'error' LIKE '%git fetch failed%' THEN 'git fetch 失败' WHEN s.observation->'phase'->>'error' LIKE '%prepare Tend workspace%' THEN '准备工作区失败' WHEN s.observation->'phase'->>'error' IS NOT NULL THEN 'Runner 报告执行错误' END,'record',s.id)
 FROM runner_run_events s
@@ -70,8 +70,9 @@ WHERE $row AND s.observation->'phase'->>'state'='stopped';
 
 -- source runner_run_events received
 SELECT 'activity',json_array('received',p.id,s.observation->>'run_id'),t.issue_id,'runner_run_events',
-    coalesce(s.observation->>'started_at'*1000,m.created_at*1000,$now),s.observation->>'started_at' IS NULL,
-    json_object('type','received','input',p.id,'task',t.id,'run',s.observation->>'run_id','watch',coalesce(d.watch_id,p.payload->>'watch_id'),'route',CASE WHEN d.watch_id IS NOT NULL AND d.watch_id!=p.payload->>'watch_id' THEN p.payload->>'watch_id' END,'fact',p.payload->>'fact_id','sha',p.payload->'fact'->>'head_sha','url',coalesce(p.payload->'fact'->>'url',p.payload->'comment'->>'url'),'agent',a.contract->'placement'->'agent'->>'id')
+    coalesce(s.observation->>'started_ms',s.observation->>'started_at'*1000,m.created_at*1000,$now),
+    coalesce(s.observation->>'started_ms',s.observation->>'started_at') IS NULL,
+    json_object('type','received','precision',CASE WHEN s.observation->>'started_ms' IS NOT NULL THEN 'ms' WHEN s.observation->>'started_at' IS NOT NULL THEN 's' END,'input',p.id,'task',t.id,'run',s.observation->>'run_id','watch',coalesce(d.watch_id,p.payload->>'watch_id'),'route',CASE WHEN d.watch_id IS NOT NULL AND d.watch_id!=p.payload->>'watch_id' THEN p.payload->>'watch_id' END,'fact',p.payload->>'fact_id','sha',p.payload->'fact'->>'head_sha','url',coalesce(p.payload->'fact'->>'url',p.payload->'comment'->>'url'),'agent',a.contract->'placement'->'agent'->>'id')
 FROM runner_run_events s
 JOIN tasks t ON t.id=s.observation->>'task_id'
 JOIN json_each(s.observation,'$.input_ids') input
@@ -83,7 +84,7 @@ WHERE $row AND s.observation->>'thread_id' IS NOT NULL AND s.observation->>'turn
 
 -- source issue_input_steers steer_received receipt_id
 SELECT 'activity',json_array('steer_received',s.input_id,s.run_id),t.issue_id,'issue_input_steers',
-    s.received_ms,1,
+    s.received_ms,s.runner_received_ms IS NULL,
     json_object('type','steer_received','input',s.input_id,'run',s.run_id,'task',t.id,'record',s.receipt_id)
 FROM issue_input_steers s
 JOIN task_runs r ON r.id=s.run_id JOIN tasks t ON t.id=r.task_id

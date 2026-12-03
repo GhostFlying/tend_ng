@@ -923,12 +923,41 @@ impl Foreground {
                         }
                     })
                     .flatten();
-                let Some(before) = page_cursor(delivery_cursor.unwrap_or(query)) else {
+                let (mut snapshot, mut since) = (None, None);
+                let before = if activity {
+                    let mut before = None;
+                    for field in query.split('&').skip(1) {
+                        let Some((key, value)) = field.split_once('=') else {
+                            return Ok(api_error(400, "invalid activity cursor"));
+                        };
+                        let Some(value) = value.parse::<i64>().ok() else {
+                            return Ok(api_error(400, "invalid activity cursor"));
+                        };
+                        match key {
+                            "before" if before.is_none() && value != 0 && value != i64::MIN => {
+                                before = Some(value)
+                            }
+                            "snapshot" if snapshot.is_none() && value >= 0 => {
+                                snapshot = Some(value)
+                            }
+                            "since" if since.is_none() && value >= 0 => since = Some(value),
+                            _ => return Ok(api_error(400, "invalid activity cursor")),
+                        }
+                    }
+                    if since.is_some() && (before.is_some() || snapshot.is_some()) {
+                        None
+                    } else {
+                        Some(before.unwrap_or(i64::MAX))
+                    }
+                } else {
+                    page_cursor(delivery_cursor.unwrap_or(query))
+                };
+                let Some(before) = before else {
                     return Ok(api_error(400, "invalid message cursor"));
                 };
                 if issue {
                     let page = if activity {
-                        store.activity_page(id, before)?
+                        store.activity_page(id, before, snapshot, since)?
                     } else if delivery_cursor.is_some() {
                         store.issue_delivery_page(id, before)?
                     } else {

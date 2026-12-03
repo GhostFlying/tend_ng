@@ -220,15 +220,19 @@ pub(super) fn enqueue_failed_start(db: &Connection, observation: &RunObservation
 fn compatible_start_receipt(prior: &str, supplied: &str) -> Result<bool> {
     let mut prior: RunObservation = serde_json::from_str(prior)?;
     let mut supplied: RunObservation = serde_json::from_str(supplied)?;
-    if prior.phase != RunPhase::Started
-        || supplied.phase != RunPhase::Started
-        || prior.started_at.is_some() == supplied.started_at.is_some()
-    {
+    let a = (prior.started_at.take(), prior.started_ms.take());
+    let b = (supplied.started_at.take(), supplied.started_ms.take());
+    if prior.phase != RunPhase::Started || prior != supplied || a == b {
         return Ok(false);
     }
-    prior.started_at = None;
-    supplied.started_at = None;
-    Ok(prior == supplied)
+    // A missing field can be a legacy serialization. Any clocks supplied by
+    // both peers must agree, including the seconds represented by a precise sample.
+    let agrees = |a: Option<i64>, b: Option<i64>| a.zip(b).is_none_or(|(a, b)| a == b);
+    Ok(
+        agrees(a.0, b.0)
+            && agrees(a.1, b.1)
+            && agrees(a.0.or(b.0), a.1.or(b.1).map(|ms| ms / 1000)),
+    )
 }
 
 pub(crate) struct RunReader {
@@ -286,6 +290,8 @@ mod tests {
             input_ids: vec![],
             branches: vec![],
             started_at: None,
+            started_ms: None,
+            stopped_ms: None,
             final_reply: None,
             stopped_execution: None,
             phase: RunPhase::Started,
@@ -296,6 +302,16 @@ mod tests {
         let current = serde_json::to_string(&run)?;
         assert!(compatible_start_receipt(&legacy, &current)?);
         assert!(compatible_start_receipt(&current, &legacy)?);
+        run.started_ms = Some(10_375);
+        let precise = serde_json::to_string(&run)?;
+        assert!(compatible_start_receipt(&current, &precise)?);
+        assert!(compatible_start_receipt(&precise, &legacy)?);
+        run.started_ms = Some(10_380);
+        assert!(!compatible_start_receipt(
+            &precise,
+            &serde_json::to_string(&run)?
+        )?);
+        run.started_ms = None;
         run.started_at = Some(11);
         assert!(!compatible_start_receipt(
             &current,

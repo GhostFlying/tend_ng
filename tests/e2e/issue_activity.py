@@ -43,7 +43,8 @@ def exercise(binary, screenshots):
                         break
                     cursor=f"&before={page['next_before']}"
                 rows=[r for pg in reversed(pages) for r in pg]
-                keys=[(r["sort_ms"],r.get("activity_seq",r["seq"])) for r in rows]
+                keys=[(r.get("run_clock", {}).get("outcome", "") is None, r["sort_ms"],
+                       r.get("activity_seq", r["seq"])) for r in rows]
                 assert keys==sorted(set(keys))
                 return rows
             def events(number):
@@ -52,6 +53,8 @@ def exercise(binary, screenshots):
             history=rows(274)
             assert len([r for r in history if (r["message_id"] or "").startswith("older-")])==2000
             assert "private-path-and-host" not in json.dumps(history)
+            [failure] = [r["run_clock"] for r in history if r.get("run_clock", {}).get("run") == "failed-run"]
+            assert failure["outcome"] == "failed" and failure["stop_ms"] is None
             facts=[r["event"]["fact"] for r in history if r["event"]]
             assert any(f.get("reason")=="git fetch 失败" and f.get("thread") for f in facts)
             assert any(f.get("previous_task")=="task-274" for f in facts)

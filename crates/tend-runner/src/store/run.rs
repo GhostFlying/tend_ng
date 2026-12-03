@@ -797,13 +797,17 @@ impl Store {
             )? == 1,
             "cannot start the original Run"
         );
-        let started_at = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
+        let started_ms = tx.query_row(
+            "SELECT CAST(unixepoch('subsec')*1000 AS INTEGER)",
+            [],
+            |r| r.get(0),
+        )?;
         save_event(
             &tx,
             run,
             RunPhase::Started,
             branches,
-            Some(started_at),
+            Some(started_ms),
             None,
         )?;
         tx.commit()?;
@@ -1020,7 +1024,7 @@ fn save_event(
     run: &LocalRun,
     phase: RunPhase,
     branches: &[protocol::WorkBranch],
-    started_at: Option<i64>,
+    started_ms: Option<i64>,
     final_reply: Option<String>,
 ) -> Result<()> {
     let (thread_id, turn_id, stopped_execution) = db.query_row(
@@ -1074,7 +1078,17 @@ fn save_event(
             .map(|input| input.input_id.clone())
             .collect(),
         branches: branches.to_vec(),
-        started_at,
+        started_at: started_ms.map(|ms| ms / 1000),
+        started_ms,
+        stopped_ms: if matches!(phase, RunPhase::Stopped { .. }) {
+            Some(db.query_row(
+                "SELECT CAST(unixepoch('subsec')*1000 AS INTEGER)",
+                [],
+                |r| r.get(0),
+            )?)
+        } else {
+            None
+        },
         final_reply,
         stopped_execution: stopped_execution
             .as_deref()

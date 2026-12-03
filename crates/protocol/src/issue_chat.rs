@@ -208,6 +208,16 @@ pub struct IssueMessagePage {
     pub receipts: Option<IssueInputReceipts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_entries: Option<Vec<IssueDeliveryEntry>>,
+    /// Snapshot for history pages, or the last consumed revision of a delta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_version: Option<i64>,
+    /// Self-contained CLI continuation, preserving the same history snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_entries: Vec<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_changes: bool,
     /// The same bounded title history exposed by the Issue overview. The
     /// timeline merges these existing facts in locally; it never turns a
     /// rename into a chat message or another Agent input.
@@ -284,12 +294,23 @@ pub fn retired_rollout_ids(path: &str) -> Option<(&str, &str)> {
     (crate::valid_id(origin) && crate::valid_id(run)).then_some((origin, run))
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ActivityRunClock {
+    pub run: String,
+    pub start_ms: Option<i64>,
+    pub stop_ms: Option<i64>,
+    pub outcome: Option<String>,
+    pub stop_server_clock: i64,
+}
+
 /// The delivery timeline uses its own cursor. Legacy message clients keep
 /// paging by the original issue_messages sequence.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct IssueDeliveryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_clock: Option<ActivityRunClock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_seq: Option<i64>,
     pub seq: i64,

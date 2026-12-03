@@ -16,6 +16,7 @@ const names: Record<string, string> = {
   run_stop: "Run 已结束",
   received: "Agent 收件",
   steer_result: "Steer 投递结果",
+  message_enqueued: "消息已投递到 Task 队列",
   steer_received: "当前回合收件",
   watch: "登记外部条件",
   withdraw: "撤回等待",
@@ -142,10 +143,12 @@ export function IssueActivityRow({
   delivery,
   issue,
   id,
+  embedded,
 }: {
   delivery: IssueDeliveryEntry;
   issue: string;
   id: string;
+  embedded?: boolean;
 }) {
   const event = delivery.event!;
   const f = event.fact;
@@ -183,9 +186,14 @@ export function IssueActivityRow({
     .join(" · ");
   const base = issueLink(source.id, source.number);
   const ownership = source.id === issue ? "本 Issue" : "子 Issue";
+  const Container = embedded ? "div" : "li";
   return (
-    <li id={`message-${id}`} className="activity-row" data-activity={type}>
-      {delivery.activity_seq != null && (
+    <Container
+      id={`message-${id}`}
+      className="activity-row"
+      data-activity={type}
+    >
+      {!embedded && delivery.activity_seq != null && (
         <span id={`message-delivery-${delivery.seq}`} />
       )}
       <details>
@@ -201,6 +209,7 @@ export function IssueActivityRow({
                   day: "numeric",
                   hour: "2-digit",
                   minute: "2-digit",
+                  second: "2-digit",
                 })}
               </time>
             ) : (
@@ -244,16 +253,16 @@ export function IssueActivityRow({
           )}
           {typeof f.original_anchor === "string" && (
             <a
-              href={`${base}#message-${encodeURIComponent(f.original_anchor)}`}
+              href={`${typeof f.original_issue === "string" && f.original_issue !== source.id ? issueLink(f.original_issue) : base}#message-${encodeURIComponent(f.original_anchor)}`}
             >
-              查看原事实与投递凭证
+              {f.original_message ? "查看原消息" : "查看原事实与投递凭证"}
             </a>
           )}
           <a href={`#message-${id}`}>此条动态</a>
         </div>
       </details>
       <DeliveryReceipts delivery={delivery} issue={issue} />
-    </li>
+    </Container>
   );
 }
 

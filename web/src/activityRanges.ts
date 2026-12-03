@@ -1,17 +1,17 @@
 import type { Message, Page } from "./api";
 
-type Position = readonly [number, number];
+import { activityPosition, comparePosition as compare } from "./api";
+type Position = ReturnType<typeof activityPosition>;
 type Range = {
   start: Position;
   end: Position;
   cursor: number | null;
   first: string;
 };
-const compare = (a: Position, b: Position) => a[0] - b[0] || a[1] - b[1];
 function position(message: Message): Position | undefined {
   const entry = message.delivery;
   if (entry?.sort_ms == null) return undefined;
-  return [entry.sort_ms, entry.activity_seq ?? entry.seq];
+  return activityPosition(message);
 }
 
 // Pages reached through old bookmarks or after a burst can be disjoint.
