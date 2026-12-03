@@ -20,6 +20,8 @@ QUERY_ANSWER = "只核对了 Android 的记录，iOS 尚无样本。"
 EARLY = "调查覆盖了哪些记录？"
 EARLY_ANSWER = "手头有录屏 A 和一份时钟记录。"
 GROUP = "核对录屏里的校时依据，并等我评阅。"
+SHORT_BODY = "未确认。"
+SHORT_ANSWER = "iOS 样本未确认。Android 已确认。"
 GROUP_QUERY = "可以在这里说明校时依据吗？"
 GROUP_ANSWER = "校时依据是录屏内的同一帧标记。"
 DOCUMENT = "请单独给我一份可归档的文档。"
@@ -73,6 +75,23 @@ def submit(summary, label):
     return app.call("tend_report_result", {"summary": summary, "artifact_ids": [file]})["operation_id"]
 
 
+def receive_steer(expected):
+    steer = app.receive()
+    while steer["method"] == "thread/turns/list":
+        app.reply(steer, {"data": [{"id": app.turn, "status": "inProgress", "itemsView": "full",
+                                   "items": []}], "nextCursor": None})
+        steer = app.receive()
+    assert steer["method"] == "turn/steer", steer
+    message = json.loads(steer["params"]["input"][0]["text"])["message"]
+    assert message["text"] == expected
+    app.reply(steer, {"turnId": app.turn})
+
+
+def native_final(text):
+    app.send(method="item/completed", params={"threadId": app.thread, "turnId": app.turn,
+             "item": {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": text}})
+
+
 def owner(assignment):
     goal = assignment["work"]["objective"]
     records = context([{"text": app.text}])
@@ -92,14 +111,19 @@ def owner(assignment):
                 app.call("tend_report_result", {"summary": V1, "artifact_ids": files})
                 app.call("tend_close_issue", {"summary": "已验收子调查。"})
     elif goal == GROUP:
-        if inputs:
+        if inputs and inputs[0]["kind"] == "issue_message":
+            assert inputs[0]["message"]["text"] == QUERY
+            native_final(SHORT_ANSWER)
+        elif inputs:
             [decision] = inputs
             assert decision["attention_id"] == receipt("group-review.json")["id"] and decision["answer"] == GROUP_QUERY
             app.call("tend_post_issue_message", {"reply_to": decision["input_id"], "text": GROUP_ANSWER})
         else:
             app.wait("group-bound")
-            report = app.call("tend_publish_investigation", {"text": V2})["operation_id"]
+            report = app.call("tend_publish_investigation", {"text": SHORT_BODY})["operation_id"]
             app.save("group-review.json", {"id": review(report)})
+            receive_steer(DURATION)
+            native_final("调查结论：" + SHORT_BODY + "\n\n" + SHORT_ANSWER)
     elif goal == CLOSE:
         submit(V1, "immediate")
         app.call("tend_close_issue", {"summary": V1})
@@ -124,17 +148,8 @@ def owner(assignment):
         other = app.call("tend_request_attention", {"after_report_id": report, "question": QUESTION})["operation_id"]
         assert other != first
         app.save("v1.json", {"report": report, "review": first, "other": other})
-        steer = app.receive()
-        while steer["method"] == "thread/turns/list":
-            app.reply(steer, {"data": [{"id": app.turn, "status": "inProgress", "itemsView": "full",
-                                       "items": []}], "nextCursor": None})
-            steer = app.receive()
-        assert steer["method"] == "turn/steer", steer
-        message = json.loads(steer["params"]["input"][0]["text"])["message"]
-        assert message["text"] == DURATION
-        app.reply(steer, {"turnId": app.turn})
-        app.send(method="item/completed", params={"threadId": app.thread, "turnId": app.turn,
-                 "item": {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": "调查结论：" + V1 + "\n\n" + DURATION_ANSWER}})
+        receive_steer(DURATION)
+        native_final("调查结论：" + V1 + "\n\n" + DURATION_ANSWER)
     elif inputs[0]["kind"] == "attention_answered":
         [decision] = inputs
         if decision["attention_id"] == receipt("v1.json")["other"]:
@@ -151,8 +166,7 @@ def owner(assignment):
         if message["text"] == QUERY:
             assert review(prior["after_report_id"]) == prior["attention_id"]
             app.call("tend_post_issue_message", {"reply_to": message["id"], "text": QUERY_ANSWER})
-            app.send(method="item/completed", params={"threadId": app.thread, "turnId": app.turn,
-                     "item": {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": V1}})
+            native_final(V1)
         elif message["text"] == DOCUMENT:
             assert app.call("tend_publish_investigation", {"text": V1})["operation_id"] == initial["report"]
             link = f"/issues/{assignment['issue_id']}#message-{initial['report']}"
