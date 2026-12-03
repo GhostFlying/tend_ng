@@ -71,6 +71,8 @@ def provider():
                 _, _, transport, phase = last.split()
                 assert self.path.startswith(f"/frozen?transport={transport}"), self.path
                 assert self.headers.get("X-Private-Proof") == f"tend-fake-proof-{transport}"
+                expected = "changed" if phase.startswith("env") else "initial"
+                assert self.headers.get("X-Launcher-Upstream") == expected
                 kind, answer = phase, transport
                 if phase == "held":
                     warm_waiting.set()
@@ -155,15 +157,18 @@ enabled = true
                 (home / "config.toml").write_text(config)
             router_config = (config.replace("/v1", "/frozen?transport=fixture")
                              .replace("shell_tool = true\n", "")
-                             .replace("[features]", 'http_headers = { X-Review-Upstream = "blue", X-Private-Proof = "tend-fake-proof-fixture" }\n[features]'))
+                             .replace("[features]", 'http_headers = { X-Review-Upstream = "blue", X-Private-Proof = "tend-fake-proof-fixture" }\nenv_http_headers = { X-Launcher-Upstream = "TEND_FIXTURE_LAUNCH_ROUTE" }\n[features]'))
             (router_home / "config.toml").write_text(router_config)
             (discussion_home / "key").write_text("fixture-only")
             launches = root / "router-launches.jsonl"
+            route_file = root / "launcher-route"
+            route_file.write_text("initial")
             launcher = root / "router-launcher"
             launcher.write_text("#!/usr/bin/python3\nimport json,os,sys\n"
                                 f"with open({str(launches)!r}, 'a') as log:\n"
                                 "    print(json.dumps([os.getpid(), sys.argv[1:]]), file=log)\n"
                                 f"env = dict(os.environ, CODEX_HOME={str(router_home)!r})\n"
+                                f"env['TEND_FIXTURE_LAUNCH_ROUTE'] = open({str(route_file)!r}).read()\n"
                                 f"os.execve({str(args.codex)!r}, [{str(args.codex)!r}, *sys.argv[1:]], env)\n")
             launcher.chmod(0o700)
             github = root / "fixture-gh"
@@ -319,6 +324,28 @@ enabled = true
                     release_warm.set()
                 assert settled_transport(held, "first") == updated
                 assert settled_transport(queued, "second") == updated
+                second = red.replace("transport=fixture", "transport=second").replace("tend-fake-proof-fixture", "tend-fake-proof-second")
+                route_file.write_text("changed")
+                reload_config(second)
+                probe = cli("chat", "send", "main", "Check transport second env-change")["message_id"]
+                env_thread = settled_transport(probe, "second")
+                assert env_thread != updated
+                reload_config(second)
+                probe = cli("chat", "send", "main", "Check transport second env-reuse")["message_id"]
+                assert settled_transport(probe, "second") == env_thread
+                moved = config_file.rename(root / "moved-router.toml")
+                with sqlite3.connect(root/"server.sqlite") as db:
+                    [(writer_pid,)] = db.execute("""SELECT a.process_pid FROM router_attempts a
+                        JOIN router_inputs i ON i.seq=a.seq JOIN chat_messages m ON m.seq=i.message_seq
+                        WHERE m.id=?""", (probe,)).fetchall()
+                # The setup namespace capabilities must be gone before the native writer runs.
+                status = dict(line.split(":", 1) for line in Path(f"/proc/{writer_pid}/status").read_text().splitlines() if ":" in line)
+                assert all(int(status[key], 16) == 0 for key in ("CapEff", "CapPrm", "CapBnd", "CapAmb"))
+                os.kill(writer_pid, signal.SIGKILL)
+                recover = cli("chat", "send", "main", "Check transport second env-recovery")["message_id"]
+                assert settled_transport(recover, "second") == env_thread
+                assert not config_file.exists() and moved.read_text() == second
+                print("PASS launcher-only routing change selects a new thread and missing deployment file stays absent after writer recovery")
                 assert all(b"tend-fake-proof-" not in file.read_bytes() for file in (router_home/"sessions").rglob("*.jsonl"))
                 with sqlite3.connect(root/"server.sqlite") as db:
                     assert all("tend-fake-proof-" not in line for line in db.iterdump())

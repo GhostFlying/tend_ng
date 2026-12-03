@@ -288,6 +288,18 @@ impl Client {
             "TEND_ROUTER_CREDENTIAL_HEADERS",
         );
         let mut routes = std::collections::BTreeMap::new();
+        let route_variables: BTreeSet<&str> = settings["env_http_headers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| !credentials.contains(&name.to_ascii_lowercase()))
+            .map(|(_, value)| value.as_str().context("invalid Router routing variable"))
+            .collect::<Result<_>>()?;
+        let writer_env = if route_variables.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.router_routing_variables(&route_variables)?
+        };
         for field in ["http_headers", "env_http_headers"] {
             if let Some(headers) = settings[field].as_object() {
                 start["config"]["model_providers"][provider][field] = json!(headers);
@@ -297,8 +309,8 @@ impl Client {
                         let value = if field == "env_http_headers" {
                             value
                                 .as_str()
-                                .and_then(|key| std::env::var(key).ok())
-                                .map(Value::String)
+                                .and_then(|key| writer_env.get(key))
+                                .map(|value| Value::from(value.as_str()))
                         } else {
                             Some(value.clone())
                         };
@@ -342,6 +354,81 @@ impl Client {
             config_layers,
             home,
         })
+    }
+
+    // Ask the process serving the native connection to identify itself. A launcher
+    // may exec the writer, or remain as its parent with a different environment.
+    // Only explicitly non-credential routing variables are used by the caller.
+    #[cfg(target_os = "linux")]
+    fn router_routing_variables(
+        &mut self,
+        names: &BTreeSet<&str>,
+    ) -> Result<BTreeMap<String, String>> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let response = self.call("fs/readFile", json!({"path":"/proc/self/stat"}))?;
+        let stat = STANDARD.decode(
+            response["dataBase64"]
+                .as_str()
+                .context("missing Router process identity")?,
+        )?;
+        let reported = std::str::from_utf8(&stat)?;
+        let pid: u32 = reported
+            .split_once(' ')
+            .context("invalid Router process identity")?
+            .0
+            .parse()?;
+        use std::io::{BufRead, BufReader};
+        use std::os::fd::AsRawFd;
+        let directory = std::fs::File::open(format!("/proc/{pid}"))?;
+        let proc_dir = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        let current = std::fs::read_to_string(proc_dir.join("stat"))?;
+        fn start_ticks(stat: &str) -> Result<&str> {
+            stat.rsplit_once(')')
+                .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+                .context("missing Router process creation time")
+        }
+        ensure!(
+            start_ticks(&current)? == start_ticks(reported)?,
+            "native Router process changed"
+        );
+        let root = self.process_identity()?;
+        let mut ancestor = pid;
+        while ancestor != root.pid {
+            ensure!(ancestor > 1, "Router process is outside its launcher");
+            let stat = std::fs::read_to_string(format!("/proc/{ancestor}/stat"))?;
+            ancestor = stat
+                .rsplit_once(')')
+                .and_then(|(_, s)| s.split_whitespace().nth(1))
+                .context("missing Router process parent")?
+                .parse()?;
+        }
+        let file = std::fs::File::open(proc_dir.join("environ"))
+            .context("read native Router routing environment")?;
+        let mut routes = BTreeMap::new();
+        for entry in BufReader::new(file).split(0) {
+            let entry = entry?;
+            if let Some(sep) = entry.iter().position(|b| *b == b'=')
+                && let Ok(name) = std::str::from_utf8(&entry[..sep])
+                && names.contains(name)
+            {
+                routes.insert(
+                    name.to_owned(),
+                    std::str::from_utf8(&entry[sep + 1..])?.to_owned(),
+                );
+            }
+        }
+        ensure!(
+            !root.is_stopped()?,
+            "Router launcher exited during configuration capture"
+        );
+        Ok(routes)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn router_routing_variables(&mut self, _: &BTreeSet<&str>) -> Result<BTreeMap<String, String>> {
+        anyhow::bail!(
+            "native Router cannot verify an environment-backed routing header on this platform"
+        )
     }
 
     pub fn select_prepared_router_thread(&mut self, id: &str, rollout: Option<PathBuf>) {
