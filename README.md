@@ -54,6 +54,8 @@ Each Agent may set `model`, `reasoning_effort`, `description`, and verified capa
 
 To name the main-session Router, add `--router-name <name>` to the Tend Server startup arguments before `--app-server`. The agreed name for Tend is `--router-name Tend`. The Server records that name on new main-session dispatches after it starts with the flag. If unset, the UI shows only main-session provenance. The setting does not change Router execution, the `router` profile ID, other Chats or earlier dispatches.
 
+To identify the main Router's launch configuration in the Agent directory and name preview, set `--router-app-server-id <id>` on the Server. Use a public ID (1–128 ASCII letters, digits, hyphens or underscores). For the deployment using the Tend-managed Ark launcher, add `--router-app-server-id ark` **before** the existing `--app-server` argument, and retain the launcher, native Codex binary, its arguments and the dedicated Router home. The ID describes that launch configuration. The launcher still selects the provider, and model and effort keep their independent settings. Omitting the ID keeps the default `Codex · app-server` label. After restarting the updated Server, check `router.app_server` in `GET /api/v1/agents`.
+
 Set an absolute, dedicated `CODEX_HOME` in the Server and default Runner launch environments. Tend does not fall back to the personal `~/.codex`. To run selected Agents with a different home, name a local launcher in `app_servers` and set `app_server` on those Agents. This Runner configuration fragment selects an Ark home for the coordinator.
 
 ```json

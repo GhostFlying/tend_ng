@@ -36,7 +36,7 @@ use std::{
 use store::{Accepted, Store};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--router-cwd <dir>] [--router-name <name>] [--router-model <model>] [--router-effort <effort>] [--web-dir <dist-dir>] [--web-origin <https-origin>] [--github-cli <program>] [--codebase-cli <program>] [--cq-cli <program>] [--agent-categories <json-file>] [--main-channels-config <json-file>] [--discussion-config <json-file>] [--feishu-suggestions-config <json-file>] [--feishu-issue-groups-config <json-file>] [--app-server <program> <args>...]\n       tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]\n\nTEND_TOKEN authenticates users of the API.";
+const USAGE: &str = "Usage: tend-server --db <sqlite-file> [--listen <addr>] [--router-cwd <dir>] [--router-name <name>] [--router-app-server-id <id>] [--router-model <model>] [--router-effort <effort>] [--web-dir <dist-dir>] [--web-origin <https-origin>] [--github-cli <program>] [--codebase-cli <program>] [--cq-cli <program>] [--agent-categories <json-file>] [--main-channels-config <json-file>] [--discussion-config <json-file>] [--feishu-suggestions-config <json-file>] [--feishu-issue-groups-config <json-file>] [--app-server <program> <args>...]\n       tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]\n\nTEND_TOKEN authenticates users of the API.";
 const MAX_REQUEST_BYTES: u64 = protocol::MAX_REQUEST_BYTES as u64;
 
 fn main() -> Result<()> {
@@ -62,6 +62,7 @@ fn main() -> Result<()> {
     let mut web_origin = None;
     let mut router_effort = None;
     let mut router_name = None;
+    let mut router_app_server_id = None;
     let mut discussion_config = None;
     let mut category_config = None;
     let mut main_channels_config = None;
@@ -105,6 +106,15 @@ fn main() -> Result<()> {
                     .map_err(|_| anyhow!("invalid Router model"))?;
                 ensure!(!model.trim().is_empty(), "Router model must not be empty");
                 router_model = Some(model);
+            }
+            Some("--router-app-server-id") => {
+                let id = args
+                    .next()
+                    .context("--router-app-server-id needs a value")?
+                    .into_string()
+                    .map_err(|_| anyhow!("invalid Router App Server ID"))?;
+                ensure!(protocol::valid_id(&id), "invalid Router App Server ID");
+                router_app_server_id = Some(id);
             }
             Some("--router-name") => {
                 let name = args
@@ -269,6 +279,9 @@ fn main() -> Result<()> {
     );
     let mut router_profile =
         json!({"id": "router", "model": &router_model, "reasoning_effort": &router_effort});
+    if let Some(id) = router_app_server_id {
+        router_profile["app_server"] = json!(id);
+    }
     if let Some(name) = &router_name {
         router_profile["name"] = json!(name);
     }
@@ -1618,7 +1631,7 @@ fn router_agent_preview(router: &Value) -> Option<protocol::AgentNamePreview> {
         name: router["name"].as_str()?.to_owned(),
         current: protocol::AgentPreviewConfig {
             category: "router".into(),
-            app_server: None,
+            app_server: router["app_server"].as_str().map(str::to_owned),
             model: router["model"].as_str().map(str::to_owned),
             reasoning_effort: router["reasoning_effort"].as_str().map(str::to_owned),
         },

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import { issueLink, readAgents, readExecutionHosts } from "./api";
+import { issueLink, readAgents, readExecutionHosts, runtimeName } from "./api";
 import type {
   AgentCategory,
   AgentDirectory,
@@ -125,12 +125,6 @@ function categoryScope(category: AgentCategory | undefined) {
 
 function entryName(entry: Entry) {
   return entry.runner ? entry.agent.id : (entry.agent.name ?? "Router");
-}
-
-function runtimeName(agent: Entry["agent"]) {
-  return agent.app_server
-    ? `Codex · ${agent.app_server}`
-    : "Codex · app-server";
 }
 
 function activity(entry: Entry, failed: boolean) {

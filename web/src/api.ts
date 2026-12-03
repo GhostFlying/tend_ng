@@ -18,6 +18,10 @@ export type AgentProfile = {
   capabilities: string[];
 };
 
+export function runtimeName(config: Pick<AgentProfile, "app_server">) {
+  return `Codex · ${config.app_server || "app-server"}`;
+}
+
 export type AgentDefinitionLink =
   | {
       kind: "runner";
@@ -92,7 +96,10 @@ export type AgentCategory = {
 
 export type AgentDirectory = {
   categories?: AgentCategory[];
-  router: Pick<AgentProfile, "id" | "model" | "reasoning_effort"> & {
+  router: Pick<
+    AgentProfile,
+    "id" | "app_server" | "model" | "reasoning_effort"
+  > & {
     name?: string;
   };
   source_assignment?: AgentAssignmentSnapshot;

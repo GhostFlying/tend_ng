@@ -23,7 +23,7 @@ def server(binary, root, env, listen="127.0.0.1:0", web_dir=None, github_cli=Non
            discussion_config=None, router_name=None, router_fixture=FIXTURE, codebase_cli=None,
            router_launcher=None, router_model=None, router_effort=None, feishu_config=None,
            category_config=None, pid_file=None, main_channels_config=None, feishu_groups_config=None,
-           pass_fds=(), cq_cli=None):
+           pass_fds=(), cq_cli=None, router_app_server_id=None):
     origin = ["--web-origin", web_origin] if web_origin is not None else []
     web = ["--web-dir", web_dir] if web_dir is not None else []
     provider = ["--github-cli", github_cli] if github_cli is not None else []
@@ -40,12 +40,13 @@ def server(binary, root, env, listen="127.0.0.1:0", web_dir=None, github_cli=Non
     name = ["--router-name", router_name] if router_name is not None else []
     model = ["--router-model", router_model] if router_model else []
     effort = ["--router-effort", router_effort] if router_effort else []
+    launcher_id = ["--router-app-server-id", router_app_server_id] if router_app_server_id is not None else []
     app = ([router_launcher, "app-server", "--listen", "stdio://"] if router_launcher else
            [sys.executable, router_fixture, root / "app.sqlite"])
     process = subprocess.Popen(
         [
             binary, "--db", root / "server.sqlite", "--listen", listen,
-            "--router-cwd", root, *web, *provider, *origin, *discussion, *feishu, *categories, *channels, *name, *model, *effort, "--app-server", *app,
+            "--router-cwd", root, *web, *provider, *origin, *discussion, *feishu, *categories, *channels, *name, *model, *effort, *launcher_id, "--app-server", *app,
         ],
         stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env, pass_fds=pass_fds,
     )
