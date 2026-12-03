@@ -14,6 +14,7 @@ use std::{
 };
 
 pub(crate) const MAX_ATTEMPTS: i64 = 2;
+mod config_view;
 mod session;
 use session::{MainSession, RouterApp};
 const HANDOFF_WRITES: &[&str] = &[
@@ -697,7 +698,10 @@ fn consume_inputs(
 }
 
 fn open_router_app(config: &Config, routing_only: bool) -> Result<Client> {
-    let mut command = Command::new(&config.program);
+    connect_router_app(Command::new(&config.program), config, routing_only)
+}
+
+fn connect_router_app(mut command: Command, config: &Config, routing_only: bool) -> Result<Client> {
     command
         .args(&config.args)
         .current_dir(&config.cwd)

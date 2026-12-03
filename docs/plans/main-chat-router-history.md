@@ -15,3 +15,7 @@
 真实 Codex 验证在加载成功后、第一次启动 thread 前替换 provider 地址和原生 Agent 权限。隔离 provider 检查请求目的地与模型收到的工具，原生 rollout 检查传输查询字符串没有写入会话历史。配置回归另验证只轮换凭据时复用、变更 provider API 版本时换会话。
 
 复审补充验证原生 thread 本身的加载时点。在接受配置时完成普通 Router 的原生 thread 准备，保持已解析的 native session；查询/对账沿用原存储身份。候选失败时继续用上一次已加载的 thread。回归从原生默认权限出发，分别验证未 reload 的合法文件替换、失败 reload 后第一次请求、provider 路由头及凭据轮换。普通与受限后台回合独立保存原生 thread 指针并覆盖 A → B → A。
+
+凭据轮换的原生 writer 交接先在新进程中准备可执行的空 thread，再在输入边界停妥旧进程并续接持久 thread。失败的后续 reload 不得破坏已准备的候选。验证空闲及在途轮换后的实际路由、thread 身份与回执；自定义请求头显式区分凭据，其他请求头按有效值参与兼容判断。
+
+Linux 上续接需等待旧 writer 的配置时，通过 Bubblewrap 的私有挂载视图把原生 config/read 报告的文件层固定在原路径，保留原 CODEX_HOME、cwd 与持久存储。只在支持该机制的环境使用它。无此能力的 harness 若明确不能按原 ID 续接，可使用已加载的替代 thread；两条路径均在任何新回合及派单前完成选择。

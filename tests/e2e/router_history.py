@@ -16,7 +16,7 @@ import router_history_case as sample
 
 def exercise(args, root, tg):
     bridge = Channels(root, tg)
-    env = {**os.environ, "TEND_TOKEN":"fixture-local", "CODEX_HOME":str(root/"home")}
+    env = {**os.environ, "TEND_TOKEN":"fixture-local", "TEND_ROUTER_CREDENTIAL_HEADERS":"X-Fixture-Private", "CODEX_HOME":str(root/"home")}
     pid = root/"server.pid"
     opts = dict(router_fixture=FIXTURES / "router_feedback_app_server.py", main_channels_config=bridge.file,
                 pid_file=pid)
@@ -145,13 +145,14 @@ def exercise(args, root, tg):
         provider["base_url"] = "https://example.test/v1?api-version=2&key=rotated"
         reload(config)
         assert settled(send(sample.FILLER+"更新 provider 协议")) != endpoint_v1
-        provider["http_headers"] = {"X-Review-Deployment":"one", "Authorization":"Bearer synthetic-one"}
+        provider["http_headers"] = {"X-Review-Upstream":"one", "Authorization":"Bearer synthetic-one", "X-Fixture-Private":"synthetic-old"}
         reload(config)
         header_v1 = settled(send(sample.FILLER+"路由头"))
+        provider["http_headers"]["X-Fixture-Private"] = "synthetic-new"
         provider["http_headers"]["Authorization"] = "Bearer synthetic-two"
         reload(config)
         assert settled(send(sample.FILLER+"轮换授权头")) == header_v1
-        provider["http_headers"]["X-Review-Deployment"] = "two"
+        provider["http_headers"]["X-Review-Upstream"] = "two"
         reload(config)
         assert settled(send(sample.FILLER+"只改路由头")) != header_v1
         for marker in ("dispatch-held","release-dispatch"):
