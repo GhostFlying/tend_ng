@@ -109,16 +109,12 @@ def exercise(args, root):
             task = initial["task_id"]
             answers = f.cli("issue", "messages", issue)["messages"]
             assert [m["id"] for m in answers if case.V1 in m["text"]] == [first["report"]]
-            assert any(m.get("reply_to") == during and m["text"] == case.RECORD + "\n\n" + case.DURATION_ANSWER for m in answers)
+            assert any(m.get("reply_to") == during and m["text"] == case.STANDALONE_RECORD + "\n\n" + case.DURATION_ANSWER for m in answers)
             assert f.sql("SELECT run_id FROM issue_inputs WHERE id=?", during) == [(initial["run"]["run_id"],)]
             card = next(c for c in f.request("/api/v1/issue-board")["issues"] if c["id"] == issue)
             assert card["stage"] == "waiting" and card["running"] == 0, card
             assert card["attention"]["chat_id"] == "main"
             assert card["attention"]["question_message_id"] in (q["question_message_id"], other["question_message_id"])
-            if args.screenshot:
-                subprocess.run(["node", WEB / "tests/inline-investigation.mjs"], check=True, timeout=40, env={
-                    **env, "TEND_URL": origin, "TEND_ISSUE": issue, "TEND_MESSAGE": first["report"],
-                    "TEND_SCREENSHOT": str(args.screenshot)})
             # The only slot can now run a separate investigation with explicit close-on-delivery.
             immediate_source = f.send(case.CLOSE)
             immediate = f.read(case.CLOSE + ".json")["issue_id"]
@@ -140,6 +136,11 @@ def exercise(args, root):
             assert f.sql("SELECT id FROM issue_reports WHERE issue_id=?", issue) == [(first["report"],)]
             assert f.sql("SELECT id FROM artifacts WHERE issue_id=?", issue) == []
             assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", issue)) == 2
+            assert any(m["text"] == case.STANDALONE_RECORD + "\n\n" + case.CONTINUATION for m in answers)
+            if args.screenshot:
+                subprocess.run(["node", WEB / "tests/inline-investigation.mjs"], check=True, timeout=40, env={
+                    **env, "TEND_URL": origin, "TEND_ISSUE": issue, "TEND_MESSAGE": first["report"],
+                    "TEND_SCREENSHOT": str(args.screenshot)})
             f.send(case.DOCUMENT)
             state(issue, "waiting", runs=4)
             [(document,)] = f.sql("SELECT id FROM artifacts WHERE issue_id=? AND name='evidence.md'", issue)

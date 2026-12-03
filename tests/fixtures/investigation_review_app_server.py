@@ -11,12 +11,14 @@ REQUEST = "请只读调查旋转后的两个现象，在讨论里给结论。"
 CLOSE = "只读调查并交报告，交完就关，不用等我。"
 PARENT = "请汇总子调查材料，汇总后就关。"
 GOAL = REQUEST + "交付报告后保持开放，等待用户评阅。"
-RECORD = "[record]: https://example.invalid/a"
+RECORD = "> [record]:\n> https://example.invalid/a"
+STANDALONE_RECORD = "[record]: <https://example.invalid/a>"
 V1 = "旋转后尺寸晚了一帧。[录屏 A][record] 记录了这个现象。白帧的原因仍未确定。\n\n" + RECORD
 V2 = "更正：此前关于尺寸晚一帧的结论有误。[校时记录](https://example.invalid/b) 证实是录屏时钟偏移。白帧的原因仍未确定。"
 DURATION = "这个现象存在多久了？"
 DURATION_ANSWER = "[同期记录][record]只覆盖两周，无法确定首次出现的日期。"
 QUERY = "是否仅一端发生？"
+CONTINUATION = "续查使用的[补充录屏][record]也来自 Android。"
 QUERY_ANSWER = "只核对了 Android 的记录，iOS 尚无样本。"
 EARLY = "调查覆盖了哪些记录？"
 EARLY_ANSWER = "手头有录屏 A 和一份时钟记录。"
@@ -167,7 +169,7 @@ def owner(assignment):
         if message["text"] == QUERY:
             assert review(prior["after_report_id"]) == prior["attention_id"]
             app.call("tend_post_issue_message", {"reply_to": message["id"], "text": QUERY_ANSWER})
-            native_final(V1)
+            native_final(V1 + "\n\n" + CONTINUATION)
         elif message["text"] == DOCUMENT:
             assert app.call("tend_publish_investigation", {"text": V1})["operation_id"] == initial["report"]
             link = f"/issues/{assignment['issue_id']}#message-{initial['report']}"
