@@ -723,10 +723,10 @@ impl Store {
         Ok(tx.commit()?)
     }
 
-    pub fn attempt_launcher(&self, attempt: &str) -> Result<Option<String>> {
+    pub fn attempt_launcher(&self, attempt: &str) -> Result<Option<(String, String)>> {
         Ok(self.db.query_row(
-            "SELECT json_extract(profile,'$.config.app_server') FROM router_attempt_profiles WHERE attempt=?1",
-            [attempt], |r| r.get(0)).optional()?)
+            "SELECT json_extract(profile,'$.config.app_server'), launch_key FROM router_attempt_profiles WHERE attempt=?1",
+            [attempt], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
     pub fn attempt_storage(
@@ -805,7 +805,7 @@ impl Store {
         process: &ProcessIdentity,
         source: agent_metering::Source,
         rollout: Option<&Path>,
-        signature: Option<&protocol::RouterSignature>,
+        signature: Option<(protocol::RouterSignature, String)>,
     ) -> Result<String> {
         let id = protocol::new_id();
         let tx = self.db.unchecked_transaction()?;
@@ -814,10 +814,10 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![seq, number, id, thread_id, process.pid, process.started_at],
         )?;
-        if let Some(signature) = signature {
+        if let Some((signature, launch_key)) = signature {
             tx.execute(
-                "INSERT INTO router_attempt_profiles(attempt,profile) VALUES (?1,?2)",
-                params![id, serde_json::to_string(signature)?],
+                "INSERT INTO router_attempt_profiles(attempt,profile,launch_key) VALUES (?1,?2,?3)",
+                params![id, serde_json::to_string(&signature)?, launch_key],
             )?;
         }
         agent_metering::launch(&tx, &id, source, thread_id, rollout, process)?;
@@ -965,7 +965,7 @@ impl Store {
             tx.execute(
                 "INSERT INTO router_message_authors(message,attempt)
                 SELECT ?1,p.attempt FROM router_attempt_profiles p WHERE p.attempt=(
-                  SELECT id FROM router_attempts WHERE seq=?2 ORDER BY number DESC LIMIT 1)",
+                  SELECT a.id FROM router_attempts a JOIN router_inputs i ON i.seq=a.seq WHERE a.seq=?2 AND i.chat_id='main' ORDER BY a.number DESC LIMIT 1)",
                 params![id, seq],
             )?;
             if index + 1 == answers.len() {

@@ -16,6 +16,19 @@ pub struct Launch {
     pub id: String,
 }
 
+impl Launch {
+    // Recovery needs exact argv even when two processes report identical native
+    // settings. This private comparison key never determines a public ID or
+    // participates in the normal compatible-thread fingerprint.
+    pub fn recovery_key(&self) -> String {
+        super::session::digest(&serde_json::json!([
+            self.program,
+            self.args,
+            self.codex_home
+        ]))
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Deployment {
     router: Selection,
@@ -59,6 +72,13 @@ impl Deployment {
 
     pub fn select(&self) -> Result<Launch> {
         self.resolve(&self.router.app_server)
+    }
+
+    pub fn original(&self, id: &str, key: &str) -> Result<Launch> {
+        std::iter::once(id).chain(self.app_servers.keys().map(String::as_str).filter(|other| *other != id))
+            .filter_map(|candidate| self.resolve(candidate).ok())
+            .find(|launch| launch.recovery_key() == key)
+            .with_context(|| format!("restore the original Router launcher definition for {id} to reconcile its attempt"))
     }
 
     pub fn resolve(&self, id: &str) -> Result<Launch> {

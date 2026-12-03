@@ -34,6 +34,6 @@
 
 在计划窗口等当前原生回合完成，暂停外部流量，停止旧 Server。把版本化的新发布、Web、unit 和具名配置作为一组启用，刷新 systemd user unit 后启动。持续使用原 DB、附件、Router cwd 和专用 Codex home。启动日志应出现 `Main Router configuration reloaded`。用已有授权的 CLI 运行 `tend agent list`，核对 `router.app_server` 为 `ark`，打开主 Chat 验证新回复、悬停详情与历史消息，再恢复流量。原对象和输入回执沿原 ID 接续，实际配置相容时复用原 thread。
 
-后续编辑文件后向 Server 主 PID 发送 SIGHUP。当前回合继续使用原启动配置。保留有关未结算 attempt 的 launcher 定义和 home，供读取原 thread 的历史。启用了 Discussion 时，启动阶段会为已声明的各个 home 保留私有目录边界；需要增加全新的 home 时，用更新后的注册表重启 Server，使既有 Discussion 读取范围一同更新。
+后续编辑文件后向 Server 主 PID 发送 SIGHUP。当前回合继续使用原启动配置。保留有关未结算 attempt 的 launcher 定义和 home，供读取原 thread 的历史。若原 ID 需要改写，可以用另一个 ID 保留原命令、完整参数和原 home。Server 通过已保存的摘要核对，原定义暂时无法确认时保留待恢复输入。启用了 Discussion 时，启动阶段会为已声明的各个 home 保留私有目录边界；需要增加全新的 home 时，用更新后的注册表重启 Server，使既有 Discussion 读取范围一同更新。
 
 若核对失败，停下新版 Server，恢复演练通过的旧发布（含 Web）与旧 unit、环境文件，再启动旧 Server。用同一数据库核对已有 Issue、Task、会话和切换期间的消息，保留新配置供再次升级使用。备份用于灾难恢复；有新写入后以原库配套回退，避免用升级前快照覆盖期间的工作。

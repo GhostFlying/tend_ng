@@ -151,6 +151,43 @@ def equivalent_backend_retry(binary, root):
     print("PASS retry after ID-only cutover on a verified identical backend")
 
 
+def original_store(binary, root, redefine):
+    # config/read, executable, script and CODEX_HOME agree. Only argv selects
+    # which SQLite fixture actually owns the lost turn.
+    messages = "/api/v1/chats/main/messages"
+    path, log, pid = root / "router.json", root / "server.log", root / "pid"
+    def launch(name):
+        return dict(program=sys.executable, args=[str(FIXTURE),str(root / (name + ".sqlite"))],
+                    codex_home="shared-home")
+    data = {"router":{"app_server":"default"}, "app_servers":{"default":launch("first"), "ark":launch("second")}}
+    env = {**os.environ, "TEND_TOKEN":"fixture-local"}
+    options = dict(router_file=path, log_file=log, pid_file=pid)
+    path.write_text(json.dumps(data))
+    with server(binary, root, env, **options) as addr:
+        source = api(addr, messages, {"operation_id":"lost-receipt", "text":"Recover this reply."})["message_id"]
+        wait_for(lambda: "Chat main is pending" in log.read_text(), bool)
+    if redefine:
+        data["app_servers"]["default"] = launch("second")
+    else:
+        data["router"]["app_server"] = "ark"
+    path.write_text(json.dumps(data))
+    with server(binary, root, env, **options) as addr:
+        if redefine:
+            wait_for(lambda: "restore the original Router launcher" in log.read_text(), bool)
+            data["app_servers"]["previous"] = launch("first")
+            path.write_text(json.dumps(data))
+            os.kill(int(pid.read_text()), signal.SIGHUP)
+        reply = wait_for(lambda: next((m for m in api(addr,messages)["messages"] if m["reply_to"]==source),None), bool)
+        assert reply["text"] == "This is the original reply."
+        assert reply["router_signature"]["config"]["app_server"] == "default"
+        for name, expected in [("first", 1), ("second", 0)]:
+            with sqlite3.connect(root / (name + ".sqlite")) as db:
+                assert db.execute("SELECT count(*) FROM turns").fetchone()[0] == expected
+        with sqlite3.connect(root / "server.sqlite") as db:
+            assert db.execute("SELECT count(*) FROM router_attempts").fetchone()[0] == 1
+    print("PASS recovered original turn once across different argv, redefined ID:", redefine)
+
+
 def inherited_home(binary, root):
     # Discussion reserves both explicit and service-inherited homes before issuing read grants.
     discussion = root / "discussion.json"
@@ -245,6 +282,9 @@ if __name__ == "__main__":
         inherited_home(args.server, Path(temp))
     with tempfile.TemporaryDirectory(prefix="tend-router-id-retry-") as temp:
         equivalent_backend_retry(args.server, Path(temp))
+    for redefine in (False, True):
+        with tempfile.TemporaryDirectory(prefix="tend-router-stores-") as temp:
+            original_store(args.server, Path(temp), redefine)
     if args.previous_server:
         with tempfile.TemporaryDirectory(prefix="tend-router-cutover-") as temp:
             cutover(args.server, args.previous_server, Path(temp))

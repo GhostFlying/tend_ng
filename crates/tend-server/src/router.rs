@@ -521,40 +521,15 @@ fn consume_inputs(
         let session = &app.session;
         let process = client.process_identity()?;
         let number = if let Some(attempt) = attempt {
-            let (original_home, backend) = store.attempt_storage(attempt)?;
-            let compatible = backend
-                .as_deref()
-                .is_none_or(|saved| saved == session::digest(&session.store_identity));
-            let prior_id = store.attempt_launcher(&attempt.id)?;
-            let different_id = prior_id.as_deref().is_some_and(|id| id != config.launch.id);
-            let different_home = original_home
-                .as_ref()
-                .is_some_and(|p| *p != config.launch.codex_home);
-            let recovered = if different_home || (different_id && !compatible) {
-                let mut original = config.clone();
-                if let Some(id) = prior_id {
-                    // Use the accepted registry, never an unvalidated on-disk edit.
-                    original.launch = config.deployment.resolve(&id)?;
-                }
-                if let Some(home) = original_home {
-                    original.launch.codex_home = home;
-                }
-                let mut reader = open_router_app(&original, routing_only)?;
-                let turn = recover_attempt(&mut reader, &store, attempt, true)?;
-                ensure!(
-                    turn.is_some() || backend.is_none(),
-                    "the original Router backend has not confirmed the turn after a launcher or home change"
-                );
-                turn
-            } else {
-                let turn =
-                    recover_attempt(client, &store, attempt, board.is_some() || !compatible)?;
-                ensure!(
-                    compatible || turn.is_some(),
-                    "cannot reconcile this attempt on a different Router backend"
-                );
-                turn
-            };
+            let recovered = recover_router_attempt(
+                client,
+                config,
+                session,
+                &store,
+                attempt,
+                routing_only,
+                board.is_some(),
+            )?;
             if let Some(turn) = recovered {
                 finish_main_turn(&mut store, &input, &attempt.id, turn, None)?;
                 continue;
@@ -716,7 +691,7 @@ fn consume_inputs(
             &process,
             crate::store::agent_metering::Source::Router,
             client.work_rollout(&thread_id),
-            (chat == "main").then(|| config.signature(session)).as_ref(),
+            Some((config.signature(session), config.launch.recovery_key())),
         )?;
         let turn = client.run_metered_turn(
             TurnInput {
@@ -1419,6 +1394,48 @@ pub(crate) fn recover(
     attempt: &Attempt,
 ) -> Result<Option<Turn>> {
     recover_attempt(client, store, attempt, false)
+}
+
+fn recover_router_attempt(
+    client: &mut Client,
+    config: &Config,
+    session: &codex_app::router_session::RouterSession,
+    store: &Store,
+    attempt: &Attempt,
+    routing_only: bool,
+    board: bool,
+) -> Result<Option<Turn>> {
+    let (home, backend) = store.attempt_storage(attempt)?;
+    let original = store.attempt_launcher(&attempt.id)?;
+    let legacy = original.is_none();
+    let changed_launch = original.filter(|(_, key)| *key != config.launch.recovery_key());
+    let changed_home = home
+        .as_ref()
+        .is_some_and(|path| *path != config.launch.codex_home);
+    if changed_launch.is_some() || changed_home {
+        let mut prior = config.clone();
+        if let Some((id, key)) = changed_launch {
+            prior.launch = config.deployment.original(&id, &key)?;
+        }
+        // Also covers attempts written before the named-launcher upgrade.
+        if let Some(home) = home {
+            prior.launch.codex_home = home;
+        }
+        let mut reader = open_router_app(&prior, routing_only)?;
+        let turn = recover_attempt(&mut reader, store, attempt, true)?;
+        ensure!(
+            turn.is_some() || (legacy && backend.is_none()),
+            "the original Router backend has not confirmed the turn after a launcher or home change"
+        );
+        return Ok(turn);
+    }
+    let compatible = backend.is_none_or(|saved| saved == session::digest(&session.store_identity));
+    let turn = recover_attempt(client, store, attempt, board || !compatible)?;
+    ensure!(
+        compatible || turn.is_some(),
+        "cannot reconcile this attempt on a different Router backend"
+    );
+    Ok(turn)
 }
 
 fn recover_attempt(
