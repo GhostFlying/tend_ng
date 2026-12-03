@@ -144,13 +144,13 @@ class Fixture:
         with sqlite3.connect(self.root / "server.sqlite", timeout=5) as db:
             return db.execute(statement, values).fetchall()
 
-    def seed_process(self, name, once=False, standby=False):
+    def seed_process(self, name, once=False, standby=False, binary=None):
         config = {**self.config, "runner_id": name, "standby": standby}
         file = self.root / f"{name}.json"
         file.write_text(json.dumps(config))
         log = self.stack.enter_context((self.root / f"{name}.log").open("a+"))
         process = subprocess.Popen([
-            self.runner_bin, "--config", file, "--db", self.root / f"{name}.sqlite",
+            binary or self.runner_bin, "--config", file, "--db", self.root / f"{name}.sqlite",
             *(["--once"] if once else []),
         ], env={**self.env, "TEND_URL": self.proxy_url}, stderr=log)
 
@@ -584,18 +584,20 @@ def stats_case(root, binaries):
         print("configured threshold and 180-day size-only observation: passed")
 
 
-def handoff_case(root, binaries):
+def handoff_case(root, binaries, previous_runner=None):
     with ExitStack() as stack:
         f = Fixture(stack, root, binaries)
         f.issue("handoff-cache", 30)
         paths = f.worktree("handoff-cache")
+        # A phase-one journal records the empty top-level tmp directory.
+        (paths[2] / "tmp").mkdir(exist_ok=True)
         path = "workspaces/handoff-cache"
         successor = f.seed_process("successor", standby=True)
         wait_for(lambda: f.sql("SELECT runner FROM retention_runner_roots WHERE runner='successor'"), bool)
         # The authorization response is lost after durable grant. The new
         # generation can only use the original local journal and operation ID.
         f.proxy.drop_grant[path] = None
-        predecessor = f.seed_process("demo-runner")
+        predecessor = f.seed_process("demo-runner", binary=previous_runner)
         wait_for(lambda: f.proxy.granted.get(path), bool, timeout=20)
         denied = subprocess.run([f.cli_bin, "workspace", "reclaim", "handoff-cache", "manual-race"],
                                 env=f.env, capture_output=True, text=True, timeout=5)
@@ -725,7 +727,13 @@ def main():
     }
     scenarios = {**routine, "tend-build": tend_build_case, "bind-mount": bind_mount_case}
     parser.add_argument("--scenario", choices=scenarios)
+    parser.add_argument("--previous-runner", type=lambda value: Path(value).resolve(),
+                        help="predecessor executable for a cross-version handoff scenario")
     args = parser.parse_args()
+    if args.previous_runner:
+        if args.scenario != "handoff":
+            parser.error("--previous-runner requires --scenario handoff")
+        scenarios["handoff"] = lambda root, binaries: handoff_case(root, binaries, args.previous_runner)
     for name in ([args.scenario] if args.scenario else routine):
         with tempfile.TemporaryDirectory(prefix=f"workspace-retention-{name}-") as directory:
             scenarios[name](Path(directory), args.binaries)

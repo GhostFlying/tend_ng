@@ -389,6 +389,11 @@ impl TreeWalk {
                 .context("cargo_output_entry_limit")?;
             entries.push(entry?);
         }
+        // Phase-one journals hash an empty top-level tmp as a directory entry
+        // only. The parent already included its name, inode and timestamps.
+        if depth == 1 && dir.ends_with("tmp") && entries.is_empty() {
+            return Ok(());
+        }
         entries.sort_unstable_by_key(|entry| entry.file_name());
         self.digest.update(b"start directory");
         for entry in entries {
