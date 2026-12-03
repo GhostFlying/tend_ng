@@ -13,7 +13,6 @@ mod history;
 mod request_start;
 pub(crate) use history::spawn_history;
 pub(in crate::store) use history::{backfill_status, enqueue};
-pub(in crate::store) use request_start::migrate as migrate_request_start;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Source {
@@ -54,73 +53,6 @@ struct Stats {
     summary: Summary,
 }
 
-pub(in crate::store) fn migrate_feishu_history(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS token_feishu_attempt_launch (
-            attempt TEXT PRIMARY KEY NOT NULL REFERENCES token_agent_attempts(id),
-            codex_home TEXT NOT NULL,
-            selected_model TEXT NOT NULL
-         ) WITHOUT ROWID;",
-    )?;
-    Ok(())
-}
-
-pub(in crate::store) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("system.sql"))?;
-    // Infer only historical launch provenance from durable Tend records.
-    // This migration never opens a native file or fabricates a response.
-    db.execute_batch(
-        "INSERT INTO token_agent_attempts(id, source, thread, turn, process_pid, process_start, legacy)
-         SELECT a.id, CASE
-             WHEN d.id IS NOT NULL AND d.manual = 0 THEN 'discussion_summary'
-             WHEN discussion.chat_id IS NOT NULL THEN 'discussion'
-             WHEN quick.operation_id IS NOT NULL AND json_extract(h.intent, '$.route_with_source') IS NOT 1
-                 THEN 'handoff_receiver'
-             ELSE 'router' END,
-             a.thread_id, a.turn_id, a.process_pid, a.process_start, 1
-         FROM router_attempts a JOIN router_inputs i ON a.seq = i.seq
-         LEFT JOIN discussions discussion ON i.chat_id = discussion.chat_id
-         LEFT JOIN chat_messages m ON m.seq = i.message_seq
-         LEFT JOIN discussion_drafts d ON m.id = d.message_id
-         LEFT JOIN discussion_handoffs h ON m.id = h.message_id
-         LEFT JOIN discussion_quick_handoffs quick ON h.draft_id = quick.draft_id
-         ORDER BY a.rowid;
-         INSERT INTO token_agent_turns(thread, turn, source, attempt, legacy)
-         SELECT thread, turn, source, id, 1 FROM token_agent_attempts WHERE turn IS NOT NULL
-         ORDER BY rowid ON CONFLICT(thread, turn) DO NOTHING;",
-    )?;
-    for source in Source::ALL {
-        let (unconfirmed, shared): (i64, i64) = db.query_row(
-            "SELECT count(*) FILTER (WHERE a.turn IS NULL),
-                 count(*) FILTER (WHERE a.turn IS NOT NULL AND t.attempt IS NOT a.id)
-             FROM token_agent_attempts a LEFT JOIN token_agent_turns t
-               ON t.thread=a.thread AND t.turn=a.turn WHERE a.source=?1",
-            [source.key()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let started = db.query_row(
-            "SELECT count(*) FROM token_agent_turns WHERE source=?1",
-            [source.key()],
-            |r| r.get(0),
-        )?;
-        write(
-            db,
-            source.key(),
-            &Stats {
-                attempts_without_turn: unconfirmed,
-                shared_turn_attempts: shared,
-                summary: Summary {
-                    started_runs: started,
-                    legacy_unobserved: started,
-                    ..Summary::default()
-                },
-                ..Stats::default()
-            },
-        )?;
-    }
-    Ok(())
-}
-
 fn read(db: &Connection, source: &str) -> Result<Stats> {
     let raw: String = db
         .prepare_cached("SELECT stats FROM token_agent_rollups WHERE source=?1")?
@@ -134,18 +66,6 @@ fn write(db: &Connection, source: &str, stats: &Stats) -> Result<()> {
          ON CONFLICT(source) DO UPDATE SET stats=excluded.stats",
     )?
     .execute(params![source, serde_json::to_string(stats)?])?;
-    Ok(())
-}
-
-pub(super) fn replace_model_projections(
-    db: &Connection,
-    mut sources: BTreeMap<String, super::models::ModelProjection>,
-) -> Result<()> {
-    for source in Source::ALL.map(Source::key) {
-        let mut stats = read(db, source)?;
-        stats.summary.tally.model_usage = sources.remove(source).unwrap_or_default();
-        write(db, source, &stats)?;
-    }
     Ok(())
 }
 
@@ -1028,157 +948,6 @@ mod tests {
     }
 
     #[test]
-    fn feishu_migration_preserves_legacy_unknowns_and_confirms_new_attempt_models() -> Result<()> {
-        let file = Fixture::new()?;
-        let store = Store::initialize(&file.file())?;
-        attempt(&store, "old", Source::Feishu, "old-thread", "old-turn")?;
-        store.record_agent_response(
-            "old",
-            "old-thread",
-            "old-turn",
-            response("old-response", Some(12)),
-        );
-        let initial = root_page(&store)?;
-        store
-            .db
-            .execute_batch("DROP TABLE token_feishu_attempt_launch; PRAGMA user_version=50;")?;
-        drop(store);
-        let mut store = Store::initialize(&file.file())?;
-        let job = protocol::StartTokenBackfill {
-            job_id: "legacy-feishu".into(),
-            scope: protocol::TokenUsageScope::All,
-            policy: Default::default(),
-        };
-        store.start_token_backfill(&job)?;
-        history::drain(&mut store, Path::new("/fixture/router"), None)?;
-        assert_eq!(root_page(&store)?, initial);
-        let status = store.token_backfill_status(&job.job_id, 0)?.unwrap();
-        assert_eq!(status["server"][0]["detail"], "ephemeral_no_history");
-        assert_eq!(status["server"][0]["attempts"], 1);
-        assert_eq!(status["server"][0]["native_keys"], 0);
-
-        let process = codex_app::ProcessIdentity {
-            pid: 1,
-            started_at: "fixture".into(),
-        };
-        store.start_feishu_metering(
-            "new",
-            "new-thread",
-            &process,
-            Path::new("/fixture/feishu"),
-            "confirmed",
-        )?;
-        store.bind_feishu_metering("new", "new-turn")?;
-        let mut native = response("new-response", Some(17));
-        store.record_agent_response(
-            "new",
-            "new-thread",
-            "new-turn",
-            response("new-response", Some(17)),
-        );
-        let key = ("new-thread", "new-turn", "new-response");
-        assert_eq!(
-            agent_meter(&store.db, key)?.unwrap().model,
-            Some(TokenModel::Unresolved)
-        );
-        let feishu = row(&root_page(&store)?, "feishu");
-        assert!(
-            feishu["usage"]["models"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| { r["model"] == "confirmed" && r["selected_model_requests"] == 1 })
-        );
-        native.meter.model = Some(TokenModel::Response("provider-actual".into()));
-        store.record_agent_response("new", "new-thread", "new-turn", native);
-        assert_eq!(
-            agent_meter(&store.db, key)?.unwrap().model,
-            Some(TokenModel::Response("provider-actual".into()))
-        );
-        let page = root_page(&store)?;
-        assert_eq!(row(&page, "feishu")["usage"]["reported_requests"], 2);
-        Ok(())
-    }
-
-    #[test]
-    fn pricing_migration_preserves_feishu_launch_fallback_and_replays_legacy_zeros() -> Result<()> {
-        let file = Fixture::new()?;
-        let path = file.file();
-        let store = Store::initialize(&path)?;
-        let home = path.with_file_name("feishu");
-        store.start_feishu_metering(
-            "assessment",
-            "thread",
-            &codex_app::ProcessIdentity {
-                pid: 1,
-                started_at: "fixture".into(),
-            },
-            &home,
-            "gpt-6.2-sol",
-        )?;
-        store.bind_feishu_metering("assessment", "turn")?;
-        let ingest = |s: &Store, hit: i64| {
-            s.record_agent_response(
-                "assessment",
-                "thread",
-                "turn",
-                Response {
-                    id: "response".into(),
-                    meter: RequestMeter {
-                        occurrence: None,
-                        counts: TokenCounts::from_fields([1050, 1000, hit, 0, 50, 0].map(Some)),
-                        model: Some(TokenModel::Unresolved),
-                        provider_counts: true,
-                    },
-                },
-            );
-        };
-        ingest(&store, 0);
-        store.db.execute_batch(
-            "UPDATE token_agent_requests SET meter=json_remove(meter,'$.provider_counts');
-             PRAGMA user_version=51;",
-        )?;
-        let raw = |s: &Store| -> Result<String> {
-            Ok(s.db.query_row("SELECT meter FROM token_agent_requests", [], |r| r.get(0))?)
-        };
-        let original = raw(&store)?;
-        drop(store);
-        let store = Store::initialize(&path)?;
-        assert_eq!(raw(&store)?, original);
-        let page = root_page(&store)?;
-        let usage = &row(&page, "feishu")["usage"];
-        assert_eq!(
-            usage["estimate"],
-            json!({"usd":"0.0025","partial":true,"unpriced_requests":0})
-        );
-        assert_eq!(usage["models"][0]["model"], "gpt-6.2-sol");
-        assert_eq!(
-            usage["models"][0]["price"]["tiers"][0]["baseline_input"]["tokens"],
-            "1000"
-        );
-        assert_eq!(page["total"]["estimate"], usage["estimate"]);
-
-        // A true read count is compatible with the old placeholder zero.
-        // Subtract the old billing projection and add the exact new one.
-        ingest(&store, 500);
-        let page = root_page(&store)?;
-        let feishu = row(&page, "feishu");
-        let usage = &feishu["usage"];
-        assert_eq!(feishu["conflicts"], 0);
-        assert_eq!(usage["reported_requests"], 1);
-        assert_eq!(
-            usage["estimate"],
-            json!({"usd":"0.00155","partial":false,"unpriced_requests":0})
-        );
-        assert_eq!(
-            usage["models"][0]["price"]["tiers"][0]["components"][1]["priced_requests"],
-            1
-        );
-        assert_eq!(page["total"]["estimate"], usage["estimate"]);
-        Ok(())
-    }
-
-    #[test]
     fn feishu_native_turn_model_supersedes_launch_selection_in_both_arrival_orders() -> Result<()> {
         for live_first in [true, false] {
             let file = Fixture::new()?;
@@ -1259,48 +1028,6 @@ mod tests {
     }
 
     #[test]
-    fn selection_upgrade_does_not_readd_shadowed_or_conflicting_server_requests() -> Result<()> {
-        let file = Fixture::new()?;
-        let mut store = Store::initialize(&file.file())?;
-        base(&store.db)?;
-        issue(&store.db, "issue", None)?;
-        assignment(&store.db, "task", "issue", "runner")?;
-        let run = native_run("run", "task");
-        let thread = run.thread_id.as_deref().unwrap();
-        let turn = run.turn_id.as_deref().unwrap();
-        let mut copy = observation(&run, 0, Some(11));
-        copy.last.input_tokens = Some(8); // The shadowed Server meter cannot supply its model.
-        attempt(&store, "a", Source::Router, thread, turn)?;
-        for (id, total) in [
-            ("unique", 21),
-            ("conflict", 22),
-            ("conflict", 23),
-            (&copy.response_id, 11),
-        ] {
-            let mut response = response(id, Some(total));
-            response.meter.model = Some(TokenModel::TurnContext("gpt-6.2-sol".into()));
-            response.meter.counts.input_tokens = Some(9);
-            response.meter.counts.output_tokens = Some(2);
-            store.record_agent_response("a", thread, turn, response);
-        }
-        sync(&mut store, "runner", std::slice::from_ref(&run), &[copy])?;
-        let expected = root_page(&store)?;
-        let router = row(&expected, "router");
-        assert_eq!(router["shared_issue_responses"], 1);
-        assert_eq!(router["conflicts"], 1);
-        assert_eq!(router["usage"]["models"][0]["selected_model_requests"], 1);
-        assert_eq!(router["usage"]["estimate"]["usd"], "0.000038");
-        store.db.execute_batch(
-            "UPDATE token_agent_rollups SET stats=json_remove(stats,'$.summary.tally.model_usage.selected')
-             WHERE source='router';
-             PRAGMA user_version=48;",
-        )?;
-        drop(store);
-        assert_eq!(root_page(&Store::initialize(&file.file())?)?, expected);
-        Ok(())
-    }
-
-    #[test]
     fn shared_request_uses_compatible_model_in_both_arrival_orders_and_rebuild() -> Result<()> {
         for agent_first in [true, false] {
             let file = Fixture::new()?;
@@ -1370,21 +1097,6 @@ mod tests {
             );
             store.rebuild_token_usage(&protocol::TokenUsageScope::All)?;
             assert_eq!(root_page(&store)?, page);
-            if agent_first {
-                // Schema 48 recorded the Issue's base selection as a count,
-                // without per-model quantities or borrowed response evidence.
-                let old = "{\"confirmed\":{},\"requested\":{\"gpt-6.2-sol\":1},\"fresh\":{\"known\":0,\"zero\":0,\"units\":0}}";
-                store.db.execute(
-                    "UPDATE token_run_tallies SET tally=json_set(tally,'$.model_usage',json(?1))",
-                    [old],
-                )?;
-                store.db.execute("UPDATE token_issue_rollups SET summary=json_set(summary,'$.tally.model_usage',json(?1)) WHERE json_extract(summary,'$.tally.valid_records')>0", [old])?;
-                store.db.execute("UPDATE token_global_rollup SET summary=json_set(summary,'$.tally.model_usage',json(?1))", [old])?;
-                store.db.pragma_update(None, "user_version", 48)?;
-                drop(store);
-                store = Store::initialize(&file.file())?;
-                assert_eq!(root_page(&store)?, page);
-            }
             store.record_agent_response("a", thread, turn, observed(900));
             let after = root_page(&store)?;
             assert_eq!(after["total"]["models"][0]["model"], "gpt-6.2-sol");

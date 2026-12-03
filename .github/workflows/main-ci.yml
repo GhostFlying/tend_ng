@@ -49,8 +49,10 @@ jobs:
           python3 -B tests/e2e/discussion_quick_handoff.py target/release/tend-server target/release/tend
       - name: Check main Chat validators and static asset variants
         run: python3 -B tests/e2e/main_chat_web.py target/release/tend-server
-      - name: Check migration and read-only ordinary Chat archives
-        run: python3 -B tests/e2e/chat_archive.py target/release/tend-server target/release/tend
+      - name: Check Server schema baseline and read-only ordinary Chat archives
+        run: |
+          cargo test --release --locked -p tend-server store::schema::
+          python3 -B tests/e2e/chat_archive.py target/release/tend-server target/release/tend
       - name: Check exact approval choices in Issues with archived source Chats
         run: |
           python3 -B tests/e2e/proposal_approval.py target/release/tend-server target/release/tend target/release/tend-runner --archived-origin --multiple-proposals
@@ -144,9 +146,9 @@ jobs:
         run: |
           fixture_dir=$(mktemp -d)
           trap 'rm -rf "$fixture_dir"' EXIT
-          TEND_REQUEST_START_FIXTURE_DB="$fixture_dir/legacy.sqlite" cargo test --release --locked -p tend-server feishu_legacy_request_start_fixture
-          python3 -B tests/e2e/token_request_start.py target/release/tend-server target/release/tend "$fixture_dir/legacy.sqlite"
-      - name: Check provider-specific token estimates and cache migration
+          TEND_REQUEST_START_FIXTURE_DB="$fixture_dir/current.sqlite" cargo test --release --locked -p tend-server feishu_request_start_fixture
+          python3 -B tests/e2e/token_request_start.py target/release/tend-server target/release/tend "$fixture_dir/current.sqlite"
+      - name: Check provider-specific token estimates and cache persistence
         run: python3 -B tests/e2e/provider_token_estimates.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check system Agent metering, replay and historical overlap
         run: python3 -B tests/e2e/system_agent_token_usage.py target/release/tend-server target/release/tend target/release/tend-runner

@@ -33,15 +33,6 @@ LEFT JOIN issue_short_numbers root_number ON root_number.issue_id = root.id
 ORDER BY root_number.number, child_number.number, run.started_at, run.id
 ";
 
-pub(super) fn install_index(db: &Connection) -> Result<()> {
-    // A scan is bounded by outstanding Started evidence, not the Run history.
-    db.execute_batch(
-        "CREATE INDEX IF NOT EXISTS task_runs_active ON task_runs(task_id)
-         WHERE json_extract(observation, '$.phase.state') = 'started';",
-    )?;
-    Ok(())
-}
-
 #[derive(Serialize)]
 pub(crate) struct ExecutionHosts {
     observed_at: i64,

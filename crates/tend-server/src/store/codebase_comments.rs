@@ -31,86 +31,6 @@ pub(super) struct PrelinkSnapshot {
 
 pub(super) type Prelinks = std::collections::BTreeMap<String, PrelinkSnapshot>;
 
-#[cfg(test)]
-pub(super) fn drop_schema(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "DROP TABLE codebase_comment_batches;
-         DROP TABLE codebase_comment_sightings;
-         DROP TABLE codebase_comment_facts;
-         DROP TABLE codebase_comment_links;
-         DROP TABLE codebase_comment_polls;",
-    )?;
-    Ok(())
-}
-
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE codebase_comment_polls (
-             url TEXT PRIMARY KEY REFERENCES pulls(url), due_at INTEGER NOT NULL DEFAULT (unixepoch()),
-             observed_at INTEGER, error TEXT
-         );
-         CREATE INDEX codebase_comment_polls_due ON codebase_comment_polls(due_at, url);
-         CREATE TABLE codebase_comment_links (
-             issue_id TEXT NOT NULL, url TEXT NOT NULL, linked_at_ms INTEGER, baseline_at INTEGER, baseline_error TEXT,
-             PRIMARY KEY(issue_id, url),
-             FOREIGN KEY(issue_id, url) REFERENCES issue_pulls(issue_id, url)
-         );
-         CREATE INDEX codebase_comment_links_by_url ON codebase_comment_links(url, issue_id);
-         CREATE TABLE codebase_comment_facts (
-             url TEXT NOT NULL REFERENCES codebase_comment_polls(url), comment_key TEXT NOT NULL,
-             fact TEXT NOT NULL, PRIMARY KEY(url, comment_key)
-         );
-         CREATE TABLE codebase_comment_sightings (
-             issue_id TEXT NOT NULL, url TEXT NOT NULL, comment_key TEXT NOT NULL,
-             input_id TEXT UNIQUE, queued_at INTEGER,
-             PRIMARY KEY(issue_id, url, comment_key),
-             FOREIGN KEY(issue_id, url) REFERENCES codebase_comment_links(issue_id, url),
-             FOREIGN KEY(url, comment_key) REFERENCES codebase_comment_facts(url, comment_key)
-         );
-         CREATE INDEX codebase_comment_pending ON codebase_comment_sightings(issue_id)
-           WHERE input_id IS NOT NULL AND queued_at IS NULL;
-         CREATE TABLE codebase_comment_batches (
-             issue_id TEXT PRIMARY KEY REFERENCES issues(id), due_at INTEGER NOT NULL,
-             retry_at INTEGER NOT NULL, blocked TEXT,
-             ordinary_task_id TEXT REFERENCES tasks(id), github_task_id TEXT REFERENCES tasks(id),
-             CHECK (ordinary_task_id IS NULL OR github_task_id IS NULL)
-         );
-         CREATE INDEX codebase_comment_batches_github ON codebase_comment_batches(github_task_id)
-           WHERE github_task_id IS NOT NULL;
-         CREATE INDEX codebase_comment_batches_due ON codebase_comment_batches(retry_at, issue_id);
-
-         INSERT INTO codebase_comment_polls(url)
-           SELECT DISTINCT l.url FROM issue_pulls l JOIN pulls p ON p.url=l.url WHERE p.provider='codebase';
-         INSERT INTO codebase_comment_links(issue_id, url)
-           SELECT l.issue_id, l.url FROM issue_pulls l JOIN codebase_comment_polls p ON p.url=l.url;",
-    )?;
-    Ok(())
-}
-
-pub(super) fn migrate_windows(db: &Connection) -> Result<()> {
-    if db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('codebase_comment_sightings') WHERE name='window_key')", [], |r| r.get::<_,bool>(0))? {
-        return Ok(());
-    }
-    db.execute_batch("ALTER TABLE codebase_comment_sightings ADD COLUMN window_key TEXT;
-        ALTER TABLE codebase_comment_batches RENAME TO old_codebase_batches;
-        CREATE TABLE codebase_comment_batches (
-            issue_id TEXT NOT NULL REFERENCES issues(id), due_at INTEGER NOT NULL,
-            retry_at INTEGER NOT NULL, blocked TEXT, ordinary_task_id TEXT REFERENCES tasks(id),
-            github_task_id TEXT REFERENCES tasks(id), receipt_batch_key TEXT NOT NULL,
-            UNIQUE(issue_id,receipt_batch_key),
-            CHECK (ordinary_task_id IS NULL OR github_task_id IS NULL)
-        );
-        INSERT INTO codebase_comment_batches SELECT issue_id,due_at,retry_at,blocked,ordinary_task_id,
-            github_task_id,coalesce(receipt_batch_key,'window:'||due_at) FROM old_codebase_batches;
-        UPDATE codebase_comment_sightings AS s SET window_key=b.receipt_batch_key FROM codebase_comment_batches b
-            WHERE s.issue_id=b.issue_id AND s.queued_at IS NULL AND s.input_id IS NOT NULL;
-        DROP TABLE old_codebase_batches;
-        CREATE INDEX codebase_comment_batches_due ON codebase_comment_batches(retry_at,issue_id);
-        CREATE INDEX codebase_comment_batches_github ON codebase_comment_batches(github_task_id) WHERE github_task_id IS NOT NULL;
-        CREATE INDEX codebase_issue_windows ON codebase_comment_batches(issue_id,due_at);")?;
-    Ok(())
-}
-
 // Validate the entire observation before changing any successful state. SQLite
 // also supplies the timestamp comparison used only in the failure fallback.
 fn validated(db: &Connection, observation: &Snapshot) -> Result<Result<String, &'static str>> {
@@ -1042,44 +962,6 @@ mod tests {
     }
 
     #[test]
-    fn migration_keeps_unreleased_comment_windows_scoped_to_each_issue() -> Result<()> {
-        let mut store = Store::initialize(std::path::Path::new(":memory:"))?;
-        issues(&store.db)?;
-        let mr = pull();
-        for issue in ["root", "child"] {
-            super::super::pull::bind(
-                &store.db,
-                issue,
-                &mr,
-                Some(&prelink(store.codebase_poll_started(&mr)?, Ok(vec![]))),
-            )?;
-        }
-        observe(
-            &mut store,
-            &mr,
-            Ok(vec![comment("before-upgrade", "2026-11-26T09:00:00Z")]),
-        )?;
-        store.db.execute_batch("ALTER TABLE codebase_comment_sightings DROP COLUMN window_key;
-            DROP TABLE codebase_comment_batches;
-            CREATE TABLE codebase_comment_batches(issue_id TEXT PRIMARY KEY,due_at INTEGER,retry_at INTEGER,
-                blocked TEXT,ordinary_task_id TEXT,github_task_id TEXT,receipt_batch_key TEXT);
-            INSERT INTO codebase_comment_batches(issue_id,due_at,retry_at) VALUES('root',1,1),('child',1,1);")?;
-        migrate_windows(&store.db)?;
-        store.release_codebase_comments()?;
-        assert_eq!(
-            store
-                .db
-                .query_row("SELECT count(*) FROM codebase_comment_batches", [], |row| {
-                    row.get::<_, i64>(0)
-                })?,
-            1
-        );
-        store.release_codebase_comments()?;
-        assert_eq!(store.db.query_row("SELECT count(DISTINCT task_id) FROM issue_inputs WHERE review_comment_batch_key='window:1'",[],|row|row.get::<_,i64>(0))?,2);
-        Ok(())
-    }
-
-    #[test]
     fn recovered_owner_receives_overdue_prefix_before_later_mr_windows() -> Result<()> {
         use super::super::codebase_lifecycle as lifecycle;
         let mut store = Store::test_fixture(std::path::Path::new(":memory:"))?;
@@ -1752,49 +1634,6 @@ mod tests {
     }
 
     #[test]
-    fn codebase_legacy_baseline_fences_every_already_in_flight_snapshot() -> Result<()> {
-        let dir = Temp::new();
-        let mr = pull();
-        {
-            let store = Store::initialize(&dir.0)?;
-            issues(&store.db)?;
-            super::super::pull::bind(&store.db, "root", &mr, None)?;
-            drop_schema(&store.db)?;
-            crate::store::discussion::remove_quick_handoff_and_title_schema(&store.db)?;
-            crate::store::remove_token_usage_overview_schema(&store.db)?;
-            super::super::remove_agent_usage_schema(&store.db)?;
-            store.db.pragma_update(None, "user_version", 38)?;
-        }
-        let mut store = Store::initialize(&dir.0)?;
-        // Both starts have the same read view and no clock-based ordering,
-        // just as two requests captured in the same millisecond would.
-        let slow = store.codebase_poll_started(&mr)?;
-        let fast = store.codebase_poll_started(&mr)?;
-        assert_eq!(slow.through_link, fast.through_link);
-        assert!(slow.ready_baselines.is_empty() && fast.ready_baselines.is_empty());
-        store.observe_codebase_comments(&mr, &Ok(vec![]), fast)?;
-        let old_deleted = comment("old-deleted", "2026-11-26T09:00:00Z");
-        record_existing_prelink(&store.db, &mr.url(), &prelink(slow, Ok(vec![old_deleted])))?;
-        assert!(pending(&store.db)?.is_empty());
-        assert_eq!(
-            store
-                .db
-                .query_row("SELECT count(*) FROM codebase_comment_sightings", [], |r| r
-                    .get::<_, i64>(0))?,
-            0,
-        );
-        let fresh = store.codebase_poll_started(&mr)?;
-        assert_eq!(fresh.ready_baselines.len(), 1);
-        let new = comment("new", "2026-11-26T09:00:00Z");
-        store.observe_codebase_comments(&mr, &Ok(vec![new]), fresh)?;
-        assert_eq!(
-            pending(&store.db)?,
-            [("root".into(), "thread_comment:new".into())]
-        );
-        Ok(())
-    }
-
-    #[test]
     fn codebase_cancel_holds_staged_and_late_comments_until_reopened_with_a_recipient() -> Result<()>
     {
         let dir = Temp::new();
@@ -1985,81 +1824,6 @@ mod tests {
                 .unwrap()
                 .inputs
                 .is_empty()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn version_38_seeds_existing_links_only_and_legacy_does_not_replay() -> Result<()> {
-        let dir = Temp::new();
-        let mr = pull();
-        {
-            let store = Store::initialize(&dir.0)?;
-            issues(&store.db)?;
-            let gh = PullRef::parse("https://github.com/example/guide/pull/73").unwrap();
-            for pull in [&gh, &mr] {
-                super::super::pull::bind(&store.db, "root", pull, None)?;
-            }
-            store.db.execute(
-                "INSERT INTO pull_link_requests VALUES ('mr-link','root',?1)",
-                [mr.url()],
-            )?;
-            store
-                .db
-                .execute_batch("UPDATE pulls SET facts='{}', observed_at=123, due_at=NULL")?;
-            store.db.execute_batch(
-                "DROP TABLE mr_state_deliveries; DROP TABLE mr_state_links;
-                DROP TABLE mr_latest_state; DROP TABLE mr_read_clock;",
-            )?;
-            drop_schema(&store.db)?;
-            crate::store::discussion::remove_quick_handoff_and_title_schema(&store.db)?;
-            crate::store::remove_token_usage_overview_schema(&store.db)?;
-            super::super::remove_agent_usage_schema(&store.db)?;
-            store.db.pragma_update(None, "user_version", 38)?;
-        }
-        let mut store = Store::initialize(&dir.0)?;
-        assert_eq!(
-            store
-                .db
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-            super::super::SCHEMA_VERSION
-        );
-        assert_eq!(
-            store.db.query_row(
-                "SELECT count(*) FROM pulls WHERE observed_at=123 AND ((provider='github' AND due_at IS NULL)
-                     OR (provider='codebase' AND due_at<=unixepoch()))",
-                [],
-                |row| row.get::<_, i64>(0)
-            )?,
-            2
-        );
-        assert_eq!(
-            store.db.query_row(
-                "SELECT url FROM pull_link_requests WHERE operation_id='mr-link'",
-                [],
-                |row| row.get::<_, String>(0)
-            )?,
-            mr.url()
-        );
-        assert_eq!(store.due_codebase_comments()?.unwrap(), mr);
-        let old = comment("old", "2026-11-26T09:00:00Z");
-        observe(&mut store, &mr, Err("incomplete_comment_snapshot"))?;
-        assert_eq!(status(&store.db, "root")?[0]["state"], "baseline_pending");
-        observe(&mut store, &mr, Ok(vec![old.clone()]))?;
-        assert!(pending(&store.db)?.is_empty());
-        observe(
-            &mut store,
-            &mr,
-            Ok(vec![old, comment("new", "2026-11-26T09:00:00Z")]),
-        )?;
-        assert_eq!(pending(&store.db)?.len(), 1);
-        assert_eq!(
-            store
-                .db
-                .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
-                    row.get::<_, i64>(0)
-                })?,
-            0
         );
         Ok(())
     }

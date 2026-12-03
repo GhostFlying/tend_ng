@@ -2,25 +2,6 @@ use anyhow::Result;
 use protocol::{RunObservation, RunOutcome, RunPhase};
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub fn create_tables(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "ALTER TABLE issues ADD COLUMN state TEXT NOT NULL DEFAULT 'open';
-         CREATE TABLE runner_run_events (
-            id TEXT PRIMARY KEY,
-            runner_id TEXT NOT NULL REFERENCES runners(id),
-            observation TEXT NOT NULL
-         );
-         CREATE TABLE task_runs (
-            id TEXT PRIMARY KEY,
-            assignment_id TEXT NOT NULL REFERENCES runner_assignments(id),
-            task_id TEXT NOT NULL REFERENCES tasks(id),
-            observation TEXT NOT NULL
-         );
-         CREATE INDEX task_runs_by_task ON task_runs(task_id);",
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Result<bool> {
     apply_receipt(db, runner, observation, &mut Vec::new())

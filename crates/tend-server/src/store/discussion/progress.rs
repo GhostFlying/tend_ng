@@ -1,22 +1,9 @@
 use super::super::Store;
 use anyhow::Result;
 use protocol::DiscussionProgress;
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde_json::Value;
 use std::collections::HashMap;
-
-pub(in crate::store) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS discussion_progress (
-            ordinal INTEGER PRIMARY KEY,
-            attempt_id TEXT NOT NULL REFERENCES router_attempts(id),
-            item_id TEXT NOT NULL,
-            text TEXT NOT NULL,
-            UNIQUE(attempt_id, item_id)
-         );",
-    )?;
-    Ok(())
-}
 
 impl Store {
     pub(crate) fn record_discussion_progress(

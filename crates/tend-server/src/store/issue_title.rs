@@ -7,28 +7,6 @@ const HISTORY_PAGE_SIZE: usize = 12;
 const CHANGE_COLUMNS: &str =
     "seq, operation_id, issue_id, old_title, new_title, agent_id, changed_at";
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS issue_title_changes (
-             seq INTEGER PRIMARY KEY,
-             issue_id TEXT NOT NULL REFERENCES issues(id),
-             operation_id TEXT NOT NULL,
-             runner_operation_id TEXT UNIQUE REFERENCES runner_operations(id),
-             agent_id TEXT,
-             old_title TEXT NOT NULL,
-             new_title TEXT NOT NULL,
-             changed_at INTEGER NOT NULL DEFAULT (unixepoch()),
-             CHECK ((agent_id IS NULL) = (runner_operation_id IS NULL)),
-             CHECK (runner_operation_id IS NULL OR runner_operation_id = operation_id)
-         );
-         CREATE UNIQUE INDEX IF NOT EXISTS user_issue_title_operations ON issue_title_changes(operation_id)
-             WHERE runner_operation_id IS NULL;
-         CREATE INDEX IF NOT EXISTS issue_title_history ON issue_title_changes(issue_id, seq)
-             WHERE old_title <> new_title;",
-    )?;
-    Ok(())
-}
-
 fn read_change(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<IssueTitleChange> {
     Ok(IssueTitleChange {
         sequence: Some(row.get(offset)?),

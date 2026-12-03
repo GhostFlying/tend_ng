@@ -1,4 +1,4 @@
-"""Verify migration, indexed implementation counts, CLI and optional real Web rendering."""
+"""Verify persisted, indexed implementation counts, CLI and optional real Web rendering."""
 
 import argparse
 from datetime import datetime
@@ -59,6 +59,9 @@ def insert_issue(db, issue, title, category, time, mode="router", state="accepte
     db.execute("INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at) "
                "VALUES(?,?,'dispatch','fixture',?,?)", (operation, issue, title, time))
     claim = insert_claim(db, issue, task, category, state, role)
+    if state == "accepted" and mode in ("router", "owner") and role is None and category in (REGULAR, ECONOMY, COMPLEX):
+        db.execute("INSERT INTO implementation_selections(issue_id,source,category,dispatched_at) VALUES(?,?,?,?)",
+                   (issue, mode, category, time))
     return task, claim
 
 
@@ -121,22 +124,11 @@ def exercise(server_bin, cli_bin, root, screenshots):
     path = root / "server.sqlite"
     config = path.with_suffix(".agent-categories.json")
     config.write_text(json.dumps([declare(COMPLEX, "Implementation Complex")]))
-    # Build schema, then emulate the exact v62 source tables. The production
-    # fixture counts come only from synthetic original dispatch + claim rows.
+    # Seed durable selections alongside their original dispatch and claim rows.
     with server(server_bin, root, env):
         pass
     now = int(datetime.now().timestamp())
     with sqlite3.connect(path) as db:
-        db.executescript(
-            "DROP TABLE additional_work_claims;"
-            "DROP TABLE router_category_choices;"
-            "DROP TABLE implementation_selections;"
-            "DROP TABLE token_feishu_rejected_native_keys;"
-            "DROP INDEX token_agent_attempts_turn;"
-            "ALTER TABLE token_feishu_attempt_launch DROP COLUMN turn_sent_ms;"
-            "ALTER TABLE token_feishu_attempt_launch DROP COLUMN turn_completed;"
-            "PRAGMA user_version=62;"
-        )
         seed_history(db, now)
     address = free_port()
     url = f"http://{address}"
@@ -210,7 +202,6 @@ def exercise(server_bin, cli_bin, root, screenshots):
         assert not regular["enabled"] and regular["router"]["count"] == 24
 
         with sqlite3.connect(path) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] >= 64
             assert "turn_sent_ms" in {column[1] for column in db.execute("PRAGMA table_info(token_feishu_attempt_launch)")}
             overview_plan = db.execute(
                 "EXPLAIN QUERY PLAN SELECT category,source,count(*) FROM implementation_selections "
@@ -236,7 +227,7 @@ def exercise(server_bin, cli_bin, root, screenshots):
         assert counts(get(range="all"))[REGULAR] == (24, 46)
     with server(server_bin, root, env, listen=address):
         assert counts(get(range="all"))[REGULAR] == (24, 46)
-    print("PASS schema-62 history, exclusions, range edges, percentages, pagination, indexed reads, snapshot, auth, CLI and live catalogue")
+    print("PASS persisted selections, exclusions, range edges, percentages, pagination, indexed reads, snapshot, auth, CLI and live catalogue")
 
 
 if __name__ == "__main__":

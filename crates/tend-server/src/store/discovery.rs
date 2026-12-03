@@ -17,24 +17,6 @@ pub struct Pending {
     pub branches: Vec<WorkBranch>,
 }
 
-pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE pull_discoveries (
-            operation_id TEXT PRIMARY KEY,
-            issue_id TEXT NOT NULL REFERENCES issues(id),
-            task_id TEXT NOT NULL,
-            automatic INTEGER NOT NULL,
-            state TEXT NOT NULL,
-            branches TEXT NOT NULL,
-            results TEXT NOT NULL DEFAULT '[]'
-         );
-         CREATE INDEX pull_discoveries_by_issue ON pull_discoveries(issue_id);
-         CREATE UNIQUE INDEX pull_discoveries_auto ON pull_discoveries(task_id) WHERE automatic = 1;
-         CREATE INDEX pull_discoveries_pending ON pull_discoveries(state) WHERE state = 'pending';",
-    )?;
-    Ok(())
-}
-
 fn branches(db: &Connection, issue: &str, task: &str) -> Result<Option<Vec<WorkBranch>>> {
     let observation = db
         .query_row(

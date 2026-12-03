@@ -1,6 +1,6 @@
 """Use the real Server and public CLI on 184 isolated pre-63 ephemeral requests.
 
-Generate the input with the Rust test feishu_legacy_request_start_fixture and
+Generate the input with the Rust test feishu_request_start_fixture and
 TEND_REQUEST_START_FIXTURE_DB set to a new absolute path.
 """
 import argparse

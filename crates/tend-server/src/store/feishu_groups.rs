@@ -10,16 +10,6 @@ use serde_json::{Value, json};
 pub(crate) mod report_copies;
 pub(crate) mod review;
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("feishu_groups/schema.sql"))?;
-    Ok(())
-}
-
-pub(super) fn migrate_report_parts(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("feishu_groups/report_parts.sql"))?;
-    Ok(())
-}
-
 fn group_url(chat: &str) -> String {
     format!("https://applink.feishu.cn/client/chat/open?openChatId={chat}")
 }

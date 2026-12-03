@@ -87,35 +87,6 @@ impl Store {
     }
 }
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS mr_read_clock (id INTEGER PRIMARY KEY CHECK(id=1), sample INTEGER NOT NULL);
-         INSERT OR IGNORE INTO mr_read_clock VALUES(1,0);
-         CREATE TABLE IF NOT EXISTS mr_latest_state (
-             url TEXT PRIMARY KEY, sample INTEGER NOT NULL, state TEXT NOT NULL, changed_sample INTEGER NOT NULL,
-             detail TEXT, detail_at INTEGER
-         );
-         CREATE TABLE IF NOT EXISTS mr_state_links (
-             issue_id TEXT NOT NULL, url TEXT NOT NULL, watch_id TEXT NOT NULL UNIQUE,
-             after_sample INTEGER NOT NULL, baseline TEXT, state TEXT,
-             PRIMARY KEY(issue_id,url), FOREIGN KEY(issue_id,url) REFERENCES issue_pulls(issue_id,url)
-         );
-         CREATE INDEX IF NOT EXISTS mr_state_links_by_url ON mr_state_links(url,after_sample);
-         CREATE TABLE IF NOT EXISTS mr_state_deliveries (
-             input_id TEXT PRIMARY KEY, issue_id TEXT NOT NULL, url TEXT NOT NULL,
-             fact_id TEXT NOT NULL REFERENCES external_facts(id), queued_at INTEGER, window_key TEXT,
-             FOREIGN KEY(issue_id,url) REFERENCES mr_state_links(issue_id,url),
-             UNIQUE(issue_id,fact_id)
-         );
-         CREATE INDEX IF NOT EXISTS mr_state_pending ON mr_state_deliveries(issue_id) WHERE queued_at IS NULL;
-         INSERT OR IGNORE INTO mr_state_links(issue_id,url,watch_id,after_sample)
-             SELECT l.issue_id,l.url,lower(hex(randomblob(16))),0 FROM issue_pulls l
-             JOIN pulls p ON p.url=l.url WHERE p.provider='codebase';
-         UPDATE pulls SET due_at=unixepoch() WHERE due_at IS NULL AND url IN (SELECT url FROM mr_state_links);",
-    )?;
-    Ok(())
-}
-
 pub(super) fn start(db: &Connection) -> Result<i64> {
     Ok(db.query_row(
         "UPDATE mr_read_clock SET sample=sample+1 WHERE id=1 RETURNING sample",

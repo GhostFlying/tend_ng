@@ -27,15 +27,14 @@ def main():
         with server(args.server, root, env):
             pass
         with closing(sqlite3.connect(root / "server.sqlite")) as db, db:
-            # Seed a v70 idle card with the old Todo fallback and ranking key.
+            # A persisted idle card with an unknown stage entry time.
             db.executescript(
                 "INSERT INTO chat_messages (id, chat_id, text) VALUES "
                 "('board-fixture', 'main', 'Synthetic board data');"
                 "INSERT INTO issues (id, source_seq, title, objective, board_stage, board_entered_at) "
-                "VALUES ('legacy-idle', 1, '开放但没有后续工作', '', 'todo', 4000000000000);"
+                "VALUES ('legacy-idle', 1, '开放但没有后续工作', '', 'backlog', NULL);"
                 "INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities) "
                 "VALUES ('legacy-task', 'legacy-idle', 'implementation', 'completed', '[]', '[]');"
-                "PRAGMA user_version = 70;"
             )
         with server(args.server, root, env, web_dir=WEB / "dist" if args.web else None) as address:
             env["TEND_URL"] = f"http://{address}"
@@ -91,7 +90,7 @@ def main():
 
             if args.web:
                 subprocess.run(["node", WEB / "tests/board-order.mjs"], check=True, timeout=45, env=env)
-    print("PASS v70 projection migration, real stage reentry, all board scopes, keyset paging, and legacy cursor rejection")
+    print("PASS persisted projections, real stage reentry, all board scopes, keyset paging, and legacy cursor rejection")
 
 
 if __name__ == "__main__":

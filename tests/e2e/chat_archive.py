@@ -1,4 +1,4 @@
-"""Verify the v54/v55 -> v56 ordinary Chat migration and the public read-only boundary."""
+"""Verify persisted ordinary Chat archives and the public read-only boundary."""
 
 import argparse
 from contextlib import closing
@@ -22,14 +22,11 @@ ARTIFACTS = {
 }
 
 
-def seed_pre_archive(root, version):
+def seed_archives(root):
     # Recreate the requested pre-archive layout in this isolated database.
     with closing(sqlite3.connect(root / "server.sqlite")) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
-        db.execute("DROP TABLE IF EXISTS archived_chats")
-        if version == 54:
-            db.execute("DROP TABLE issue_title_changes")
-        db.execute(f"PRAGMA user_version = {version}")
+        db.executemany("INSERT INTO archived_chats(chat_id) VALUES(?)", [(chat,) for chat in ARCHIVED])
         for id, chat, text, op in (
             ("main-source", "main", "Default history.", "main-history"),
             ("original", "legacy-a", OLD_REQUEST, "legacy-operation"),
@@ -72,8 +69,7 @@ def seed_pre_archive(root, version):
         db.execute("INSERT INTO report_artifacts VALUES('pending-report','pending-file')")
         db.execute("INSERT INTO router_inputs(chat_id,message_seq,report_id) "
                    "SELECT chat_id,seq,'pending-report' FROM chat_messages WHERE id='original'")
-        if version >= 55:
-            db.execute("INSERT INTO issue_title_changes(issue_id,operation_id,old_title,new_title) "
+        db.execute("INSERT INTO issue_title_changes(issue_id,operation_id,old_title,new_title) "
                        "VALUES('legacy-issue','legacy-rename','原示例 Issue','示例 Issue')")
         return db.execute("SELECT * FROM chat_messages ORDER BY seq").fetchall()
 
@@ -82,7 +78,7 @@ def exercise(root, args):
     env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": "chat-archive-fixture"}
     with server(args.server, root, env):
         pass
-    original_rows = seed_pre_archive(root, args.from_schema)
+    original_rows = seed_archives(root)
 
     def call(path, body=None, expect=200):
         with closing(HTTPConnection(address, timeout=5)) as conn:
@@ -177,23 +173,16 @@ def exercise(root, args):
         assert call("chats/archived") == archive_list
         assert read("legacy-a")["messages"] == page and read("legacy-c")["messages"] == queued
         with closing(sqlite3.connect(root / "server.sqlite")) as db:
-            # An unrelated later migration may advance the schema after
-            # the archive migration has run.
-            assert db.execute("PRAGMA user_version").fetchone()[0] >= 56
             assert db.execute("SELECT * FROM chat_messages ORDER BY seq LIMIT ?",
                               (len(original_rows),)).fetchall() == original_rows
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
             assert db.execute("SELECT operation_id FROM issue_title_changes").fetchall() == (
-                [("legacy-rename",)] if args.from_schema == 55 else [])
+                [("legacy-rename",)])
             assert db.execute("SELECT message_id FROM issue_report_publications WHERE report_id='pending-report'").fetchall() == [
                 (delivered["id"],)]
             assert db.execute("SELECT chat_id, outcome FROM router_inputs WHERE report_id='pending-report'").fetchall() == [
                 ("legacy-a", "completed")]
-    # Also force the migration body to re-enter with its rows already present.
-    # A normal v56 restart above exercises the version gate separately.
     snapshot = tables()
-    with closing(sqlite3.connect(root / "server.sqlite")) as db:
-        db.execute("PRAGMA user_version = 55")
     with server(args.server, root, env) as address:
         assert call("chats/archived") == archive_list
         assert tables() == snapshot
@@ -204,11 +193,10 @@ def main():
     parser.add_argument("server", type=lambda value: Path(value).resolve())
     parser.add_argument("cli", type=lambda value: Path(value).resolve())
     parser.add_argument("--web", action="store_true")
-    parser.add_argument("--from-schema", type=int, choices=(54, 55), default=55)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tend-chat-archive-") as temporary:
         exercise(Path(temporary), args)
-    print("PASS migrated three ordinary Chats, preserved original history and pending delivery, and rejected new sends")
+    print("PASS reopened three ordinary Chats, preserved original history and pending delivery, and rejected new sends")
 
 
 if __name__ == "__main__":

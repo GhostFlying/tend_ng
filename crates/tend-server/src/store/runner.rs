@@ -14,42 +14,6 @@ const RESERVATION_SECONDS: i64 = 10;
 const HEARTBEAT_WRITE_SECONDS: i64 = 3;
 const PAGE_SIZE: usize = protocol::RUNNER_SYNC_BATCH;
 
-pub fn create_tables(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE runners (
-            id TEXT PRIMARY KEY,
-            host_id TEXT NOT NULL,
-            profile TEXT NOT NULL,
-            last_seen INTEGER NOT NULL
-         );
-         CREATE INDEX runners_by_contact ON runners(last_seen);
-         CREATE TABLE runner_assignments (
-            id TEXT PRIMARY KEY,
-            task_id TEXT NOT NULL REFERENCES tasks(id),
-            runner_id TEXT NOT NULL REFERENCES runners(id),
-            contract TEXT NOT NULL,
-            state TEXT NOT NULL CHECK (state IN ('reserved', 'issued', 'accepted', 'rejected', 'revoked')),
-            expires_at INTEGER NOT NULL,
-            decision TEXT
-         );
-         CREATE INDEX assignment_delivery ON runner_assignments(runner_id, state);
-         CREATE INDEX assignment_expiration ON runner_assignments(state, expires_at);
-         CREATE INDEX pending_task_order ON tasks(status) WHERE status = 'awaiting_assignment';
-         ALTER TABLE tasks ADD COLUMN current_assignment TEXT REFERENCES runner_assignments(id);",
-    )?;
-    Ok(())
-}
-
-pub(super) fn migrate_auto_assignment_order(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS runner_auto_assignment_order (
-            runner_id TEXT PRIMARY KEY NOT NULL REFERENCES runners(id),
-            last_selected INTEGER NOT NULL
-         );",
-    )?;
-    Ok(())
-}
-
 struct AvailableRunner {
     profile: RunnerProfile,
     execution_limit: u32,

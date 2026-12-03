@@ -10,25 +10,6 @@ use std::collections::HashSet;
 mod queries;
 mod tracking;
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("feishu_board/schema.sql"))?;
-    if db.execute(
-        "INSERT OR IGNORE INTO feishu_board_epoch VALUES(1,unixepoch())",
-        [],
-    )? == 1
-    {
-        // Frozen snapshots and bridge identities belong to their destination conversations.
-        // Historical metering attempts and operator ignore preferences keep their own lifetimes.
-        db.execute_batch(
-            "DELETE FROM feishu_discussion_links;
-                          DELETE FROM feishu_suggestions;
-                          DELETE FROM maintenance_scan_progress;
-                          DELETE FROM feishu_scan;",
-        )?;
-    }
-    Ok(())
-}
-
 #[derive(Debug)]
 pub struct BoardRun {
     pub id: String,

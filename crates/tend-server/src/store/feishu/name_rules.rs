@@ -76,38 +76,6 @@ fn matchers(db: &Connection, owner: &str) -> Result<Vec<Matcher>> {
         .collect()
 }
 
-pub(in crate::store) fn migrate(db: &Connection) -> Result<()> {
-    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('feishu_chat_rules') WHERE name='name_excluded')", [], |r| r.get::<_,bool>(0))? {
-        db.execute("ALTER TABLE feishu_chat_rules ADD COLUMN name_excluded INTEGER NOT NULL DEFAULT 0",[])?;
-    }
-    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('feishu_board_inputs') WHERE name='source_created_ms')",[],|r|r.get::<_,bool>(0))? {
-        db.execute("ALTER TABLE feishu_board_inputs ADD COLUMN source_created_ms INTEGER",[])?;
-    }
-    db.execute_batch("CREATE TABLE IF NOT EXISTS feishu_name_rules (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('literal','regex')),
-        pattern TEXT NOT NULL, UNIQUE(owner,kind,pattern));
-        CREATE TABLE IF NOT EXISTS feishu_name_releases (
-            owner TEXT NOT NULL, kind TEXT NOT NULL, pattern TEXT NOT NULL, through_ms INTEGER NOT NULL,
-            PRIMARY KEY(owner,kind,pattern)) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS feishu_unresolved_mentions (
-            owner TEXT NOT NULL, chat_id TEXT NOT NULL, message_id TEXT NOT NULL,retry_at INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY(owner,chat_id,message_id)) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS feishu_unresolved_due ON feishu_unresolved_mentions(owner,retry_at);
-        CREATE TABLE IF NOT EXISTS feishu_name_samples (
-            owner TEXT NOT NULL, chat_id TEXT NOT NULL, sample INTEGER NOT NULL DEFAULT 0, hint_ms INTEGER NOT NULL DEFAULT 0, checked_ms INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY(owner,chat_id)) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS feishu_last_sample ON feishu_name_samples(sample);
-        INSERT INTO feishu_chat_rules(owner,chat_id,chat_name,version)
-            SELECT owner_identity,chat_id,NULLIF(chat_name,chat_id),0 FROM feishu_boards WHERE true
-            ON CONFLICT(owner,chat_id) DO UPDATE SET chat_name=excluded.chat_name WHERE length(excluded.chat_name)>0;
-        DROP VIEW IF EXISTS feishu_board_rules;
-        CREATE VIEW feishu_board_rules AS SELECT *,
-            ignored_at_ms IS NOT NULL OR coalesce(mute_until_ms=-1 OR mute_until_ms>unixepoch('subsec')*1000,0) AS explicitly_blocked,
-            ignored_at_ms IS NOT NULL OR coalesce(mute_until_ms=-1 OR mute_until_ms>unixepoch('subsec')*1000,0) OR name_excluded AS blocked,
-            nullif(max(coalesce(resumed_at_ms,0),coalesce(mute_until_ms,0)),0) AS observe_from_ms FROM feishu_chat_rules;")?;
-    Ok(())
-}
-
 fn apply_match(
     db: &Connection,
     owner: &str,

@@ -5,20 +5,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::Value;
 
-pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS feishu_board_router_failures (
-            input INTEGER NOT NULL REFERENCES router_inputs(seq),
-            generation INTEGER NOT NULL,
-            after_attempt INTEGER NOT NULL,
-            error TEXT NOT NULL,
-            retried INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY(input,generation)
-        ) WITHOUT ROWID;",
-    )?;
-    Ok(())
-}
-
 #[derive(Serialize)]
 pub struct BoardInput {
     pub input_seq: i64,

@@ -23,8 +23,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=lambda s: Path(s).resolve())
     parser.add_argument("cli", type=lambda s: Path(s).resolve())
-    parser.add_argument("--v91-server", type=lambda s: Path(s).resolve(),
-                        help="seed the upgrade case with an actual schema 91 Server")
     parser.add_argument("--screenshots", type=lambda s: Path(s).resolve())
     parser.add_argument("--node", default="node")
     args = parser.parse_args()
@@ -82,7 +80,7 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
                      lambda rows: any(r["author"] == "discussion" and r["reply_to"] == message for r in rows))
             return message
 
-        with server(args.v91_server or args.server, root, env, listen=address):
+        with server(args.server, root, env, listen=address):
             fallback = cli("discussion", "create")["chat_id"]
             original = cli("chat", "send", fallback, "只同步手动编辑的结论。")["message_id"]
             failed_edit_job = cli("discussion", "handoff-now", fallback)["operation_id"]
@@ -90,19 +88,7 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
             source_draft = cli("discussion", "draft-manual", fallback)["id"]
             later = cli("chat", "send", fallback, "后到的独立请求。")["message_id"]
 
-        # CI builds one revision. Remove its source metadata from this isolated
-        # fixture to exercise the same migration from the v93 main schema.
-        with sqlite3.connect(db) as connection:
-            if not args.v91_server:
-                for table in ("discussion_edit_sends", "discussion_scope_refresh", "discussion_thread_tools",
-                              "discussion_prompt_references", "discussion_action_sources"):
-                    connection.execute(f"DROP TABLE {table}")
-                connection.execute("PRAGMA user_version=93")
-            legacy_version = connection.execute("PRAGMA user_version").fetchone()[0]
-            assert legacy_version == (91 if args.v91_server else 93)
-
         with server(args.server, root, env, listen=address):
-            assert sql(db, "PRAGMA user_version")[0][0] >= 94
             assert sql(db, "SELECT count(*) FROM feishu_board_router_failures") == [(0,)]
             assert sql(db, "SELECT count(*) FROM feishu_tracking_settings") == [(0,)]
             unconfigured = cli("discussion", "create")["chat_id"]
@@ -143,7 +129,7 @@ print(json.dumps({'number':number,'title':'Synthetic export PR','body':'Syntheti
                        web_dir=WEB / "dist" if args.screenshots else None)
         with server(args.server, root, env, **options):
             say(fallback, "升级恢复完成后继续这个讨论。")
-            print(f"PASS v{legacy_version} failed handoff recovered at the original input with one destination and a live queue")
+            print("PASS persisted failed handoff recovered at the original input with one destination and a live queue")
             # The request accepted while no executor existed resumes by its
             # original ID after changing only this temporary Server config.
             cli("discussion", "handoff-retry", unconfigured, failed["operation_id"], "1")

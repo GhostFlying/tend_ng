@@ -13,7 +13,7 @@ fn overview(
 }
 
 #[test]
-fn global_counts_direct_contributions_exactly_once_and_seeds_from_existing_rollups() -> Result<()> {
+fn global_counts_direct_contributions_exactly_once_across_reopen() -> Result<()> {
     let file = Fixture::new()?;
     let mut store = Store::initialize(&file.file())?;
     let empty = overview(&store, None, None)?;
@@ -85,9 +85,6 @@ fn global_counts_direct_contributions_exactly_once_and_seeds_from_existing_rollu
         json!({"tokens": "18446744073709551627", "reported_requests": 4})
     );
 
-    crate::store::remove_token_usage_overview_schema(&store.db)?;
-    store.db.pragma_update(None, "user_version", 43)?;
-    // Migration reads only the earlier rollups, independently of raw source facts.
     store.db.execute_batch("DELETE FROM token_requests;")?;
     let mut store = Store::initialize(&file.file())?;
     assert_eq!(overview(&store, None, None)?, across_roots);

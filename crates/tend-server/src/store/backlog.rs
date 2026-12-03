@@ -7,27 +7,6 @@ use serde_json::{Value, json};
 const TREE: &str = "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION ALL
     SELECT i.id FROM issues i JOIN tree ON i.parent_issue_id = tree.id)";
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS issue_parks (issue_id TEXT PRIMARY KEY REFERENCES issues(id));
-         CREATE TABLE IF NOT EXISTS parked_tasks (
-             task_id TEXT PRIMARY KEY REFERENCES tasks(id), control_id TEXT REFERENCES task_controls(id)
-         );
-         CREATE TABLE IF NOT EXISTS issue_admission_operations (
-             actor TEXT NOT NULL, id TEXT NOT NULL, issue_id TEXT NOT NULL REFERENCES issues(id),
-             action TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(actor, id)
-         );
-         CREATE TABLE IF NOT EXISTS issue_input_order (
-             seq INTEGER PRIMARY KEY, input_id TEXT NOT NULL UNIQUE
-         );
-         CREATE TABLE IF NOT EXISTS issue_input_flushes (
-             input_id TEXT PRIMARY KEY REFERENCES issue_inputs(id) ON DELETE CASCADE,
-             flush_id TEXT NOT NULL
-         );",
-    )?;
-    Ok(())
-}
-
 pub(super) fn parked(db: &Connection, issue: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM issue_parks WHERE issue_id = ?1)",

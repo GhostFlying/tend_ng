@@ -7,68 +7,6 @@ use rusqlite::{Connection, Row, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-pub fn migrate_queue(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE issue_reports (
-             id TEXT PRIMARY KEY REFERENCES runner_operations(id),
-             issue_id TEXT NOT NULL REFERENCES issues(id),
-             summary TEXT NOT NULL
-         );
-         CREATE TABLE report_artifacts (
-             report_id TEXT NOT NULL REFERENCES issue_reports(id),
-             artifact_id TEXT NOT NULL REFERENCES artifacts(id),
-             PRIMARY KEY (report_id, artifact_id)
-         );
-         CREATE TABLE chat_artifacts (
-             message_id TEXT NOT NULL REFERENCES chat_messages(id),
-             artifact_id TEXT NOT NULL REFERENCES artifacts(id),
-             PRIMARY KEY (message_id, artifact_id)
-         );
-         ALTER TABLE router_dispatches RENAME TO old_router_dispatches;
-         ALTER TABLE router_attempts RENAME TO old_router_attempts;
-         ALTER TABLE router_inputs RENAME TO old_router_inputs;
-         CREATE TABLE router_inputs (
-             seq INTEGER PRIMARY KEY,
-             chat_id TEXT NOT NULL,
-             message_seq INTEGER NOT NULL REFERENCES chat_messages(seq),
-             report_id TEXT UNIQUE REFERENCES issue_reports(id),
-             outcome TEXT CHECK (outcome IN ('completed', 'failed')),
-             error TEXT
-         );
-         CREATE UNIQUE INDEX router_user_input ON router_inputs(message_seq) WHERE report_id IS NULL;
-         CREATE TABLE router_attempts (
-             seq INTEGER NOT NULL REFERENCES router_inputs(seq),
-             number INTEGER NOT NULL,
-             id TEXT NOT NULL UNIQUE,
-             thread_id TEXT NOT NULL,
-             turn_id TEXT,
-             process_pid INTEGER,
-             process_start TEXT,
-             PRIMARY KEY (seq, number)
-         );
-         CREATE TABLE router_dispatches (
-             operation_id TEXT PRIMARY KEY,
-             issue_id TEXT NOT NULL UNIQUE REFERENCES issues(id),
-             task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
-             attempt_id TEXT NOT NULL REFERENCES router_attempts(id),
-             call_id TEXT NOT NULL,
-             request TEXT NOT NULL,
-             UNIQUE (attempt_id, call_id)
-         );
-         INSERT INTO router_inputs (seq, chat_id, message_seq, outcome, error)
-             SELECT seq, chat_id, seq, outcome, error FROM old_router_inputs;
-         INSERT INTO router_attempts SELECT * FROM old_router_attempts;
-         INSERT INTO router_dispatches SELECT * FROM old_router_dispatches;
-         DROP TABLE old_router_dispatches;
-         DROP TABLE old_router_attempts;
-         DROP TABLE old_router_inputs;
-         CREATE INDEX pending_inputs ON router_inputs(chat_id, seq) WHERE outcome IS NULL;
-         CREATE INDEX settled_inputs ON router_inputs(chat_id, message_seq)
-             WHERE outcome IS NOT NULL AND report_id IS NULL;",
-    )?;
-    Ok(())
-}
-
 pub fn enqueue(
     db: &Connection,
     operation: &WorkOperation,

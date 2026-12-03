@@ -6,38 +6,6 @@ use protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE INDEX attentions_by_issue ON attentions(issue_id);
-         CREATE TABLE proposal_versions (
-             attention_id TEXT NOT NULL REFERENCES attentions(id),
-             version INTEGER NOT NULL,
-             operation_id TEXT NOT NULL UNIQUE REFERENCES runner_operations(id),
-             report_id TEXT NOT NULL UNIQUE REFERENCES issue_reports(id),
-             artifact_id TEXT NOT NULL REFERENCES artifacts(id),
-             question TEXT NOT NULL,
-             title TEXT NOT NULL,
-             highlights TEXT NOT NULL,
-             action TEXT NOT NULL,
-             updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
-             PRIMARY KEY(attention_id, version)
-         );
-         CREATE TABLE proposal_decisions (
-             attention_id TEXT PRIMARY KEY,
-             version INTEGER NOT NULL,
-             input_id TEXT NOT NULL UNIQUE REFERENCES issue_inputs(id),
-             decided_at INTEGER NOT NULL DEFAULT (unixepoch()),
-             after_issue_seq INTEGER NOT NULL,
-             FOREIGN KEY(attention_id, version) REFERENCES proposal_versions(attention_id, version)
-         );
-         CREATE TABLE issue_report_publications (
-             message_id TEXT PRIMARY KEY REFERENCES chat_messages(id),
-             report_id TEXT NOT NULL REFERENCES issue_reports(id)
-         );",
-    )?;
-    Ok(())
-}
-
 /// Initial asks always retain the ordinary wait if the candidate cannot be bound.
 /// Revisions never create a new wait or replace a decision already made.
 pub(super) fn register(

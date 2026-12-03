@@ -1,16 +1,8 @@
-//! Project durable changes in the same transaction as their source. Each SELECT
-//! is shared between the one-time historical replay and the keyed live trigger.
+//! Project durable changes in the same transaction as their source.
 use anyhow::Result;
 use rusqlite::Connection;
 
-pub(super) fn initialize(db: &Connection, migrate: bool) -> Result<()> {
-    if migrate {
-        db.execute_batch(include_str!("activity/schema.sql"))?;
-        db.execute_batch(
-            "INSERT OR IGNORE INTO activity_external_objects SELECT url,issue_id FROM issue_pulls
-            UNION SELECT url,issue_id FROM external_watches;",
-        )?;
-    }
+pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("activity/track.sql"))?;
     let sources = include_str!("activity/sources.sql");
     for source in sources.split("-- source ").skip(1) {
@@ -22,12 +14,6 @@ pub(super) fn initialize(db: &Connection, migrate: bool) -> Result<()> {
         let insert = format!("INSERT INTO activity_intake {query}");
         // Only fixed, compiled-in SQL participates. 's' is the source row;
         // bounded rowid lookup also works for composite business identities.
-        if migrate {
-            db.execute_batch(&insert.replace("$row", "1").replace("$now", "NULL"))?;
-        }
-        if update == Some("history") {
-            continue;
-        }
         let live = insert
             .replace("$row", "s.rowid=NEW.rowid")
             .replace("$now", "CAST(unixepoch('subsec')*1000 AS INTEGER)");
@@ -49,15 +35,6 @@ pub(super) fn initialize(db: &Connection, migrate: bool) -> Result<()> {
                 BEGIN {live} END;"
             ))?;
         }
-    }
-    if migrate {
-        db.execute_batch(
-            "INSERT INTO activity_clock SELECT delivery,coalesce(message_ms,recorded_ms,0)
-            FROM activity_delivery_keys WHERE true ON CONFLICT DO NOTHING;
-            INSERT INTO activity_scope SELECT s.issue_id,k.original,c.sort_ms
-            FROM issue_delivery_scope s JOIN activity_delivery_keys k ON k.delivery=s.entry_seq JOIN activity_clock c ON c.entry=k.original
-            WHERE true ON CONFLICT DO NOTHING;",
-        )?;
     }
     Ok(())
 }

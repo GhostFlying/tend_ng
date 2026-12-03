@@ -31,7 +31,7 @@ impl Store {
             );
         }
         store.db.pragma_update(None, "journal_mode", "WAL")?;
-        store.install_connection_tracking()?;
+        Self::install_connection_tracking(&store.db)?;
         Ok(store)
     }
 

@@ -7,31 +7,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 const ACTIVE: &str =
     "state='active' AND condition->>'event'='cq' AND url=?1 AND condition->>'run_id'=?2";
 
-pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS cq_polls (
-           url TEXT NOT NULL REFERENCES pulls(url), build TEXT NOT NULL, after_run INTEGER NOT NULL DEFAULT 0,
-           due_at INTEGER DEFAULT (unixepoch()), last_error TEXT, generation INTEGER NOT NULL DEFAULT 1,
-           last_terminal TEXT REFERENCES external_facts(id), PRIMARY KEY(url,build)
-         );
-         CREATE INDEX IF NOT EXISTS cq_due ON cq_polls(due_at) WHERE due_at IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS cq_active ON external_watches(url,condition->>'run_id')
-           WHERE state='active' AND condition->>'event'='cq';
-         CREATE TABLE IF NOT EXISTS cq_fact_keys (
-           url TEXT NOT NULL, build TEXT NOT NULL, workflow INTEGER NOT NULL, attempt INTEGER NOT NULL,
-           state TEXT NOT NULL, fact TEXT NOT NULL REFERENCES external_facts(id), generation INTEGER NOT NULL,
-           PRIMARY KEY(url,build,workflow,attempt,state), FOREIGN KEY(url,build) REFERENCES cq_polls(url,build)
-         );
-         CREATE TRIGGER IF NOT EXISTS cq_watch_done AFTER UPDATE OF state ON external_watches
-           WHEN NEW.state!='active' AND NEW.condition->>'event'='cq' BEGIN
-             UPDATE cq_polls SET due_at=NULL WHERE url=NEW.url AND build=NEW.condition->>'run_id'
-               AND NOT EXISTS (SELECT 1 FROM external_watches WHERE state='active' AND condition->>'event'='cq'
-                 AND url=NEW.url AND condition->>'run_id'=NEW.condition->>'run_id');
-           END;"
-    )?;
-    Ok(())
-}
-
 pub fn register(db: &Connection, condition: &ExternalCondition) -> Result<()> {
     db.execute(
         "INSERT INTO cq_polls(url,build) VALUES (?1,?2)

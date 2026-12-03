@@ -53,59 +53,6 @@ pub(super) const DISPATCH_QUERY: &str =
        JOIN chat_messages m ON m.seq = i.source_seq
        LEFT JOIN runner_assignments a ON a.id = t.current_assignment";
 
-pub fn create_tables(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE issues (
-            id TEXT PRIMARY KEY,
-            source_seq INTEGER NOT NULL REFERENCES chat_messages(seq),
-            title TEXT NOT NULL,
-            objective TEXT NOT NULL
-         );
-         CREATE INDEX issues_by_source ON issues(source_seq);
-         CREATE TABLE tasks (
-            id TEXT PRIMARY KEY,
-            issue_id TEXT NOT NULL REFERENCES issues(id),
-            category TEXT NOT NULL,
-            status TEXT NOT NULL,
-            repo_ids TEXT NOT NULL,
-            required_capabilities TEXT NOT NULL
-         );
-         CREATE INDEX tasks_by_status ON tasks(status, id);
-         CREATE TABLE router_dispatches (
-            operation_id TEXT PRIMARY KEY,
-            issue_id TEXT NOT NULL UNIQUE REFERENCES issues(id),
-            task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
-            attempt_id TEXT NOT NULL REFERENCES router_attempts(id),
-            call_id TEXT NOT NULL,
-            request TEXT NOT NULL,
-            UNIQUE (attempt_id, call_id)
-         );",
-    )?;
-    Ok(())
-}
-
-pub fn migrate_backlog(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "ALTER TABLE router_dispatches RENAME TO old_router_dispatches;
-         CREATE TABLE router_dispatches (
-            operation_id TEXT PRIMARY KEY,
-            issue_id TEXT NOT NULL UNIQUE REFERENCES issues(id),
-            task_id TEXT UNIQUE REFERENCES tasks(id),
-            attempt_id TEXT NOT NULL REFERENCES router_attempts(id),
-            call_id TEXT NOT NULL,
-            request TEXT NOT NULL,
-            recorded INTEGER NOT NULL DEFAULT 0,
-            UNIQUE (attempt_id, call_id)
-         );
-         INSERT INTO router_dispatches(operation_id, issue_id, task_id, attempt_id, call_id, request)
-         SELECT operation_id, issue_id, task_id, attempt_id, call_id, request FROM old_router_dispatches;
-         DROP TABLE old_router_dispatches;
-         CREATE INDEX board_open_attentions ON attentions(issue_id)
-          WHERE question_seq IS NOT NULL AND answer_input_id IS NULL;",
-    )?;
-    Ok(())
-}
-
 const RECORD_QUERY: &str =
     "SELECT i.id, d.operation_id, m.id, m.chat_id, i.state, d.request, n.number, i.title
        FROM router_dispatches d JOIN issues i ON i.id = d.issue_id

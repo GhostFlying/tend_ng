@@ -461,68 +461,15 @@ fn idle_open_issue_reenters_backlog_only_after_its_wait_and_work_are_gone() -> R
 }
 
 #[test]
-fn legacy_reconciliation_keeps_only_evidence_for_the_effective_stage() -> Result<()> {
-    let mut store = fixture()?;
-    write(
-        &mut store,
-        100,
-        "
-      INSERT INTO issues (id, source_seq, title, objective) VALUES
-        ('idle', 1, 'Old idle fallback', ''), ('queued', 1, 'Real reservation', ''),
-        ('suppressed', 1, 'Reservation previously hidden by a wait', ''),
-        ('due', 1, 'Real elapsed window', ''), ('future', 1, 'Real future window', '');
-      INSERT INTO issues (id, source_seq, title, objective, parent_issue_id)
-        VALUES ('child', 1, 'Waiting descendant', '', 'suppressed');
-      INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities)
-        VALUES ('old', 'idle', 'fixture', 'completed', '[]', '[]'),
-               ('reserve', 'queued', 'fixture', 'reserved', '[]', '[]'),
-               ('hidden', 'suppressed', 'fixture', 'reserved', '[]', '[]'),
-               ('child-task', 'child', 'fixture', 'waiting', '[]', '[]'),
-               ('due-task', 'due', 'fixture', 'waiting', '[]', '[]'),
-               ('future-task', 'future', 'fixture', 'waiting', '[]', '[]');
-      INSERT INTO issue_inputs (id, task_id, payload, wake_at)
-        VALUES ('due-input', 'due-task', '{}', 200),
-               ('future-input', 'future-task', '{}', 9000000000000);",
-    )?;
-    store.db.execute_batch(
-        "UPDATE issues SET board_stage = 'todo', board_entered_at = 300 WHERE id = 'idle';
-         UPDATE issues SET board_stage = 'waiting', board_entered_at = 150 WHERE id = 'suppressed';",
-    )?;
-    reconcile_legacy(&store.db)?;
-    assert_eq!(saved(&store, "idle")?, ("backlog".into(), None, None));
-    assert_eq!(saved(&store, "queued")?, ("todo".into(), Some(100), None));
-    assert_eq!(saved(&store, "suppressed")?, ("todo".into(), None, None));
-    assert_eq!(saved(&store, "due")?, ("todo".into(), Some(200), None));
-    assert_eq!(
-        saved(&store, "future")?,
-        ("waiting".into(), Some(100), Some(9000000000000))
-    );
-    assert_eq!(
-        front(&store)?,
-        [
-            ("due".into(), BoardStage::Todo),
-            ("queued".into(), BoardStage::Todo),
-            ("future".into(), BoardStage::Waiting),
-            ("suppressed".into(), BoardStage::Todo),
-            ("idle".into(), BoardStage::Backlog),
-        ]
-    );
-    Ok(())
-}
-
-#[test]
 fn keyset_sorts_before_limiting_and_keeps_equal_and_unknown_entries_stable() -> Result<()> {
     let mut store = fixture()?;
-    // Simulate pre-v28 data inserted with no projection or temp-tracked creation.
-    remove_projection_schema(&store.db)?;
+    // Unknown entry times survive pagination and later writes.
     store.db.execute_batch(
         "
-      INSERT INTO issues (id, source_seq, title, objective)
-        VALUES ('legacy-z', 1, 'Unknown Z', ''), ('legacy-a', 1, 'Unknown A', '');",
+      INSERT INTO issues (id, source_seq, title, objective, board_stage)
+        VALUES ('legacy-z', 1, 'Unknown Z', '', 'backlog'), ('legacy-a', 1, 'Unknown A', '', 'backlog');",
     )?;
     store.db.execute("DELETE FROM temp.board_dirty", [])?;
-    migrate(&store.db)?;
-    reconcile_legacy(&store.db)?;
     assert_eq!(saved(&store, "legacy-z")?, ("backlog".into(), None, None));
 
     // Insert the two newest Issue rows FIRST and the tied rows in another order.

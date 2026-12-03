@@ -4,19 +4,6 @@ use protocol::{IssueInput, IssueInputCause, TimerWait};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-pub(super) fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS owner_timers (
-            id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
-            timer TEXT NOT NULL, deadline_ms INTEGER NOT NULL, fired_ms INTEGER,
-            state TEXT NOT NULL DEFAULT 'active'
-         );
-         CREATE INDEX IF NOT EXISTS owner_timers_due ON owner_timers(deadline_ms) WHERE state='active';
-         CREATE INDEX IF NOT EXISTS owner_timers_task ON owner_timers(task_id);",
-    )?;
-    Ok(())
-}
-
 pub(super) fn register(
     db: &Connection,
     id: &str,

@@ -11,25 +11,9 @@ const TREE: &str = super::issue_chat::TREE;
 const PREVIEW: usize = 3;
 const DETAILS: usize = 30;
 
-pub(super) fn initialize(db: &Connection, migrate: bool) -> Result<()> {
-    if migrate {
-        db.execute_batch(include_str!("issue_deliveries/index.sql"))?;
-    }
+pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("issue_deliveries/keys.sql"))?;
     db.execute_batch(include_str!("issue_deliveries/track.sql"))?;
-    if migrate {
-        db.execute_batch(include_str!("issue_deliveries/backfill.sql"))?;
-        let feishu = db
-            .prepare(
-                "SELECT r.input_id,r.feishu_local_id FROM issue_attention_replies r
-             WHERE r.feishu_local_id IS NOT NULL",
-            )?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (input, source) in feishu {
-            attach_feishu_decision(db, &input, &source)?;
-        }
-    }
     Ok(())
 }
 

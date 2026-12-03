@@ -13,25 +13,6 @@ use std::{
     path::Path,
 };
 
-pub(super) fn migrate_albums(db: &Connection) -> Result<()> {
-    // Some migration fixtures reset user_version on an already current DB.
-    for (table, column, ty) in [
-        ("main_channel_parts", "album", "INTEGER"),
-        ("main_channel_map", "artifact_id", "TEXT"),
-    ] {
-        let exists: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
-            params![table, column],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty};"))?;
-        }
-    }
-    db.execute_batch("CREATE INDEX IF NOT EXISTS main_channel_album_parts ON main_channel_parts(album) WHERE album IS NOT NULL;")?;
-    Ok(())
-}
-
 pub(super) fn origins_on_page(
     db: &Connection,
     chat: &str,

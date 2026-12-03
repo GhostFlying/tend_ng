@@ -10,23 +10,9 @@ pub(crate) mod board_recovery;
 pub(crate) mod name_rules;
 pub(in crate::store) use board_actions::board_action_links;
 pub(crate) mod board_scan;
-pub(crate) use assessment::{AssessmentRecoveryProof, migrate_assessment_sessions};
-pub(crate) use board_scan::migrate_board_scan;
+pub(crate) use assessment::AssessmentRecoveryProof;
 
 pub const RETENTION: i64 = 7 * 24 * 60 * 60;
-
-pub fn migrate_chat_rules(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS feishu_chat_rules (
-            owner TEXT NOT NULL, chat_id TEXT NOT NULL, chat_name TEXT,
-            ignored_at_ms INTEGER, resumed_at_ms INTEGER, version INTEGER NOT NULL,
-            PRIMARY KEY (owner, chat_id)
-         ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS feishu_chat_rules_ignored
-           ON feishu_chat_rules(owner, ignored_at_ms DESC, chat_id) WHERE ignored_at_ms IS NOT NULL;",
-    )?;
-    Ok(())
-}
 
 pub fn source_since(message: &FeishuEvidence, from_ms: Option<i64>) -> bool {
     from_ms.is_none_or(|from| {
@@ -66,104 +52,6 @@ pub(super) fn chat_rule(db: &Connection, owner: &str, chat: &str) -> Result<Chat
         })
         .optional()?
         .unwrap_or_default())
-}
-
-pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS feishu_scan (
-            owner TEXT PRIMARY KEY, checkpoint_at INTEGER, last_success_at INTEGER,
-            phase TEXT NOT NULL, gap TEXT
-         );
-         CREATE TABLE IF NOT EXISTS feishu_suggestions (
-            id TEXT PRIMARY KEY, owner TEXT NOT NULL, chat_id TEXT NOT NULL, topic TEXT,
-            first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-            checked_at INTEGER NOT NULL DEFAULT 0, assessed_at INTEGER NOT NULL DEFAULT 0,
-            ignored_material_revision INTEGER, material_revision INTEGER NOT NULL DEFAULT 1,
-            context_cursor TEXT, evidence TEXT NOT NULL, assessment_state TEXT NOT NULL DEFAULT 'pending'
-         );
-         CREATE INDEX IF NOT EXISTS feishu_suggestions_topic ON feishu_suggestions(owner,chat_id,topic,last_at);
-         CREATE INDEX IF NOT EXISTS feishu_suggestions_recent ON feishu_suggestions(owner,updated_at DESC,id DESC);
-         CREATE INDEX IF NOT EXISTS feishu_suggestions_context ON feishu_suggestions(owner,checked_at);
-         CREATE INDEX IF NOT EXISTS feishu_suggestions_expiry ON feishu_suggestions(first_at);
-         CREATE INDEX IF NOT EXISTS feishu_suggestions_assessment ON feishu_suggestions(owner,assessment_state,assessed_at);
-         CREATE TABLE IF NOT EXISTS feishu_mentions (
-            owner TEXT NOT NULL, message_id TEXT NOT NULL, suggestion_id TEXT NOT NULL REFERENCES feishu_suggestions(id) ON DELETE CASCADE,
-            created_at INTEGER NOT NULL, PRIMARY KEY(owner,message_id)
-         );
-         CREATE INDEX IF NOT EXISTS feishu_mentions_by_suggestion ON feishu_mentions(suggestion_id);
-         CREATE INDEX IF NOT EXISTS feishu_mentions_expiry ON feishu_mentions(created_at);
-         CREATE TABLE IF NOT EXISTS feishu_discussion_snapshots (
-            chat_id TEXT NOT NULL REFERENCES discussions(chat_id), suggestion_id TEXT NOT NULL,
-            revision INTEGER NOT NULL, evidence TEXT NOT NULL,
-            PRIMARY KEY(chat_id,suggestion_id,revision)
-         );
-         CREATE TABLE IF NOT EXISTS feishu_discussion_links (
-            owner TEXT NOT NULL, suggestion_id TEXT NOT NULL, chat_id TEXT NOT NULL REFERENCES discussions(chat_id),
-            revision INTEGER NOT NULL, is_default INTEGER NOT NULL,
-            PRIMARY KEY(owner,suggestion_id,chat_id)
-         );
-         CREATE UNIQUE INDEX IF NOT EXISTS feishu_discussion_new ON feishu_discussion_links(owner,suggestion_id) WHERE is_default=1;
-         CREATE TABLE IF NOT EXISTS feishu_suggestion_aliases (
-            owner TEXT NOT NULL, former_id TEXT NOT NULL,
-            suggestion_id TEXT NOT NULL REFERENCES feishu_suggestions(id) ON DELETE CASCADE,
-            PRIMARY KEY(owner,former_id)
-         );
-         CREATE INDEX IF NOT EXISTS feishu_suggestion_aliases_target ON feishu_suggestion_aliases(suggestion_id);
-         CREATE TABLE IF NOT EXISTS feishu_handoff_bridges (
-            owner TEXT NOT NULL, suggestion_id TEXT NOT NULL, revision INTEGER NOT NULL,
-            chat_id TEXT NOT NULL UNIQUE REFERENCES discussions(chat_id),
-            PRIMARY KEY(owner,suggestion_id,revision)
-         );",
-    )?;
-    Ok(())
-}
-
-pub fn migrate_source_expiry(db: &Connection) -> Result<()> {
-    let installed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('feishu_suggestions') WHERE name='aux_first_at')",
-        [], |row| row.get(0),
-    )?;
-    if !installed {
-        db.execute(
-            "ALTER TABLE feishu_suggestions ADD COLUMN aux_first_at INTEGER",
-            [],
-        )?;
-    }
-    db.execute_batch(
-        "CREATE INDEX IF NOT EXISTS feishu_suggestions_aux_expiry ON feishu_suggestions(aux_first_at)
-            WHERE aux_first_at IS NOT NULL;",
-    )?;
-    Ok(())
-}
-
-pub fn migrate_source_order(db: &Connection) -> Result<()> {
-    for (name, ddl) in [
-        (
-            "source_at",
-            "ALTER TABLE feishu_suggestions ADD COLUMN source_at INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "source_order_until",
-            "ALTER TABLE feishu_suggestions ADD COLUMN source_order_until INTEGER",
-        ),
-    ] {
-        let installed: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('feishu_suggestions') WHERE name=?1)",
-            [name],
-            |row| row.get(0),
-        )?;
-        if !installed {
-            db.execute(ddl, [])?;
-        }
-    }
-    db.execute_batch(
-        "CREATE INDEX IF NOT EXISTS feishu_suggestions_source_order
-         ON feishu_suggestions(owner,source_at DESC,id DESC);
-         CREATE INDEX IF NOT EXISTS feishu_suggestions_source_order_expiry
-         ON feishu_suggestions(source_order_until)
-         WHERE source_order_until IS NOT NULL;",
-    )?;
-    Ok(())
 }
 
 #[derive(Clone)]

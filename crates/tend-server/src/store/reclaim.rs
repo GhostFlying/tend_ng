@@ -4,18 +4,6 @@ use protocol::{WorkspaceReclaim, WorkspaceReclaimReceipt};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE workspace_reclaims (
-            id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id),
-            runner_id TEXT NOT NULL REFERENCES runners(id), keys TEXT NOT NULL, receipt TEXT
-         );
-         CREATE INDEX reclaim_runner ON workspace_reclaims(runner_id) WHERE receipt IS NULL;
-         CREATE UNIQUE INDEX reclaim_issue ON workspace_reclaims(issue_id) WHERE receipt IS NULL;",
-    )?;
-    Ok(())
-}
-
 pub fn pending(db: &Connection, runner: &str) -> Result<Vec<WorkspaceReclaim>> {
     let mut statement = db.prepare(
         "SELECT w.id, w.issue_id, w.keys, (
