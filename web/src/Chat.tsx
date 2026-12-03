@@ -1,3 +1,5 @@
+import { addActivityRange } from "./activityRanges";
+import { IssueActivityRow, routineActivity } from "./IssueActivityRow";
 import { RunProgress } from "./RunProgress";
 import { markdownPreview } from "./markdownPreview";
 import type { RunTurn } from "./api";
@@ -1326,7 +1328,15 @@ export function Chat({
   const issueLoaded = useRef(false);
   const numericRoute = issue !== undefined && /^#?[1-9][0-9]*$/.test(issue);
   const [awaitingStart, setAwaitingStart] = useState(false);
-  const [before, setBefore] = useState<number | null | undefined>(undefined);
+  const [legacyBefore, setBefore] = useState<number | null | undefined>(
+    undefined,
+  );
+  const [activityRanges, setActivityRanges] = useState<
+    ReturnType<typeof addActivityRange>
+  >([]);
+  const before = activityRanges.length
+    ? activityRanges[0].cursor
+    : legacyBefore;
   const [historyMode, setHistoryMode] = useState<"manual" | "anchor" | null>(
     null,
   );
@@ -1465,6 +1475,8 @@ export function Chat({
               ? mergeMainChatMessages(current, page.messages)
               : mergeMessages(current, page.messages),
           );
+          if (issue)
+            setActivityRanges((prior) => addActivityRange(prior, page));
           const observedMs = performance.now();
           setReceiptSnapshot((previous) =>
             reconcileReceipts(previous, page.receipts, observedMs),
@@ -1624,7 +1636,7 @@ export function Chat({
   ]);
 
   const loadHistory = useCallback(
-    async (before: number | null, target?: string) => {
+    async (before: number | null, target?: string, middle = false) => {
       // Manual loads and anchor searches exclusively own the same cursor.
       if (historyRequest.current) return;
       const controller = new AbortController();
@@ -1634,9 +1646,13 @@ export function Chat({
       if (!target) setHistoryError("");
       let cursor: number | null = before;
       const history: Message[][] = [];
+      let anchorCursor: number | null = null;
+      let jumped = false;
       try {
         if (target && issue) {
-          const resolved = await readIssueDeliveryAnchor(issue, target, signal);
+          const location = await readIssueDeliveryAnchor(issue, target, signal);
+          const resolved = location?.message_id;
+          anchorCursor = location?.before ?? null;
           if (signal.aborted) return;
           if (resolved && resolved !== target) {
             // Keep the externally bookmarked hash. Resolve its exact local
@@ -1648,10 +1664,28 @@ export function Chat({
         }
         const wanted = target;
         let found = false;
+        if (cursor === null && anchorCursor != null) {
+          cursor = anchorCursor;
+          jumped = true;
+        }
         while (cursor !== null) {
+          if (
+            wanted &&
+            anchorCursor != null &&
+            !jumped &&
+            history.length >= 2
+          ) {
+            cursor = anchorCursor;
+            jumped = true;
+          }
+          const requested = cursor;
           const page = await readMessages(cursor, signal, issue, chatId);
           if (signal.aborted) return;
           history.push(page.messages);
+          if (issue)
+            setActivityRanges((prior) =>
+              addActivityRange(prior, page, requested),
+            );
           cursor = page.next_before;
           if (
             !wanted ||
@@ -1688,7 +1722,7 @@ export function Chat({
             }
             const earlier = history.reverse().flat();
             setMessages((current) => mergeMessages(current, earlier, true));
-            setBefore(cursor);
+            if (!middle) setBefore(cursor);
           }
           historyRequest.current = null;
           setHistoryMode(null);
@@ -1782,7 +1816,12 @@ export function Chat({
   const rows = timelineMessages.map((message) => {
     if (message.title_change) {
       return (
-        <IssueTitleChangeEvent key={message.id} change={message.title_change} />
+        <IssueTitleChangeEvent
+          key={message.id}
+          change={message.title_change}
+          source={message.delivery?.event?.source_issue}
+          current={canonicalIssue ?? issue}
+        />
       );
     }
     const reply =
@@ -1835,6 +1874,16 @@ export function Chat({
       );
     }
     const openedIssue = canonicalIssue ?? issue;
+    if (message.delivery?.event?.kind === "activity" && openedIssue) {
+      return (
+        <IssueActivityRow
+          key={message.id}
+          delivery={message.delivery}
+          issue={openedIssue}
+          id={message.id}
+        />
+      );
+    }
     if (!message.issue && message.delivery && openedIssue) {
       return (
         <IssueDeliveryRow
@@ -1914,13 +1963,54 @@ export function Chat({
     );
   });
 
+  const gapRows = new Map(
+    activityRanges.slice(1).map((r) => [r.first, r.cursor]),
+  );
+  const activityRows: ReactNode[] = [];
+  for (let index = 0; index < rows.length; index++) {
+    const message = timelineMessages[index];
+    const cursor = gapRows.get(message.id);
+    if (cursor != null)
+      activityRows.push(
+        <li key={`gap-${message.id}`}>
+          <button
+            type="button"
+            className="text-button"
+            disabled={historyMode !== null}
+            onClick={() => void loadHistory(cursor, undefined, true)}
+          >
+            读取中间动态
+          </button>
+        </li>,
+      );
+    const group = routineActivity(message.delivery);
+    let end = index + 1;
+    if (group)
+      while (
+        end < rows.length &&
+        !gapRows.has(timelineMessages[end].id) &&
+        routineActivity(timelineMessages[end].delivery)?.key === group.key
+      )
+        end++;
+    if (group && end - index >= 3) {
+      activityRows.push(
+        <li key={`activity-group-${message.id}`} className="activity-group">
+          <details>
+            <summary>
+              {end - index} 条执行记录 <span>{group.label}</span>
+            </summary>
+            <ol>{rows.slice(index, end)}</ol>
+          </details>
+        </li>,
+      );
+      index = end - 1;
+    } else activityRows.push(rows[index]);
+  }
   const discussion = (
     <>
       {detail && (
         <div className="detail-section-heading">
-          <h2 id="issue-discussion">
-            {detail.structured ? "Issue 对话" : "Issue 对话与工作记录"}
-          </h2>
+          <h2 id="issue-discussion">Issue 动态</h2>
         </div>
       )}
       {detail?.work}
@@ -1958,7 +2048,7 @@ export function Chat({
         </div>
       )}
       <ol aria-label="对话记录" className="messages">
-        {rows}
+        {activityRows}
       </ol>
     </>
   );

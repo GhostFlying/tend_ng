@@ -435,6 +435,8 @@ export type IssueDeliveryFact = {
 };
 
 export type IssueDeliveryEntry = {
+  sort_ms?: number;
+  activity_seq?: number;
   seq: number;
   recorded_ms: number | null;
   message_id: string | null;
@@ -453,8 +455,10 @@ export async function readIssueDeliveryAnchor(
   const prefix = `/api/v1/issues/${encodeURIComponent(issue)}/deliveries/message/${encodeURIComponent(message)}`;
   try {
     const response = await request(prefix, { signal });
-    return ((await response.json()) as { message_id: string | null })
-      .message_id;
+    return (await response.json()) as {
+      message_id: string | null;
+      before?: number | null;
+    };
   } catch (error) {
     // Compatibility with a Server which has only the original messages API.
     if (error instanceof ApiRequestError && error.status === 404) return null;
@@ -650,7 +654,7 @@ export async function readMessages(
 ): Promise<Page> {
   const messages = messagePath(issue, chat);
   const params = new URLSearchParams();
-  if (issue) params.set("timeline", "deliveries");
+  if (issue) params.set("timeline", "activity");
   if (before !== undefined) params.set("before", String(before));
   const path = params.size ? `${messages}?${params}` : messages;
   const response = await request(path, { signal });
@@ -678,10 +682,23 @@ export async function readMessages(
         const issueMessage = delivery.message_id
           ? originals.get(delivery.message_id)
           : undefined;
+        const change =
+          delivery.event?.fact.type === "rename"
+            ? (delivery.event.fact.change as IssueTitleChange)
+            : undefined;
+        if (delivery.activity_seq != null)
+          delivery.aliases = [
+            ...(delivery.aliases ?? []),
+            `delivery-${delivery.seq}`,
+          ];
         return {
-          id: delivery.approval
-            ? `approval-${delivery.approval.decision.id}`
-            : (issueMessage?.id ?? `delivery-${delivery.seq}`),
+          title_change: change,
+          id: change
+            ? `title-change-${change.actor.kind}:${change.operation_id}`
+            : delivery.approval
+              ? `approval-${delivery.approval.decision.id}`
+              : (issueMessage?.id ??
+                `delivery-${delivery.activity_seq ?? delivery.seq}`),
           text: issueMessage?.text ?? "",
           author:
             issueMessage?.kind === "user" && issueMessage.author === "user"
@@ -1338,7 +1355,7 @@ export function mergeMessages(
   for (const message of earlier ? [...page, ...saved] : [...saved, ...page]) {
     const issue = message.issue;
     const key = message.delivery
-      ? `delivery:${message.delivery.seq}`
+      ? `delivery:${message.delivery.activity_seq ?? message.delivery.seq}`
       : message.id;
     if (issue?.native_reply?.primary === "message" && issue.run_id) {
       attachedRuns.add(issue.run_id);
@@ -1353,7 +1370,12 @@ export function mergeMessages(
   }
   const rows = Array.from(messagesById.values());
   if (rows.every((row) => row.delivery))
-    rows.sort((left, right) => left.delivery!.seq - right.delivery!.seq);
+    rows.sort(
+      (left, right) =>
+        (left.delivery!.sort_ms ?? 0) - (right.delivery!.sort_ms ?? 0) ||
+        (left.delivery!.activity_seq ?? left.delivery!.seq) -
+          (right.delivery!.activity_seq ?? right.delivery!.seq),
+    );
   // A delayed tool receipt can attach a previously standalone final to the
   // original message, even when we merged the two pages at different times.
   return attachedRuns.size

@@ -136,9 +136,7 @@ try {
     const ownerPath = `/issues/${parentNumber}`;
     assert.equal(new URL(page.url()).pathname, ownerPath);
     await page.getByLabel("发消息给 Issue Owner").waitFor();
-    await overview
-      .getByRole("heading", { name: "Issue 对话与工作记录" })
-      .waitFor();
+    await overview.getByRole("heading", { name: "Issue 动态" }).waitFor();
     await overview.getByRole("link", { name: "查看原消息" }).click();
     await page.waitForURL(`${url}/#message-${source}`);
     await waitForVisibleMessage(page, source);
@@ -192,7 +190,7 @@ try {
     await waitForVisibleMessage(page, issueMessage);
     assert.equal(
       await overview
-        .getByRole("link", { name: "跳到 Issue 对话" })
+        .getByRole("link", { name: "跳到 Issue 动态" })
         .getAttribute("href"),
       "#issue-discussion",
     );

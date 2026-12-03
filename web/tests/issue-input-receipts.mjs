@@ -27,7 +27,7 @@ async function open(viewport, mockClock = false) {
   });
   // This regression asserts the compatibility projection and its countdown.
   await page.route(
-    "**/api/v1/issues/*/messages?timeline=deliveries*",
+    "**/api/v1/issues/*/messages?timeline=activity*",
     (route) => {
       const url = new URL(route.request().url());
       url.searchParams.delete("timeline");
@@ -129,7 +129,7 @@ try {
     release = resolve;
   });
   let followupReads = 0;
-  const messagesPath = "**/api/v1/issues/*/messages?timeline=deliveries";
+  const messagesPath = "**/api/v1/issues/*/messages?timeline=activity";
   await mobile.route(messagesPath, async (route) => {
     followupReads += 1;
     const url = new URL(route.request().url());

@@ -18,6 +18,10 @@ from issue_review_receipts import FIRST, SECOND, seed as seed_review, run_record
 
 def restore_previous_projection_schema(db):
     db.executescript("""
+        DROP TABLE IF EXISTS activity_external_objects;
+        DROP TABLE IF EXISTS activity_scope;
+        DROP TABLE IF EXISTS activity_originals;
+        DROP TABLE IF EXISTS activity_clock;
         DROP TABLE issue_delivery_reviews;
         DROP TABLE issue_delivery_input_scope;
         DROP TABLE issue_delivery_batch_scope;

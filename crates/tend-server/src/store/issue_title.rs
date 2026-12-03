@@ -169,27 +169,52 @@ pub(super) fn history(db: &Connection, issue: &str, before: i64) -> Result<Issue
     let mut definitions = super::agent_links::Definitions::new(db);
     let mut changes = Vec::with_capacity(rows.len());
     for (_, mut change, operation_id) in rows {
-        if let (IssueTitleActor::Owner { agent_id }, Some(op)) = (&change.actor, operation_id) {
-            let assignment = db
-                .prepare_cached(
-                    "SELECT a.id FROM runner_operations op
-                 JOIN runner_assignments a ON a.id = json_extract(op.operation, '$.assignment_id')
-                    AND a.runner_id = op.runner_id
-                 JOIN tasks t ON t.id = a.task_id AND t.issue_id = ?2
-                 WHERE op.id = ?1",
-                )?
-                .query_row(params![op, issue], |row| row.get::<_, String>(0))
-                .optional()?;
-            let attribution = definitions.attribution(assignment.as_deref(), agent_id)?;
-            change.agent_link = attribution.link;
-            change.agent_preview = attribution.preview;
-        }
+        attribute(db, &mut definitions, &mut change, operation_id)?;
         changes.push(change);
     }
     Ok(IssueTitleHistory {
         changes,
         next_before,
     })
+}
+
+pub(super) fn one(db: &Connection, seq: i64) -> Result<IssueTitleChange> {
+    let (mut change, op) = db
+        .prepare_cached(&format!(
+            "SELECT {CHANGE_COLUMNS},runner_operation_id FROM issue_title_changes WHERE seq=?1"
+        ))?
+        .query_row([seq], |r| Ok((read_change(r, 0)?, r.get(7)?)))?;
+    attribute(
+        db,
+        &mut super::agent_links::Definitions::new(db),
+        &mut change,
+        op,
+    )?;
+    Ok(change)
+}
+
+fn attribute(
+    db: &Connection,
+    definitions: &mut super::agent_links::Definitions<'_>,
+    change: &mut IssueTitleChange,
+    operation_id: Option<String>,
+) -> Result<()> {
+    if let (IssueTitleActor::Owner { agent_id }, Some(op)) = (&change.actor, operation_id) {
+        let assignment = db
+            .prepare_cached(
+                "SELECT a.id FROM runner_operations op
+                 JOIN runner_assignments a ON a.id = json_extract(op.operation, '$.assignment_id')
+                    AND a.runner_id = op.runner_id
+                 JOIN tasks t ON t.id = a.task_id AND t.issue_id = ?2
+                 WHERE op.id = ?1",
+            )?
+            .query_row(params![op, change.issue_id], |row| row.get::<_, String>(0))
+            .optional()?;
+        let attribution = definitions.attribution(assignment.as_deref(), agent_id)?;
+        change.agent_link = attribution.link;
+        change.agent_preview = attribution.preview;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

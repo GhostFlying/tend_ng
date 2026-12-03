@@ -288,6 +288,10 @@ pub fn retired_rollout_ids(path: &str) -> Option<(&str, &str)> {
 /// paging by the original issue_messages sequence.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct IssueDeliveryEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_seq: Option<i64>,
     pub seq: i64,
     pub recorded_ms: Option<i64>,
     pub message_id: Option<String>,

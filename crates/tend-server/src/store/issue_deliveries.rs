@@ -110,10 +110,20 @@ fn entry_query() -> String {
              ORDER BY seq DESC LIMIT ?3
          )
          SELECT e.seq,e.kind,e.source_key,e.recorded_ms,
-                EXISTS(SELECT 1 FROM issue_delivery_reviews v WHERE v.entry_seq=e.seq)
+                EXISTS(SELECT 1 FROM issue_delivery_reviews v WHERE v.entry_seq=e.seq),NULL,e.seq
          FROM candidates c CROSS JOIN issue_delivery_entries e ON e.seq=c.seq
          ORDER BY c.seq DESC"
     )
+}
+
+struct PageKey {
+    entry: i64,
+    kind: String,
+    source_key: String,
+    recorded_ms: Option<i64>,
+    review: bool,
+    sort_ms: Option<i64>,
+    delivery: i64,
 }
 
 pub(super) fn page(
@@ -122,24 +132,56 @@ pub(super) fn page(
     before: i64,
     limit: usize,
 ) -> Result<(Vec<IssueDeliveryEntry>, Option<i64>)> {
+    read_page(db, issue, before, limit, false)
+}
+
+pub(super) fn read_page(
+    db: &Connection,
+    issue: &str,
+    before: i64,
+    limit: usize,
+    activity: bool,
+) -> Result<(Vec<IssueDeliveryEntry>, Option<i64>)> {
+    let query = if activity {
+        super::activity::entry_query()
+    } else {
+        entry_query()
+    };
     let mut entries = db
-        .prepare_cached(&entry_query())?
+        .prepare_cached(&query)?
         .query_map(params![issue, before, limit + 1], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok(PageKey {
+                entry: r.get(0)?,
+                kind: r.get(1)?,
+                source_key: r.get(2)?,
+                recorded_ms: r.get(3)?,
+                review: r.get(4)?,
+                sort_ms: r.get(5)?,
+                delivery: r.get(6)?,
+            })
         })?
-        .collect::<rusqlite::Result<Vec<(i64, String, String, Option<i64>, bool)>>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let next_before = if entries.len() > limit {
         entries.pop();
-        entries.last().map(|entry| entry.0)
+        entries.last().map(|entry| entry.entry)
     } else {
         None
     };
     let now = super::coordination::input_cutoff(db)?;
-    let selected = serde_json::to_string(&entries.iter().map(|e| e.0).collect::<Vec<_>>())?;
+    let selected = serde_json::to_string(&entries.iter().map(|e| e.delivery).collect::<Vec<_>>())?;
     let mut message_index = messages(db, issue, &selected)?;
     let mut previews = previews(db, issue, &selected, now)?;
     let mut result = Vec::with_capacity(entries.len());
-    for (seq, kind, key, recorded_ms, review) in entries.into_iter().rev() {
+    for PageKey {
+        entry: original_seq,
+        kind,
+        source_key: key,
+        mut recorded_ms,
+        review,
+        sort_ms,
+        delivery: seq,
+    } in entries.into_iter().rev()
+    {
         let mut message_ids = message_index.remove(&seq).unwrap_or_default().into_iter();
         let (message_id, message_in_scope) = match message_ids.next() {
             Some(message) => (Some(message.id), message.in_scope),
@@ -176,7 +218,24 @@ pub(super) fn page(
             None
         };
         if message_id.is_none() {
-            let original = if kind == "steer" {
+            let scoped = if activity {
+                super::activity::original(db, issue, original_seq)?
+            } else {
+                None
+            };
+            let has_richer_delivery = receipts.receipts.first().is_some_and(|r| {
+                matches!(
+                    r.kind.as_str(),
+                    "artifact_available"
+                        | "attention_requested"
+                        | "review_requested"
+                        | "issue_closed"
+                )
+            });
+            let original = if let Some((original, at)) = scoped.filter(|_| !has_richer_delivery) {
+                recorded_ms = at;
+                Some(original)
+            } else if kind == "steer" {
                 let text: String = db.query_row(
                     "SELECT action->>'text' FROM task_controls WHERE id=?1",
                     [&key],
@@ -197,6 +256,16 @@ pub(super) fn page(
                 )?;
                 let mut fact: Value = serde_json::from_str(&raw)?;
                 let cause = fact["kind"].as_str().unwrap_or_default().to_owned();
+                if activity && let Some(review) = fact["review"].as_object_mut() {
+                    review.remove("author_workspace");
+                }
+                if activity
+                    && (cause == "task_stopped"
+                        || (cause == "review_finished" && fact["result"].is_null()))
+                {
+                    // A child's old failure summary could contain native stderr.
+                    fact["summary"] = json!("Runner 已记录停止结果");
+                }
                 if cause == "attention_answered" {
                     // Read-only attribution and original user words use the same
                     // verified source projection as the Runner input.
@@ -234,6 +303,8 @@ pub(super) fn page(
         }
         result.push(IssueDeliveryEntry {
             seq,
+            activity_seq: (seq != original_seq).then_some(original_seq),
+            sort_ms,
             recorded_ms,
             message_id,
             message_in_scope,
