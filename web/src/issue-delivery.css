@@ -85,3 +85,83 @@
 .approval-event > .issue-delivery-details {
   flex-basis: 100%;
 }
+
+.activity-row {
+  min-width: 0;
+  padding: 0.4rem 0.75rem;
+  margin: 0.15rem 0;
+  border-inline-start: 2px solid var(--border);
+  font-size: 0.86rem;
+  overflow-wrap: anywhere;
+}
+.activity-row summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.activity-heading {
+  color: var(--label);
+  font-weight: 550;
+}
+.activity-context,
+.activity-meta {
+  margin-inline-start: 0.55rem;
+}
+.activity-meta {
+  font-size: 0.76rem;
+  white-space: normal;
+}
+.activity-evidence {
+  max-width: 65ch;
+  padding: 0.55rem 0 0.25rem 1rem;
+}
+.activity-evidence > a,
+.activity-evidence > span {
+  margin-inline-end: 0.8rem;
+}
+.activity-evidence dl {
+  margin: 0.45rem 0;
+}
+.activity-evidence dl > div {
+  display: grid;
+  grid-template-columns: 6em minmax(0, 1fr);
+  gap: 0.5rem;
+  padding-block: 0.12rem;
+}
+.activity-evidence dt {
+  color: var(--muted);
+}
+.activity-evidence dd {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.activity-row[data-activity="run_stop"]:has(.activity-context) {
+  border-color: #a35b35;
+}
+@media (max-width: 600px) {
+  .activity-meta {
+    display: block;
+    margin: 0.15rem 0 0 1rem;
+  }
+}
+
+.activity-group {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+.activity-group > details > summary {
+  cursor: pointer;
+  padding: 0.5rem 0.75rem;
+  background: var(--panel);
+  border-block: 1px solid var(--border);
+}
+.activity-group summary > span {
+  margin-inline-start: 0.6rem;
+  font-size: 0.76rem;
+}
+.activity-group ol {
+  list-style: none;
+  padding-inline-start: 0.8rem;
+}
+.issue-discussion .messages > .activity-row + .activity-row {
+  margin-block-start: -0.65rem;
+}

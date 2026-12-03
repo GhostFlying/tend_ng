@@ -1268,17 +1268,22 @@ fn handle(
         let Some(after) = after else {
             return Ok(api_error(400, "invalid delivery evidence cursor"));
         };
-        if let Some(id) = rest
-            .strip_prefix("message/")
-            .filter(|id| protocol::valid_id(id))
-        {
+        if let Some(id) = rest.strip_prefix("message/").filter(|id| {
+            protocol::valid_id(id)
+                || id
+                    .strip_prefix("title-change-")
+                    .and_then(|v| v.split_once("%3A").or_else(|| v.split_once(':')))
+                    .is_some_and(|(actor, op)| {
+                        matches!(actor, "owner" | "user") && protocol::valid_id(op)
+                    })
+        }) {
             if !query.is_empty() {
                 return Ok(api_error(400, "invalid message anchor"));
             }
-            return Ok((
-                200,
-                json!({"message_id":store.issue_delivery_anchor(issue,id)?}),
-            ));
+            let id = id.replace("%3A", ":");
+            let resolved = store.issue_delivery_anchor(issue, &id)?;
+            let before = store.activity_anchor_cursor(issue, resolved.as_deref().unwrap_or(&id))?;
+            return Ok((200, json!({"message_id":resolved,"before":before})));
         }
         let cohort = rest
             .strip_prefix("batch/")
@@ -1311,9 +1316,13 @@ fn handle(
 
     match request.method() {
         Method::Get => {
+            let activity =
+                issue && (query == "timeline=activity" || query.starts_with("timeline=activity&"));
             let delivery_cursor = issue
                 .then(|| {
-                    if query == "timeline=deliveries" {
+                    if activity {
+                        Some(query.strip_prefix("timeline=activity&").unwrap_or(""))
+                    } else if query == "timeline=deliveries" {
                         Some("")
                     } else {
                         query.strip_prefix("timeline=deliveries&")
@@ -1324,7 +1333,9 @@ fn handle(
                 return Ok(api_error(400, "invalid message cursor"));
             };
             if issue {
-                let page = if delivery_cursor.is_some() {
+                let page = if activity {
+                    store.activity_page(id, before)?
+                } else if delivery_cursor.is_some() {
                     store.issue_delivery_page(id, before)?
                 } else {
                     store.issue_messages(id, before)?

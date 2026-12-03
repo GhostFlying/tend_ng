@@ -1,6 +1,6 @@
 import { AgentName } from "./AgentName";
 import { issueLink, issueTitle } from "./api";
-import type { IssueMessage, IssueTitleChange } from "./api";
+import type { IssueDeliveryIssue, IssueMessage, IssueTitleChange } from "./api";
 import { ChatLineTime, useTimeRow } from "./chatTime";
 import { titleChangeId, titleChangeKey } from "./titleTimeline";
 
@@ -85,8 +85,12 @@ export function IssueTakeoverEvent({
 
 export function IssueTitleChangeEvent({
   change,
+  source,
+  current,
 }: {
   change: IssueTitleChange;
+  source?: IssueDeliveryIssue;
+  current?: string;
 }) {
   const timeRowId = `title-change:${titleChangeKey(change)}`;
   const timeRow = useTimeRow(timeRowId);
@@ -118,6 +122,11 @@ export function IssueTitleChangeEvent({
         改成
         <span className="title-change-new">「{change.new_title}」</span>
       </span>
+      {source && source.id !== current && (
+        <a href={issueLink(source.id, source.number)}>
+          子 Issue #{source.number}
+        </a>
+      )}
       <ChatLineTime timestamp={change.changed_at} row={timeRowId} />
     </li>
   );

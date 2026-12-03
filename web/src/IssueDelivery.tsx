@@ -429,15 +429,23 @@ export function IssueDeliveryRow({
           text(fact.summary);
   return (
     <li id={`message-${id}`} className="issue-delivery-row">
+      {delivery.activity_seq != null && (
+        <span id={`message-delivery-${delivery.seq}`} />
+      )}
       <div className="issue-delivery-heading">
         <strong>{title}</strong>
         <span>
-          来源 <IssueRef issue={source_issue} />
+          {external || mr ? "外部对象 · " : ""}
+          {source_issue.id === issue ? "本 Issue" : "来源 Issue"}{" "}
+          <IssueRef issue={source_issue} />
         </span>
         {delivery.recorded_ms !== null ? (
-          <EventTime ms={delivery.recorded_ms} />
+          <span>
+            {fact.source ? (fact.server_clock ? "记录 " : "发生 ") : ""}
+            <EventTime ms={delivery.recorded_ms} />
+          </span>
         ) : (
-          <span>原入队时间无记录</span>
+          <span>{fact.source ? "时间未记录" : "原入队时间无记录"}</span>
         )}
       </div>
       {mr ? (

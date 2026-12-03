@@ -59,7 +59,7 @@ try {
 
     // Exercise the legacy message endpoint's receipt shape explicitly.
     await page.route(
-      "**/api/v1/issues/*/messages?timeline=deliveries*",
+      "**/api/v1/issues/*/messages?timeline=activity*",
       (route) => {
         const url = new URL(route.request().url());
         url.searchParams.delete("timeline");

@@ -1,3 +1,4 @@
+mod activity;
 mod agent_links;
 mod artifacts;
 pub(crate) mod attention;
@@ -159,7 +160,8 @@ const PERSONAL_FEISHU_SCHEMA: i64 = 93;
 const DISCUSSION_ACTIONS_SCHEMA: i64 = 94;
 const FEISHU_NAME_RULES_SCHEMA: i64 = 95;
 const BOARD_TODO_DELIVERY_SCHEMA: i64 = 96;
-pub(crate) const SCHEMA_VERSION: i64 = BOARD_TODO_DELIVERY_SCHEMA;
+const ISSUE_ACTIVITY_SCHEMA: i64 = 97;
+pub(crate) const SCHEMA_VERSION: i64 = ISSUE_ACTIVITY_SCHEMA;
 
 pub struct Store {
     db: Connection,
@@ -592,6 +594,7 @@ impl Store {
         if version < BOARD_TODO_DELIVERY_SCHEMA {
             tx.execute_batch(include_str!("store/feishu/todo_deliveries.sql"))?;
         }
+        activity::initialize(&tx, version < ISSUE_ACTIVITY_SCHEMA)?;
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -620,6 +623,7 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let store = Self::connect(path)?;
         issue_deliveries::initialize(&store.db, false)?;
+        activity::initialize(&store.db, false)?;
         board::install_tracking(&store.db)?;
         Ok(store)
     }

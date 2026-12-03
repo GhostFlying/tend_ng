@@ -432,7 +432,7 @@ function IssueSummary({
           </a>
           {proposals.length === 0 && (
             <>
-              <a href="#issue-discussion">跳到 Issue 对话</a>
+              <a href="#issue-discussion">跳到 Issue 动态</a>
               <a href="#issue-properties">工作属性</a>
             </>
           )}

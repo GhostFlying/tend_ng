@@ -483,7 +483,7 @@ fn project_agent_attribution(db: &Connection, page: &mut [(i64, IssueMessage)]) 
 
 impl Store {
     pub fn issue_messages(&self, issue: &str, before: i64) -> Result<Option<IssueMessagePage>> {
-        self.issue_message_page(issue, before, false)
+        self.issue_message_page(issue, before, false, false)
     }
 
     pub fn issue_delivery_page(
@@ -491,7 +491,11 @@ impl Store {
         issue: &str,
         before: i64,
     ) -> Result<Option<IssueMessagePage>> {
-        self.issue_message_page(issue, before, true)
+        self.issue_message_page(issue, before, true, false)
+    }
+
+    pub fn activity_page(&self, issue: &str, before: i64) -> Result<Option<IssueMessagePage>> {
+        self.issue_message_page(issue, before, true, true)
     }
 
     fn issue_message_page(
@@ -499,6 +503,7 @@ impl Store {
         issue: &str,
         before: i64,
         delivery: bool,
+        activity: bool,
     ) -> Result<Option<IssueMessagePage>> {
         let header = self
             .db
@@ -516,8 +521,11 @@ impl Store {
         };
         let tx = self.db.unchecked_transaction()?;
         let (mut page, next_before, delivery_entries) = if delivery {
-            let (entries, next_before) =
-                super::issue_deliveries::page(&tx, issue, before, PAGE_SIZE)?;
+            let (entries, next_before) = if activity {
+                super::issue_deliveries::read_page(&tx, issue, before, PAGE_SIZE, true)?
+            } else {
+                super::issue_deliveries::page(&tx, issue, before, PAGE_SIZE)?
+            };
             let ids = serde_json::to_string(
                 &entries
                     .iter()
@@ -617,8 +625,12 @@ impl Store {
         } else {
             super::issue_receipts::outstanding(&tx, issue)?
         };
-        let title_history = super::issue_title::history(&tx, issue, i64::MAX)?;
-        let title_history = (!title_history.changes.is_empty()).then_some(title_history);
+        let title_history = if activity {
+            None
+        } else {
+            let history = super::issue_title::history(&tx, issue, i64::MAX)?;
+            (!history.changes.is_empty()).then_some(history)
+        };
         tx.commit()?;
         Ok(Some(IssueMessagePage {
             issue_id: Some(issue.to_owned()),

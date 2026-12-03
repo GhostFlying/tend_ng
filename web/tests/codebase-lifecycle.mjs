@@ -35,7 +35,7 @@ try {
   );
   await page.evaluate(() => document.fonts.ready);
   await page
-    .getByText("Issue 对话与工作记录", { exact: true })
+    .getByText("Issue 动态", { exact: true })
     .evaluate((node) => node.scrollIntoView({ block: "start" }));
   await page.screenshot({ path: join(TEND_SCREENSHOTS, "mr-lifecycle.png") });
 } finally {

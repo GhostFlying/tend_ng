@@ -38,7 +38,7 @@ async function interleavedHistory(page, width) {
   const cursors = [];
   const issue = "/issues/historical-parent";
   const overviewPattern = `**/api/v1${issue}/overview?agent_roster=1`;
-  const historyPattern = `**/api/v1${issue}/messages?timeline=deliveries&before=*`;
+  const historyPattern = `**/api/v1${issue}/messages?timeline=activity&before=*`;
   await page.route(overviewPattern, async (route) => {
     await overview.promise;
     await route.continue();
@@ -63,8 +63,8 @@ async function interleavedHistory(page, width) {
       .waitFor();
     await page.waitForResponse(
       (response) =>
-        response.url() ===
-          `${url}/api/v1${issue}/messages?timeline=deliveries` && response.ok(),
+        response.url() === `${url}/api/v1${issue}/messages?timeline=activity` &&
+        response.ok(),
     );
     const requestsWhileManual = cursors.length;
     manual.resolve();
@@ -105,7 +105,7 @@ async function interleavedHistory(page, width) {
 async function cancelAnchorSearch(page) {
   const release = Promise.withResolvers();
   const pattern =
-    "**/api/v1/issues/historical-parent/messages?timeline=deliveries&before=*";
+    "**/api/v1/issues/historical-parent/messages?timeline=activity&before=*";
   await page.route(pattern, async (route) => {
     await release.promise;
     await route.continue();
