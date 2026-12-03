@@ -54,7 +54,7 @@ slot 的运行统计只包含 Runner 已确认正在执行的 Agent。预分配�
 
 ## 分配与投递
 
-**Server 决定分配，Runner 定期拉取给自己的派发。** Router 发起顶层 Issue 的派发，Server 按已明确的 repo 和工作能力筛选 Runner，并匹配 `issue-router`。Issue Agent 通过工作子 Issue 委派，Server 在该顶层 Issue 所属的 Runner 上匹配 Work Agent。每份派发写明目标、归属和优先级。Server 核对任务要求、既有 workspace 归属和 Runner 的可用容量，再持久记录分配。Runner 可在心跳或同步请求中取得派发，核对本地可执行条件后受理并落盘。
+**Server 决定分配，Runner 定期拉取给自己的派发。** 主 Chat 的顶层派发由 Router 发起，直接创建则由 Server 受理。Server 按明确的 repo、工作能力和所选 category 匹配 Runner 与具名 Agent。Issue Agent 通过工作子 Issue 委派，Server 在该顶层 Issue 所属的 Runner 上匹配 Work Agent。每份派发写明目标、归属和优先级。Server 核对任务要求、既有 workspace 归属和 Runner 的可用容量，再持久记录分配。Runner 可在心跳或同步请求中取得派发，核对本地可执行条件后受理并落盘。
 
 建立或交接 Issue 责任时，Runner 持久领取该分配后，所选具名 Agent 的 Owner 责任生效。Server 根据原领取回执更新对外状态。顶层 Issue 和工作子 Issue 分别记录 Owner 和领取回执，续作沿各自的当前 Owner。子 Issue 已领取的任务在本地独立推进，父 Issue 通过同步读取结果。 [Agent 角色](design.md#agent-角色)
 
@@ -177,6 +177,10 @@ Runner 核实目标是自己管理的目录，相关 Task 已结束、目录占�
 结构化方案批准的候选版本和决定仅由 Server 解释。同步响应可选地向 Runner 公告创作支持。跨 Runner 交接只传原等待义务，批准仍沿既有 `AttentionAnswered` 载荷传给原 Task，不要求旧 Runner 识别新输入种类。
 
 ## 一期同步 API
+
+Runner 持久写入启动、操作、Steer 回执、停妥或完整原生 commentary 后唤醒同步，定期同步仍负责恢复和领取。commentary 经可选字段和 Server 能力确认同步，保留原 Run、turn 和 item 身份，独立确认，未确认时全量可再送。旧版本照常收发原有执行事实。
+
+Runner 每个 Run 只保留最近 12 条未确认的 commentary 正文，确认后清除正文。Server 每个 Run 保留最近 12 条已接收正文，修剪不删除去重身份。全量对账按开始时的 commentary 序号上界发送，之后产生的记录留给后续同步。断联超过显示窗口时不补发被修剪的正文，原生 rollout 不受影响。
 
 Server 与 Runner 一期通过普通请求完成全量对账与批量增量同步。全量对账可以独立完成同步。增量用于减少重复传输和日常同步延迟，两条路径共用任务、事件、操作和回执身份。
 

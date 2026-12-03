@@ -28,7 +28,8 @@ pub fn start(config: Arc<Config>, mut store: Store, server: Arc<Server>) -> Sync
 }
 
 pub fn task(config: &Config, store: &mut Store, server: &Server, id: &str) -> Result<()> {
-    let scope = SyncScope::Task(id);
+    let commentary_end = store.commentary_bound()?;
+    let scope = SyncScope::Task(id, commentary_end);
     let (receipts_end, records_end) = store.reconcile_bounds(id)?;
     let usage_end = store.reconcile_token_usage_end(id)?;
     let mut after = 0;
@@ -69,6 +70,12 @@ pub fn task(config: &Config, store: &mut Store, server: &Server, id: &str) -> Re
             page.into_iter().map(|(_, usage)| usage).collect(),
         )?;
         after = last;
+    }
+    if !store.commentary(Some(id), commentary_end)?.is_empty() {
+        while server
+            .exchange(config, store, scope, Vec::new(), Vec::new(), Vec::new())?
+            .more_commentary
+        {}
     }
     Ok(())
 }

@@ -9,6 +9,32 @@ use protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+// Use the same profile/Agent matching as first-Task binding, but no live
+// heartbeat, capacity, or reservation test. This informs the default only.
+pub(super) fn preferred_registered_category<'a>(
+    db: &Connection,
+    catalogue: &[protocol::AgentCategory],
+    preferred: &[&'a protocol::AgentCategory],
+    work: &protocol::DispatchIssue,
+) -> Result<Option<&'a protocol::AgentCategory>> {
+    let mut query = db.prepare(
+        "SELECT r.profile FROM runners r
+         WHERE NOT EXISTS (SELECT 1 FROM runner_replacements p WHERE p.predecessor=r.id)
+         AND (coalesce(json_extract(r.profile,'$.standby'),0)=0
+              OR EXISTS (SELECT 1 FROM runner_replacements p WHERE p.successor=r.id))",
+    )?;
+    let profiles = query
+        .query_map([], |r| r.get::<_, String>(0))?
+        .map(|raw| Ok(serde_json::from_str::<RunnerProfile>(&raw?)?))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(preferred.iter().copied().find(|category| {
+        profiles.iter().any(|profile| {
+            profile.supports_category(category, true)
+                && protocol::matching_task_agent(profile, category, catalogue, work, None).is_some()
+        })
+    }))
+}
+
 pub(super) const FRESH_SECONDS: i64 = 15;
 const RESERVATION_SECONDS: i64 = 10;
 const HEARTBEAT_WRITE_SECONDS: i64 = 3;
@@ -586,6 +612,7 @@ impl Store {
                 && request.receipts.is_empty()
                 && request.runs.is_empty()
                 && request.records.is_empty()
+                && request.commentary.is_empty()
                 && request.token_usage.is_empty()
                 && self.has_repairable_artifacts(task, &request.profile.runner_id)?);
         }
@@ -758,6 +785,7 @@ impl Store {
             && request.receipts.is_empty()
             && request.runs.is_empty()
             && request.records.is_empty()
+            && request.commentary.is_empty()
             && request.token_usage.is_empty()
             && !request.drained
             && request.reclaim_receipts.is_empty()
@@ -783,6 +811,8 @@ impl Store {
             let controls =
                 super::control::pending(&snapshot, &profile.runner_id, task, &assignments)?;
             return Ok(Some(RunnerSyncReply {
+                run_commentary: true,
+                confirmed_commentary: Vec::new(),
                 issue_schedules: true,
                 execution_slot_limit: super::handoff::execution_slot_limit(&snapshot, profile)?,
                 drain_acknowledged: None,
@@ -1006,6 +1036,8 @@ impl Store {
                 }
             }
         }
+        let confirmed_commentary =
+            super::run_commentary::apply(&tx, &profile.runner_id, task, &request.commentary)?;
         let confirmed_token_usage = super::token_usage::apply_batch(
             &tx,
             &profile.runner_id,
@@ -1136,6 +1168,8 @@ impl Store {
         super::board::refresh(&tx)?;
         super::timing::commit(tx, timing)?;
         Ok(Some(RunnerSyncReply {
+            run_commentary: true,
+            confirmed_commentary,
             issue_schedules: true,
             execution_slot_limit,
             drain_acknowledged,
@@ -1315,6 +1349,7 @@ mod tests {
             runs: vec![],
             records: vec![],
             token_usage: vec![],
+            commentary: vec![],
             token_backfill: None,
         };
         let kinds = |store: &Store| -> Result<Vec<IssueMessageKind>> {

@@ -613,6 +613,22 @@ impl Foreground {
             endpoint
         };
         match endpoint {
+            CreateIssue => {
+                use store::direct_issues::Admission;
+                let Some(bytes) = request_bytes(request)? else {
+                    return Ok(api_error(413, "request too large"));
+                };
+                let Ok(input) = serde_json::from_slice::<protocol::CreateIssue>(&bytes) else {
+                    return Ok(api_error(400, "expected an Issue creation request"));
+                };
+                Ok(match store.create_issue(input)? {
+                    Admission::Created(receipt) => (200, serde_json::to_value(receipt)?),
+                    Admission::Invalid(reason) => api_error(400, &reason),
+                    Admission::Conflict => {
+                        api_error(409, "operation ID already used for a different Issue")
+                    }
+                })
+            }
             Issue(issue, I::GroupStatus) => Ok(match store.group_status(issue)? {
                 Some(status) => (200, status),
                 None => api_error(404, "Issue not found"),

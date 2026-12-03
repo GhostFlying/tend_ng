@@ -84,10 +84,14 @@ export function Card({ issue }: { issue: BoardIssue }) {
           {issue.attention && (
             <a
               className="board-attention"
-              href={chatLink(
-                issue.attention.chat_id,
-                issue.attention.question_message_id,
-              )}
+              href={
+                issue.attention.direct_origin
+                  ? issueLink(issue.id, issue.short_number)
+                  : chatLink(
+                      issue.attention.chat_id,
+                      issue.attention.question_message_id,
+                    )
+              }
             >
               待你决定
             </a>

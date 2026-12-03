@@ -217,6 +217,8 @@ pub enum BoardWait {
 pub struct BoardAttention {
     pub chat_id: String,
     pub question_message_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_origin: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -293,6 +295,8 @@ pub struct IssueOverview {
     pub chat_id: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub source_chat_archived: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_origin: bool,
     pub source_message_id: String,
     pub children: Vec<IssueOverviewChild>,
     pub pulls: Vec<PullLink>,
@@ -360,6 +364,10 @@ pub struct IssueDeliveryReportVersion {
 pub struct IssueDecision {
     pub message_id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub context: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

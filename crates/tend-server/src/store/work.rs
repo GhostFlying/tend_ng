@@ -37,11 +37,11 @@ impl DispatchRequest {
 }
 
 pub(super) const DISPATCH_QUERY: &str =
-    "SELECT i.id, t.id, coalesce(d.operation_id,
+    "SELECT i.id, t.id, coalesce(d.operation_id, direct.dispatch_id,
             (SELECT c.operation_id FROM tasks original JOIN child_dispatches c ON c.task_id = original.id
              WHERE original.issue_id = i.id LIMIT 1)),
             m.id, m.chat_id, t.category, t.status,
-            i.title, i.objective, t.repo_ids, t.required_capabilities, d.request, a.contract,
+            i.title, i.objective, t.repo_ids, t.required_capabilities, coalesce(d.request,direct.request), a.contract,
             i.state,
             (SELECT json_remove(run.observation, '$.stopped_execution') FROM task_runs run
               WHERE run.task_id = t.id ORDER BY run.rowid DESC LIMIT 1),
@@ -50,12 +50,13 @@ pub(super) const DISPATCH_QUERY: &str =
        JOIN issues i ON i.id = t.issue_id
        JOIN issue_short_numbers n ON n.issue_id = i.id
        LEFT JOIN router_dispatches d ON i.id = d.issue_id
+       LEFT JOIN direct_issue_admissions direct ON i.id = direct.issue_id
        JOIN chat_messages m ON m.seq = i.source_seq
        LEFT JOIN runner_assignments a ON a.id = t.current_assignment";
 
 const RECORD_QUERY: &str =
     "SELECT i.id, d.operation_id, m.id, m.chat_id, i.state, d.request, n.number, i.title
-       FROM router_dispatches d JOIN issues i ON i.id = d.issue_id
+       FROM issue_admissions d JOIN issues i ON i.id = d.issue_id
        JOIN issue_short_numbers n ON n.issue_id = i.id
        JOIN chat_messages m ON m.seq = i.source_seq";
 
@@ -225,7 +226,7 @@ impl Store {
                 );
                 super::group_discussion::take_over(&tx, source, &issue_id, &operation_id)?;
             }
-            start_first_task(&tx, &issue_id, &operation_id, dispatch, &protocol::new_id())?;
+            start_first_task(&tx, &issue_id, dispatch, &protocol::new_id())?;
             if !background && !group_assignment {
                 super::router_feedback::accept_work(
                     &tx,
@@ -338,7 +339,7 @@ pub(super) fn start_first_recorded(
     let record = db
         .query_row(
             "SELECT d.operation_id, d.task_id, d.request, i.state
-             FROM router_dispatches d JOIN issues i ON i.id = d.issue_id
+             FROM issue_admissions d JOIN issues i ON i.id = d.issue_id
              JOIN chat_messages m ON m.seq = i.source_seq
              WHERE i.id = ?1 AND d.recorded = 1 AND (?2 IS NULL OR m.chat_id = ?2)",
             params![id, chat],
@@ -360,7 +361,7 @@ pub(super) fn start_first_recorded(
             return Ok(None);
         }
         let dispatch = DispatchRequest::parse(serde_json::from_str(&raw)?)?;
-        start_first_task(db, id, &operation, &dispatch, &protocol::new_id())?;
+        start_first_task(db, id, &dispatch, &protocol::new_id())?;
     }
     Ok(Some(receipt(db, &operation)?))
 }
@@ -368,15 +369,11 @@ pub(super) fn start_first_recorded(
 pub(super) fn start_first_task(
     db: &Connection,
     issue: &str,
-    operation: &str,
     dispatch: &DispatchRequest,
     task: &str,
 ) -> Result<()> {
     insert_first_task(db, issue, dispatch, task, false)?;
-    db.execute(
-        "UPDATE router_dispatches SET task_id=? WHERE operation_id=? AND task_id IS NULL",
-        params![task, operation],
-    )?;
+    bind_first_task(db, issue, task)?;
     // The first Task becomes a Queue target at commit, even without a
     // Runner. Attach earlier group inputs before later inputs can flush it.
     super::feishu_groups::deliver_unassigned(db, task)?;
@@ -387,6 +384,18 @@ pub(super) fn start_first_task(
         read_dispatch,
     )?;
     super::runner::assign(db, issue)
+}
+
+pub(super) fn bind_first_task(db: &Connection, issue: &str, task: &str) -> Result<()> {
+    db.execute(
+        "UPDATE router_dispatches SET task_id=?1 WHERE issue_id=?2 AND task_id IS NULL",
+        params![task, issue],
+    )?;
+    db.execute(
+        "UPDATE direct_issue_admissions SET task_id=?1 WHERE issue_id=?2 AND task_id IS NULL",
+        params![task, issue],
+    )?;
+    Ok(())
 }
 
 pub(super) fn insert_first_task(
@@ -404,7 +413,13 @@ pub(super) fn insert_first_task(
         protocol::check_agent_category(&catalogue, dispatch.category(), Some(true))
     }
     .map_err(super::categories::Unavailable)?;
-    let workspace = (category.role == protocol::AgentRole::Work).then_some(issue);
+    // An interactive root keeps its workspace across ordinary follow-up
+    // Tasks even when its explicitly selected Owner is a coordinator.
+    let workspace = (category.role == protocol::AgentRole::Work
+        || db
+            .prepare_cached("SELECT 1 FROM direct_issue_admissions WHERE issue_id=?1")?
+            .exists([issue])?)
+    .then_some(issue);
     db.execute(
         "INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities, base_refs,
                             requested_agent, pinned_runner_id, pinned_agent_id, workspace_key)
@@ -442,21 +457,20 @@ pub(super) fn accepted_owner(
 }
 
 fn receipt(db: &Connection, operation: &str) -> Result<IssueDetail> {
-    let issue = db
-        .query_row(
-            &format!("{DISPATCH_QUERY} WHERE t.id = d.task_id AND d.operation_id = ?1"),
-            [operation],
-            |row| {
-                let mut issue = read_dispatch(row)?;
-                // This is a projection of the original dispatch receipt.
-                // The live Issue read and newly issued assignments use i.title instead.
-                let raw: String = row.get(11)?;
-                issue.work.title = original_dispatch(11, &raw)?.work.title;
-                Ok(issue)
-            },
-        )
-        .optional()?;
-    if let Some(issue) = issue {
+    let task: Option<String> = db.query_row(
+        "SELECT task_id FROM issue_admissions WHERE operation_id=?1",
+        [operation],
+        |r| r.get(0),
+    )?;
+    if let Some(task) = task {
+        let issue = db.query_row(&format!("{DISPATCH_QUERY} WHERE t.id=?1"), [task], |row| {
+            let mut issue = read_dispatch(row)?;
+            // This is a projection of the original dispatch receipt.
+            // The live Issue read and newly issued assignments use i.title instead.
+            let raw: String = row.get(11)?;
+            issue.work.title = original_dispatch(11, &raw)?.work.title;
+            Ok(issue)
+        })?;
         return Ok(IssueDetail::Dispatched(Box::new(issue)));
     }
     Ok(IssueDetail::Recorded(db.query_row(

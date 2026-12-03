@@ -60,6 +60,49 @@ fn announce(store: &mut Store, profile: RunnerProfile, protocol: u32) -> Result<
     Ok(())
 }
 
+#[test]
+fn direct_defaults_use_registered_repo_eligibility_even_when_offline_and_full() -> Result<()> {
+    use crate::store::direct_issues::Admission;
+
+    let mut store = fixture(Path::new(":memory:"))?;
+    let mut investigation = runner("investigation-host", 1, 0);
+    investigation.repos = vec!["other".into()];
+    investigation
+        .agents
+        .retain(|a| a.category == "implementation");
+    investigation.agents[0].category = "investigation".into();
+    announce(&mut store, investigation, 2)?;
+    announce(&mut store, runner("implementation-host", 1, 0), 2)?;
+    store.db.execute("UPDATE runners SET last_seen=0", [])?;
+
+    let create = |store: &mut Store, op: &str, repo: &str, category: Option<&str>| {
+        store.create_issue(protocol::CreateIssue {
+            operation_id: op.into(),
+            prompt: "Discuss".into(),
+            title: None,
+            category: category.map(str::to_owned),
+            repo_ids: vec![repo.into()],
+            record_only: true,
+        })
+    };
+    for (op, repo, explicit, expected) in [
+        ("eligible", "repo", None, "implementation"),
+        ("investigate", "other", None, "investigation"),
+        ("explicit", "repo", Some("investigation"), "investigation"),
+    ] {
+        let Admission::Created(receipt) = create(&mut store, op, repo, explicit)? else {
+            panic!("expected an admission");
+        };
+        assert_eq!(receipt.category, expected);
+    }
+    store.db.execute("DELETE FROM runners", [])?;
+    let Admission::Created(prior) = create(&mut store, "eligible", "repo", None)? else {
+        panic!("expected original receipt");
+    };
+    assert_eq!(prior.category, "implementation");
+    Ok(())
+}
+
 fn beat(
     store: &mut Store,
     profile: RunnerProfile,
@@ -80,6 +123,7 @@ fn beat(
                 runs: vec![],
                 records: vec![],
                 token_usage: vec![],
+                commentary: vec![],
                 token_backfill: None,
             },
             None,

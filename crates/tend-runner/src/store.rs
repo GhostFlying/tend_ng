@@ -1,3 +1,4 @@
+mod commentary;
 mod control;
 mod coordination;
 pub(crate) use coordination::bounded_background;
@@ -12,11 +13,22 @@ use crate::config::Config;
 use anyhow::{Result, ensure};
 use protocol::{AgentCategory, ClaimDecision, ClaimReceipt, RUNNER_SYNC_BATCH, RunnerSyncReply};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::mpsc::SyncSender, time::Duration};
 
-pub struct Store(Connection);
+pub struct Store(Connection, Option<SyncSender<()>>);
 
 impl Store {
+    pub fn notifying(mut self, wake: SyncSender<()>) -> Self {
+        self.1 = Some(wake);
+        self
+    }
+
+    fn wake_sync(&self) {
+        if let Some(wake) = &self.1 {
+            let _ = wake.try_send(());
+        }
+    }
+
     pub fn retention_conflict(
         &self,
         path: &str,
@@ -81,6 +93,7 @@ impl Store {
              );",
         )?;
         run::create_tables(&tx)?;
+        commentary::create_tables(&tx)?;
         token_usage::create_tables(&tx)?;
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS records_by_assignment ON run_outbox(assignment_id);
@@ -121,7 +134,7 @@ impl Store {
             "Runner database belongs to a different Runner or Host"
         );
         tx.commit()?;
-        Ok(Self(database))
+        Ok(Self(database, None))
     }
 
     pub fn unfinished(&self) -> Result<u32> {
@@ -194,6 +207,7 @@ impl Store {
         if ordered {
             for (name, advertised) in [
                 ("issue_rename", reply.issue_rename),
+                ("run_commentary", reply.run_commentary),
                 ("issue_schedules", reply.issue_schedules),
                 ("attention_withdrawal", reply.attention_withdrawal),
                 ("issue_feishu_group", reply.issue_feishu_group),
@@ -225,6 +239,7 @@ impl Store {
         };
 
         if reply.confirmed_token_usage.is_empty()
+            && reply.confirmed_commentary.is_empty()
             && reply.assignments.is_empty()
             && reply.confirmed_receipts.is_empty()
             && reply.confirmed_runs.is_empty()
@@ -307,6 +322,7 @@ impl Store {
                 [event],
             )?;
         }
+        commentary::confirm(&tx, &reply.confirmed_commentary)?;
         for id in reply.confirmed_token_usage {
             tx.execute(
                 "UPDATE local_token_usage SET acknowledged = 1 WHERE id = ?1 AND acknowledged = 0",

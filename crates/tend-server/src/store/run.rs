@@ -206,6 +206,9 @@ pub(super) fn apply_receipt(
 }
 
 pub(super) fn enqueue_failed_start(db: &Connection, observation: &RunObservation) -> Result<()> {
+    if super::direct_issues::record_failed_start(db, observation)? {
+        return Ok(());
+    }
     db.execute(
         "INSERT INTO router_inputs(chat_id, message_seq, failed_start_run)
              SELECT 'main', i.source_seq, ?2 FROM tasks t JOIN issues i ON i.id=t.issue_id

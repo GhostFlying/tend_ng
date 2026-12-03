@@ -31,13 +31,14 @@ const CARD_FIELDS: &str = "i.id, i.parent_issue_id, i.title, i.state,
         THEN coalesce((SELECT status FROM admitted_tasks WHERE issue_id=i.id
             AND status NOT IN ('completed','failed','cancelled') ORDER BY rowid DESC LIMIT 1),t.status)
         ELSE coalesce(t.status,'backlog') END,
-    COALESCE(t.repo_ids, json_extract(d.request, '$.repo_ids'), '[]'), n.number";
+    COALESCE(t.repo_ids, json_extract(coalesce(d.request,direct.request), '$.repo_ids'), '[]'), n.number";
 const CARD_JOINS: &str = "FROM issues i JOIN chat_messages source ON source.seq = i.source_seq
     JOIN issue_short_numbers n ON n.issue_id = i.id
     LEFT JOIN tasks t ON t.rowid = (
         SELECT rowid FROM tasks WHERE issue_id = i.id ORDER BY rowid DESC LIMIT 1
     )
-    LEFT JOIN router_dispatches d ON d.issue_id = i.id";
+    LEFT JOIN router_dispatches d ON d.issue_id = i.id
+    LEFT JOIN direct_issue_admissions direct ON direct.issue_id = i.id";
 
 #[derive(Default)]
 struct Progress {
@@ -180,17 +181,18 @@ impl Store {
         let proposals = super::proposals::overview(&tx, id)?;
         let source_chat_archived =
             Self::chat_kind(&tx, &chat_id)? == Some(protocol::ChatKind::Archived);
+        let direct_origin = super::direct_issues::is_origin(&tx, &chat_id)?;
         let proposal_requires_chat = proposals
             .iter()
             .any(|proposal| proposal.status.decision.is_none())
-            && super::proposals::requires_chat(&tx, id, source_chat_archived)?;
+            && super::proposals::requires_chat(&tx, id, source_chat_archived || direct_origin)?;
         let mut decisions: Vec<IssueDecision> = {
             let mut query = tx.prepare(&format!(
                 "{TREE}
                  SELECT question.id, question.text,
                    CASE WHEN ({LIVE_TARGET}) AND ({ORDINARY_ROUTED})
                      AND question.chat_id = origin.chat_id
-                   THEN a.id END
+                   THEN a.id END, CASE WHEN ?4 THEN a.request END
                  FROM tree JOIN attentions a ON a.issue_id = tree.issue
                  JOIN chat_messages question ON question.seq = a.question_seq
                  JOIN chat_messages origin ON origin.seq = a.source_seq
@@ -202,7 +204,7 @@ impl Store {
                  ORDER BY a.rowid"
             ))?;
             query
-                .query_map(params![roots, chat_id, id], |row| {
+                .query_map(params![roots, chat_id, id, direct_origin], |row| {
                     let reply = match row.get(2)? {
                         Some(attention_id) => Some(IssueAttentionReply {
                             attention_id,
@@ -210,16 +212,19 @@ impl Store {
                         }),
                         None => None,
                     };
+                    let (context, options) = decision_details(row, 3)?;
                     Ok(IssueDecision {
                         message_id: row.get(0)?,
                         text: row.get(1)?,
+                        context,
+                        options,
                         answered_at: None,
                         reply,
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?
         };
-        let history = reply_history(&tx, &roots, &chat_id, i64::MAX)?;
+        let history = reply_history(&tx, &roots, &chat_id, i64::MAX, direct_origin)?;
         decisions.extend(history.decisions);
         tx.commit()?;
         Ok(Some(IssueOverview {
@@ -235,6 +240,7 @@ impl Store {
             repo_ids: card.repo_ids,
             chat_id,
             source_chat_archived,
+            direct_origin,
             source_message_id,
             children,
             pulls: card.pulls,
@@ -260,7 +266,16 @@ impl Store {
             |row| row.get::<_, String>(0),
         ).optional()?;
         let result = chat
-            .map(|chat| reply_history(&tx, &serde_json::to_string(&[issue])?, &chat, before))
+            .map(|chat| {
+                let direct_origin = super::direct_issues::is_origin(&tx, &chat)?;
+                reply_history(
+                    &tx,
+                    &serde_json::to_string(&[issue])?,
+                    &chat,
+                    before,
+                    direct_origin,
+                )
+            })
             .transpose()?;
         tx.commit()?;
         Ok(result)
@@ -327,6 +342,7 @@ fn reply_history(
     roots: &str,
     chat: &str,
     before: i64,
+    direct_origin: bool,
 ) -> Result<IssueAttentionReplyPage> {
     // Sample each owner's indexed stream before combining receipt identities.
     // Join the full bodies only after selecting the bounded tree-wide page.
@@ -343,13 +359,20 @@ fn reply_history(
              WHERE q.chat_id = ?2
              ORDER BY direct.rowid DESC LIMIT ?4
          )
-         SELECT selected.seq, question.id, question.text, a.id, a.answer, direct.received_at
+         SELECT selected.seq, question.id, question.text, a.id, a.answer, direct.received_at,
+                CASE WHEN ?5 THEN a.request END
          FROM selected JOIN attentions a ON a.id = selected.attention
          JOIN issue_attention_replies direct ON direct.attention_id = a.id
          JOIN chat_messages question ON question.seq = selected.question
          ORDER BY selected.seq DESC"
     ))?;
-    let mut rows = statement.query(params![roots, chat, before, REPLY_PAGE_SIZE + 1])?;
+    let mut rows = statement.query(params![
+        roots,
+        chat,
+        before,
+        REPLY_PAGE_SIZE + 1,
+        direct_origin
+    ])?;
     let mut decisions = Vec::new();
     let mut last = None;
     while let Some(row) = rows.next()? {
@@ -360,9 +383,12 @@ fn reply_history(
             });
         }
         last = Some(row.get(0)?);
+        let (context, options) = decision_details(row, 6)?;
         decisions.push(IssueDecision {
             message_id: row.get(1)?,
             text: row.get(2)?,
+            context,
+            options,
             answered_at: row.get(5)?,
             reply: Some(IssueAttentionReply {
                 attention_id: row.get(3)?,
@@ -374,6 +400,16 @@ fn reply_history(
         decisions,
         next_before: None,
     })
+}
+
+fn decision_details(row: &Row<'_>, index: usize) -> rusqlite::Result<(String, Vec<String>)> {
+    let Some(raw) = row.get::<_, Option<String>>(index)? else {
+        return Ok(Default::default());
+    };
+    let request: protocol::AttentionRequest = serde_json::from_str(&raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    Ok((request.context, request.options))
 }
 
 fn read_card(row: &Row<'_>) -> rusqlite::Result<IssueCard> {
@@ -482,8 +518,10 @@ fn read_attentions(db: &Connection, roots: &str) -> Result<HashMap<String, Board
     let mut rows = query.query([roots])?;
     let mut result = HashMap::new();
     while let Some(row) = rows.next()? {
+        let chat_id: String = row.get(1)?;
         result.entry(row.get(0)?).or_insert(BoardAttention {
-            chat_id: row.get(1)?,
+            direct_origin: super::direct_issues::is_origin(db, &chat_id)?,
+            chat_id,
             question_message_id: row.get(2)?,
         });
     }

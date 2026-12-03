@@ -183,6 +183,12 @@ Router 不在 Server 本机制作交付文件。普通主 Chat 复用 routing-on
 
 ## Issue Chat 的留言与执行过程
 
+直接创建的 Issue 使用独立来源 Chat 保存首条原话和精确的交付、决定关联，不进入主 Chat 或要求 Router 生成内容。首条原话在 Issue 讨论中可读；正式报告和问题由 Server 按原操作投递，用户在 Issue 直接回答普通 Attention 或批准确切方案版本。既有主 Chat 派发及独立讨论不变。
+
+直接创建的 Issue 在原讨论记录未进入模型回合的启动失败，沿原 Run 保存一次原因与已知重试状态。Issue 内普通 Attention 按原 ID 展示 Owner 的问题、背景和选项，答复历史保留原内容。
+
+已完成的原生 commentary 单元作为 Run 的辅助显示独立同步，不占用 Issue 留言身份或游标。执行中展示最新一条，停妥后历史可按需展开，正式最终答复仍是普通 Issue 留言。
+
 Issue、Work 和 Review Agent 正常结束一轮时，Runner 将该轮最终答复同步到 Server，保留所属 Issue、作者和 Run。用户在 Issue 中直接追问时，Owner 直接作答即可。所属 Issue 默认展示答复正文，上级合并时间线中的子项答复可原地展开。同轮已显式回答同一问题或已正式提交报告、评审结论时，保留对应记录为主要内容，原生答复随该记录展开。发起评审或结案本身不会取代最终答复。
 
 Agent 可以用 `tend_post_issue_message` 在当前回合中途留言、主动通知上级，或用 `reply_to` 精确答复指定消息。子 Issue 的显式留言沿委派关系投递并按已有窗口唤醒。自动展示最终答复只供阅读，不产生上级输入、主 Chat 消息或状态变更。向原 Chat 交付、请求用户决定、提交审阅结论和 Issue 结案各沿原操作处理。 [Agent 工具与本地受理](agent-tools.md)

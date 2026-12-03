@@ -206,7 +206,7 @@ function CandidateReport({
   chat,
 }: {
   candidate: ProposalVersion;
-  chat: string;
+  chat?: string;
 }) {
   return (
     <article
@@ -243,7 +243,7 @@ function CandidateReport({
           />
         ))}
       </ul>
-      {candidate.message_id && (
+      {chat && candidate.message_id && (
         <a
           className="proposal-source"
           href={chatLink(chat, candidate.message_id)}
@@ -259,12 +259,14 @@ function ProposalReport({
   proposal,
   chat,
   selected,
+  directOrigin,
   inlineApproval,
   onRefresh,
 }: {
   proposal: IssueProposal;
   chat: string;
   selected: boolean;
+  directOrigin?: boolean;
   inlineApproval: boolean;
   onRefresh: () => void;
 }) {
@@ -278,7 +280,11 @@ function ProposalReport({
           <DecisionTime time={current.updated_at} /> 更新
         </span>
       </div>
-      <CandidateReport key={current.version} candidate={current} chat={chat} />
+      <CandidateReport
+        key={current.version}
+        candidate={current}
+        chat={directOrigin ? undefined : chat}
+      />
       {(inlineApproval || (!selected && proposal.status.decision)) && (
         <ProposalApproval
           key={current.version}
@@ -298,7 +304,10 @@ function ProposalReport({
                 {candidate.title} · v{candidate.version} ·{" "}
                 <DecisionTime time={candidate.updated_at} />
               </summary>
-              <CandidateReport candidate={candidate} chat={chat} />
+              <CandidateReport
+                candidate={candidate}
+                chat={directOrigin ? undefined : chat}
+              />
             </details>
           ))}
         </details>
@@ -312,7 +321,7 @@ function ReportArticle({
   chat,
 }: {
   report: IssueDeliveryReport;
-  chat: string;
+  chat?: string;
 }) {
   const history = report.history ?? [];
   const inline = report.report_id === report.message_id;
@@ -335,10 +344,10 @@ function ReportArticle({
         {inline ? (
           <a href={`#message-${report.message_id}`}>查看讨论中的调查结论</a>
         ) : (
-          <span>来自原对话的交付报告</span>
+          <span>{chat ? "来自原对话的交付报告" : "交付报告"}</span>
         )}
         <ChatLineTime timestamp={report.created_at} row={timeRowId} />
-        <a href={chatLink(chat, report.message_id)}>查看原报告消息</a>
+        {chat && <a href={chatLink(chat, report.message_id)}>查看原报告消息</a>}
       </div>
       {!inline && <Markdown text={report.text} artifacts={report.artifacts} />}
       {gallery && (
@@ -382,7 +391,7 @@ function DeliveredReports({
   chat,
 }: {
   reports: IssueDeliveryReport[];
-  chat: string;
+  chat?: string;
 }) {
   if (!reports.length) {
     return <p className="detail-empty">暂无正式报告。下方查看留言和附件。</p>;
@@ -402,6 +411,7 @@ function IssueSummary({
   onGroupAccepted: (receipt: IssueGroupStatus) => void;
 }) {
   const reports = data.reports ?? [];
+  const reportChat = data.direct_origin ? undefined : data.chat_id;
   const decisions = data.decisions ?? [];
   const proposals = data.proposals ?? [];
   const pending = proposals.filter(({ status }) => !status.decision);
@@ -433,9 +443,11 @@ function IssueSummary({
             : issueTitle(data.title, data.short_number)}
         </h1>
         <nav className="detail-jumps" aria-label="Issue 入口">
-          <a href={chatLink(data.chat_id, data.source_message_id)}>
-            {proposals.length ? "查看原对话" : "查看原消息"}
-          </a>
+          {!data.direct_origin && (
+            <a href={chatLink(data.chat_id, data.source_message_id)}>
+              {proposals.length ? "查看原对话" : "查看原消息"}
+            </a>
+          )}
           {proposals.length === 0 && (
             <>
               <a href="#issue-discussion">跳到 Issue 动态</a>
@@ -450,7 +462,9 @@ function IssueSummary({
             />
           )}
         </nav>
-        {data.objective.trim() && <Objective text={data.objective} />}
+        {!data.direct_origin && data.objective.trim() && (
+          <Objective text={data.objective} />
+        )}
         {data.title_history && (
           <IssueTitleTimeline
             key={data.id}
@@ -486,6 +500,7 @@ function IssueSummary({
         </div>
       ) : (
         !data.source_chat_archived &&
+        !data.direct_origin &&
         current && (
           <ProposalApproval
             key={`${current.attention_id}-${current.status.version}`}
@@ -503,7 +518,10 @@ function IssueSummary({
           proposal={proposal}
           chat={data.chat_id}
           selected={proposal === current}
-          inlineApproval={data.source_chat_archived === true}
+          inlineApproval={
+            data.source_chat_archived === true || data.direct_origin === true
+          }
+          directOrigin={data.direct_origin}
           onRefresh={onRefresh}
         />
       ))}
@@ -511,7 +529,7 @@ function IssueSummary({
         reports.length > 0 && (
           <details className="proposal-other-reports">
             <summary>其他报告 ({reports.length})</summary>
-            <DeliveredReports reports={reports} chat={data.chat_id} />
+            <DeliveredReports reports={reports} chat={reportChat} />
           </details>
         )
       ) : (
@@ -520,13 +538,13 @@ function IssueSummary({
             <h2 id="issue-reports">报告与评审材料</h2>
             {reports.length > 0 && <span>{reports.length} 份已回传报告</span>}
           </div>
-          <DeliveredReports reports={reports} chat={data.chat_id} />
+          <DeliveredReports reports={reports} chat={reportChat} />
         </section>
       )}
       <IssueAttention
         key={`attention:${data.id}`}
         issue={data.id}
-        chat={data.chat_id}
+        chat={reportChat}
         decisions={decisions}
         historyBefore={data.decision_history_before}
         onRefresh={onRefresh}
@@ -621,7 +639,11 @@ function IssueProperties({ data }: { data: IssueOverviewData }) {
         <div>
           <dt>来源</dt>
           <dd>
-            <a href={chatLink(data.chat_id)}>原对话</a>
+            {data.direct_origin ? (
+              "直接创建"
+            ) : (
+              <a href={chatLink(data.chat_id)}>原对话</a>
+            )}
           </dd>
         </div>
       </dl>

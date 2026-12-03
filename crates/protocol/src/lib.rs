@@ -162,6 +162,34 @@ pub struct ApiError {
     pub error: String,
 }
 
+pub const CREATE_ISSUE_PATH: &str = "/api/v1/issues";
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CreateIssue {
+    pub operation_id: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_only: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CreateIssueReceipt {
+    pub issue_id: String,
+    pub short_number: i64,
+    pub title: String,
+    pub category: String,
+    pub repo_ids: Vec<String>,
+    pub recorded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DispatchIssue {

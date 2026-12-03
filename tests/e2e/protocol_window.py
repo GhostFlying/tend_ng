@@ -66,6 +66,9 @@ def exercise(args, root, address, env):
             assert response.status == expected, (protocol, response.status, body)
             if expected == 426:
                 assert body["error"] == "unsupported Runner protocol", body
+            else:
+                # Old-style requests omit both commentary and its capability.
+                assert body.get("run_commentary") is True and "confirmed_commentary" not in body
     print("PASS current Server sync accepts protocols 1 and 2 and rejects 0 and 3")
 
     # Register valid records with the v2 binary. Only the temporary Server database

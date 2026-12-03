@@ -15,7 +15,7 @@ const STAGES: [&str; 6] = [
 
 const REPOS: &str = "COALESCE(
     (SELECT t.repo_ids FROM tasks t WHERE t.issue_id = i.id ORDER BY t.rowid DESC LIMIT 1),
-    (SELECT json_extract(d.request, '$.repo_ids') FROM router_dispatches d WHERE d.issue_id = i.id),
+    (SELECT json_extract(d.request, '$.repo_ids') FROM issue_admissions d WHERE d.issue_id = i.id),
     '[]')";
 
 // Use the same effective stage as the board projection, including a timed

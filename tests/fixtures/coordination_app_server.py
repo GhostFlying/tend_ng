@@ -3,6 +3,7 @@ import json
 from work_turn_input import assignment as work_assignment, context as work_context, context_text as work_context_text
 import os
 from pathlib import Path
+import select
 import sys
 import time
 
@@ -42,6 +43,32 @@ def gate(name):
         time.sleep(.02)
 
 
+def issue_chat_first_gate(turn):
+    # The Issue Chat fixture exercises the queued fallback. The Runner can
+    # offer the new input as a steer before or after this test releases the
+    # gate. Explicitly decline it instead of leaving an ambiguous RPC on EOF.
+    deadline = time.monotonic() + 20
+    while not (root / "finish-first").exists():
+        assert time.monotonic() < deadline, "finish-first"
+        if select.select([sys.stdin], [], [], .02)[0]:
+            line = sys.stdin.readline()
+            if not line:
+                sys.exit(0)
+            issue_chat_control(json.loads(line), {
+                "id": turn_id, "status": "inProgress", "itemsView": "full",
+                "items": [{"type": "userMessage", "clientId": turn["params"]["clientUserMessageId"]}],
+            })
+
+
+def issue_chat_control(call, history):
+    if call["method"] == "turn/steer":
+        assert call["params"]["expectedTurnId"] == turn_id
+        send({"id": call["id"], "error": {"code": -32602, "message": "Queue this fixture input"}})
+    else:
+        assert call["method"] == "thread/turns/list", call
+        respond(call, {"data": [history], "nextCursor": None})
+
+
 def issue_chat(turn, assignment, items, tools):
     assert "tend_post_issue_message" in tools
     context = work_context(items) if len(items) > 1 else None
@@ -71,7 +98,7 @@ def issue_chat(turn, assignment, items, tools):
             first = tool("tend_post_issue_message", args, "first", "first")
             assert tool("tend_post_issue_message", args, "replay-first", "first") == first
             (root / "first-post.json").write_text(json.dumps(first))
-            gate("finish-first")
+            issue_chat_first_gate(turn)
         else:
             [input] = context["child_inputs"]
             assert input["kind"] == "issue_message"
@@ -110,6 +137,9 @@ def issue_chat(turn, assignment, items, tools):
     with (history_home / f"{thread_id}.json").open("w") as saved:
         json.dump(history, saved)
     send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": history}})
+    if worker and context is None:
+        for line in sys.stdin:
+            issue_chat_control(json.loads(line), {**history, "itemsView": "full"})
 
 
 root = Path(sys.argv[1])

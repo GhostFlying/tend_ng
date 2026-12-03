@@ -281,6 +281,15 @@ function messageAnchor() {
   return /^#message-([a-zA-Z0-9_-]+)$/.exec(window.location.hash)?.[1] ?? "";
 }
 
+function LiveCommentary({ text }: { text: string }) {
+  return (
+    <p className="run-live-commentary" aria-live="polite">
+      <span className="run-live-dot" aria-hidden="true" />
+      <span>{text}</span>
+    </p>
+  );
+}
+
 function RunRow({
   id,
   run,
@@ -293,6 +302,8 @@ function RunRow({
   evidence,
   hasTrace = true,
   summary,
+  commentary,
+  liveText,
   children,
 }: {
   id: string;
@@ -306,6 +317,8 @@ function RunRow({
   evidence?: ReactNode;
   hasTrace?: boolean;
   summary?: string;
+  commentary?: Message["commentary"];
+  liveText?: string;
   children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -336,6 +349,7 @@ function RunRow({
     (item) => item.type === "agentMessage" && typeof item.text === "string",
   )?.text;
   const preview = typeof latest === "string" ? latest : summary;
+  const running = clock != null && clock.outcome == null;
   return (
     <li className="run-row" id={`message-${id}`} {...timeRow}>
       {children}
@@ -357,7 +371,7 @@ function RunRow({
           <AgentName name={author} link={agentLink} preview={agentPreview} />
           {issue ? ` · ${issue}` : ""}
         </span>
-        {!open && preview && (
+        {!open && !running && preview && (
           <span className="trace-preview"> · {markdownPreview(preview)}</span>
         )}
         {clock ? (
@@ -391,6 +405,20 @@ function RunRow({
           <ChatLineTime timestamp={createdAt} row={`run:${id}`} />
         )}
       </div>
+      {running ? (
+        <LiveCommentary
+          text={liveText ?? commentary?.at(-1)?.text ?? "负责人正在处理…"}
+        />
+      ) : commentary?.length ? (
+        <details className="run-commentary-history">
+          <summary>回合进展 · {commentary.length} 条</summary>
+          <ol>
+            {commentary.map((item) => (
+              <li key={`${item.turn_id}/${item.item_id}`}>{item.text}</li>
+            ))}
+          </ol>
+        </details>
+      ) : null}
       {open && (
         <div id={`run-${run}`} className="run-detail">
           {error && (
@@ -527,6 +555,7 @@ const MessageRow = memo(function MessageRow({
   receiptLabel,
   showReference,
   sourceChat,
+  directOrigin,
   descendant,
   onReply,
   onRefresh,
@@ -540,6 +569,7 @@ const MessageRow = memo(function MessageRow({
   linkedReplyIssues?: ReadonlySet<string>;
   showReference: boolean;
   sourceChat: string;
+  directOrigin: boolean;
   descendant: boolean;
   onReply?: (message: Message) => void;
   onRefresh: () => void;
@@ -635,7 +665,7 @@ const MessageRow = memo(function MessageRow({
       {detail?.attention_withdrawal?.reason && (
         <WithdrawalReason reason={detail.attention_withdrawal.reason} />
       )}
-      {detail?.source_message_id && (
+      {!directOrigin && detail?.source_message_id && (
         <a
           className="issue-link"
           href={chatLink(sourceChat, detail.source_message_id)}
@@ -1362,6 +1392,8 @@ export function Chat({
   };
 }) {
   const [messages, setMessages] = useState<Message[]>([]);
+  const [activeCommentary, setActiveCommentary] =
+    useState<Page["active_commentary"]>();
   const [titleChanges, setTitleChanges] = useState<IssueTitleChange[]>([]);
   const [titleError, setTitleError] = useState("");
   const titleChangesRef = useRef<IssueTitleChange[]>([]);
@@ -1372,6 +1404,7 @@ export function Chat({
   const [mainQueue, setMainQueue] = useState<Page["main_queue"]>();
   const [latestIds, setLatestIds] = useState(() => new Set<string>());
   const [sourceChat, setSourceChat] = useState(chatId);
+  const [directOrigin, setDirectOrigin] = useState(false);
   const [chatKind, setChatKind] = useState<Page["chat_kind"] | "missing">();
   const ordinaryLink = !issue && !standalone && chatId !== "main";
   const canCompose = !ordinaryLink || chatKind === "discussion";
@@ -1585,6 +1618,7 @@ export function Chat({
                     !removed.has(delivery.activity_seq ?? delivery.seq),
                 )
               : rows;
+          if (issue) setActiveCommentary(page.active_commentary);
           setMessages((current) =>
             mainChat
               ? mergeMainChatMessages(current, page.messages)
@@ -1617,6 +1651,7 @@ export function Chat({
             }
           }
           setSourceChat(page.chat_id || chatId);
+          setDirectOrigin(page.direct_origin === true);
           setChatKind(page.chat_kind);
           setAwaitingStart(page.awaiting_start === true);
           onReachable(true);
@@ -2067,6 +2102,12 @@ export function Chat({
           run={detail.run_id}
           clock={message.delivery?.run_clock}
           summary={runSummaries.get(detail.run_id)}
+          commentary={message.commentary}
+          liveText={
+            activeCommentary?.run_id === detail.run_id
+              ? activeCommentary.text
+              : undefined
+          }
           author={detail.author}
           agentLink={detail.agent_link}
           agentPreview={detail.agent_preview}
@@ -2107,6 +2148,7 @@ export function Chat({
         receiptLabel={mainReceipt(message, mainChat ? mainQueue : undefined)}
         showReference={showReference}
         sourceChat={sourceChat}
+        directOrigin={directOrigin}
         descendant={descendant}
         onRefresh={requestRefresh}
         historical={!latestIds.has(message.id)}
@@ -2203,6 +2245,16 @@ export function Chat({
       )}
       <ol aria-label="对话记录" className="messages">
         {activityRows}
+        {activeCommentary &&
+          !timelineMessages.some(
+            (message) =>
+              message.issue?.kind === "run" &&
+              message.issue.run_id === activeCommentary.run_id,
+          ) && (
+            <li className="run-row">
+              <LiveCommentary text={activeCommentary.text} />
+            </li>
+          )}
       </ol>
     </>
   );
@@ -2276,8 +2328,14 @@ export function Chat({
       ) : awaitingStart ? (
         <footer className="dock">
           <p className="lane board-empty">
-            暂无负责人。可在<a href={chatLink(sourceChat)}>原对话</a>
-            中安排工作。
+            {directOrigin ? (
+              "尚未开工。可用 Tend CLI 开始此 Issue。"
+            ) : (
+              <>
+                暂无负责人。可在<a href={chatLink(sourceChat)}>原对话</a>
+                中安排工作。
+              </>
+            )}
           </p>
         </footer>
       ) : !numericRoute || canonicalIssue ? (
