@@ -1,7 +1,10 @@
 use std::{
+    borrow::Cow,
     env,
     ffi::{CString, OsString},
+    fmt,
     io::{self, ErrorKind, Read, Write},
+    marker::PhantomData,
     os::{
         fd::AsRawFd,
         unix::{
@@ -207,7 +210,7 @@ pub(crate) fn supervise(mut args: impl Iterator<Item = OsString>) -> io::Result<
     if status.success() {
         stdout.write_all(&output)?;
     } else if membership {
-        let code = error_code(stderr.structured_response(&output), Identity::User)
+        let code = error_code(stderr.structured_response(&output), "user")
             .ok_or(ErrorKind::InvalidData)?;
         serde_json::to_writer(
             &mut stdout,
@@ -227,18 +230,36 @@ pub(crate) fn supervise(mut args: impl Iterator<Item = OsString>) -> io::Result<
     stdout.flush()
 }
 
-#[derive(serde::Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-enum Identity {
-    Bot,
-    User,
+// Derived structs otherwise accept positional arrays as well as maps.
+fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct Object<T>(PhantomData<T>);
+
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(PhantomData))
 }
 
-fn error_code(output: &[u8], identity: Identity) -> Option<i64> {
+fn error_code(output: &[u8], identity: &str) -> Option<i64> {
     #[derive(serde::Deserialize)]
-    struct Envelope {
+    struct Envelope<'a> {
         ok: bool,
-        identity: Identity,
+        #[serde(borrow)]
+        identity: Cow<'a, str>,
+        #[serde(deserialize_with = "deserialize_object")]
         error: ProviderError,
     }
 
@@ -249,12 +270,14 @@ fn error_code(output: &[u8], identity: Identity) -> Option<i64> {
 
     // Validate the complete JSON without constructing a Value tree of the
     // provider's potentially large or sensitive ancillary fields.
-    let failure: Envelope = serde_json::from_str(std::str::from_utf8(output).ok()?).ok()?;
+    let mut json = serde_json::Deserializer::from_str(std::str::from_utf8(output).ok()?);
+    let failure: Envelope<'_> = deserialize_object(&mut json).ok()?;
+    json.end().ok()?;
     (!failure.ok && failure.identity == identity).then_some(failure.error.code)
 }
 
 fn edit_limit_code(output: &[u8]) -> Option<i64> {
-    error_code(output, Identity::Bot).filter(|&code| matches!(code, 230072 | 230075))
+    error_code(output, "bot").filter(|&code| matches!(code, 230072 | 230075))
 }
 
 /// Wait with one deadline for both pipe output and the actual CLI exit. The
@@ -430,17 +453,19 @@ mod tests {
     #[test]
     fn structured_error_requires_complete_utf8_json_and_the_expected_identity() {
         let envelope = br#"{"ok":false,"identity":"user","error":{"code":232006}}"#;
-        assert_eq!(error_code(envelope, Identity::User), Some(232006));
-        assert!(error_code(envelope, Identity::Bot).is_none());
+        assert_eq!(error_code(envelope, "user"), Some(232006));
+        assert!(error_code(envelope, "bot").is_none());
+        let escaped = br#"{"ok":false,"identity":"\u0075ser","error":{"code":232006}}"#;
+        assert_eq!(error_code(escaped, "user"), Some(232006));
         let mut incomplete = envelope.to_vec();
         incomplete.pop();
-        assert!(error_code(&incomplete, Identity::User).is_none());
+        assert!(error_code(&incomplete, "user").is_none());
         let mut bad_utf8 = incomplete.clone();
         bad_utf8.extend_from_slice(b",\"details\":\"\xff\"}");
-        assert!(error_code(&bad_utf8, Identity::User).is_none());
+        assert!(error_code(&bad_utf8, "user").is_none());
         let mut extra = envelope.to_vec();
         extra.extend_from_slice(b"true");
-        assert!(error_code(&extra, Identity::User).is_none());
+        assert!(error_code(&extra, "user").is_none());
     }
 
     #[test]
