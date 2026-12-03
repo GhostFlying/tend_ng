@@ -21,6 +21,7 @@
 
 - 为责任 Agent 提供所需的工具、事实和权限。角色 Skill 和预置 prompt 指引计划、拆分、验证、审阅、重试和收尾，Agent 根据任务及仓库要求作决定。程序保障身份、授权、独占、执行事实、持久投递和副作用对账，按实际问题增补必要的限制。 [Empower Agent](docs/design.md#empower-agent)
 - 按可信单用户部署。故障处理和测试覆盖正常运维中可发生的断线、进程重启、响应丢失等场景。Issue 及其持久关联是工作事实来源，session 可从原输入、Issue 事实和原操作回执恢复。 [工作记录](docs/design.md#工作记录) · [Session 接续](docs/agent-tools.md#session-接续)
+- 新增防御、校验、拒绝或其他限制时，变更与评审须按 [共用评审边界](docs/roles/defense-review.md) 说明本仓声明的信任边界、实际支持并运行的入口、边界内可达故障和用户可见后果，验收至少覆盖一条代表性正常流程。Tend NG 按可信单用户部署，不把未声明的多租户、恶意宿主机或任意外部攻击者当成现有边界。Runner 退役清理仍检查实际打开数据库的进程 FD，Codebase MR 评论仍以关联时首轮完整观测为基线，未绑定 Issue 的飞书群不因该约定新增行为。 [独立审阅](docs/task-lifecycle.md#独立审阅)
 - 主 Chat 由 Server 本机的 Router 代理。单人可交付的顶层 Issue 由 Work Agent 直接领取，多个独立交付需协调时由 Issue Agent 委派。Owner 在 Runner 持久领取后生效，显式决定自己的 Issue 何时结案。交付与需用户决策的事项沿责任链回到 Router，再回到原 Chat。正常回合的最终答复自动显示在所属 Issue。Agent 可随时显式留言或关联原消息答复，子 Issue 的显式留言按已有规则通知上级。CLI 覆盖全部公开能力，与 Web 共用 API。 [产品与交互](docs/design.md#1-产品与交互) · [Agent 角色](docs/design.md#agent-角色)
 - 首次待安排 Issue 保存意图，尚未创建执行 Task。已开始的开放 Issue 可显式停放，保留历史且仅显式开工恢复停放的调度。看板以顶层 Issue 树的事实分列，有实际 Run 时显示进行中，有可安排工作或可处理输入时显示待推进，整棵树只等已登记的条件或回复时显示等待中。没有这些事实的开放 Issue 显示待安排，分列不改变业务状态或停放标记。已完成与已取消沿业务终态展示。已结案 Issue 自身的新 Run 确认开始时持久重开，Owner 明确结案才回到已完成。仅后代运行不重开父 Issue。人工检查通过原 Chat 的 Attention 处理，卡片显示待你决定。 [看板阶段](docs/plans/issue-board-phases.md)
 - 用户直接委托的顶层独立调查默认在原讨论发表完整结论、依据链接和未证实的边界，以已保存消息的原 ID 登记正式结论并等用户评阅。普通追问在原讨论作答；有新证据推翻结论时引用旧消息更正，按需修订独立材料。Router 将等待写进持久目标，Owner 交付后登记关联该版报告的普通 Attention，停妥归还 slot。明确要求交付即关或无需等待时照办。子调查由父 Owner 验收。

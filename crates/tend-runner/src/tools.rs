@@ -42,6 +42,7 @@ pub fn catalogue(
     timer_waits: bool,
 ) -> (&'static str, Vec<Value>) {
     let role = assignment.role();
+    let defense_review = include_str!("../../../docs/roles/defense-review.md").trim();
     let mut post = json!({
         "type":"function", "name":POST,
         "description":"Post a note to the current Issue during a turn. A note on a child Issue also notifies its ancestors. Set reply_to to answer a specific message. Your final reply is shown automatically.",
@@ -133,8 +134,9 @@ pub fn catalogue(
     let record_review = json!({
         "type":"function", "name":"tend_record_review",
         "description": format!(
-            "Save independent review evidence from a Codex child thread already observed in this work Issue. {}",
-            include_str!("../../../docs/roles/rebase-review.md").trim()
+            "Save independent review evidence from a Codex child thread already observed in this work Issue. {} {}",
+            include_str!("../../../docs/roles/rebase-review.md").trim(),
+            defense_review
         ),
         "inputSchema":{"type":"object","properties":{
             "child_thread_id":{"type":"string"},"candidate":{"type":"string"},
@@ -183,8 +185,9 @@ pub fn catalogue(
         json!({
             "type": "function", "name": DELIVER_REVIEW,
             "description": format!(
-                "Return the conclusion and evidence for this Run's bound request and candidate to the exact author Task. Retries return the original receipt. {}",
-                include_str!("../../../docs/roles/rebase-review.md").trim()
+                "Return the conclusion and evidence for this Run's bound request and candidate to the exact author Task. Retries return the original receipt. {} {}",
+                include_str!("../../../docs/roles/rebase-review.md").trim(),
+                defense_review
             ),
             "inputSchema": {"type":"object", "properties":{
                 "conclusion":{"type":"string"}, "evidence":{"type":"string"}
@@ -194,8 +197,9 @@ pub fn catalogue(
         json!({
             "type": "function", "name": REQUEST_REVIEW,
             "description": format!(
-                "Request independent Tend review in your existing workspace. You may finish the turn before yielding; the reviewer starts after you stop. Use artifact:<file_id> or exact Git commit base_refs. For a new candidate after a result, pass its child_task_id as review_task_id to reuse the same Review Issue, Task and Reviewer. Omit agent_id on a re-review. {}",
-                include_str!("../../../docs/roles/rebase-review.md").trim()
+                "Request independent Tend review in your existing workspace. You may finish the turn before yielding; the reviewer starts after you stop. Use artifact:<file_id> or exact Git commit base_refs. For a new candidate after a result, pass its child_task_id as review_task_id to reuse the same Review Issue, Task and Reviewer. Omit agent_id on a re-review. {} {}",
+                include_str!("../../../docs/roles/rebase-review.md").trim(),
+                defense_review
             ),
             "inputSchema": {"type":"object", "properties":{
                 "candidate":{"type":"string"}, "scope":{"type":"string"},
@@ -381,7 +385,8 @@ pub fn catalogue(
             concat!($(include_str!($role), "\n",)+
                     include_str!("../../../docs/roles/owner-title-guidance.md"), "\n",
                     include_str!("../../../docs/roles/owner-attention.md"), "\n",
-                    include_str!("../../../docs/roles/rebase-review.md"))
+                    include_str!("../../../docs/roles/rebase-review.md"), "\n",
+                    include_str!("../../../docs/roles/defense-review.md"))
         };
     }
     let instructions = match role {
@@ -1182,6 +1187,109 @@ mod tests {
         ] {
             assert!(guidance.contains(rule), "missing review rule: {rule}");
         }
+    }
+
+    #[test]
+    fn defense_review_guidance_reaches_every_role_and_review_tool() {
+        let guidance = include_str!("../../../docs/roles/defense-review.md").trim();
+        let cases = [
+            ("implementation", AgentRole::Work, None),
+            ("implementation", AgentRole::Work, Some("parent")),
+            ("issue-router", AgentRole::Coordinator, None),
+            ("review", AgentRole::Review, Some("parent")),
+        ];
+        for (category, role, parent) in cases {
+            let (instructions, tools) = instructions_and_tools(category, role, parent);
+            assert!(
+                instructions.contains(guidance),
+                "{category} role prompt omitted the defense review guidance"
+            );
+            assert!(
+                description(&tools, "tend_record_review").contains(guidance),
+                "tend_record_review omitted the defense review guidance"
+            );
+            if role == AgentRole::Review {
+                assert!(
+                    description(&tools, DELIVER_REVIEW).contains(guidance),
+                    "tend_deliver_review omitted the defense review guidance"
+                );
+            } else {
+                assert!(
+                    description(&tools, REQUEST_REVIEW).contains(guidance),
+                    "tend_request_review omitted the defense review guidance"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn defense_review_guidance_is_repo_agnostic_and_covers_required_decisions() {
+        let guidance = include_str!("../../../docs/roles/defense-review.md");
+        for rule in [
+            "defense, validation, rejection, or other restriction",
+            "declared trust boundary",
+            "operating modes and invocation paths it actually supports",
+            "failures reachable within that boundary",
+            "user-visible consequence",
+            "at least one representative supported workflow",
+            "not only rejected, invalid, or adversarial inputs",
+            "Do not infer a broader threat model",
+            "requires violating that boundary or an unsupported mode",
+            "blocks a valid supported workflow is a finding",
+            "establishes a reachable failure",
+            "justifies that tradeoff",
+        ] {
+            assert!(guidance.contains(rule), "missing review rule: {rule}");
+        }
+        for project_specific in ["Tend NG", "Runner", "Codebase", "Feishu", "SQLite"] {
+            assert!(
+                !guidance.contains(project_specific),
+                "shared review guidance leaked the project-specific term: {project_specific}"
+            );
+        }
+    }
+
+    #[test]
+    fn tend_review_contract_keeps_project_boundaries_and_normal_workflow() {
+        let convention = include_str!("../../../AGENTS.md");
+        for rule in [
+            "docs/roles/defense-review.md",
+            "可信单用户部署",
+            "实际支持并运行的入口",
+            "边界内可达故障",
+            "用户可见后果",
+            "代表性正常流程",
+            "实际打开数据库的进程 FD",
+            "关联时首轮完整观测为基线",
+            "未绑定 Issue 的飞书群不因该约定新增行为",
+        ] {
+            assert!(
+                convention.contains(rule),
+                "project convention omitted the defense review boundary: {rule}"
+            );
+        }
+        let lifecycle = include_str!("../../../docs/task-lifecycle.md");
+        for rule in [
+            "roles/defense-review.md",
+            "作者和审阅",
+            "信任边界",
+            "实际支持并运行的入口",
+            "边界内可达故障",
+            "用户可见后果",
+            "代表性正常流程",
+        ] {
+            assert!(
+                lifecycle.contains(rule),
+                "task lifecycle omitted the defense review boundary: {rule}"
+            );
+        }
+        assert!(
+            include_str!("../../../docs/plans/defense-review-guidance.md").contains(
+                "python3 -B tests/e2e/review_transition.py target/debug/tend-server \
+                     target/debug/tend target/debug/tend-runner --scenario artifact-replacement"
+            ),
+            "the plan must bind acceptance to a representative normal review workflow"
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ mode = sys.argv[2]
 fallback = mode in {"fallback", "workspace-missing", "workspace-replaced"}
 two_rounds = mode in {"resume", "review-missing", "review-unknown", "replacement"}
 artifact_handoff = mode == "artifact-replacement"
+defense_review = (Path(__file__).resolve().parents[2] / "docs/roles/defense-review.md").read_text().strip()
 candidate_text = "Initial candidate\n" * (4096 if artifact_handoff else 1)
 workspace_text = "Worktree changed after snapshot\n" if artifact_handoff else candidate_text
 
@@ -97,8 +98,13 @@ if not reused:
     model = start["params"]["model"]
     cwd = start["params"]["cwd"]
     thread = f"{model}-{uuid.uuid4().hex}"
-    tool_names = {spec["name"] for spec in start["params"]["dynamicTools"]}
+    tools = {spec["name"]: spec for spec in start["params"]["dynamicTools"]}
+    tool_names = set(tools)
     assert ("tend_deliver_review" if model == "fixture-reviewer" else "tend_request_review") in tool_names
+    assert defense_review in start["params"]["developerInstructions"]
+    review_tool = "tend_deliver_review" if model == "fixture-reviewer" else "tend_request_review"
+    assert defense_review in tools[review_tool]["description"]
+    assert defense_review in tools["tend_record_review"]["description"]
     if model == "fixture-reviewer":
         assert "Your final reply appears in this Issue automatically." in start["params"]["developerInstructions"]
         assert "tend_post_issue_message" in tool_names
