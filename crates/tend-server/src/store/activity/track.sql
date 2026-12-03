@@ -56,6 +56,17 @@ WHEN NEW.detail->>'type' IN ('message_enqueued','received','steer_received') BEG
     WHERE x.input_id=NEW.detail->>'input';
 END;
 
+-- A recovered Feishu send receipt can attach a decision to an old message.
+-- Existing scopes keep their ordering key but must publish the changed evidence.
+CREATE TEMP TRIGGER activity_input_reassigned AFTER UPDATE OF entry_seq ON main.issue_delivery_inputs
+WHEN OLD.entry_seq != NEW.entry_seq BEGIN
+    INSERT INTO activity_positions(issue,entry,pinned,at_ms,run_clock,received)
+    SELECT issue,entry,pinned,at_ms,run_clock,received FROM activity_positions
+    WHERE issue IN (NEW.source_issue,NEW.target_issue)
+      AND entry=(SELECT original FROM activity_delivery_keys WHERE delivery=NEW.entry_seq)
+      AND until_version IS NULL AND visible;
+END;
+
 -- The independent fact may arrive after its delivery already created a scope.
 CREATE TEMP TRIGGER activity_source_clock AFTER INSERT ON main.activity_originals BEGIN
     INSERT INTO activity_positions(issue,entry,pinned,at_ms,run_clock,received)
