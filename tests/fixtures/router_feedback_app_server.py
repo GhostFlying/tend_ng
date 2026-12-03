@@ -47,6 +47,9 @@ for line in sys.stdin:
             config = json.loads(settings.read_text()) if settings.exists() else {
                 "model":"fixture-model", "model_provider":"fixture", "model_reasoning_effort":"low"}
             respond(request, {"config":config})
+        case "mcpServerStatus/list":
+            contract = json.loads((root / "tool-contract.json").read_text())
+            respond(request, {"data":[{"name":"fixture-mcp","tools":{"lookup":contract}}], "nextCursor":None})
         case "thread/start":
             instructions = params["developerInstructions"]
             for rule in (
@@ -142,6 +145,8 @@ for line in sys.stdin:
                     hold("release-dispatch")
                     sys.exit(0)
                 receipt = json.loads(saved.read_text())
+                tool("tend_dispatch_issue", {**work, "title":"同一项工作换一种说法"},
+                     call_id="reworded-admission", success=False)
                 assert receipt == tool("tend_dispatch_issue", work, call_id="recovered-admission")
                 assert receipt == tool("tend_read_dispatch", {"operation_id": receipt["operation_id"]})
                 assert json.loads(context.splitlines()[-1])["committed_dispatches"] == [receipt]

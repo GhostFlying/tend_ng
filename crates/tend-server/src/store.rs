@@ -643,33 +643,37 @@ impl Store {
         thread: &str,
         fingerprint: &str,
         home: &protocol::WorkspaceStamp,
+        backend: &str,
         model: Option<&str>,
     ) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO router_session_bindings VALUES (?1,?2,?3)",
-            params![thread, fingerprint, serde_json::to_string(home)?],
+            "INSERT INTO router_session_bindings VALUES (?1,?2,?3,?4)",
+            params![thread, fingerprint, serde_json::to_string(home)?, backend],
         )?;
         self.save_thread(chat, thread, 0, model)?;
         Ok(tx.commit()?)
     }
 
-    pub fn attempt_home(&self, attempt: &Attempt) -> Result<Option<std::path::PathBuf>> {
-        let saved: Option<String> = self
+    pub fn attempt_storage(
+        &self,
+        attempt: &Attempt,
+    ) -> Result<(Option<std::path::PathBuf>, Option<String>)> {
+        let saved: Option<(String, String)> = self
             .db
             .query_row(
-                "SELECT home FROM router_session_bindings WHERE thread_id=?1",
+                "SELECT home,backend FROM router_session_bindings WHERE thread_id=?1",
                 [&attempt.thread_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(saved) = saved {
+        if let Some((saved, backend)) = saved {
             let stamp: protocol::WorkspaceStamp = serde_json::from_str(&saved)?;
             ensure!(
                 codex_app::router_session::directory(&stamp.path)? == stamp,
                 "original Router session store identity has changed"
             );
-            return Ok(Some(stamp.path));
+            return Ok((Some(stamp.path), Some(backend)));
         }
         // Older bindings may still have a recorded native rollout in their original home.
         let rollout: Option<String> = self
@@ -681,11 +685,14 @@ impl Store {
             )
             .optional()?
             .flatten();
-        Ok(rollout
-            .as_deref()
-            .map(Path::new)
-            .and_then(codex_app::rollout_home)
-            .map(Path::to_owned))
+        Ok((
+            rollout
+                .as_deref()
+                .map(Path::new)
+                .and_then(codex_app::rollout_home)
+                .map(Path::to_owned),
+            None,
+        ))
     }
 
     pub fn save_thread(

@@ -345,6 +345,17 @@ fn router_tools(chat: &str) -> Vec<Value> {
         }),
     ];
     if chat == "main" {
+        for tool in &mut tools {
+            if matches!(
+                tool["name"].as_str(),
+                Some("tend_dispatch_issue" | "tend_record_issue")
+            ) {
+                tool["inputSchema"]["properties"]["remaining_after"] = json!({
+                    "type":"array", "items":{"type":"string"}, "minItems":1,
+                    "description":"On recovery only: to admit a distinct, still-unhandled part of the current request, list all prior admission operation IDs you have reconciled. Changed wording is not new work."
+                });
+            }
+        }
         tools.push(json!({
             "type":"function", "name":"tend_read_chat_history",
             "description":"Read saved Main Chat messages strictly before this input. With no arguments, page newest first. Search full text with a literal keyword. Continue with next_before as before and the same keyword. Supply message_id alone for the complete original, author, origin, reply, file and receipt references.",
@@ -395,6 +406,9 @@ fn consume_inputs(
             continue;
         }
         if input.legacy_quick_handoff {
+            if chat == "main" {
+                main.return_idle(app);
+            }
             stop_router_app(app, chat);
             config.discussion.receive_handoff(&mut store, &input)?;
             continue;
@@ -424,8 +438,16 @@ fn consume_inputs(
         {
             // Close the previous process before reopening the same persisted
             // thread with a different native tool and sandbox configuration.
+            if chat == "main" && routing_only && app.as_ref().is_some_and(|a| !a.restricted) {
+                main.return_idle(app);
+            }
             stop_router_app(app, chat);
-            match RouterApp::open(config, chat, routing_only) {
+            let next = if chat == "main" && !routing_only {
+                main.reopen(config)
+            } else {
+                RouterApp::open(config, chat, routing_only)
+            };
+            match next {
                 Ok(ready) => *app = Some(ready),
                 Err(error) if routing_only => {
                     eprintln!("Restricted Router startup: {error:#}");
@@ -453,14 +475,27 @@ fn consume_inputs(
         } = app.as_mut().expect("initialized Router App Server");
         let process = client.process_identity()?;
         let number = if let Some(attempt) = attempt {
-            let original_home = store.attempt_home(attempt)?;
+            let (original_home, backend) = store.attempt_storage(attempt)?;
             let recovered = if let Some(home) = original_home.filter(|p| p != &config.codex_home) {
                 let mut original = config.clone();
                 original.codex_home = home;
                 let mut reader = open_router_app(&original, routing_only)?;
-                recover_attempt(&mut reader, &store, attempt, true)?
+                let original_turn = recover_attempt(&mut reader, &store, attempt, true)?;
+                ensure!(
+                    original_turn.is_some() || backend.is_none(),
+                    "the original Router backend has not confirmed the turn after a home change"
+                );
+                original_turn
             } else {
-                recover_attempt(client, &store, attempt, board.is_some())?
+                let compatible =
+                    backend.is_none_or(|saved| saved == session::digest(&session.store_identity));
+                let original_turn =
+                    recover_attempt(client, &store, attempt, board.is_some() || !compatible)?;
+                ensure!(
+                    compatible || original_turn.is_some(),
+                    "cannot reconcile this attempt on a different Router backend"
+                );
+                original_turn
             };
             if let Some(turn) = recovered {
                 finish_main_turn(&mut store, &input, &attempt.id, turn, None)?;
@@ -527,6 +562,7 @@ fn consume_inputs(
                 &thread_id,
                 fingerprint,
                 &session.home,
+                &session::digest(&session.store_identity),
                 session.model(),
             )?;
             if chat != "main" {
@@ -703,10 +739,12 @@ fn replay_context(input: &Input, attempt_number: i64, committed: &[IssueDetail])
     } else {
         "request"
     };
-    let fence = if input.handoff_source.is_some() && !committed.is_empty() {
-        " This handoff already admitted work. Confirm the original receipts and describe any unresolved work without opening or recording additional Issues in this replay."
-    } else {
+    let fence = if committed.is_empty() {
         ""
+    } else if input.handoff_source.is_some() {
+        " This handoff already admitted work. Confirm its original receipts without opening or recording more Issues."
+    } else {
+        " Read the original receipts. Do not dispatch the same work under different wording. Only for a clearly distinct outstanding part of this request, supply remaining_after with the reconciled operation IDs."
     };
     format!("Tend replay record. The next text is the original {kind}.{fence}\n{record}")
 }
