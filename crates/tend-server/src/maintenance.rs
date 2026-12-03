@@ -1,3 +1,4 @@
+use crate::http::Request;
 use crate::{
     api_error, json_response, request_bytes,
     store::{
@@ -7,7 +8,7 @@ use crate::{
     },
 };
 use anyhow::Result;
-use protocol::{MAINTENANCE_SUGGESTIONS_PATH as ROOT, valid_id};
+use protocol::valid_id;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -16,15 +17,42 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tiny_http::{Method, Request};
+use tiny_http::Method;
 
 type Reply = (u16, Value);
 
-pub fn matches(path: &str) -> bool {
-    path == ROOT || path.strip_prefix(ROOT).is_some_and(|p| p.starts_with('/'))
+pub enum Endpoint {
+    List,
+    Detail(String),
+    Change(String, &'static str),
+    Method,
+    Missing,
+}
+impl Endpoint {
+    pub fn parse(method: &Method, rest: &str) -> (Self, bool) {
+        if rest.is_empty() {
+            return if method == &Method::Get {
+                (Self::List, true)
+            } else {
+                (Self::Method, false)
+            };
+        }
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+        if !valid_id(id) {
+            return (Self::Missing, false);
+        }
+        match (method, action) {
+            (Method::Get, "") => (Self::Detail(id.to_owned()), !rest.ends_with('/')),
+            (Method::Post, "ignore") => (Self::Change(id.to_owned(), "ignore"), true),
+            (Method::Post, "discussions") => (Self::Change(id.to_owned(), "discussions"), true),
+            (Method::Post, "handoff") => (Self::Change(id.to_owned(), "handoff"), true),
+            _ => (Self::Method, false),
+        }
+    }
 }
 
-pub fn serve(db: &Path, feishu_owner: Option<String>) -> Result<SyncSender<Request>> {
+pub fn serve(db: &Path, feishu_owner: Option<String>) -> Result<SyncSender<(Request, Endpoint)>> {
     let mut observer = Store::open(db)?;
     let mut store = Store::open(db)?;
     store.enable_foreground_writes()?;
@@ -54,10 +82,10 @@ pub fn serve(db: &Path, feishu_owner: Option<String>) -> Result<SyncSender<Reque
             thread::sleep(Duration::from_secs(delay));
         }
     });
-    let (tx, rx) = mpsc::sync_channel::<Request>(16);
+    let (tx, rx) = mpsc::sync_channel::<(Request, Endpoint)>(16);
     thread::spawn(move || {
-        for mut request in rx {
-            let (status, body) = handle(&mut store, feishu_configured, &mut request)
+        for (mut request, endpoint) in rx {
+            let (status, body) = handle(&mut store, feishu_configured, &mut request, endpoint)
                 .unwrap_or_else(|error| {
                     eprintln!("Maintenance suggestions request failed: {error:#}");
                     api_error(500, "Maintenance suggestions could not process the request")
@@ -88,13 +116,14 @@ struct Handoff {
     revision: i64,
 }
 
-fn handle(store: &mut Store, configured: bool, request: &mut Request) -> Result<Reply> {
-    let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
-    let method = request.method().clone();
-    if path == ROOT {
-        if method != Method::Get {
-            return Ok(api_error(405, "method not allowed"));
-        }
+fn handle(
+    store: &mut Store,
+    configured: bool,
+    request: &mut Request,
+    endpoint: Endpoint,
+) -> Result<Reply> {
+    if let Endpoint::List = endpoint {
+        let query = request.query();
         let query: std::collections::HashMap<_, _> =
             url::form_urlencoded::parse(query.as_bytes()).collect();
         let view = query.get("view").map_or("active", |value| value.as_ref());
@@ -110,28 +139,22 @@ fn handle(store: &mut Store, configured: bool, request: &mut Request) -> Result<
         };
         return Ok((200, store.maintenance_list(view, before, configured)?));
     }
-    let Some((id, action)) = path
-        .strip_prefix(ROOT)
-        .and_then(|p| p.strip_prefix('/'))
-        .map(|p| p.split_once('/').unwrap_or((p, "")))
-        .filter(|(id, _)| valid_id(id))
-    else {
-        return Ok(api_error(404, "Maintenance suggestion not found"));
+    let (id, action) = match endpoint {
+        Endpoint::Detail(id) => {
+            return Ok(store.maintenance_detail(&id)?.map_or_else(
+                || api_error(404, "Maintenance suggestion not found"),
+                |detail| (200, detail),
+            ));
+        }
+        Endpoint::Missing => return Ok(api_error(404, "Maintenance suggestion not found")),
+        Endpoint::Method => return Ok(api_error(405, "method not allowed")),
+        Endpoint::List => unreachable!(),
+        Endpoint::Change(id, action) => (id, action),
     };
-    if method == Method::Get && action.is_empty() {
-        return Ok(store.maintenance_detail(id)?.map_or_else(
-            || api_error(404, "Maintenance suggestion not found"),
-            |detail| (200, detail),
-        ));
-    }
-    if method != Method::Post || !matches!(action, "ignore" | "discussions" | "handoff") {
-        return Ok(api_error(405, "method not allowed"));
-    }
-    let (id, action) = (id.to_owned(), action.to_owned());
     let Some(bytes) = request_bytes(request)? else {
         return Ok(api_error(413, "Maintenance request too large"));
     };
-    let result = match action.as_str() {
+    let result = match action {
         "ignore" => match serde_json::from_slice::<Ignore>(&bytes) {
             Ok(input) if input.revision > 0 => {
                 return Ok(change(

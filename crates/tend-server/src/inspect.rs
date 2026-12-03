@@ -1,3 +1,4 @@
+use crate::http::Request;
 use crate::{api_error, json_response, store::Store};
 use anyhow::Result;
 use serde_json::Value;
@@ -6,7 +7,6 @@ use std::{
     thread,
     time::Duration,
 };
-use tiny_http::Request;
 
 pub fn serve(store: Store, auth: String) -> SyncSender<(Request, String)> {
     let (sender, receiver) = mpsc::sync_channel::<(Request, String)>(4);

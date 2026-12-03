@@ -1,3 +1,4 @@
+use crate::http::Request;
 use crate::{api_error, json_response, request_bytes, store::Store};
 use anyhow::Result;
 use protocol::{RUNNER_PROTOCOL, RUNNER_SYNC_BATCH, RunnerSync, valid_id};
@@ -12,7 +13,7 @@ use std::{
     },
     thread,
 };
-use tiny_http::{Method, Request};
+use tiny_http::Method;
 
 pub(crate) fn compatible_protocols(server_protocol: u32) -> RangeInclusive<u32> {
     server_protocol.saturating_sub(1).max(1)..=server_protocol

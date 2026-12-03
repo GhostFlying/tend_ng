@@ -1,6 +1,7 @@
+use crate::http::Request;
 use crate::http_cache;
 use std::{fs::File, path::Path};
-use tiny_http::{Header, Method, Request, Response, ResponseBox};
+use tiny_http::{Header, Method, Response, ResponseBox};
 
 const HASHED_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
@@ -98,7 +99,6 @@ pub fn asset(root: &Path, request: &Request) -> Option<ResponseBox> {
         };
         let mut response = Response::from_file(file)
             .with_status_code(status)
-            .with_chunked_threshold(usize::MAX)
             .with_header(header("Content-Type", mime));
         if encoding != "identity" {
             response.add_header(header("Content-Encoding", encoding));

@@ -41,6 +41,8 @@ jobs:
           apt-get install -y --no-install-recommends python3
       - name: Build Server, Runner and CLI
         run: cargo build --release --locked
+      - name: Check bounded HTTP dispatch and Runner progress
+        run: python3 -B tests/e2e/http_dispatch.py target/release/tend-server
       - name: Check Web session and Bearer boundaries
         run: python3 -B tests/e2e/web_session.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check Discussion repository continuation and handoff receipts
