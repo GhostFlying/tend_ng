@@ -236,8 +236,18 @@ for line in sys.stdin:
             if text.startswith('{"current":') and receiver:
                 candidate = json.loads(text)
                 message = candidate["current"]
-                assert candidate["proposal"]["objective"] == "Check the fixture as requested."
-                answer = json.dumps({"message_id": message["id"], "authorized": message["id"] == "om_assign"})
+                refs = candidate["referenced_originals"]
+                if message.get("parent") == "om_reply":
+                    [quote] = refs
+                    assert quote["chat_id"] == "oc_group" and quote["container"] == "omt_prior"
+                    original = quote["original"]
+                    assert original["message_id"] == message["parent"] and original["sender"]["id"] == "ou_other"
+                    assert original["body"]["content"] == "Only change the fixture parser."
+                    allowed = candidate["proposal"]["objective"] == original["body"]["content"]
+                else:
+                    assert not refs and message["id"] == "om_ambiguous"
+                    allowed = False
+                answer = json.dumps({"message_id": message["id"], "authorized": allowed})
             elif "Verified source group oc_group." in context:
                 assert not roots and "ou_owner" in context and receiver
                 def group_tool(tool, args, expected=True):
@@ -245,12 +255,18 @@ for line in sys.stdin:
                     assert reply["success"] == expected, reply
                     return json.loads(reply["contentItems"][0]["text"])
                 if "Assign the fixture" in text:
-                    (home / "assignment-started").touch()
-                    wait_for_gate("release-assignment")
-                    group_tool("tend_assign_group_issue", {"title": "Fixture task",
-                               "objective": "Check the fixture as requested.", "repo_ids": ["example"],
-                               "category": "implementation"})
-                    answer = "SUPPRESS after takeover"
+                    task = {"title":"Fixture task", "objective":"Only change the fixture parser.",
+                            "repo_ids":["example"], "category":"implementation"}
+                    group_tool("tend_assign_group_issue", {**task, "source_message_ids":["om_prejoin"]}, False)
+                    group_tool("tend_read_group_history", {"thread_id":"omt_prior"})
+                    if "expanded proposal" in text:
+                        group_tool("tend_assign_group_issue", {**task, "objective":"Deploy the parser to production."}, False)
+                        answer = "Please confirm the expanded scope."
+                    else:
+                        (home / "assignment-started").touch()
+                        wait_for_gate("release-assignment")
+                        group_tool("tend_assign_group_issue", task)
+                        answer = "SUPPRESS after takeover"
                 elif "What do you think about assigning" in text:
                     group_tool("tend_assign_group_issue", {"title": "Fixture task",
                                "objective": "Check the fixture as requested.", "repo_ids": ["example"],

@@ -145,7 +145,13 @@ impl Gateway {
         self.reader.group_send(&g.chat, Some(target), key, text)
     }
 
-    pub(crate) fn history(&self, store: &mut Store, g: &Group, args: &Value) -> Result<Value> {
+    pub(crate) fn history(
+        &self,
+        store: &mut Store,
+        g: &Group,
+        source: i64,
+        args: &Value,
+    ) -> Result<Value> {
         self.verify(g)?;
         let mut params = json!({"container_id_type":"chat","container_id":g.chat,"sort_type":"ByCreateTimeDesc","page_size":10});
         let container = if let Some(thread) = args["thread_id"].as_str() {
@@ -181,7 +187,7 @@ impl Gateway {
                 .all(|r| r["chat_id"].as_str().is_none_or(|chat| chat == g.chat)),
             "unexpected history container"
         );
-        store.save_group_history_page(&g.chat, container, rows, next)?;
+        store.save_group_history_page(source, &g.chat, container, rows, next)?;
         Ok(
             json!({"chat_id":g.chat,"identity":"bot","items":rows,"next_page_token":next,
             "visibility":"仅含飞书对该 Bot 开放的记录。群设置、入群时间和话题权限可能限制历史范围。"}),

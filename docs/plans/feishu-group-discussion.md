@@ -10,3 +10,5 @@
 飞书回调在事件已落库后应答。Discussion 回复按原消息引用发送，每个分段使用持久 UUID。发送结果未知时，Server 只在提供方的一小时去重窗口内重试。超窗保留未确认记录，后续提及可继续处理。工作群继续沿用专属 profile 的既有导航、Owner 留言、报告和 Attention 投递规则。[事件验证](https://open.feishu.cn/document/server-docs/event-subscription-guide/event-subscription-configure-/encrypt-key-encryption-configuration-case) · [回复接口](https://open.feishu.cn/document/server-docs/im-v1/message/reply)
 
 入群及普通聊天直接确认回调，首次本人结构化提及才建立内部请求状态。Web Discussion 列表保持独立。交办建议由隔离、无工具的新轮次核对当前已验证原话及拟交办范围，原文不明确时在原话题追问。给接手的 Owner 提供按其当前 assignment 限定的分页工具，读取原讨论及 Bot 应请求已查阅的原件。旧回复逐条退避。交接公告从首次尝试前开始计时，3500 秒后停止重发，群状态的 handoff_notice 记录原目标、首次尝试及 unknown，可用原话题核对投递结果。隔离测试覆盖入群零业务写入、歧义提及误调工具、单条不可投递、Owner 读取第二页原件及超窗重启。
+
+Owner 读取原件时，对 history 和 discussion 共用条数与字节分页。单条超出页预算时返回可按游标续读、无损拼接的 UTF-8 JSON 片段。交办核验只补充当前本人请求确实按需读到的相关原件，通过飞书引用关系或提案引用的消息 ID 选择，并保留发件人、群和容器来源。验证宽页、超大单条、末页、引用范围吻合和扩大范围两条分支。
