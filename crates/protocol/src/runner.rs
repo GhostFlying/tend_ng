@@ -160,6 +160,81 @@ pub struct InvestigationReceipt {
     pub review_attention_id: Option<String>,
 }
 
+/// Remove an exact copy of a published body from a native final. Keep the
+/// surrounding answer, including a short conclusion word used in a sentence.
+pub fn remove_conclusion_echo(text: &mut String, body: &str) {
+    let body = body.trim();
+    if body.is_empty() || !text.contains(body) {
+        return;
+    }
+    let mut result = String::new();
+    let mut copied = 0;
+    let sentence =
+        body.ends_with(['。', '！', '？', '.', '!', '?']) || body.contains(char::is_whitespace);
+    for (start, _) in text.match_indices(body) {
+        let end = start + body.len();
+        let prefix = &text[copied..start];
+        let line = prefix.rsplit('\n').next().unwrap_or_default();
+        let label = line.trim_end().ends_with([':', '：']);
+        let separate = (line.trim().is_empty() || label)
+            && text[end..]
+                .split('\n')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .is_empty();
+        if !separate && !sentence {
+            continue;
+        }
+        // Strip a leading caption with the repeated block, keeping any
+        // preceding sentence and all text after the block.
+        if separate
+            && label
+            && prefix.trim() == line.trim()
+            && !line.contains(['。', '！', '？', '.', '!', '?'])
+        {
+            result.push_str(&prefix[..prefix.len() - line.len()]);
+        } else {
+            result.push_str(prefix);
+        }
+        copied = end;
+    }
+    if copied != 0 {
+        result.push_str(&text[copied..]);
+        *text = result.trim().to_owned();
+    }
+}
+
+#[test]
+fn conclusion_echo_preserves_the_followup_answer() {
+    for (body, native, expected) in [
+        (
+            "Original.",
+            "Conclusion: Original.\n\nTwo weeks.",
+            "Two weeks.",
+        ),
+        (
+            "Original.",
+            "Two weeks. Evidence: Original.",
+            "Two weeks. Evidence:",
+        ),
+        (
+            "1.0",
+            "The sample is version 1.0.1",
+            "The sample is version 1.0.1",
+        ),
+        (
+            "Yes",
+            "Yes\n\nYes is the recorded response.",
+            "Yes is the recorded response.",
+        ),
+    ] {
+        let mut text = native.to_owned();
+        remove_conclusion_echo(&mut text, body);
+        assert_eq!(text, expected);
+    }
+}
+
 impl TaskAssignment {
     pub fn role(&self) -> Option<AgentRole> {
         legacy_agent_role(&self.placement.agent.category).or(self.agent_role)

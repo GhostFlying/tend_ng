@@ -202,6 +202,21 @@ pub(crate) enum OutgoingBody {
     ReportCopy(i64),
 }
 
+// The normal group dispatch has already staged its outbox row in this
+// transaction. Bind a quoted answer to the exact incoming provider message,
+// even when the Owner cited its Attention input instead of the Issue ID.
+pub(super) fn thread_work_group_reply(db: &Connection, message: &str, parent: &str) -> Result<()> {
+    db.execute(
+        "UPDATE issue_group_outbox AS o
+        SET reply_id=f.provider_id, reply_thread=coalesce(f.thread_id,f.root_id,f.provider_id),
+            skipped=(o.binding<>f.binding)
+        FROM issue_group_inbox f JOIN issue_group_bindings b ON b.id=f.binding
+        WHERE o.kind='message_post' AND o.source=? AND f.local_id=? AND b.review_url IS NULL",
+        params![message, parent],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn issue_groups_enabled(&self) -> Result<bool> {
         enabled(&self.db)

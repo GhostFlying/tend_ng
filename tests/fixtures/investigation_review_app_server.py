@@ -1,6 +1,7 @@
 """Deterministic investigation turns for the isolated report-review lifecycle."""
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import issue_title_app_server as app
@@ -16,6 +17,11 @@ DURATION = "这个现象存在多久了？"
 DURATION_ANSWER = "已有录屏只覆盖两周，无法确定首次出现的日期。"
 QUERY = "是否仅一端发生？"
 QUERY_ANSWER = "只核对了 Android 的记录，iOS 尚无样本。"
+EARLY = "调查覆盖了哪些记录？"
+EARLY_ANSWER = "手头有录屏 A 和一份时钟记录。"
+GROUP = "核对录屏里的校时依据，并等我评阅。"
+GROUP_QUERY = "可以在这里说明校时依据吗？"
+GROUP_ANSWER = "校时依据是录屏内的同一帧标记。"
 DOCUMENT = "请单独给我一份可归档的文档。"
 MORE = "请用新的校时记录核对，如有误请更正并修订文档。"
 FORMAL_QUERY = "这个评阅里说的校时包括两端吗？"
@@ -31,7 +37,7 @@ def receipt(name):
 
 def router():
     text = app.text
-    if text in (REQUEST, CLOSE, PARENT):
+    if text in (REQUEST, CLOSE, PARENT, GROUP):
         if text == REQUEST:
             assert "waiting for user review into the persistent objective" in app.instructions
         goal = GOAL if text == REQUEST else text
@@ -43,14 +49,14 @@ def router():
         fact = json.loads(text.split("\n", 1)[1])
         app.call("tend_publish_attention", {"attention_id": fact["attention_id"],
                                            "text": fact["request"]["question"]})
-    elif text in (QUERY, DOCUMENT, MORE):
+    elif text in (EARLY, QUERY, DOCUMENT, MORE):
         app.call("tend_relay_issue_message", {"issue_id": receipt(REQUEST + ".json")["issue_id"]})
-    elif text == FORMAL_QUERY:
-        app.call("tend_answer_attention", {"attention_id": receipt("v1.json")["other"], "answer": FORMAL_QUERY})
     elif text == ACCEPT:
         pending = app.call("tend_read_attentions", {})
         [current] = [a for a in pending if a["request"]["question"] == REVISED_QUESTION]
         app.call("tend_answer_attention", {"attention_id": current["id"], "answer": ACCEPT})
+    elif text == FORMAL_QUERY:
+        app.call("tend_answer_attention", {"attention_id": receipt("v1.json")["other"], "answer": FORMAL_QUERY})
     else:
         assert text.startswith("Tend Issue report"), text
 
@@ -85,13 +91,29 @@ def owner(assignment):
             if files:
                 app.call("tend_report_result", {"summary": V1, "artifact_ids": files})
                 app.call("tend_close_issue", {"summary": "已验收子调查。"})
+    elif goal == GROUP:
+        if inputs:
+            [decision] = inputs
+            assert decision["attention_id"] == receipt("group-review.json")["id"] and decision["answer"] == GROUP_QUERY
+            app.call("tend_post_issue_message", {"reply_to": decision["input_id"], "text": GROUP_ANSWER})
+        else:
+            app.wait("group-bound")
+            report = app.call("tend_publish_investigation", {"text": V2})["operation_id"]
+            app.save("group-review.json", {"id": review(report)})
     elif goal == CLOSE:
         submit(V1, "immediate")
         app.call("tend_close_issue", {"summary": V1})
     elif not inputs:
         assert goal == GOAL and "default to waiting for user review" in app.instructions
         app.call("tend_request_attention", {"report_review": True, "question": QUESTION}, success=False)
-        app.wait("bound")
+        app.call("tend_waitfor", {"event": "timer", "due_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+                                  "reason": "等候后续样本后核对。"})
+        app.save("initial-ready.json", {"issue": assignment["issue_id"]})
+        app.wait("initial-ended")
+    elif inputs[0].get("message", {}).get("text") == EARLY:
+        app.call("tend_clear_waits", {})
+        app.call("tend_post_issue_message", {"text": EARLY_ANSWER, "reply_to": inputs[0]["message"]["id"]})
+        app.wait("publish-now")
         report = app.call("tend_publish_investigation", {"text": V1})["operation_id"]
         assert app.call("tend_publish_investigation", {"text": V1})["operation_id"] == report
         first = review(report)
@@ -111,9 +133,8 @@ def owner(assignment):
         message = json.loads(steer["params"]["input"][0]["text"])["message"]
         assert message["text"] == DURATION
         app.reply(steer, {"turnId": app.turn})
-        app.call("tend_post_issue_message", {"text": DURATION_ANSWER, "reply_to": message["id"]})
         app.send(method="item/completed", params={"threadId": app.thread, "turnId": app.turn,
-                 "item": {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": V1 + "\n\n上述结果等待评阅。"}})
+                 "item": {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": "调查结论：" + V1 + "\n\n" + DURATION_ANSWER}})
     elif inputs[0]["kind"] == "attention_answered":
         [decision] = inputs
         if decision["attention_id"] == receipt("v1.json")["other"]:
@@ -128,10 +149,12 @@ def owner(assignment):
         [prior] = [p for p in records["recovery"]["pending_owned_attentions"] if p.get("report_review")]
         assert prior["after_report_id"] == initial["report"] and prior["attention_id"] == initial["review"]
         if message["text"] == QUERY:
-            assert app.call("tend_publish_investigation", {"text": V1})["operation_id"] == initial["report"]
             assert review(prior["after_report_id"]) == prior["attention_id"]
             app.call("tend_post_issue_message", {"reply_to": message["id"], "text": QUERY_ANSWER})
+            app.send(method="item/completed", params={"threadId": app.thread, "turnId": app.turn,
+                     "item": {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": V1}})
         elif message["text"] == DOCUMENT:
+            assert app.call("tend_publish_investigation", {"text": V1})["operation_id"] == initial["report"]
             link = f"/issues/{assignment['issue_id']}#message-{initial['report']}"
             Path("evidence.md").write_text(f"# 独立材料\n\n{V1}\n\n[原结论]({link})\n")
             file = app.call("tend_submit_artifact", {"path": "evidence.md"})["operation_id"]
