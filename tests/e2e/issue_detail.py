@@ -50,8 +50,8 @@ HTML = b"<!doctype html><title>Original</title><script>globalThis.issueHtmlExecu
 def seed(root):
     with sqlite3.connect(root / "server.sqlite") as db:
         db.execute("PRAGMA foreign_keys = ON")
-        tracking = WEB.parent / "crates/tend-server/src/store/issue_deliveries"
-        for script in ("keys.sql", "track.sql"):
+        tracking = WEB.parent / "crates/tend-server/src/store"
+        for script in ("issue_deliveries/keys.sql", "issue_deliveries/track.sql", "activity/track.sql"):
             db.executescript((tracking / script).read_text())
         db.executescript("""
             INSERT INTO archived_chats (chat_id) VALUES ('work');
