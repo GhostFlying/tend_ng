@@ -14,6 +14,8 @@ const MIGRATIONS: &[Migration] = &[
     super::group_discussion::migrate_delivery,
     super::group_discussion::migrate_reads,
     super::schedules::migrate,
+    super::direct_issues::migrate,
+    super::run_commentary::migrate,
 ];
 
 fn activity_order(tx: &Transaction<'_>) -> Result<()> {
@@ -74,8 +76,8 @@ pub(crate) const SCHEMA_VERSION: i64 = BASELINE + MIGRATIONS.len() as i64;
 
 pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {
     apply(tx, MIGRATIONS)?;
-    // Independent attribution tables leave all predecessor read/write contracts
-    // intact. The matching previous Server can reopen this DB on rollback.
+    // These attribution tables alone do not advance the compatibility version.
+    // The migration version checked above still governs any binary rollback.
     router_signatures(tx)
 }
 

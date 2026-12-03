@@ -433,11 +433,11 @@ impl Store {
             .db
             .query_row(
                 "SELECT i.title, source.chat_id,
-                        EXISTS (SELECT 1 FROM router_dispatches d WHERE d.issue_id = i.id AND d.task_id IS NULL), n.number
+                        EXISTS (SELECT 1 FROM issue_admissions d WHERE d.issue_id = i.id AND d.task_id IS NULL), n.number
                  FROM issues i JOIN chat_messages source ON source.seq = i.source_seq
                  JOIN issue_short_numbers n ON n.issue_id = i.id WHERE i.id = ?1",
                 [issue],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
         let Some((title, chat_id, awaiting_start, short_number)) = header else {
@@ -583,14 +583,31 @@ impl Store {
             let history = super::issue_title::history(&tx, issue, i64::MAX)?;
             (!history.changes.is_empty()).then_some(history)
         };
+        let mut commentary = Vec::new();
+        for (_, message) in &page {
+            if message.kind == IssueMessageKind::Run
+                && let Some(run) = &message.run_id
+            {
+                commentary.extend(super::run_commentary::for_run(&tx, run)?);
+            }
+        }
+        let active_commentary = if before == i64::MAX && since.is_none() {
+            super::run_commentary::active(&tx, issue)?
+        } else {
+            None
+        };
+        let direct_origin = super::direct_issues::is_origin(&tx, &chat_id)?;
         tx.commit()?;
         Ok(Some(IssueMessagePage {
             issue_id: Some(issue.to_owned()),
             short_number,
             title,
             chat_id,
+            direct_origin,
             awaiting_start,
             messages: page.into_iter().rev().map(|(_, message)| message).collect(),
+            commentary,
+            active_commentary,
             next_before,
             approvals,
             receipts,

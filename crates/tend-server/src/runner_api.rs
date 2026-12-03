@@ -201,6 +201,7 @@ fn handle(
         || sync.runs.len() > RUNNER_SYNC_BATCH
         || sync.records.len() > RUNNER_SYNC_BATCH
         || sync.token_usage.len() > RUNNER_SYNC_BATCH
+        || sync.commentary.len() > protocol::RUN_COMMENTARY_BATCH
         || sync.reclaim_receipts.len() > RUNNER_SYNC_BATCH
         || sync.token_backfill.as_ref().is_some_and(|feature| {
             endpoint.task.is_some() || feature.page.as_ref().is_some_and(|page| !page.valid())

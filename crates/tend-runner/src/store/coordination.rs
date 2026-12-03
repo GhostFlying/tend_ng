@@ -988,6 +988,7 @@ impl Store {
             params![operation.operation_id, operation.assignment_id, serialized],
         )?;
         tx.commit()?;
+        self.wake_sync();
         Ok(Some(operation))
     }
 }

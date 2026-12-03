@@ -155,18 +155,26 @@ function DecisionRow({
   onRefresh,
 }: {
   issue: string;
-  chat: string;
+  chat?: string;
   decision: IssueDecision;
   answeredAt?: number | null;
   onAnswered: (answeredAt: number | null | undefined) => void;
   onRefresh: () => void;
 }) {
-  const { message_id: message, text, reply } = decision;
+  const { message_id: message, text, context, options, reply } = decision;
   const rowId = `decision:${message}`;
   const timeRow = useTimeRow(rowId);
   return (
     <li id={replyRowId(message)} tabIndex={-1} {...timeRow}>
       <Markdown text={text} />
+      {context && <Markdown text={context} />}
+      {!!options?.length && (
+        <ol className="issue-decision-options" aria-label="可选方案">
+          {options.map((option, index) => (
+            <li key={index}>{option}</li>
+          ))}
+        </ol>
+      )}
       {reply && (
         <DirectReply
           key={`${issue}:${reply.attention_id}`}
@@ -178,9 +186,11 @@ function DecisionRow({
           onRefresh={onRefresh}
         />
       )}
-      <a href={chatLink(chat, message)}>
-        {!reply || reply.answer === null ? "在原对话处理" : "查看原提问"}
-      </a>
+      {chat && (
+        <a href={chatLink(chat, message)}>
+          {!reply || reply.answer === null ? "在原对话处理" : "查看原提问"}
+        </a>
+      )}
     </li>
   );
 }
@@ -216,7 +226,7 @@ export function IssueAttention({
   onRefresh,
 }: {
   issue: string;
-  chat: string;
+  chat?: string;
   decisions: IssueDecision[];
   historyBefore?: number;
   onRefresh: () => void;

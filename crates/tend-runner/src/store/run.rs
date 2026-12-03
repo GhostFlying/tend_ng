@@ -811,6 +811,7 @@ impl Store {
             None,
         )?;
         tx.commit()?;
+        self.wake_sync();
         Ok(())
     }
 
@@ -927,6 +928,7 @@ impl Store {
             super::control::finish(&tx, &command, state)?;
         }
         tx.commit()?;
+        self.wake_sync();
         Ok(())
     }
 
@@ -1159,7 +1161,7 @@ mod retained_history_tests {
     fn retired_turn_requires_matching_ledger_and_recorded_identity() -> Result<()> {
         let dir = std::env::temp_dir().join(protocol::new_id());
         std::fs::create_dir(&dir)?;
-        let store = Store(Connection::open(dir.join("successor.sqlite"))?);
+        let store = Store(Connection::open(dir.join("successor.sqlite"))?, None);
         let source = Connection::open(dir.join("old.sqlite"))?;
         source.execute_batch(r#"
             CREATE TABLE runner_instance(singleton, runner_id, host_id);

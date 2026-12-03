@@ -53,20 +53,31 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if tx.execute("UPDATE local_issue_steers SET state='delivered' WHERE input_id=?1 AND run_id=?2 AND state='sending'",
-            params![input,run])? == 1 {
+        let observed = tx.execute("UPDATE local_issue_steers SET state='delivered' WHERE input_id=?1 AND run_id=?2 AND state='sending'",
+            params![input,run])? == 1;
+        if observed {
             let assignment = tx.query_row(
                 "UPDATE local_issue_inputs SET run_id=?2 WHERE id=?1 AND run_id IS NULL RETURNING assignment_id",
                 params![input,run], |row| row.get(0),
             )?;
             let ack = IssueSteerReceipt {
-                received_ms: Some(tx.query_row("SELECT CAST(unixepoch('subsec')*1000 AS INTEGER)", [], |r| r.get(0))?),
-                event_id: protocol::new_id(), input_id:input.to_owned(),run_id:run.to_owned(),assignment_id:assignment,
+                received_ms: Some(tx.query_row(
+                    "SELECT CAST(unixepoch('subsec')*1000 AS INTEGER)",
+                    [],
+                    |r| r.get(0),
+                )?),
+                event_id: protocol::new_id(),
+                input_id: input.to_owned(),
+                run_id: run.to_owned(),
+                assignment_id: assignment,
             };
             tx.execute("INSERT INTO run_outbox(id,assignment_id,observation,record_kind) VALUES(?1,?2,?3,'issue_steered')",
                 params![ack.event_id,ack.assignment_id,serde_json::to_string(&ack)?])?;
         }
         tx.commit()?;
+        if observed {
+            self.wake_sync();
+        }
         Ok(())
     }
 

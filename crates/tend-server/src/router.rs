@@ -445,10 +445,15 @@ fn consume_inputs(
     app: &mut Option<RouterApp>,
     main: &MainSession,
 ) -> Result<()> {
+    let direct_origin = store.is_direct_origin(chat)?;
     while let Some(input) = store.next_input(chat)? {
         if let Some(report) = &input.report_id
             && store.publish_investigation(input.seq, report)?
         {
+            continue;
+        }
+        if direct_origin {
+            store.settle_direct_origin(&input, chat)?;
             continue;
         }
         if input.legacy_quick_handoff {

@@ -240,7 +240,12 @@ pub(super) fn record_approval(
         return Ok(Approval::ArchivedChat);
     }
     if !status.can_approve
-        || request.from_issue && requires_chat(tx, &attention.issue_id, source_archived)?
+        || request.from_issue
+            && requires_chat(
+                tx,
+                &attention.issue_id,
+                source_archived || super::direct_issues::is_origin(tx, chat)?,
+            )?
     {
         return Ok(Approval::Conflict);
     }

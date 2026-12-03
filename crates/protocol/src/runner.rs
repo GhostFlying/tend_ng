@@ -230,6 +230,32 @@ pub struct ClaimReceipt {
     pub decision: ClaimDecision,
 }
 
+pub const RUN_COMMENTARY_BATCH: usize = 8;
+pub const RUN_COMMENTARY_WINDOW: usize = 12;
+pub const MAX_RUN_COMMENTARY_BYTES: usize = 4096;
+pub const MAX_RUN_COMMENTARY_ITEM_ID_BYTES: usize = 256;
+
+pub fn valid_commentary_item_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_RUN_COMMENTARY_ITEM_ID_BYTES
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RunCommentary {
+    pub run_id: String,
+    pub turn_id: String,
+    pub item_id: String,
+    pub seq: i64,
+    pub text: String,
+    pub created_at_ms: i64,
+}
+
+impl RunCommentary {
+    pub fn receipt_id(&self) -> String {
+        serde_json::to_string(&[&self.run_id, &self.turn_id, &self.item_id])
+            .expect("commentary receipt strings serialize")
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RunnerSync {
     pub protocol: u32,
@@ -252,12 +278,18 @@ pub struct RunnerSync {
     pub records: Vec<RunnerRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub token_usage: Vec<crate::RunTokenUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commentary: Vec<RunCommentary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_backfill: Option<crate::TokenBackfillSync>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RunnerSyncReply {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_commentary: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_commentary: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub issue_schedules: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

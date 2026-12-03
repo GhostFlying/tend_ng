@@ -226,7 +226,7 @@ fn main() -> Result<()> {
                 .exchange(
                     &config,
                     &mut store,
-                    SyncScope::Task(&task),
+                    SyncScope::Task(&task, 0),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -247,7 +247,9 @@ fn main() -> Result<()> {
         Arc::clone(&server),
     );
     let originals = owner_input::Originals::new(&database, &config.runner_id);
+    let (wake_sync, sync_wake) = std::sync::mpsc::sync_channel(1);
     let runtime = execution::Runtime {
+        wake_sync: wake_sync.clone(),
         server: Arc::clone(&server),
         originals: originals.clone(),
         proposal_approval: Arc::clone(&server.proposal_approval),
@@ -282,6 +284,7 @@ fn main() -> Result<()> {
         Store::open(&database, &config)?,
         Arc::clone(&config),
         runtime.root.clone(),
+        wake_sync.clone(),
     );
     if config.slot_limit > 0 {
         let local = Store::open(&database, &config)?;
@@ -294,8 +297,9 @@ fn main() -> Result<()> {
         if inventory_clock.due(std::time::Instant::now()) {
             inventory_refresh.poll(&config);
         }
+        backfill.poll();
         match sync(&config, &mut store, &server, Some(&mut backfill)) {
-            Ok((files, drain_acknowledged)) => {
+            Ok((files, drain_acknowledged, more_commentary)) => {
                 if drain_acknowledged
                     && files.is_empty()
                     && store.drain_finished(!server.legacy_token_server.load(Ordering::Relaxed))?
@@ -316,6 +320,9 @@ fn main() -> Result<()> {
                 if !files.is_empty() {
                     let _ = uploads.try_send(files);
                 }
+                if more_commentary {
+                    let _ = wake_sync.try_send(());
+                }
             }
             Err(error) => {
                 reconnecting = true;
@@ -328,7 +335,7 @@ fn main() -> Result<()> {
                 eprintln!("Runner {} sync: {error:#}", config.runner_id);
             }
         };
-        backfill.wait(Duration::from_secs(1));
+        let _ = sync_wake.recv_timeout(Duration::from_secs(1));
     }
 }
 
@@ -337,7 +344,7 @@ fn sync(
     store: &mut Store,
     server: &Server,
     backfill: Option<&mut backfill::Worker>,
-) -> Result<(Vec<String>, bool)> {
+) -> Result<(Vec<String>, bool, bool)> {
     store.prepare_handoffs()?;
     let exchanged = server.exchange_inner(
         config,
@@ -348,7 +355,11 @@ fn sync(
         store.token_usage()?,
         backfill,
     )?;
-    Ok((exchanged.uploads, exchanged.drain_acknowledged))
+    Ok((
+        exchanged.uploads,
+        exchanged.drain_acknowledged,
+        exchanged.more_commentary,
+    ))
 }
 
 struct Server {
@@ -363,13 +374,30 @@ struct Server {
 #[derive(Clone, Copy)]
 enum SyncScope<'a> {
     Runner,
-    Task(&'a str),
+    Task(&'a str, i64),
+}
+
+impl<'a> SyncScope<'a> {
+    fn commentary_through(self) -> i64 {
+        match self {
+            Self::Runner => i64::MAX,
+            Self::Task(_, through) => through,
+        }
+    }
+
+    fn task_id(self) -> Option<&'a str> {
+        match self {
+            Self::Runner => None,
+            Self::Task(id, _) => Some(id),
+        }
+    }
 }
 
 struct SyncExchange {
     uploads: Vec<String>,
     drain_acknowledged: bool,
     sent_records: usize,
+    more_commentary: bool,
 }
 
 impl Server {
@@ -416,6 +444,13 @@ impl Server {
             runs: Vec::new(),
             records,
             token_usage,
+            // A one-off task reconcile may not have done a new-generation
+            // heartbeat yet. The optional field is safe for both generations.
+            commentary: if scope.task_id().is_some() || store.server_feature("run_commentary")? {
+                store.commentary(scope.task_id(), scope.commentary_through())?
+            } else {
+                Vec::new()
+            },
             token_backfill: backfill.as_ref().map(|worker| protocol::TokenBackfillSync {
                 page: worker.page.clone(),
             }),
@@ -423,7 +458,7 @@ impl Server {
         let bytes = encode_sync(&mut request)?;
         let path = match scope {
             SyncScope::Runner => protocol::runner_sync_path(&config.runner_id),
-            SyncScope::Task(id) => protocol::reconcile_path(&config.runner_id, id),
+            SyncScope::Task(id, _) => protocol::reconcile_path(&config.runner_id, id),
         };
         let mut reply: protocol::RunnerSyncReply = self
             .http
@@ -445,6 +480,7 @@ impl Server {
         if !matches!(scope, SyncScope::Runner) {
             reply.execution_slot_limit = None;
         }
+        let received_commentary = !reply.confirmed_commentary.is_empty();
         let legacy = !reply.token_usage_supported;
         let supports_stage_attention = reply.stage_attention;
         let work = reply.token_backfill.take();
@@ -461,12 +497,21 @@ impl Server {
             uploads,
             drain_acknowledged,
             sent_records: request.records.len(),
+            more_commentary: received_commentary
+                && !store
+                    .commentary(scope.task_id(), scope.commentary_through())?
+                    .is_empty(),
         })
     }
 }
 
 fn encode_sync(request: &mut RunnerSync) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(request)?;
+    // Commentary has its own receipts. A large legacy page retains its
+    // historical priority, and unconfirmed commentary remains sendable.
+    while bytes.len() > protocol::MAX_REQUEST_BYTES && request.commentary.pop().is_some() {
+        bytes = serde_json::to_vec(request)?;
+    }
     if bytes.len() > protocol::MAX_REQUEST_BYTES
         && let Some(feature) = &mut request.token_backfill
         && feature.page.take().is_some()

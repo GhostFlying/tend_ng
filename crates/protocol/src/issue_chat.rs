@@ -198,9 +198,16 @@ pub struct IssueMessagePage {
     pub title: String,
     #[serde(default)]
     pub chat_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_origin: bool,
     #[serde(default)]
     pub awaiting_start: bool,
     pub messages: Vec<IssueMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commentary: Vec<crate::RunCommentary>,
+    /// Latest commentary for an active Run, independent of the message cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_commentary: Option<crate::RunCommentary>,
     pub next_before: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approvals: Vec<IssueApprovalEvent>,

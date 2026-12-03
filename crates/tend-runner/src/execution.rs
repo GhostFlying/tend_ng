@@ -30,6 +30,7 @@ use std::{
 
 #[derive(Clone)]
 pub struct Runtime {
+    pub wake_sync: std::sync::mpsc::SyncSender<()>,
     pub(crate) server: Arc<crate::Server>,
     pub(crate) originals: crate::owner_input::Originals,
     pub proposal_approval: Arc<AtomicBool>,
@@ -76,7 +77,7 @@ pub fn serve(mut store: Store, db: PathBuf, config: Arc<Config>, runtime: Runtim
                 candidates.push((run, false));
             }
             for (run, recovering) in candidates {
-                let local = Store::open(&db, &config)?;
+                let local = Store::open(&db, &config)?.notifying(runtime.wake_sync.clone());
                 let runtime = runtime.clone();
                 let config = config.clone();
                 workers.insert(
@@ -1105,6 +1106,19 @@ impl TurnHandler for Handler<'_> {
         self.store.mark_started(self.run, turn_id, self.branches)?;
         self.usage_turn = Some(turn_id.to_owned());
         Ok(())
+    }
+
+    fn completed_agent_message(&mut self, thread: &str, turn: &str, item: &Value) {
+        if item["type"] != "agentMessage" || item["phase"] != "commentary" {
+            return;
+        }
+        if let (Some(id), Some(text)) = (item["id"].as_str(), item["text"].as_str())
+            && let Err(error) = self
+                .store
+                .persist_commentary(&self.run.id, thread, turn, id, text)
+        {
+            eprintln!("Persist commentary for Run {}: {error:#}", self.run.id);
+        }
     }
 
     fn usage(&mut self, thread: &str, _turn: &str, usage: &serde_json::Value) -> Result<()> {

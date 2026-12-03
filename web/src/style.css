@@ -1330,6 +1330,152 @@ a.agent-name-link:focus-visible {
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+
+.run-live-commentary,
+.run-commentary-history {
+  margin: 3px 0 0;
+  font-size: 13px;
+  line-height: 22px;
+  color: var(--muted);
+}
+
+.run-live-commentary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.run-live-commentary span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-live-dot {
+  flex: 0 0 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.run-commentary-history summary {
+  cursor: pointer;
+}
+
+.run-commentary-history li {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.create-issue-entry,
+.sidebar .create-issue-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.create-issue-entry svg {
+  width: 16px;
+  height: 16px;
+}
+
+.create-issue-entry {
+  margin-inline-start: auto;
+}
+
+.sidebar .create-issue-nav {
+  min-height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--input);
+  color: var(--label);
+  text-align: left;
+}
+
+.create-issue-dialog {
+  box-sizing: border-box;
+  width: min(490px, calc(100% - 28px));
+  max-height: calc(100dvh - 32px);
+  padding: 22px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--input);
+  color: var(--label);
+  box-shadow: var(--composer-shadow);
+}
+
+.create-issue-dialog::backdrop {
+  background: rgb(15 23 42 / 42%);
+}
+
+.create-issue-heading,
+.create-issue-dialog footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.create-issue-heading h2 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+.create-issue-dialog p {
+  color: var(--muted);
+}
+
+.create-issue-dialog label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+
+.create-issue-dialog :is(textarea, input) {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+}
+
+.create-issue-dialog textarea {
+  resize: vertical;
+}
+
+.create-issue-dialog details {
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.create-issue-dialog details[open] summary {
+  margin-bottom: 8px;
+}
+
+.create-issue-dialog summary {
+  cursor: pointer;
+}
+
+.create-issue-dialog footer {
+  justify-content: end;
+  margin-top: 16px;
+}
+
+@media (min-width: 761px) and (max-width: 1000px) {
+  .sidebar .create-issue-nav {
+    justify-content: center;
+  }
+  .sidebar .create-issue-nav span {
+    display: none;
+  }
+}
 .run-detail summary {
   cursor: pointer;
   color: var(--muted);

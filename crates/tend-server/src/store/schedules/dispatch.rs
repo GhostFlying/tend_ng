@@ -88,7 +88,7 @@ fn queue_task(db: &Connection, task: &str, issue: &str) -> Result<()> {
         )?;
     } else {
         let raw: String = db.query_row(
-            "SELECT request FROM router_dispatches WHERE issue_id=?",
+            "SELECT request FROM issue_admissions WHERE issue_id=?",
             [issue],
             |r| r.get(0),
         )?;
@@ -128,10 +128,7 @@ fn admit(db: &Connection, task: &str, issue: &str) -> Result<()> {
             db.execute("UPDATE tasks SET status='failed' WHERE id=?", [task])?;
             return Ok(());
         }
-        db.execute(
-            "UPDATE router_dispatches SET task_id=? WHERE issue_id=? AND task_id IS NULL",
-            params![task, issue],
-        )?;
+        super::super::work::bind_first_task(db, issue, task)?;
     }
     // Existing Owner routing orders Tasks by their insertion rowid. Join that order
     // at admission; all durable relationships, controls and receipts use the stable text ID.

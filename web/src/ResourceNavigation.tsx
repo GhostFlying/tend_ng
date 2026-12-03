@@ -16,10 +16,12 @@ type IconName =
   | "scan"
   | "left"
   | "right"
-  | "link";
+  | "link"
+  | "plus";
 
 export function NavIcon({ name }: { name: IconName }) {
   const shape = {
+    plus: <path d="M10 4.5v11m-5.5-5.5h11" />,
     scan: (
       <path d="M17.2 5.5v4h-4M2.8 14.5v-4h4m10-2a6.4 6.4 0 0 0-11.1-3M3.3 12a6.4 6.4 0 0 0 11 2.8" />
     ),
@@ -109,12 +111,14 @@ export function PhoneNavigation({
   discussions,
   feishu,
   maintenance,
+  onCreateIssue,
 }: {
   resource: boolean;
   board: boolean;
   discussions: boolean;
   feishu: boolean;
   maintenance: boolean;
+  onCreateIssue: () => void;
 }) {
   return (
     <nav className="phone-nav" aria-label="手机导航">
@@ -139,6 +143,15 @@ export function PhoneNavigation({
         <NavIcon name="board" />
         Issues
       </a>
+      <button
+        type="button"
+        className="phone-item phone-create-issue"
+        aria-label="新建 Issue"
+        onClick={onCreateIssue}
+      >
+        <NavIcon name="plus" />
+        新建 Issue
+      </button>
       <a
         className="phone-item"
         href="/discussions"

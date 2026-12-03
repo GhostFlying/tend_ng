@@ -8,6 +8,7 @@ import { useWebSession } from "./useWebSession";
 import { createBoardMemory } from "./boardBrowse";
 import { Chat } from "./Chat";
 import { DiscussionStart } from "./DiscussionStart";
+import { CreateIssueComposer } from "./CreateIssueComposer";
 import { Notifications } from "./Notifications";
 import { issuePath, navigate, pageLink, usePageURL } from "./navigation";
 import { Agents, Hosts } from "./Resources";
@@ -164,6 +165,7 @@ function Connect({
 function App() {
   const { state, notice, ending, connect, disconnect } = useWebSession();
   const [reachable, setReachable] = useState<boolean | null>(null);
+  const [creatingIssue, setCreatingIssue] = useState(false);
   const [issueNavigation, setIssueNavigation] =
     useState<IssueNavigation | null>(null);
   const connected = state === "connected";
@@ -317,6 +319,15 @@ function App() {
               <NavIcon name="board" />
               <span>看板</span>
             </a>
+            <button
+              type="button"
+              className="create-issue-nav"
+              onClick={() => setCreatingIssue(true)}
+              aria-label="新建 Issue"
+            >
+              <NavIcon name="plus" />
+              <span>新建 Issue</span>
+            </button>
 
             {!feishu && feishuLink}
             {feishu && (
@@ -387,6 +398,15 @@ function App() {
                     (maintenance && "维护建议"))) ||
                   "Tend"}
               </h1>
+            )}
+            {connected && board && (
+              <button
+                type="button"
+                className="primary create-issue-entry"
+                onClick={() => setCreatingIssue(true)}
+              >
+                <NavIcon name="plus" /> 新建 Issue
+              </button>
             )}
             {connected && !resourceTitle && (
               <div className="header-actions">
@@ -509,9 +529,16 @@ function App() {
             discussions={discussions}
             feishu={feishu}
             maintenance={maintenance}
+            onCreateIssue={() => setCreatingIssue(true)}
           />
         )}
       </div>
+      {connected && (
+        <CreateIssueComposer
+          open={creatingIssue}
+          onClose={() => setCreatingIssue(false)}
+        />
+      )}
     </div>
   );
 }

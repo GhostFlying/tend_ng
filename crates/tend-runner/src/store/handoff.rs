@@ -41,6 +41,8 @@ impl Store {
                AND NOT EXISTS(SELECT 1 FROM received_assignments WHERE execution_state NOT IN ('handed_off','rejected') OR acknowledged = 0)
                AND NOT EXISTS(SELECT 1 FROM run_outbox WHERE acknowledged = 0)
                AND (NOT ?1 OR NOT EXISTS(SELECT 1 FROM local_token_usage WHERE acknowledged = 0))
+               AND (NOT EXISTS(SELECT 1 FROM local_server_features WHERE name='run_commentary')
+                    OR NOT EXISTS(SELECT 1 FROM local_run_commentary WHERE confirmed=0 AND text<>''))
                AND NOT EXISTS(SELECT 1 FROM local_workspace_reclaims WHERE acknowledged = 0)",
             [expect_token_usage_ack], |row| row.get(0),
         )?)

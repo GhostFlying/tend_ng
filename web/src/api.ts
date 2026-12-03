@@ -192,7 +192,11 @@ export type BoardIssue = {
   running: number;
   repo_ids?: string[];
   waiting_for?: "external" | "reply" | "children" | "continuation";
-  attention?: { chat_id: string; question_message_id: string };
+  attention?: {
+    chat_id: string;
+    question_message_id: string;
+    direct_origin?: boolean;
+  };
   pulls: PullLink[];
   waiting_ci_urls?: string[];
 };
@@ -270,6 +274,8 @@ export type IssueProposal = {
 export type IssueDecision = {
   message_id: string;
   text: string;
+  context?: string;
+  options?: string[];
   answered_at?: number | null;
   reply?: { attention_id: string; answer: string | null };
 };
@@ -317,6 +323,7 @@ export type IssueOverviewData = {
   repo_ids: string[];
   chat_id: string;
   source_chat_archived?: boolean;
+  direct_origin?: boolean;
   source_message_id: string;
   children: IssueReference[];
   pulls: PullLink[];
@@ -361,6 +368,7 @@ export type Message = {
   issue?: IssueMessage;
   approval?: IssueApprovalEvent;
   delivery?: IssueDeliveryEntry;
+  commentary?: RunCommentary[];
   title_change?: IssueTitleChange;
   attention?: AttentionStatus;
   discussion_id?: string;
@@ -371,6 +379,15 @@ export type DiscussionProgressItem = {
   attempt_id: string;
   item_id: string;
   text: string;
+};
+
+export type RunCommentary = {
+  run_id: string;
+  turn_id: string;
+  item_id: string;
+  seq: number;
+  text: string;
+  created_at_ms: number;
 };
 
 export type AttentionWithdrawal = {
@@ -571,6 +588,7 @@ export type MainQueue = {
 };
 
 export type Page = {
+  active_commentary?: RunCommentary;
   activity_version?: number;
   removed_entries?: number[];
   more_changes?: boolean;
@@ -581,6 +599,7 @@ export type Page = {
   issue_id?: string;
   short_number?: number;
   chat_id?: string;
+  direct_origin?: boolean;
   awaiting_start?: boolean;
   chat_kind?: "main" | "discussion" | "archived";
   receipts?: IssueInputReceipts;
@@ -717,6 +736,22 @@ export async function answerIssueAttention(
   }>;
 }
 
+export async function createIssue(body: {
+  operation_id: string;
+  prompt: string;
+  title?: string;
+}) {
+  const response = await request("/api/v1/issues", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return response.json() as Promise<{
+    issue_id: string;
+    short_number: number;
+  }>;
+}
+
 export async function readMessages(
   before?: number,
   signal?: AbortSignal,
@@ -739,14 +774,23 @@ export async function readMessages(
     issue_id?: string;
     short_number?: number;
     chat_id?: string;
+    direct_origin?: boolean;
     awaiting_start?: boolean;
     next_before: number | null;
     messages: IssueMessage[];
+    commentary?: RunCommentary[];
+    active_commentary?: RunCommentary;
     approvals?: IssueApprovalEvent[];
     delivery_entries?: IssueDeliveryEntry[];
     receipts?: IssueInputReceipts;
     title_history?: IssueTitleHistory;
   } = await response.json();
+  const commentary = new Map<string, RunCommentary[]>();
+  for (const item of page.commentary ?? []) {
+    const group = commentary.get(item.run_id) ?? [];
+    group.push(item);
+    commentary.set(item.run_id, group);
+  }
   if (page.delivery_entries) {
     const originals = new Map(
       page.messages.map((message) => [message.id, message]),
@@ -785,6 +829,10 @@ export async function readMessages(
           router_error: null,
           artifacts: issueMessage?.artifacts,
           issue: issueMessage,
+          commentary:
+            issueMessage?.kind === "run" && issueMessage.run_id
+              ? commentary.get(issueMessage.run_id)
+              : undefined,
           approval: delivery.approval ?? undefined,
           delivery:
             delivery.approval && issueMessage
@@ -817,6 +865,8 @@ export async function readMessages(
     issue_id: page.issue_id,
     short_number: page.short_number,
     chat_id: page.chat_id,
+    direct_origin: page.direct_origin,
+    active_commentary: page.active_commentary,
     awaiting_start: page.awaiting_start,
     receipts: page.receipts,
     next_before: page.next_before,
@@ -837,6 +887,10 @@ export async function readMessages(
           router_error: null,
           artifacts: message.artifacts,
           issue: message,
+          commentary:
+            message.kind === "run" && message.run_id
+              ? commentary.get(message.run_id)
+              : undefined,
         },
       ]),
       ...(eventsBefore.get(null) ?? []),

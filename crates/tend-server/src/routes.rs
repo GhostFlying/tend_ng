@@ -25,6 +25,7 @@ pub enum Endpoint<'a> {
 }
 
 pub enum User<'a> {
+    CreateIssue,
     Schedules,
     BoardView,
     Board {
@@ -137,6 +138,7 @@ impl<'a> User<'a> {
             }
         };
         let fixed = match path {
+            protocol::CREATE_ISSUE_PATH if post => return web(CreateIssue, true),
             "/api/v1/schedules" => Some(Schedules),
             protocol::ISSUE_BOARD_VIEW_PATH => Some(BoardView),
             protocol::TOP_LEVEL_BOARD_PATH | protocol::ISSUE_BOARD_PATH => Some(Board {

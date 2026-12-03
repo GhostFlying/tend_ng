@@ -5,6 +5,7 @@ use protocol::{
     TokenSourceGap::{self, *},
 };
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -15,7 +16,6 @@ use std::{
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
-    time::Duration,
 };
 
 pub struct Worker {
@@ -26,7 +26,7 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(store: Store, config: Arc<Config>, root: PathBuf) -> Self {
+    pub fn start(store: Store, config: Arc<Config>, root: PathBuf, wake: SyncSender<()>) -> Self {
         let (work, input) = mpsc::sync_channel::<TokenBackfillWork>(1);
         let (output, results) = mpsc::sync_channel(1);
         thread::spawn(move || {
@@ -52,6 +52,7 @@ impl Worker {
                 {
                     break;
                 }
+                let _ = wake.try_send(());
             }
         });
         Self {
@@ -79,14 +80,12 @@ impl Worker {
         }
     }
 
-    pub fn wait(&mut self, interval: Duration) {
+    pub fn poll(&mut self) {
         if self.inflight.is_some()
-            && let Ok(page) = self.results.recv_timeout(interval)
+            && let Ok(page) = self.results.try_recv()
         {
             self.inflight = None;
             self.page = Some(page);
-        } else if self.inflight.is_none() {
-            thread::sleep(interval);
         }
     }
 }
