@@ -11,7 +11,6 @@ pub struct RouterSession {
     pub effort: Option<String>,
     pub identity: Value,
     pub store_identity: Value,
-    pub environment: Value,
     pub home: protocol::WorkspaceStamp,
 }
 
@@ -51,6 +50,10 @@ fn endpoint(value: &Value) -> Option<Value> {
 }
 
 impl RouterSession {
+    pub fn same_launch(&self, other: &Self) -> bool {
+        self.start == other.start && self.identity == other.identity
+    }
+
     pub fn model(&self) -> Option<&str> {
         self.start["model"].as_str()
     }
@@ -205,6 +208,42 @@ impl Client {
             normalized = start.clone();
             normalized["config"]["model_providers"][provider]["base_url"] = json!(url);
         }
+        // The provider consumes its request headers from the accepted configuration.
+        // Keep actual transport values in memory, and only compare public routing
+        // selectors. Tokens, cookies and opaque vendor credentials are never
+        // included in the persistent compatibility digest.
+        let mut routes = std::collections::BTreeMap::new();
+        for field in ["http_headers", "env_http_headers"] {
+            if let Some(headers) = settings[field].as_object() {
+                start["config"]["model_providers"][provider][field] = json!(headers);
+                for (name, value) in headers {
+                    let name = name.to_ascii_lowercase();
+                    if matches!(
+                        name.rsplit('-').next(),
+                        Some(
+                            "deployment"
+                                | "region"
+                                | "project"
+                                | "organization"
+                                | "tenant"
+                                | "workspace"
+                                | "route"
+                                | "version"
+                        )
+                    ) {
+                        let value = if field == "env_http_headers" {
+                            value
+                                .as_str()
+                                .and_then(|key| std::env::var(key).ok())
+                                .map(Value::String)
+                        } else {
+                            Some(value.clone())
+                        };
+                        routes.insert(name, value);
+                    }
+                }
+            }
+        }
         if provider == "openai"
             && let Some(base) = config["openai_base_url"].as_str()
         {
@@ -218,13 +257,8 @@ impl Client {
             url,
             settings["wire_api"],
             settings["env_key"],
+            routes,
             account
-        ]);
-        let environment = json!([
-            self.harness,
-            store_identity,
-            provider_identity,
-            capabilities
         ]);
         let identity = json!({
             "protocol":"codex-app-server", "harness":self.harness, "launcher":launcher,
@@ -239,7 +273,6 @@ impl Client {
             effort,
             identity,
             store_identity,
-            environment,
             home,
         })
     }

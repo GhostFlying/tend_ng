@@ -145,6 +145,15 @@ def exercise(args, root, tg):
         provider["base_url"] = "https://example.test/v1?api-version=2&key=rotated"
         reload(config)
         assert settled(send(sample.FILLER+"更新 provider 协议")) != endpoint_v1
+        provider["http_headers"] = {"X-Review-Deployment":"one", "Authorization":"Bearer synthetic-one"}
+        reload(config)
+        header_v1 = settled(send(sample.FILLER+"路由头"))
+        provider["http_headers"]["Authorization"] = "Bearer synthetic-two"
+        reload(config)
+        assert settled(send(sample.FILLER+"轮换授权头")) == header_v1
+        provider["http_headers"]["X-Review-Deployment"] = "two"
+        reload(config)
+        assert settled(send(sample.FILLER+"只改路由头")) != header_v1
         for marker in ("dispatch-held","release-dispatch"):
             (root/marker).unlink()
         interrupted = send(case["dispatch_request"])

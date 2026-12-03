@@ -4,7 +4,11 @@ use rusqlite::Transaction;
 const BASELINE: i64 = 97;
 // Each entry upgrades the preceding version by one in the startup transaction.
 type Migration = fn(&Transaction<'_>) -> Result<()>;
-const MIGRATIONS: &[Migration] = &[super::reports::migrate_investigations, router_session_bindings];
+const MIGRATIONS: &[Migration] = &[
+    super::reports::migrate_investigations,
+    router_session_bindings,
+    restricted_router_threads,
+];
 
 fn router_session_bindings(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("CREATE TABLE router_session_bindings (
@@ -12,6 +16,13 @@ fn router_session_bindings(tx: &Transaction<'_>) -> Result<()> {
     )")?;
     Ok(())
 }
+fn restricted_router_threads(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("CREATE TABLE restricted_router_threads (
+        chat_id TEXT PRIMARY KEY, thread_id TEXT UNIQUE NOT NULL REFERENCES router_session_bindings(thread_id)
+    )")?;
+    Ok(())
+}
+
 pub(crate) const SCHEMA_VERSION: i64 = BASELINE + MIGRATIONS.len() as i64;
 
 pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {

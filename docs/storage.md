@@ -127,7 +127,9 @@ Server 迁移 53 保存按异常类型和原对象唯一的建议、证据版本
 
 迁移 97 为 Issue 动态保存按 Issue、排序时刻、原记录身份排列的索引。原时钟和 Server 落库时钟明确区分，旧行缺时钟时保留空值并以持久身份稳定分页。每次读取先在各子树成员的索引取一页候选，再归并；关联外部事实先于业务入队时各自保留游标。未变的探活与轮询不创建动态。Run 只投影业务字段，工作区准备错误取诊断类别。 [来源和历史边界](plans/issue-activity.md)
 
-迁移 98 按原生 thread 保存主 Router 的 SHA-256 兼容指纹和会话目录身份。旧 thread 在首次新输入时切换；已运行的 attempt 仍按原 thread、turn 和本机停妥证据对账。历史绑定保留供恢复查证。 [主 Chat 接续](chat-routing.md#router-输入的恢复边界)
+迁移 99 按原生 thread 保存主 Router 的 SHA-256 兼容指纹和会话目录身份。旧 thread 在首次新输入时切换；已运行的 attempt 仍按原 thread、turn 和本机停妥证据对账。历史绑定保留供恢复查证。 [主 Chat 接续](chat-routing.md#router-输入的恢复边界)
+
+迁移 100 为受限后台 Router 单独保存当前 thread 指针。普通主 Chat 在后台发布回合完成后仍可续接自己的原生 thread，两者的 attempt 和回执均保留原身份。
 
 ## Server SQLite 启动基线
 
