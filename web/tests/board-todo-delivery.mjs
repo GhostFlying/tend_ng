@@ -25,7 +25,7 @@ try {
     await row.getByRole("button", { name: "预览与转交" }).click();
     await dialog.getByText(text, { exact: true }).waitFor();
   }
-  await preview("核对样例数据的来源");
+  await preview("核对样例数据的来源并交付调查报告");
   if (process.env.TEND_SCREENSHOTS)
     await page.screenshot({
       path: join(process.env.TEND_SCREENSHOTS, "todo-preview.png"),
@@ -34,7 +34,7 @@ try {
   assert.deepEqual(posts, []);
   for (const [text, mode] of [
     ["把三个阶段整理为 Markdown 列表", "sync"],
-    ["核对样例数据的来源", "work"],
+    ["核对样例数据的来源并交付调查报告", "work"],
     ["Add an export button in example. Compare against fixture.ext.", "work"],
     ["把三个阶段整理为 Markdown 列表", "work"],
   ]) {

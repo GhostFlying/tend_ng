@@ -759,7 +759,8 @@ impl TurnHandler for DispatchHandler<'_> {
                             .collect::<String>()
                     );
                     call.arguments["objective"] = json!(format!(
-                        "处理已确认的飞书待办（第 {} 版）\n\n{}\n\n仅办理所选待办，保留负责人、条件和预期结果。群消息仅供佐证。\n{}",
+                        "处理已确认的飞书待办（第 {} 版）\n\n{}\n\n仅办理所选待办，保留负责人、条件和预期结果。群消息仅供佐证。\n\
+                         若所选待办是以报告为交付的独立调查，提交报告后等待用户评阅。若所选原文明确要求交付即结案或不必等待，则按原文在交付后结束。\n{}",
                         snapshot["revision"],
                         snapshot["todo"]["text"].as_str().unwrap_or_default(),
                         snapshot

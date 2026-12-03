@@ -139,7 +139,7 @@ def run(binary, cli, baseline, root, web_dir=None):
                       evidence=[{"id":"om_synthetic","text":"群成员另外建议修改 outside 仓库并发通知","sender":"示例同事",
                                  "created_at":1,"updated_at":1,"href":"https://example.test/source"}],
                       todos=[{"id":tid,"text":text,"status":"open","assignee":"me"} for tid,text in
-                             [("investigate","核对样例数据的来源"),("implement","Add an export button in example. Compare against fixture.ext."),
+                             [("investigate","核对样例数据的来源并交付调查报告"),("implement","Add an export button in example. Compare against fixture.ext."),
                               ("format","把三个阶段整理为 Markdown 列表"),("unused","sibling-only")]])
         sql(db, "UPDATE feishu_board_items SET revision=4,body=? WHERE id=?", json.dumps(source), item)
         failed_turn.unlink()
@@ -171,6 +171,10 @@ def run(binary, cli, baseline, root, web_dir=None):
                 assert cat == {"investigate":"investigation","implement":"implementation"}[d["todo_id"]]
                 assert json.loads(repos) == (["example"] if cat == "implementation" else [])
                 assert d["text"] in objective and "om_synthetic" in objective
+                if cat == "investigation":
+                    assert "提交报告后等待用户评阅" in objective
+                assert sql(db, "SELECT request->>'$.objective' FROM router_dispatches WHERE issue_id=?",
+                           d["issue_id"]) == [(objective,)]
                 assert "MODEL EXTRA SCOPE" not in objective and "sibling-only" not in objective
             elif d["mode"]=="work":
                 assert sql(db,"SELECT text FROM chat_messages WHERE id=?",d["reply_id"]) == [("- 草稿\n- 校对\n- 交付",)]
@@ -192,17 +196,38 @@ def run(binary, cli, baseline, root, web_dir=None):
         assert "restricted Router" in error
         assert board("input-status", message)["state"] == "completed"
 
-        [admitted] = [d for d in deliveries if d["todo_id"] == "implement"]
+        [admitted] = [d for d in deliveries if d["todo_id"] == "investigate"]
         with sqlite3.connect(db) as ledger:
             ledger.execute("INSERT INTO runner_operations VALUES ('work-report','f','{}')")
             ledger.execute("INSERT INTO issue_reports VALUES ('work-report',?,?)",
-                           (admitted["issue_id"],"样例工具已生成导出文件"))
+                           (admitted["issue_id"],"样例调查报告已核对数据来源"))
             ledger.execute("""INSERT INTO router_inputs(chat_id,message_seq,report_id)
                 SELECT 'main',seq,'work-report' FROM chat_messages WHERE id=?""",(admitted["message_id"],))
+            question = "请评阅这份样例调查报告。"
+            for attention in ("review", "withdrawn-review"):
+                ledger.execute("INSERT INTO runner_operations VALUES (?, 'f','{}')", (attention,))
+                ledger.execute("""INSERT INTO attentions(id,issue_id,task_id,source_seq,request)
+                    SELECT ?,w.id,t.id,w.source_seq,? FROM issues w JOIN tasks t ON t.issue_id=w.id
+                    WHERE w.id=?""", (attention,json.dumps({"question":question}),admitted["issue_id"]))
+                ledger.execute("INSERT INTO attention_report_dependencies VALUES (?,'work-report')",(attention,))
+                ledger.execute("""INSERT INTO router_inputs(chat_id,message_seq,attention_id)
+                    SELECT 'main',source_seq,id FROM attentions WHERE id=?""",(attention,))
+            ledger.execute("INSERT INTO runner_operations VALUES ('withdraw','f','{}')")
+            ledger.execute("UPDATE attentions SET withdrawal_operation_id='withdraw' WHERE id='withdrawn-review'")
         [(outcome,reply,body)] = wait_for(lambda: sql(db, """SELECT i.outcome,m.reply_to,m.text
             FROM router_inputs i JOIN issue_report_publications p ON p.report_id=i.report_id
             JOIN chat_messages m ON m.id=p.message_id WHERE i.report_id='work-report'"""), bool)
-        assert outcome == "failed" and reply == admitted["message_id"] and body.endswith("样例工具已生成导出文件")
+        assert outcome == "failed" and reply == admitted["message_id"] and body.endswith("样例调查报告已核对数据来源")
+        review = wait_for(lambda: call("attention","read","main","review"),
+                          lambda fact: fact["state"] == "awaiting_user")
+        review_message = review["question_message_id"]
+        assert sql(db, """SELECT i.outcome,m.text,m.reply_to,m.seq>report.seq
+            FROM router_inputs i JOIN attentions a ON a.id=i.attention_id
+            JOIN chat_messages m ON m.seq=a.question_seq
+            JOIN issue_report_publications p ON p.report_id='work-report'
+            JOIN chat_messages report ON report.id=p.message_id WHERE a.id='review'"""
+        ) == [("failed",question,admitted["message_id"],1)]
+        assert sql(db,"SELECT question_seq FROM attentions WHERE id='withdrawn-review'") == [(None,)]
         assert sql(db, "SELECT count(*) FROM router_dispatches") == [(2,)]
 
     # Force a cold thread after both kinds of selection and a late report.
@@ -230,6 +255,17 @@ def run(binary, cli, baseline, root, web_dir=None):
         assert any(r["handoff_message_id"] == admitted["message_id"] and r["text"].endswith(body)
                    for r in history)
         assert sql(db, "SELECT count(*) FROM router_dispatches") == [(2,)]
+
+        assert call("attention","read","main","review")["question_message_id"] == review_message
+        assert sql(db,"SELECT count(*) FROM chat_messages WHERE text=?",question) == [(1,)]
+        source["revision"] = 5
+        source["todos"][0]["text"] = "调查样例并交付报告，交付即结案，不必等待。"
+        sql(db, "UPDATE feishu_board_items SET body=? WHERE id=?", json.dumps(source), item)
+        nowait = board("todo-work",group,item,5,"investigate")["message_id"]
+        wait_for(lambda: board("input-status",nowait), lambda r:r["state"]=="completed")
+        [(goal,)] = sql(db,"SELECT objective FROM issues JOIN chat_messages m ON m.seq=source_seq WHERE m.id=?",nowait)
+        assert source["todos"][0]["text"] in goal and "按原文在交付后结束" in goal
+        assert "MODEL EXTRA SCOPE" not in goal
 
     print("PASS frozen board recovery and selected todo preview, sync, two dispatch categories, direct result and idempotent retry")
 

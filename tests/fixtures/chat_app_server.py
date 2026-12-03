@@ -381,7 +381,8 @@ for line in sys.stdin:
                 assert not routing_only and "Tend selected todo:" in context
                 line = next(line for line in context.splitlines() if line.startswith("Tend selected todo:"))
                 selection = json.loads(context.split(line + "\n", 1)[1].splitlines()[0])
-                assert selection["revision"] == 4 and selection["todo"]["text"] in text
+                expected_revision = 5 if "交付即结案" in selection["todo"]["text"] else 4
+                assert selection["revision"] == expected_revision and selection["todo"]["text"] in text
                 assert "sibling-only" not in json.dumps(selection)
                 assert selection["reference"]["evidence"][0]["id"] == "om_synthetic"
                 case = {"selected": selection}
