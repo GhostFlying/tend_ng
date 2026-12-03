@@ -203,16 +203,16 @@ def exercise(binary, screenshots):
             print(f"2000 old messages and lifecycle rows paged in {time.monotonic()-start:.2f}s",flush=True)
             facts=events(250)
             assert any(f.get("reason")=="用户要求结束每小时复查。" for f in facts)
-            assert any(f["type"]=="control_result" and f["state"]=="stopped" for f in facts)
-            assert sum(f["type"]=="rename" for f in facts)==1
+            assert any(f.get("type")=="control_result" and f["state"]=="stopped" for f in facts)
+            assert sum(f.get("type")=="rename" for f in facts)==1
             facts=events(278)
-            assert {(f["sha"],f["mode"]) for f in facts if f["type"]=="watch"}=={(SHA_WAIT,"wait"),(SHA_REQUIRED,"required")}
-            assert {(f["sha"],f["run"]) for f in facts if f["type"]=="received"}=={(SHA_REQUIRED,"ci-run-0"),(SHA_WAIT,"ci-run-1")}
-            assert all(f.get("watch_anchor") and f.get("original_anchor") for f in facts if f["type"]=="received")
+            assert {(f["sha"],f["mode"]) for f in facts if f.get("type")=="watch"}=={(SHA_WAIT,"wait"),(SHA_REQUIRED,"required")}
+            assert {(f["sha"],f["run"]) for f in facts if f.get("type")=="received"}=={(SHA_REQUIRED,"ci-run-0"),(SHA_WAIT,"ci-run-1")}
+            assert all(f.get("watch_anchor") and f.get("original_anchor") for f in facts if f.get("type")=="received")
             facts=events(301)
-            assert any(f["type"]=="received" and f.get("route")=="main-route" and f["watch"]=="routed-watch" and f.get("watch_anchor") for f in facts)
-            assert {f["type"] for f in facts if f.get("batch")=="external-batch"}=={"router_queue","router_handoff"}
-            assert {f["state"] for f in facts if f["type"]=="steer_result" and f["original_anchor"]}=={"delivered","undelivered","unknown","queued"}
+            assert any(f.get("type")=="received" and f.get("route")=="main-route" and f["watch"]=="routed-watch" and f.get("watch_anchor") for f in facts)
+            assert {f.get("type") for f in facts if f.get("batch")=="external-batch"}=={"router_queue","router_handoff"}
+            assert {f["state"] for f in facts if f.get("type")=="steer_result" and f["original_anchor"]}=={"delivered","undelivered","unknown","queued"}
             comments=[r for r in rows(92) if r["event"] and r["event"]["kind"]=="codebase_review_comment"]
             assert len(comments)==6
             assert sum(any(x["state"]=="received" for x in r["receipts"]["receipts"]) for r in comments)==3
