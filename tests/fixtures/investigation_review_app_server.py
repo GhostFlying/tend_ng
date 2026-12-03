@@ -21,7 +21,7 @@ EARLY = "调查覆盖了哪些记录？"
 EARLY_ANSWER = "手头有录屏 A 和一份时钟记录。"
 GROUP = "核对录屏里的校时依据，并等我评阅。"
 SHORT_BODY = "未确认。"
-SHORT_ANSWER = "iOS 样本未确认。Android 已确认。"
+SHORT_ANSWER = "iOS 样本未确认。Android 已确认。\n\niOS 的原始日志如下。\n\n```text\n未确认。\n```"
 GROUP_QUERY = "可以在这里说明校时依据吗？"
 GROUP_ANSWER = "校时依据是录屏内的同一帧标记。"
 DOCUMENT = "请单独给我一份可归档的文档。"
@@ -113,7 +113,7 @@ def owner(assignment):
     elif goal == GROUP:
         if inputs and inputs[0]["kind"] == "issue_message":
             assert inputs[0]["message"]["text"] == QUERY
-            native_final(SHORT_ANSWER)
+            native_final(SHORT_BODY + "\n\n" + SHORT_ANSWER)
         elif inputs:
             [decision] = inputs
             assert decision["attention_id"] == receipt("group-review.json")["id"] and decision["answer"] == GROUP_QUERY

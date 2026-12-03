@@ -167,34 +167,75 @@ pub fn remove_conclusion_echo(text: &mut String, body: &str) {
     if body.is_empty() || !text.contains(body) {
         return;
     }
+    use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
+
+    // Offsets refer to the original Markdown. Only whole top-level blocks
+    // may be removed. In particular, the bytes inside a fenced log, quoted
+    // message, list item or multiline paragraph belong to that evidence.
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut blocks = Vec::new();
+    let mut depth = 0;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        if matches!(event, Event::End(_)) {
+            depth -= 1;
+            continue;
+        }
+        if depth == 0 {
+            let end = range.start + text[range.clone()].trim_end().len();
+            // The parser may exclude indentation from a code block's start.
+            let indented = matches!(event, Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)));
+            let paragraph = matches!(event, Event::Start(Tag::Paragraph));
+            blocks.push((range.start..end, paragraph, indented));
+        }
+        if matches!(event, Event::Start(_)) {
+            depth += 1;
+        }
+    }
     let mut result = String::new();
     let mut copied = 0;
     for (start, _) in text.match_indices(body) {
         let end = start + body.len();
-        let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
-        let prefix = text[line_start..start].trim();
-        let suffix = text[end..].split('\n').next().unwrap_or_default().trim();
-        // A subject such as "iOS 样本：" can change the meaning of even
-        // a verbatim quotation. Remove only a standalone block or its
-        // explicitly identified conclusion caption.
-        let caption = prefix
-            .trim_matches('*')
-            .trim_end_matches([':', '：'])
-            .trim_end();
-        let conclusion_heading = caption != prefix
-            && (matches!(caption, "结论" | "调查结论")
-                || caption.eq_ignore_ascii_case("conclusion")
-                || caption.eq_ignore_ascii_case("investigation conclusion"));
-        if !suffix.is_empty() || !(prefix.is_empty() || prefix == ">" || conclusion_heading) {
+        let first = blocks.partition_point(|(r, _, _)| r.end <= start);
+        let Some((range, paragraph, indented)) = blocks.get(first) else {
+            break;
+        };
+        if *indented
+            || start < range.start
+            || blocks
+                .binary_search_by_key(&end, |(r, _, _)| r.end)
+                .is_err()
+        {
             continue;
         }
-        result.push_str(&text[copied..line_start]);
+        let prefix = &text[range.start..start];
+        if !prefix.is_empty() && !(*paragraph && conclusion_caption(prefix)) {
+            continue;
+        }
+        result.push_str(&text[copied..range.start]);
         copied = end;
     }
     if copied != 0 {
         result.push_str(&text[copied..]);
-        *text = result.trim().to_owned();
+        // Leading spaces can be the delimiter of an indented log.
+        *text = result.trim_matches(['\n', '\r']).to_owned();
+        if text.trim().is_empty() {
+            text.clear();
+        }
     }
+}
+
+fn conclusion_caption(prefix: &str) -> bool {
+    let prefix = prefix.trim();
+    let caption = prefix
+        .trim_matches('*')
+        .trim_end_matches([':', '：'])
+        .trim_end()
+        .trim_matches('*');
+    caption != prefix
+        && (matches!(caption, "结论" | "调查结论")
+            || caption.eq_ignore_ascii_case("conclusion")
+            || caption.eq_ignore_ascii_case("investigation conclusion"))
 }
 
 #[test]
@@ -215,6 +256,17 @@ fn conclusion_echo_preserves_the_followup_answer() {
             "调查结论：未确认。\n\niOS 样本未确认。Android 已确认。",
             "iOS 样本未确认。Android 已确认。",
         ),
+        (
+            "未确认。",
+            "调查结论：未确认。\n\n~~~text\n未确认。\n~~~\n\n> 未确认。\n\n    未确认。\n\n- 未确认。",
+            "~~~text\n未确认。\n~~~\n\n> 未确认。\n\n    未确认。\n\n- 未确认。",
+        ),
+        (
+            "First.\n\nSecond.",
+            "First.\n\nSecond.\n\nAnswer.",
+            "Answer.",
+        ),
+        ("未确认。", "未确认。\n\n    未确认。", "    未确认。"),
         ("未确认。", "iOS 样本：未确认。", "iOS 样本：未确认。"),
         (
             "1.0",
