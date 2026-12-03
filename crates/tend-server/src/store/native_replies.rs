@@ -264,7 +264,7 @@ mod tests {
     use std::path::Path;
 
     fn fixture() -> Result<Store> {
-        let store = Store::initialize(Path::new(":memory:"))?;
+        let store = Store::test_fixture(Path::new(":memory:"))?;
         let db = &store.db;
         db.execute_batch(r#"
             INSERT INTO chat_messages(id, chat_id, text) VALUES('source','main','Synthetic request');

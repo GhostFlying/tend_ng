@@ -46,6 +46,8 @@ mod run;
 mod runner;
 mod short_numbers;
 mod tend_review;
+#[cfg(test)]
+mod test_fixture;
 mod timer;
 mod timing;
 mod token_usage;
@@ -622,10 +624,14 @@ impl Store {
 
     pub fn open(path: &Path) -> Result<Self> {
         let store = Self::connect(path)?;
-        issue_deliveries::initialize(&store.db, false)?;
-        activity::initialize(&store.db, false)?;
-        board::install_tracking(&store.db)?;
+        store.install_connection_tracking()?;
         Ok(store)
+    }
+
+    fn install_connection_tracking(&self) -> Result<()> {
+        issue_deliveries::initialize(&self.db, false)?;
+        activity::initialize(&self.db, false)?;
+        board::install_tracking(&self.db)
     }
 
     fn connect(path: &Path) -> Result<Self> {

@@ -404,7 +404,7 @@ mod tests {
     fn board_actions_freeze_only_the_selected_revision_and_retry_the_original_delivery()
     -> Result<()> {
         let dir = crate::store::feishu_usage::tests::TempDir::new()?;
-        let mut store = Store::initialize(&dir.0.join("board-actions.db"))?;
+        let mut store = Store::test_fixture(&dir.0.join("board-actions.db"))?;
         let owner = "ou_fixture";
         let group = "oc_team";
         let item = "device-limit";

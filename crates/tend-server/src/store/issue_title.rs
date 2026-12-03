@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn late_predecessor_receipt_cannot_rename_after_successor_claim() -> Result<()> {
-        let mut store = Store::initialize(Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
         store.db.execute_batch(
             "INSERT INTO chat_messages (id, chat_id, text) VALUES ('source', 'main', 'Fixture');
              INSERT INTO issues (id, source_seq, title, objective)
@@ -311,7 +311,7 @@ mod tests {
 
     #[test]
     fn message_pages_carry_the_same_bounded_visible_title_facts() -> Result<()> {
-        let mut store = Store::initialize(Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
         store.db.execute_batch(
             "INSERT INTO chat_messages (seq, id, chat_id, text, created_at)
                 VALUES (1, 'source', 'main', 'Fixture', 1000);

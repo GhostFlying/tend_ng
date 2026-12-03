@@ -322,7 +322,7 @@ mod ordering_tests {
 
     #[test]
     fn explicit_barrier_keeps_external_and_child_acceptance_order() -> Result<()> {
-        let store = Store::initialize(Path::new(":memory:"))?;
+        let store = Store::test_fixture(Path::new(":memory:"))?;
         let db = &store.db;
         db.execute_batch(
             "INSERT INTO chat_messages (id, chat_id, text) VALUES ('source', 'main', 'Fixture');

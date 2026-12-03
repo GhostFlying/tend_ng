@@ -117,7 +117,7 @@ pub(super) fn view(store: &Store, id: &str) -> Result<Value> {
 #[test]
 fn terminal_scan_waits_for_supported_reader_without_blocking_explicit_jobs() -> Result<()> {
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "root", None)?;
     assignment(&store.db, "work", "root", "runner")?;
@@ -166,7 +166,7 @@ fn terminal_scan_waits_for_supported_reader_without_blocking_explicit_jobs() -> 
 #[test]
 fn model_evidence_enriches_and_retracts_without_quarantining_valid_counts() -> Result<()> {
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "root", None)?;
     issue(&store.db, "child", Some("root"))?;
@@ -301,7 +301,7 @@ fn upgrades_existing_selected_models_and_merges_exact_catalog_aliases() -> Resul
 #[test]
 fn retains_zero_and_provable_long_rate_in_rebuild() -> Result<()> {
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "root", None)?;
     assignment(&store.db, "job", "root", "runner")?;
@@ -340,7 +340,7 @@ fn retains_zero_and_provable_long_rate_in_rebuild() -> Result<()> {
 #[test]
 fn verifies_original_identity_and_counts_each_run_once_even_when_batches_reorder() -> Result<()> {
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "root", None)?;
     issue(&store.db, "child", Some("root"))?;
@@ -754,7 +754,7 @@ fn backfill_count_policy_preserves_the_verified_time_and_owner() -> Result<()> {
     let time = RequestOccurrence::response(1_767_323_045_000, true);
     for live_first in [true, false] {
         let fixture = Fixture::new()?;
-        let mut store = Store::initialize(&fixture.file())?;
+        let mut store = Store::test_fixture(&fixture.file())?;
         base(&store.db)?;
         issue(&store.db, "root", None)?;
         assignment(&store.db, "job", "root", "runner")?;
@@ -842,7 +842,7 @@ fn conflicting_live_counts_keep_the_same_date_in_both_orders() -> Result<()> {
     for history_first in [true, false] {
         for dated_first in [false, true] {
             let fixture = Fixture::new()?;
-            let mut store = Store::initialize(&fixture.file())?;
+            let mut store = Store::test_fixture(&fixture.file())?;
             base(&store.db)?;
             issue(&store.db, "root", None)?;
             assignment(&store.db, "job", "root", "runner")?;
@@ -920,7 +920,7 @@ fn backfill_legacy_and_time_bound_pages_cannot_change_modes_mid_scan() -> Result
     use protocol::{RequestOccurrence, TokenBackfillContent::Records, TokenUsageScope::All};
     for initial_digest in [None, Some("1".repeat(64))] {
         let fixture = Fixture::new()?;
-        let mut store = Store::initialize(&fixture.file())?;
+        let mut store = Store::test_fixture(&fixture.file())?;
         base(&store.db)?;
         issue(&store.db, "root", None)?;
         assignment(&store.db, "job", "root", "runner")?;
@@ -982,7 +982,7 @@ fn backfill_legacy_and_time_bound_pages_cannot_change_modes_mid_scan() -> Result
 fn new_native_backfill_repairs_legacy_placeholders_but_keeps_real_conflicts() -> Result<()> {
     use protocol::{TokenBackfillContent, TokenConflictPolicy::Quarantine, TokenUsageScope::All};
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "root", None)?;
     assignment(&store.db, "job", "root", "runner")?;
@@ -1073,7 +1073,7 @@ fn explicit_cache_miss_enriches_legacy_backfill_without_erasing_or_ignoring_conf
 {
     use protocol::{TokenBackfillContent, TokenConflictPolicy::Quarantine, TokenUsageScope::All};
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "root", None)?;
     assignment(&store.db, "job", "root", "runner")?;
@@ -1117,7 +1117,7 @@ fn explicit_cache_miss_enriches_legacy_backfill_without_erasing_or_ignoring_conf
 #[test]
 fn runner_replay_with_an_exact_catalog_alias_keeps_the_request_price() -> Result<()> {
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "root", None)?;
     assignment(&store.db, "job", "root", "runner")?;
@@ -1158,7 +1158,7 @@ fn native_recheck_does_not_hide_a_conflicting_live_actual_model() -> Result<()> 
         [2, 1, 0],
     ] {
         let fixture = Fixture::new()?;
-        let mut store = Store::initialize(&fixture.file())?;
+        let mut store = Store::test_fixture(&fixture.file())?;
         base(&store.db)?;
         issue(&store.db, "root", None)?;
         assignment(&store.db, "job", "root", "runner")?;
@@ -1265,7 +1265,7 @@ fn backfill_uses_original_run_and_retired_same_host_reader_after_a_lost_page_rec
 {
     use protocol::{TokenConflictPolicy::*, TokenUsageScope::*};
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "root", None)?;
     assignment(&store.db, "original", "root", "runner")?;
@@ -1324,7 +1324,7 @@ fn backfill_uses_original_run_and_retired_same_host_reader_after_a_lost_page_rec
 fn backfill_conflict_choices_survive_live_interleaving_and_rebuild_from_requests() -> Result<()> {
     use protocol::{TokenConflictPolicy::*, TokenUsageScope::*};
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "root", None)?;
     issue(&store.db, "child", Some("root"))?;
@@ -1408,7 +1408,7 @@ fn backfill_gaps_and_ambiguous_native_keys_are_not_zero_or_destructive() -> Resu
         TokenBackfillContent, TokenConflictPolicy::*, TokenSourceGap::*, TokenUsageScope::*,
     };
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "legacy", None)?;
     assignment(&store.db, "task", "legacy", "runner")?;
@@ -1473,7 +1473,7 @@ fn changed_native_evidence_requires_an_explicit_decision_even_without_a_server_c
 {
     use protocol::{TokenConflictPolicy::*, TokenUsageScope::*};
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "root", None)?;
     assignment(&store.db, "task", "root", "runner")?;
@@ -1511,7 +1511,7 @@ fn late_duplicate_started_retracts_only_backfill_before_during_and_after_scan() 
     use protocol::{TokenConflictPolicy::*, TokenUsageScope::*};
     for when in ["same_sync", "between_pages", "after_completion"] {
         let fixture = Fixture::new()?;
-        let mut store = Store::initialize(&fixture.file())?;
+        let mut store = Store::test_fixture(&fixture.file())?;
         base(&store.db)?;
         issue(&store.db, "a", None)?;
         issue(&store.db, "b", Some("a"))?;
@@ -1578,7 +1578,7 @@ fn complementary_live_fields_merge_only_when_every_known_value_agrees() -> Resul
     use protocol::{TokenBackfillContent, TokenConflictPolicy::*, TokenUsageScope::*};
     for before in [true, false] {
         let fixture = Fixture::new()?;
-        let mut store = Store::initialize(&fixture.file())?;
+        let mut store = Store::test_fixture(&fixture.file())?;
         base(&store.db)?;
         issue(&store.db, "root", None)?;
         assignment(&store.db, "task", "root", "runner")?;
@@ -1635,7 +1635,7 @@ fn revoked_rollout_only_keys_do_not_choose_the_first_verified_live_owner() -> Re
         for same_batch in [false, true] {
             for b_first in [false, true] {
                 let fixture = Fixture::new()?;
-                let mut store = Store::initialize(&fixture.file())?;
+                let mut store = Store::test_fixture(&fixture.file())?;
                 base(&store.db)?;
                 issue(&store.db, "left", None)?;
                 issue(&store.db, "right", Some("left"))?;
@@ -1699,7 +1699,7 @@ fn legacy_root_page_is_partial_and_child_audit_uses_native_keys() -> Result<()> 
         TokenUsageScope::All,
     };
     let fixture = Fixture::new()?;
-    let mut store = Store::initialize(&fixture.file())?;
+    let mut store = Store::test_fixture(&fixture.file())?;
     base(&store.db)?;
     issue(&store.db, "issue", None)?;
     assignment(&store.db, "task", "issue", "runner")?;
@@ -1845,7 +1845,7 @@ fn verified_ingress_normalizes_legacy_defaults_before_and_after_backfill() -> Re
     use protocol::{TokenConflictPolicy::Quarantine, TokenUsageScope::All};
     for scan_first in [false, true] {
         let fixture = Fixture::new()?;
-        let mut store = Store::initialize(&fixture.file())?;
+        let mut store = Store::test_fixture(&fixture.file())?;
         base(&store.db)?;
         issue(&store.db, "issue", None)?;
         assignment(&store.db, "task", "issue", "runner")?;

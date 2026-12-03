@@ -8,7 +8,7 @@ use rusqlite::TransactionBehavior::Immediate;
 use std::path::Path;
 
 fn fixture() -> Result<Store> {
-    let store = Store::initialize(Path::new(":memory:"))?;
+    let store = Store::test_fixture(Path::new(":memory:"))?;
     store.db.execute_batch(
         "INSERT INTO chat_messages (seq, id, chat_id, text) VALUES
           (1, 'source', 'main', 'Fixture'), (2, 'other', 'other', 'Fixture');

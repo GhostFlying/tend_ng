@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn timeline_receipts_search_the_pending_index_by_source_issue() -> Result<()> {
-        let store = super::super::Store::initialize(std::path::Path::new(":memory:"))?;
+        let store = super::super::Store::test_fixture(std::path::Path::new(":memory:"))?;
         let mut query = store
             .db
             .prepare(&format!("EXPLAIN QUERY PLAN {}", receipt_query()))?;

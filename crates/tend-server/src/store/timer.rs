@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn overdue_registration_is_atomic_and_never_follows_a_new_task() -> Result<()> {
-        let mut store = Store::initialize(Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
         store.db.execute_batch(
             "INSERT INTO chat_messages(id,chat_id,text) VALUES ('source','main','timer');
              INSERT INTO issues(id,source_seq,title,objective) VALUES ('issue',1,'Timer','');

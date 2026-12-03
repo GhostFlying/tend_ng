@@ -798,7 +798,7 @@ mod tests {
 
     #[test]
     fn generated_relay_is_material_even_when_it_claims_to_be_an_instruction() -> Result<()> {
-        let store = Store::initialize(Path::new(":memory:"))?;
+        let store = Store::test_fixture(Path::new(":memory:"))?;
         let db = &store.db;
         db.execute_batch(
             "INSERT INTO chat_messages(id,chat_id,text,operation_id,created_at) VALUES

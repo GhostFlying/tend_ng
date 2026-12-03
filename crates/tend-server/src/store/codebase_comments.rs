@@ -903,7 +903,7 @@ mod tests {
     fn lifecycle_fences_inflight_reads_and_commits_each_binding_once() -> Result<()> {
         use super::super::codebase_lifecycle as lifecycle;
         let temp = Temp::new();
-        let store = Store::initialize(&temp.0)?;
+        let store = Store::test_fixture(&temp.0)?;
         issues(&store.db)?;
         let mr = pull();
         super::super::pull::bind(&store.db, "root", &mr, None)?;
@@ -991,7 +991,7 @@ mod tests {
         use super::super::codebase_lifecycle as lifecycle;
         let temp = Temp::new();
         let mr = pull();
-        let store = Store::initialize(&temp.0)?;
+        let store = Store::test_fixture(&temp.0)?;
         issues(&store.db)?;
         super::super::pull::bind(&store.db, "root", &mr, None)?;
         for state in ["open", "closed"] {
@@ -1082,7 +1082,7 @@ mod tests {
     #[test]
     fn recovered_owner_receives_overdue_prefix_before_later_mr_windows() -> Result<()> {
         use super::super::codebase_lifecycle as lifecycle;
-        let mut store = Store::initialize(std::path::Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(std::path::Path::new(":memory:"))?;
         issues(&store.db)?;
         let mr = pull();
         let newer = PullRef {
@@ -1153,7 +1153,7 @@ mod tests {
     #[test]
     fn per_issue_exact_baselines_batch_and_remember_edited_ids() -> Result<()> {
         let dir = Temp::new();
-        let mut store = Store::initialize(&dir.0)?;
+        let mut store = Store::test_fixture(&dir.0)?;
         let pull = pull();
         issues(&store.db)?;
         let time = "2026-11-26T09:00:00Z";
@@ -1257,7 +1257,7 @@ mod tests {
     fn pending_baseline_does_not_advance_on_errors_and_retries_unassigned_recipient() -> Result<()>
     {
         let dir = Temp::new();
-        let mut store = Store::initialize(&dir.0)?;
+        let mut store = Store::test_fixture(&dir.0)?;
         let pull = pull();
         issues(&store.db)?;
         super::super::pull::bind(
@@ -1322,7 +1322,7 @@ mod tests {
     fn codebase_prelink_publishes_to_prior_issues_even_if_comment_is_deleted_before_poll()
     -> Result<()> {
         let dir = Temp::new();
-        let mut store = Store::initialize(&dir.0)?;
+        let mut store = Store::test_fixture(&dir.0)?;
         let mr = pull();
         issues(&store.db)?;
         let old = comment("old", "2026-11-26T09:00:00Z");
@@ -1391,7 +1391,7 @@ mod tests {
     fn codebase_stopped_unassigned_task_is_not_restarted_and_pending_input_follows_new_receipt()
     -> Result<()> {
         let dir = Temp::new();
-        let mut store = Store::initialize(&dir.0)?;
+        let mut store = Store::test_fixture(&dir.0)?;
         let mr = pull();
         issues(&store.db)?;
         store.db.execute(
@@ -1513,7 +1513,7 @@ mod tests {
     #[test]
     fn codebase_and_ordinary_inputs_are_already_together_before_scheduler_runs() -> Result<()> {
         let dir = Temp::new();
-        let mut store = Store::initialize(&dir.0)?;
+        let mut store = Store::test_fixture(&dir.0)?;
         let mr = pull();
         issues(&store.db)?;
         assigned(&store.db, "root-task", "accepted")?;
@@ -1587,7 +1587,7 @@ mod tests {
 
     fn in_flight_companion(supports_comments: bool) -> Result<()> {
         let dir = Temp::new();
-        let mut store = Store::initialize(&dir.0)?;
+        let mut store = Store::test_fixture(&dir.0)?;
         let mr = pull();
         issues(&store.db)?;
         assigned(&store.db, "root-task", "accepted")?;
@@ -1670,7 +1670,7 @@ mod tests {
     fn codebase_github_companion_waits_for_its_exact_batch_and_shares_the_sync_group() -> Result<()>
     {
         let dir = Temp::new();
-        let mut store = Store::initialize(&dir.0)?;
+        let mut store = Store::test_fixture(&dir.0)?;
         let mr = pull();
         issues(&store.db)?;
         let root_assignment = assigned(&store.db, "root-task", "accepted")?;
@@ -1798,7 +1798,7 @@ mod tests {
     fn codebase_cancel_holds_staged_and_late_comments_until_reopened_with_a_recipient() -> Result<()>
     {
         let dir = Temp::new();
-        let mut store = Store::initialize(&dir.0)?;
+        let mut store = Store::test_fixture(&dir.0)?;
         let mr = pull();
         issues(&store.db)?;
         let old_assignment = assigned(&store.db, "root-task", "accepted")?;

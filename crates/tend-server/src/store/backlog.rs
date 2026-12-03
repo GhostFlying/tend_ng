@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn queued_subtree_revokes_undelivered_assignment_and_does_not_replay_admission() -> Result<()> {
-        let mut store = Store::initialize(Path::new(":memory:"))?;
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
         store.db.execute_batch(
             "INSERT INTO chat_messages (id, chat_id, text) VALUES ('source', 'main', 'Fixture');
              INSERT INTO router_inputs (seq, message_seq, chat_id) VALUES (1, 1, 'main');

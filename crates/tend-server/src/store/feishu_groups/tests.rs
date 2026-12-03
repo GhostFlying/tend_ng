@@ -2,7 +2,7 @@ use super::*;
 use std::path::Path;
 
 fn setup() -> Result<(Store, Binding)> {
-    let mut store = Store::initialize(Path::new(":memory:"))?;
+    let mut store = Store::test_fixture(Path::new(":memory:"))?;
     store.configure_issue_groups(true)?;
     store.db.execute_batch(r#"
         INSERT INTO chat_messages(seq,id,chat_id,text) VALUES(1,'origin','main','Fixture'),(2,'question','main','Proceed?');
