@@ -76,12 +76,12 @@ try {
     await route.continue();
   });
   await input.press("Enter");
-  await page.getByText(/无法确认收件/).waitFor();
+  await page.getByText(/暂未确认送达，可重试/).waitFor();
   await page.reload();
   await page.getByText("回复：" + question, { exact: true }).waitFor();
   assert.equal(await input.inputValue(), answer);
   await page.getByRole("button", { name: "发送", exact: true }).click();
-  await post.getByText("Agent 已接续").waitFor();
+  await post.getByText("Agent 已继续处理").waitFor();
   assert.equal(
     await post.getByRole("button", { name: "回复", exact: true }).count(),
     0,
@@ -100,7 +100,7 @@ try {
   assert.deepEqual(desktop.errors, []);
 
   const mobile = await connect({ width: 390, height: 844 });
-  await mobile.page.getByText("Agent 已接续").waitFor();
+  await mobile.page.getByText("Agent 已继续处理").waitFor();
   assert.equal(
     await mobile.page.evaluate(() => document.documentElement.scrollWidth),
     390,

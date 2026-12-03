@@ -39,15 +39,15 @@ try {
     assert.equal(await summaries.count(), 6);
     for (const name of [
       "Issue Agent",
-      "主 Chat Router",
+      "主对话 Router",
       "讨论回复",
       "讨论转交总结",
-      "隔离转交接收",
+      "讨论转交接收",
       "飞书研判",
     ]) {
       await summaries.getByText(name, { exact: true }).waitFor();
     }
-    const router = summaries.filter({ hasText: "主 Chat Router" });
+    const router = summaries.filter({ hasText: "主对话 Router" });
     await router.getByText("<$0.1", { exact: true }).waitFor();
     assert.equal(await router.getAttribute("aria-expanded"), "true");
     await sources.getByText("来源对账", { exact: true }).click();

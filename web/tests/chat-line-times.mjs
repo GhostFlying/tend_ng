@@ -1278,7 +1278,7 @@ async function verifyIssue(page, size) {
   }
 
   await page.getByText("回答此问题", { exact: true }).click();
-  await page.getByLabel("答复原文").fill("批准发布。");
+  await page.getByLabel("你的答复").fill("批准发布。");
   const answered = page.waitForResponse(
     (response) =>
       response.request().method() === "POST" &&

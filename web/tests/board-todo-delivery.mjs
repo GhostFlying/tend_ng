@@ -41,7 +41,7 @@ try {
     await preview(text);
     await dialog
       .getByRole("button", {
-        name: mode === "work" ? "转交主 Chat 并开始工作" : "仅同步这条待办",
+        name: mode === "work" ? "转交主对话并开始工作" : "仅同步这条待办",
       })
       .click();
     await dialog.waitFor({ state: "hidden" });
@@ -59,7 +59,7 @@ try {
     });
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 960 });
-    const button = card.getByRole("button", { name: "仅同步整项到主 Chat" });
+    const button = card.getByRole("button", { name: "仅同步整项到主对话" });
     // The fixture also exercises an older whole-item handoff on the card.
     const action = (await button.count())
       ? button

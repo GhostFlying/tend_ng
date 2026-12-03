@@ -152,7 +152,7 @@ try {
     assert.equal(await tree.locator(":scope > li").count(), 1);
     const header = page.locator(".ut-detail-title > span");
     const initial = await header.innerText();
-    const branch = button(`展开 #${root} 的子级`);
+    const branch = button(`加载子 Issue（#${root}）`);
     await page.route(
       (target) =>
         target.pathname === endpoint &&
@@ -171,13 +171,13 @@ try {
     assert.equal(queries.at(-1).range, "7d");
     await button(`展开 #${root} 模型明细`).click();
     const panel = page.getByRole("region", {
-      name: `#${root} 模型明细 · 含后代`,
+      name: `#${root} 模型明细 · 含全部子 Issue`,
     });
     await text("deepseek-v4.1-flash", panel).waitFor();
     await shot("issues");
-    await button("仅直属").click();
+    await button("仅本 Issue").click();
     const direct = page.getByRole("region", {
-      name: `#${root} 模型明细 · 直属`,
+      name: `#${root} 模型明细 · 仅本 Issue`,
     });
     await text("gpt-6.2-sol", direct).waitFor();
     assert.equal(await text("deepseek-v4.1-flash", direct).count(), 0);
@@ -223,7 +223,7 @@ try {
       "部分覆盖 · 已观测 2 / 3 个已开始 Run",
       issueLine(root),
     ).waitFor();
-    await button("仅直属").click();
+    await button("仅本 Issue").click();
     await text(
       "已观测全部 Run · 已观测 1 / 1 个已开始 Run",
       issueLine(root),

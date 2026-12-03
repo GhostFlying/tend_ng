@@ -124,7 +124,7 @@ try {
       0,
     );
     await directAstra.click();
-    await pane.getByRole("button", { name: "含所有后代" }).click();
+    await pane.getByRole("button", { name: "含全部子 Issue" }).click();
     await total.getByText("127,200", { exact: true }).waitFor();
     await models.getByText("deepseek-v4.1-flash", { exact: true }).waitFor();
     const childFlash = models
@@ -167,7 +167,7 @@ try {
         path: join(images, `hide-uncached-issue-${width}.png`),
       });
     }
-    await pane.getByRole("button", { name: "直属用量" }).click();
+    await pane.getByRole("button", { name: "仅本 Issue" }).click();
     await total.getByText("41,200", { exact: true }).waitFor();
     assert.equal(await rows.count(), 0);
 
@@ -183,7 +183,7 @@ try {
       }
       return route.continue();
     });
-    await pane.getByRole("button", { name: "含所有后代" }).click();
+    await pane.getByRole("button", { name: "含全部子 Issue" }).click();
     injectFailure = true;
     await pane.getByRole("button", { name: "更新用量" }).click();
     await pane

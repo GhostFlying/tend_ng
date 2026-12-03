@@ -10,14 +10,14 @@ const names: Record<string, string> = {
   transition: "状态变更",
   state_request: "Issue 操作",
   cq_progress: "CQ 节点进展",
-  stop_request: "请求停止 Task",
+  stop_request: "请求停止任务",
   control_result: "停止控制回执",
   run_start: "Run 已启动",
   run_stop: "Run 已结束",
-  received: "Agent 收件",
-  steer_result: "Steer 投递结果",
+  received: "Agent 已收到",
+  steer_result: "送入当前回合的结果",
   message_enqueued: "消息已投递到 Task 队列",
-  steer_received: "当前回合收件",
+  steer_received: "已送达当前回合",
   watch: "登记外部条件",
   withdraw: "撤回等待",
   match: "外部条件命中",
@@ -36,10 +36,10 @@ const names: Record<string, string> = {
   admission: "工作安排",
   group: "群关联操作",
   group_state: "群关联状态",
-  published: "报告送达原 Chat",
+  published: "报告送达原对话",
   revision: "修订报告",
-  decision_route: "Attention 转交原 Chat",
-  close_request: "Owner 请求结案",
+  decision_route: "Attention 转交原对话",
+  close_request: "负责人请求结案",
   observation: "独立 Agent 执行记录",
   lookup: "分支关联查询",
   task_phase: "Task 状态变更",
@@ -50,7 +50,7 @@ const names: Record<string, string> = {
   router_handoff: "外部事实转交 Router",
   router_queue: "已进入 Router 队列",
   group_delivery: "飞书群投递已确认",
-  pull_detail: "外部对象属性更新",
+  pull_detail: "PR / MR 信息更新",
   pull_snapshot: "外部对象快照",
 };
 const fields: Record<string, string> = {
@@ -160,12 +160,13 @@ export function IssueActivityRow({
   if (type === "transition" || type === "task_phase")
     heading = `${f.task ? "Task" : "Issue"} · ${label(f.previous)} → ${label(f.state)}`;
   if (type === "control_result" && f.state === "stopped")
-    heading = "Task 已确认停妥";
+    heading = "任务已停止";
   if (type === "run_stop") {
     if (f.thread && f.outcome === "failed") heading = "Run 启动失败";
     else heading = `Run 已结束 · ${label(f.outcome)}`;
   }
-  if (type === "steer_result") heading = `Steer · ${label(f.state)}`;
+  if (type === "steer_result")
+    heading = `送入当前回合 · ${f.state === "unknown" ? "送达未确认" : label(f.state)}`;
   if (type === "watch") heading = f.mode === "wait" ? "登记等待" : "登记订阅";
   const url =
     typeof f.url === "string" && /^https?:\/\//.test(f.url) ? f.url : undefined;

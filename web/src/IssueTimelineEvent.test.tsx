@@ -11,7 +11,7 @@ it("labels an unnamed historical dispatch as coming from the main session", () =
   const html = renderToStaticMarkup(
     <DispatchAuthor provenance={{ origin: "main_chat" }} />,
   );
-  expect(html).toBe('<span class="author">来自主会话</span>');
+  expect(html).toBe('<span class="author">来自主对话</span>');
 });
 
 it("displays only the stored name, with main-session provenance when applicable", () => {
@@ -24,7 +24,7 @@ it("displays only the stored name, with main-session provenance when applicable"
     />,
   );
   expect(main).toContain("Tend");
-  expect(main).toContain("来自主会话");
+  expect(main).toContain("来自主对话");
   expect(child).toBe('<span class="author">coordinator</span>');
 });
 

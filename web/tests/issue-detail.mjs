@@ -249,7 +249,7 @@ try {
     await view.getByRole("heading", { name: "待你决定" }).waitFor();
     assert.equal(
       await view
-        .getByRole("link", { name: "在原 Chat 处理" })
+        .getByRole("link", { name: "在原对话处理" })
         .getAttribute("href"),
       "/?chat=work#message-review-decision",
     );
@@ -260,7 +260,7 @@ try {
       ).length,
       0,
     );
-    await report.getByText("阅读 Markdown 原件", { exact: true }).click();
+    await report.getByText("展开预览", { exact: true }).click();
     await report
       .getByRole("heading", { name: "用量方案原件", exact: true })
       .waitFor();
@@ -310,7 +310,7 @@ try {
 
     const [download] = await Promise.all([
       page.waitForEvent("download"),
-      report.getByRole("button", { name: "打开原件（下载 HTML）" }).click(),
+      report.getByRole("button", { name: "下载 HTML" }).click(),
     ]);
     assert.equal(download.suggestedFilename(), "usage-design.html");
     assert.match(
@@ -322,7 +322,7 @@ try {
       "undefined",
     );
     const htmlSource = report.getByRole("link", {
-      name: "来源 #3 提交交互设计稿",
+      name: "查看来源 #3 提交交互设计稿",
     });
     assert.equal(await htmlSource.getAttribute("href"), "/issues/3");
     const provenance = htmlSource.locator("../..");
@@ -334,7 +334,7 @@ try {
       .getByRole("heading", { name: "#3 提交交互设计稿", exact: true })
       .waitFor();
     await view
-      .getByText("没有可追溯到原报告消息的交付。", { exact: false })
+      .getByText("暂无正式报告。下方查看留言和附件。", { exact: false })
       .waitFor();
     await page.goBack();
     const original = report.getByRole("link", { name: "查看原报告消息" });
@@ -390,7 +390,7 @@ try {
       "/?chat=work#message-review-request",
     );
     await row.getByRole("button", { name: "回复", exact: true }).click();
-    const input = page.getByLabel("发消息给 Issue Owner");
+    const input = page.getByLabel("发消息给负责人");
     assert.equal(
       await input.evaluate((node) => document.activeElement === node),
       true,

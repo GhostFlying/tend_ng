@@ -57,7 +57,7 @@ try {
         path: join(screenshots, `archive-approval-issue-${viewport.width}.png`),
       });
     }
-    await page.getByRole("link", { name: "查看原 Chat", exact: true }).click();
+    await page.getByRole("link", { name: "查看原对话", exact: true }).click();
     await page.getByText("此对话已归档", { exact: true }).waitFor();
     assert.equal(await page.locator(".composer").count(), 0);
     for (const action of actions) {

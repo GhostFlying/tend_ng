@@ -127,7 +127,7 @@ async function asterHistory(width) {
     const card = await checkPreview(
       page,
       "Aster",
-      "历史分配快照",
+      "当时分配的配置",
       "runner-aster-previous",
       "devbox-fixture",
       "investigation",
@@ -144,7 +144,7 @@ async function asterHistory(width) {
         node.ownerDocument.getElementById(node.getAttribute("aria-describedby"))
           .textContent,
     );
-    assert.match(description, /历史分配快照.*fixture-aster-original/);
+    assert.match(description, /当时分配的配置.*fixture-aster-original/);
     await card.hover();
     await page.waitForTimeout(180);
     assert.ok(await card.isVisible());
@@ -182,7 +182,7 @@ async function asterHistory(width) {
     const panel = await definition(page, width, "Aster");
     await facts(
       panel,
-      "来源分配快照",
+      "当时分配的配置",
       "runner-aster-previous",
       "fixture-aster-original",
     );
@@ -238,7 +238,7 @@ async function liveAsterHistory() {
   assert.equal(await note.getByRole("link", { name: "Aster" }).count(), 0);
   await checkPreview(
     page,
-    "历史分配快照",
+    "当时分配的配置",
     "runner-aster-previous",
     "fixture-aster-original",
     "未记录",
@@ -356,7 +356,7 @@ try {
         "Pine",
         "runner-devbox",
         "devbox-fixture",
-        "历史分配快照",
+        "当时分配的配置",
         "现行定义",
         "implementation",
         "implementation-economy",
@@ -436,7 +436,7 @@ try {
       ["question", "Elm"],
       ["system-note", "系统"],
       ["router-relay", "Router"],
-      ["dispatch-old", "来自主会话"],
+      ["dispatch-old", "来自主对话"],
     ]) {
       const row = page.locator(`#message-${id}`);
       await row.getByText(author, { exact: true }).waitFor();
@@ -529,7 +529,7 @@ try {
     );
     await facts(
       elm,
-      "来源分配快照",
+      "当时分配的配置",
       "review",
       "devbox-fixture",
       "runner-devbox",
@@ -568,7 +568,7 @@ try {
     );
     await facts(
       pine,
-      "来源分配快照",
+      "当时分配的配置",
       "implementation",
       "fixture-work-v1",
       "high",
@@ -611,8 +611,8 @@ try {
     // Clearing an invalid filter must not remove an independent source link.
     await page.waitForURL(staleLink);
     const stale = await definition(page, width, "Pine");
-    await stale.getByText("目录中已无这份 Agent 的现行定义。").waitFor();
-    await facts(stale, "来源分配快照", "runner-retired", "fixture-work-v1");
+    await stale.getByText("该 Agent 已从当前配置中移除").waitFor();
+    await facts(stale, "当时分配的配置", "runner-retired", "fixture-work-v1");
     assert.equal(
       await stale.getByRole("heading", { name: "现行定义" }).count(),
       0,

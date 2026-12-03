@@ -131,7 +131,7 @@ try {
     writeFileSync(hold, "");
     writeFileSync(fault, "");
     const handoff = page.getByRole("button", {
-      name: "转交主 Chat",
+      name: "转交主对话",
       exact: true,
     });
     await handoff.dblclick();
@@ -142,7 +142,7 @@ try {
     await page.reload();
     await page.getByText("正在生成摘要并转交…", { exact: true }).waitFor();
     rmSync(hold);
-    const error = page.getByText(/转交失败，未发送到主 Chat/);
+    const error = page.getByText(/转交失败，未发送到主对话/);
     await error.waitFor();
     assert.equal(mainCount(chat), 0);
     await shoot(page, `${name}-05-failed-retry`);
@@ -170,7 +170,7 @@ try {
     rmSync(fault);
     await page.getByRole("button", { name: "重试转交", exact: true }).click();
     const sent = page.getByRole("link", {
-      name: "查看主 Chat 消息 ↗",
+      name: "查看主对话消息 ↗",
       exact: true,
     });
     await sent.waitFor();
@@ -203,19 +203,19 @@ try {
       await page.waitForFunction(
         () =>
           ![...document.querySelectorAll("button")].find(
-            (button) => button.textContent.trim() === "转交主 Chat",
+            (button) => button.textContent.trim() === "转交主对话",
           )?.disabled,
       );
       writeFileSync(fault, "");
       await page
-        .getByRole("button", { name: "转交主 Chat", exact: true })
+        .getByRole("button", { name: "转交主对话", exact: true })
         .click();
-      await page.getByText(/转交失败，未发送到主 Chat/).waitFor();
+      await page.getByText(/转交失败，未发送到主对话/).waitFor();
       await sendPrompt("新的实际用户输入应当可以独立转交");
       await page.reload();
       await page.getByText(/先前转交失败/).waitFor();
       const fresh = page.getByRole("button", {
-        name: "转交主 Chat",
+        name: "转交主对话",
         exact: true,
       });
       await shoot(page, "desktop-08-failed-previous-new-operation");
@@ -247,7 +247,7 @@ try {
       const form = page.getByRole("dialog");
       const goal = form.getByRole("textbox", { name: "目标", exact: true });
       const send = form.getByRole("button", {
-        name: "发送到主 Chat",
+        name: "发送到主对话",
         exact: true,
       });
       await goal.fill("只同步第一次讨论的结论");
@@ -259,7 +259,7 @@ try {
       await form.getByRole("button", { name: "手动填写", exact: true }).click();
       await goal.fill("恢复原讨论结论");
       await send.click();
-      await form.getByText("已发送到主 Chat", { exact: true }).waitFor();
+      await form.getByText("已发送到主对话", { exact: true }).waitFor();
       rmSync(fault);
       const receipt = cli(
         "discussion",
@@ -295,7 +295,7 @@ try {
       })
       .waitFor();
     await page
-      .getByRole("link", { name: "查看主 Chat 消息 ↗", exact: true })
+      .getByRole("link", { name: "查看主对话消息 ↗", exact: true })
       .waitFor();
     assert.equal(mainCount(design), 1);
     await shoot(page, `${name}-language-sync`);

@@ -90,7 +90,7 @@ export function NavIcon({ name }: { name: IconName }) {
 }
 
 export const resourceLinks = [
-  { href: "/agents", label: "Agents", icon: "agents" },
+  { href: "/agents", label: "Agent 列表", icon: "agents" },
   { href: "/hosts", label: "主机", icon: "hosts" },
   { href: "/token-usage", label: "Token 用量", icon: "usage" },
 ] as const;
@@ -120,7 +120,7 @@ export function PhoneNavigation({
         }
       >
         <NavIcon name="chat" />
-        对话
+        主对话
       </a>
       <a
         className="phone-item"

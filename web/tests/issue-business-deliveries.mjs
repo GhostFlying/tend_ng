@@ -86,7 +86,7 @@ try {
     }
     await details.getByText("Cedar", { exact: true }).waitFor();
     assert.equal(
-      await details.getByText("已确认原生收件", { exact: true }).count(),
+      await details.getByText("Agent 已收到", { exact: true }).count(),
       2,
     );
     await details.getByText("原投递凭证", { exact: true }).first().click();

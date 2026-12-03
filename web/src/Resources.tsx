@@ -128,8 +128,9 @@ function entryName(entry: Entry) {
 }
 
 function activity(entry: Entry, failed: boolean) {
-  if (entry.running === undefined) return "任务数未提供";
-  if (!entry.runner?.online || failed) return `记录运行任务 ${entry.running}`;
+  if (entry.running === undefined) return "无运行数据";
+  if (!entry.runner?.online || failed)
+    return `上次记录有 ${entry.running} 个任务在运行`;
   return entry.running ? `${entry.running} 个任务运行中` : "0 个任务 · 空闲";
 }
 
@@ -288,11 +289,11 @@ function AgentDetails({
       {entry ? (
         <CurrentAgentDefinition entry={entry} failed={failed} />
       ) : (
-        <p role="status">目录中已无这份 Agent 的现行定义。</p>
+        <p role="status">该 Agent 已从当前配置中移除</p>
       )}
       {source && (
         <>
-          <h3>来源分配快照</h3>
+          <h3>当时分配的配置</h3>
           <Facts
             values={[
               ["类别", source.agent.category],
@@ -313,8 +314,8 @@ function AgentDetails({
 const clearSource = { assignment: "", router: "" };
 const clearSelection = { selected: "", ...clearSource };
 const agentTabs = [
-  { value: "", label: "Agents", panel: "agent-directory-panel" },
-  { value: "categories", label: "Categories", panel: "agent-directory-panel" },
+  { value: "", label: "Agent 列表", panel: "agent-directory-panel" },
+  { value: "categories", label: "任务类别", panel: "agent-directory-panel" },
   { value: "dispatch", label: "派发统计", panel: "agent-dispatch-panel" },
 ] as const;
 
@@ -485,7 +486,7 @@ export function Agents(props: Props) {
   return (
     <main
       className="resource-page agent-directory"
-      aria-label="Agents"
+      aria-label="Agent 列表"
       ref={scroller}
     >
       {!usageTab && failed && (

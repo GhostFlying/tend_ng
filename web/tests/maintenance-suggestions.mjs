@@ -76,6 +76,7 @@ try {
     await scanRow().click();
     await page.waitForURL(`${root}?id=${scan}`);
     await detail.getByRole("heading", { name: "飞书扫描停止推进" }).waitFor();
+    await detail.getByText("仍检测到异常", { exact: true }).waitFor();
     assert.match(await detail.innerText(), /首次观察/);
     assert.match(await detail.innerText(), /最近异常观察/);
     assert.match(await detail.innerText(), /尚未确定/);
@@ -91,7 +92,7 @@ try {
     );
 
     if (mobile) {
-      await detail.getByRole("button", { name: "转给原主 Chat" }).click();
+      await detail.getByRole("button", { name: "发到主对话" }).click();
       await detail.getByRole("heading", { name: "发送前查看说明" }).waitFor();
       assert.match(await detail.innerText(), /不授权调查/);
       const back = detail.getByRole("link", { name: "返回维护建议" });
@@ -99,8 +100,9 @@ try {
         await back.getAttribute("href"),
         `/maintenance-suggestions?id=${scan}`,
       );
-      await detail.getByRole("button", { name: "确认转给原主 Chat" }).click();
-      await page.getByRole("link", { name: /打开原主 Chat/ }).click();
+      await detail.getByRole("button", { name: "确认发到主对话" }).click();
+      await page.getByText("已保存说明。", { exact: true }).waitFor();
+      await page.getByRole("link", { name: /打开主对话/ }).click();
       await page.waitForURL(/\/#message-/);
       const note = page
         .locator(".message")
@@ -200,9 +202,9 @@ async function checkUncertainShares() {
     const actions = [
       {
         path: "handoff",
-        click: "转给原主 Chat",
-        confirm: "确认转给原主 Chat",
-        destination: "转给原主 Chat",
+        click: "发到主对话",
+        confirm: "确认发到主对话",
+        destination: "发到主对话",
       },
       {
         path: "discussions",
@@ -244,7 +246,7 @@ async function checkUncertainShares() {
           .click();
         await page
           .getByRole("alert")
-          .getByText(/没有收到分享回执/)
+          .getByText(/暂未确认发送结果/)
           .waitFor();
         assert.equal(attempts[0].status, 200);
         assert.deepEqual(attempts[0].body, {
@@ -290,9 +292,7 @@ async function checkUncertainShares() {
             const lists = page.getByRole("region", { name: "建议列表" });
             await lists.getByRole("link", { name: "观察记录" }).click();
             await page.waitForURL(`${root}?view=history`);
-            await recovery
-              .getByRole("button", { name: "重试原提交" })
-              .waitFor();
+            await recovery.getByRole("button", { name: "重试发送" }).waitFor();
             if (index === 2) await shot(page, "maintenance-pending-share");
             await lists.getByRole("link", { name: "待查看" }).click();
             await lists.getByRole("link", { name: /飞书扫描停止推进/ }).click();
@@ -318,9 +318,9 @@ async function checkUncertainShares() {
               .length,
             1,
           );
-          await recovery.getByRole("button", { name: "重试原提交" }).click();
+          await recovery.getByRole("button", { name: "重试发送" }).click();
           const link = page.getByRole("link", {
-            name: /打开(?:讨论|原主 Chat)/,
+            name: /打开(?:讨论|主对话)/,
           });
           await link.waitFor();
           assert.equal(await link.getAttribute("href"), first.receipt.href);
@@ -335,13 +335,11 @@ async function checkUncertainShares() {
     const main = pending[0];
     const before = await chatNotes("main");
     await main.detail
-      .getByRole("button", { name: "转给原主 Chat", exact: true })
+      .getByRole("button", { name: "发到主对话", exact: true })
       .click();
     assert.equal(main.attempts.length, 2);
-    await main.detail
-      .getByRole("button", { name: "确认转给原主 Chat" })
-      .click();
-    await main.page.getByRole("link", { name: /打开原主 Chat/ }).waitFor();
+    await main.detail.getByRole("button", { name: "确认发到主对话" }).click();
+    await main.page.getByRole("link", { name: /打开主对话/ }).waitFor();
     assert.equal(main.attempts[2].body.revision, updated.revision);
     assert.notEqual(
       main.attempts[2].receipt.message_id,
@@ -379,14 +377,14 @@ async function checkUncertainShares() {
     await confirm.click();
     await rejected
       .getByRole("alert")
-      .getByText(/没有收到分享回执/)
+      .getByText(/暂未确认发送结果/)
       .waitFor();
     const latest = await mode("incomplete", updated);
     await rejected
       .getByText(`证据更新 · 版本 ${latest.revision}`, { exact: true })
       .waitFor({ timeout: 36_000 });
     assert.ok(await open.isDisabled());
-    await rejected.getByRole("button", { name: "重试原提交" }).click();
+    await rejected.getByRole("button", { name: "重试发送" }).click();
     await rejected
       .getByRole("alert")
       .getByText(/原提交未保存/)

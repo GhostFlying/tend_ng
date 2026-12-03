@@ -38,10 +38,16 @@ try {
 
     const suffix = mobile ? "phone" : "desktop";
     const tabs = page.getByRole("tablist", { name: "目录内容" });
-    const agentsTab = tabs.getByRole("tab", { name: "Agents", exact: true });
-    const categoriesTab = tabs.getByRole("tab", { name: "Categories" });
+    const agentsTab = tabs.getByRole("tab", {
+      name: "Agent 列表",
+      exact: true,
+    });
+    const categoriesTab = tabs.getByRole("tab", { name: "任务类别" });
     const dispatchTab = tabs.getByRole("tab", { name: "派发统计" });
-    const agents = page.getByRole("tabpanel", { name: "Agents", exact: true });
+    const agents = page.getByRole("tabpanel", {
+      name: "Agent 列表",
+      exact: true,
+    });
     const usage = page.getByRole("region", { name: "实施档位选用" });
     await agents.getByRole("button", { name: /Cedar/ }).waitFor();
     assert.equal(page.url(), url + "/agents");
@@ -56,7 +62,7 @@ try {
       });
     }
     await agentsTab.press("ArrowRight");
-    const categories = page.getByRole("tabpanel", { name: "Categories" });
+    const categories = page.getByRole("tabpanel", { name: "任务类别" });
     await categories.getByRole("searchbox", { name: "搜索类别" }).waitFor();
     await categories
       .getByText("Implementation Complex", { exact: true })

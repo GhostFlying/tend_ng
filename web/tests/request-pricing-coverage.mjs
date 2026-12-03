@@ -117,7 +117,9 @@ try {
       0,
     );
     await empty.getByTitle("无可计金额").waitFor();
-    await page.getByRole("button", { name: `展开 #${issue} 的子级` }).click();
+    await page
+      .getByRole("button", { name: `加载子 Issue（#${issue}）` })
+      .click();
     await page
       .locator(".ut-issue-line")
       .filter({ hasText: "子级 · 费率档未知" })
@@ -178,7 +180,7 @@ try {
     await baseline.getByText("已计 52 / 52 条").waitFor();
     await capture("pricing-issue-detail", detail, "center");
 
-    await pane.getByRole("button", { name: "含所有后代" }).click();
+    await pane.getByRole("button", { name: "含全部子 Issue" }).click();
     await summary.getByText("54 条请求", { exact: true }).waitFor();
     await pane.getByText("子级 · 费率档未知", { exact: false }).waitFor();
     assert.equal(await pane.locator(".model-unpriced-count").count(), 0);

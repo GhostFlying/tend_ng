@@ -48,9 +48,9 @@ function Time({ value }: { value: number }) {
   return <time dateTime={when.toISOString()}>{date.format(when)}</time>;
 }
 const statusLabels = {
-  active: "异常仍在观察中",
-  not_observed: "暂未观察到异常",
-  recovered: "已证实恢复",
+  active: "仍检测到异常",
+  not_observed: "暂未再发现",
+  recovered: "已恢复",
 };
 function Status({ item }: { item: Suggestion }) {
   return (
@@ -81,7 +81,7 @@ type ShareState =
 function shareDestination(intent: ShareIntent) {
   switch (intent.target) {
     case "main":
-      return "转给原主 Chat";
+      return "发到主对话";
     case "new_discussion":
       return "新建讨论并带入";
     case "discussion":
@@ -226,10 +226,10 @@ export function MaintenanceSuggestions({
         {pending && (
           <section className="maint-reconcile" aria-label="分享查证">
             {pending.status === "sending" ? (
-              <p role="status">正在提交原说明…</p>
+              <p role="status">正在发送…</p>
             ) : (
               <p role="alert">
-                没有收到分享回执，说明可能已保存。查证前不能分享另一份说明。
+                暂未确认发送结果，说明可能已保存。确认前不能发送另一份说明。
               </p>
             )}
             <p>
@@ -244,7 +244,7 @@ export function MaintenanceSuggestions({
               disabled={pending.status === "sending"}
               onClick={() => void share(pending.intent)}
             >
-              重试原提交
+              重试发送
             </button>
           </section>
         )}
@@ -257,7 +257,7 @@ export function MaintenanceSuggestions({
           <p role="status" className="maint-reconcile maint-result">
             已保存说明。
             <a href={sharing.receipt.href}>
-              打开{sharing.receipt.chat_id === "main" ? "原主 Chat" : "讨论"} ↗
+              打开{sharing.receipt.chat_id === "main" ? "主对话" : "讨论"} ↗
             </a>
           </p>
         )}
@@ -494,7 +494,7 @@ function SuggestionDetail({
             onClick={() => open("handoff")}
             disabled={busy || sharePending}
           >
-            转给原主 Chat
+            发到主对话
           </button>
           <button
             type="button"
@@ -547,7 +547,7 @@ function SuggestionDetail({
                 onClick={confirmShare}
               >
                 {form === "handoff"
-                  ? "确认转给原主 Chat"
+                  ? "确认发到主对话"
                   : chat
                     ? "带入所选讨论"
                     : "新建讨论并带入"}

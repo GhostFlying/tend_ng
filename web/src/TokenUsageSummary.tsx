@@ -46,7 +46,7 @@ export function RunCoverage({
       )}
       {usage.observed_runs > 0 && (
         <p className="detail-muted">
-          至少收到一条有效请求即为已观测，无法确认尾部完整。
+          至少收到一条有效请求即为已观测，部分请求可能未计入。
         </p>
       )}
     </div>

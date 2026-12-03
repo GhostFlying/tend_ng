@@ -59,7 +59,7 @@ async function width(page, expected) {
 try {
   const desktop = await open({ width: 1440, height: 1000 });
   const mobile = await open({ width: 390, height: 844 });
-  const approved = "已批准，等待接续";
+  const approved = "已批准，等待继续执行";
   const approveName = "批准按 v2 实现";
   const regional = desktop.locator(".proposal-section").first();
   await regional.getByText("版本历史 (1)", { exact: true }).waitFor();
@@ -97,7 +97,7 @@ try {
   const mobileReport = mobile
     .locator(".proposal-section > .proposal-report")
     .first();
-  await mobileReport.getByText("展开报告原文", { exact: true }).click();
+  await mobileReport.getByText("展开预览", { exact: true }).click();
   await mobileReport.getByRole("table").waitFor();
   assert.equal(
     await mobileReport.locator(".markdown h1").textContent(),
@@ -115,7 +115,7 @@ try {
   await width(mobile, 390);
   await mobileReport.getByRole("table").scrollIntoViewIfNeeded();
   await screenshot(mobile, "inline-approval-mobile-markdown.png");
-  await mobileReport.getByText("展开报告原文", { exact: true }).click();
+  await mobileReport.getByText("展开预览", { exact: true }).click();
 
   const history = regional.locator(".proposal-history");
   await history.locator("summary").first().click();
@@ -157,7 +157,7 @@ try {
   assert.equal(await event.count(), 1);
   assert.equal(await event.locator(":scope > time").count(), 1);
   await event.locator(":scope > .issue-delivery-details > summary").click();
-  await event.getByText("已入队，未确认收件", { exact: true }).waitFor();
+  await event.getByText("已入队，送达未确认", { exact: true }).waitFor();
   await event.locator(":scope > .issue-delivery-details > summary").click();
   assert.equal(await event.locator(".message-user").count(), 0);
   await desktop.getByRole("link", { name: "查看批准记录" }).click();

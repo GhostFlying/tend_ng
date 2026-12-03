@@ -182,7 +182,7 @@ function App() {
   );
   const resourceTitle =
     path === "/agents"
-      ? "Agents"
+      ? "Agent 列表"
       : path === "/hosts"
         ? "执行主机"
         : path === "/token-usage"
@@ -275,10 +275,10 @@ function App() {
                   ? undefined
                   : "page"
               }
-              aria-label="对话"
+              aria-label="主对话"
             >
               <NavIcon name="chat" />
-              <span>对话</span>
+              <span>主对话</span>
             </a>
             <div>
               <div className="discussion-nav-row">

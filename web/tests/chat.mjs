@@ -41,7 +41,7 @@ try {
     });
     await page.getByLabel("发消息给 Tend").fill(request);
     await page.getByLabel("发消息给 Tend").press("Enter");
-    await page.getByText(/无法确认收件/).waitFor();
+    await page.getByText(/暂未确认送达，可重试/).waitFor();
     await page.reload();
     const draft = page.getByLabel("发消息给 Tend");
     await draft.waitFor();

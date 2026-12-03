@@ -55,7 +55,7 @@ async function checkSidebarAlignment(menu, recent) {
     };
     const history = nav.querySelector(".discussion-sidebar-history");
     return {
-      primary: ["对话", "讨论", "看板"].map((name) => {
+      primary: ["主对话", "讨论", "看板"].map((name) => {
         const link = nav.querySelector(`a[aria-label="${name}"]`);
         const { left: icon, right: iconRight } = link
           .querySelector("svg")
@@ -450,7 +450,7 @@ try {
       name: name === "mobile" ? "手机导航" : "主导航",
     });
     const directory = menu.getByRole("link", { name: "讨论", exact: true });
-    const chatNav = menu.getByRole("link", { name: "对话", exact: true });
+    const chatNav = menu.getByRole("link", { name: "主对话", exact: true });
     const activate = (link) => (name === "mobile" ? link.tap() : link.click());
     const more = page.getByRole("button", { name: "更多讨论操作" });
     const openMore = async () => {
@@ -822,13 +822,13 @@ try {
       .getByRole("button", { name: new RegExp(`#${targetIssue}`) })
       .click();
     await dialog
-      .getByRole("button", { name: "发送到主 Chat", exact: true })
+      .getByRole("button", { name: "发送到主对话", exact: true })
       .scrollIntoViewIfNeeded();
     await shoot(page, `discussion-${name}-draft`);
     await dialog
-      .getByRole("button", { name: "发送到主 Chat", exact: true })
+      .getByRole("button", { name: "发送到主对话", exact: true })
       .click();
-    await visible(dialog.getByText("已发送到主 Chat", { exact: true }));
+    await visible(dialog.getByText("已发送到主对话", { exact: true }));
     await dialog
       .getByRole("link", { name: "查看消息和 Router 回执 ↗" })
       .click();
@@ -846,7 +846,7 @@ try {
     await sent.getByRole("link", { name: "回到原讨论 ↗" }).click();
     await page.waitForURL(discussion);
     await openMore();
-    await visible(page.getByRole("link", { name: "查看主 Chat 回执 ↗" }));
+    await visible(page.getByRole("link", { name: "查看主对话回执 ↗" }));
 
     const beforeArchive = cli("read", chat);
     const count = cliList().length + cliList(true).length;
@@ -920,7 +920,7 @@ try {
     await visible(main.getByText(open, { exact: true }));
     await openReferences();
     await visible(references.getByRole("link", { name: "example" }));
-    await visible(page.getByRole("link", { name: "查看主 Chat 回执 ↗" }));
+    await visible(page.getByRole("link", { name: "查看主对话回执 ↗" }));
     if (name === "desktop")
       assert.equal(await sidebarList.locator("[aria-current]").count(), 0);
     await shoot(page, `discussion-${name}-restore`);
@@ -1023,7 +1023,10 @@ try {
         .waitFor({ state: "visible", timeout: 5000 });
       assert.equal(page.url(), `${base}/discussions`);
 
-      const agents = menu.getByRole("link", { name: "Agents", exact: true });
+      const agents = menu.getByRole("link", {
+        name: "Agent 列表",
+        exact: true,
+      });
       const filter = page.getByRole("searchbox", { name: "搜索名称或 ID" });
       const matchingEntry = `${base}/agents?q=same-entry-fixture`;
       await agents.click();
@@ -1059,7 +1062,7 @@ try {
     const origin = await visible(
       page
         .getByRole("region", { name: "当前讨论" })
-        .getByRole("link", { name: "主 Chat 消息", exact: true }),
+        .getByRole("link", { name: "主对话消息", exact: true }),
     );
     await activate(origin);
     await page.waitForURL(/\/#message-[a-zA-Z0-9_-]+$/);

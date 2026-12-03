@@ -26,7 +26,7 @@ try {
   await merged.getByText("Laurel", { exact: true }).waitFor();
   await merged.getByText("Cedar", { exact: true }).waitFor();
   assert.equal(
-    await merged.getByText("已确认原生收件", { exact: true }).count(),
+    await merged.getByText("Agent 已收到", { exact: true }).count(),
     2,
   );
   assert.equal(

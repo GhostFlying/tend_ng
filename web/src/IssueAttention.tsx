@@ -110,7 +110,7 @@ function DirectReply({
   if (answer !== null) {
     return (
       <div className="attention-recorded" ref={record} tabIndex={-1}>
-        <span>已记录答复</span>
+        <span>你的答复</span>
         <ChatLineTime timestamp={answered_at} row={rowId} />
         <p>{answer}</p>
       </div>
@@ -121,7 +121,7 @@ function DirectReply({
     <details className="issue-attention-reply" open={saved ? true : undefined}>
       <summary className="text-button">回答此问题</summary>
       <form onSubmit={submit}>
-        <label htmlFor={input}>答复原文</label>
+        <label htmlFor={input}>你的答复</label>
         <textarea
           id={input}
           value={text}
@@ -179,7 +179,7 @@ function DecisionRow({
         />
       )}
       <a href={chatLink(chat, message)}>
-        {!reply || reply.answer === null ? "在原 Chat 处理" : "查看原提问"}
+        {!reply || reply.answer === null ? "在原对话处理" : "查看原提问"}
       </a>
     </li>
   );

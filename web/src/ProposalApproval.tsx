@@ -65,9 +65,11 @@ export function ProposalApproval({
         <div>
           {decision ? (
             <span role="status">
-              {decision.continuation_run_id
-                ? "Agent 已接续"
-                : "已批准，等待接续"}
+              {decision.continuation_blocked
+                ? "批准已记录，任务未能继续执行"
+                : decision.continuation_run_id
+                  ? "Agent 已继续处理"
+                  : "已批准，等待继续执行"}
             </span>
           ) : (
             <>
@@ -92,9 +94,7 @@ export function ProposalApproval({
         )}
       </div>
       {decision?.continuation_blocked && (
-        <p className="detail-muted">
-          原 Task 未能开始接续。批准仍保存在原 Task，没有转交给其他 Task。
-        </p>
+        <p className="detail-muted">批准仍保存在原任务，没有转交给其他任务。</p>
       )}
       {!inIssue && !decision && (
         <a href={issueLink(status.issue_id)}>查看 v{status.version} 报告</a>

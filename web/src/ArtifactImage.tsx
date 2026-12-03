@@ -307,7 +307,7 @@ export function ArtifactImage({
       role={previewError ? "alert" : undefined}
     >
       {!file.available
-        ? "图片正在同步"
+        ? "文件暂不可下载"
         : previewError
           ? `${previewError}，可下载原图`
           : "正在加载图片…"}
@@ -386,7 +386,7 @@ export function ArtifactImage({
                   className={previewError ? "error" : undefined}
                   role={previewError ? "alert" : "status"}
                 >
-                  {previewError || "图片正在同步"}
+                  {previewError || "文件暂不可下载"}
                 </span>
               )}
             </div>

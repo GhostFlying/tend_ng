@@ -13,10 +13,10 @@ import { markdownLink } from "./Markdown";
 import "./issue-delivery.css";
 
 const stateLabels = {
-  delayed: "等候合并窗口",
-  queued: "已入队，未确认收件",
-  received: "已确认原生收件",
-  unconfirmed: "缺少原生收件证据",
+  delayed: "等待合并发送",
+  queued: "已入队，送达未确认",
+  received: "Agent 已收到",
+  unconfirmed: "送达未确认",
   undelivered: "未送达原回合",
   requeued: "原回合未送达，已改排队",
 };
@@ -80,7 +80,7 @@ function EvidenceList({
         <li key={receipt.id}>
           <div className="issue-delivery-meta">
             <IssueRef issue={receipt.target_issue} />
-            <strong>{receipt.agent_name || "收件 Owner 未确认"}</strong>
+            <strong>{receipt.agent_name || "收件人未确认"}</strong>
             <span data-state={receipt.state}>{receiptLabel(receipt)}</span>
             {receipt.mode && (
               <span>{modeLabels[receipt.mode] ?? receipt.mode}</span>
@@ -88,7 +88,7 @@ function EvidenceList({
           </div>
           <div className="issue-delivery-meta">
             <span>
-              {receipt.source_verified === false ? "记录归属" : "来源"}{" "}
+              {receipt.source_verified === false ? "记录归属" : "查看来源"}{" "}
               <IssueRef issue={receipt.source_issue} />
               {receipt.source_verified === false && " · 发件 Issue 未核实"}
             </span>
@@ -198,7 +198,7 @@ function EvidenceList({
             <EvidenceDisclosure
               issue={issue}
               entry={receipt.id}
-              label="同次提前放行"
+              label="查看一并提前发送的记录"
               flush
             />
           )}
@@ -318,7 +318,7 @@ export function DeliveryReceipts({
 }) {
   if (!delivery.receipts.receipts.length) return null;
   function label({ receipts, next_after }: IssueDeliveryEvidencePage) {
-    if (!receipts.length) return "收件关系未确认";
+    if (!receipts.length) return "收件人未确认";
     const receipt = receipts[0];
     const many = receipts.length > 1 || next_after !== null;
     const who = many
@@ -351,7 +351,7 @@ const text = (value: unknown) => (typeof value === "string" ? value : "");
 
 const titles: Record<string, string> = {
   issue_closed: "子 Issue 结算回传",
-  task_stopped: "Task 停妥回传",
+  task_stopped: "任务已停止",
   task_cancelled: "Task 取消回传",
   no_candidate: "派发无候选",
   artifact_available: "交付文件",
@@ -359,7 +359,7 @@ const titles: Record<string, string> = {
   attention_answered: "Attention 答复",
   review_requested: "审阅申请",
   review_finished: "审阅回传",
-  steer: "Steer · 当前回合",
+  steer: "送入当前回合",
 };
 
 export function IssueDeliveryRow({
@@ -509,7 +509,9 @@ export function IssueDeliveryRow({
                     available: true,
                   }).catch((reason: unknown) =>
                     setDownloadError(
-                      reason instanceof Error ? reason.message : "原件不可用",
+                      reason instanceof Error
+                        ? reason.message
+                        : "文件暂不可下载",
                     ),
                   );
                 }}
@@ -517,7 +519,7 @@ export function IssueDeliveryRow({
                 {text(artifact.name)}
               </button>
             ) : (
-              <span>{text(artifact.name)} · 原件暂不可用</span>
+              <span>{text(artifact.name)} · 文件暂不可下载</span>
             ))}
           {downloadError && <span role="alert">{downloadError}</span>}
           {text(answerSource.conversation_id) &&

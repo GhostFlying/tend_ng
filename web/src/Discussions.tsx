@@ -572,7 +572,7 @@ function DiscussionView({
                     </button>
                     {meta.handoffs[0] && (
                       <a className="text-button" href={meta.handoffs[0].href}>
-                        查看主 Chat 回执 ↗
+                        查看主对话回执 ↗
                       </a>
                     )}
                   </div>
@@ -641,7 +641,7 @@ function DiscussionView({
                 {meta.handoffs.map((item) => (
                   <li key={item.message_id}>
                     <a href={item.href}>
-                      主 Chat 消息 {item.message_id.slice(0, 8)}
+                      主对话消息 {item.message_id.slice(0, 8)}
                     </a>
                   </li>
                 ))}

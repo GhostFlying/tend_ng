@@ -115,14 +115,14 @@ function UsagePane({ issue }: { issue: string }) {
             aria-pressed={scope === "direct"}
             onClick={() => setScope("direct")}
           >
-            直属用量
+            仅本 Issue
           </button>
           <button
             type="button"
             aria-pressed={scope === "subtree"}
             onClick={() => setScope("subtree")}
           >
-            含所有后代
+            含全部子 Issue
           </button>
         </div>
         {state.status === "ready" && (
@@ -172,7 +172,7 @@ export function IssueTokenUsage({ issue }: { issue: string }) {
     >
       <summary>
         <span>Token 用量</span>
-        <small className="detail-muted">直属与子树</small>
+        <small className="detail-muted">本 Issue 与子 Issue</small>
       </summary>
       {opened && <UsagePane issue={issue} />}
     </details>

@@ -135,7 +135,9 @@ async function rollbackWhileOffered(current, quoted) {
   await publish(beforeUpdateSupport);
   await update.click();
   await page
-    .getByText("没有刷新。当前无法确认新版能恢复草稿，请稍后再试。")
+    .getByText(
+      "为避免丢失草稿，暂未刷新。当前无法确认新版能恢复草稿，请稍后再试。",
+    )
     .waitFor();
   assert.equal(await revision(), current);
   assert.equal(await editor.inputValue(), prompt);
@@ -206,7 +208,7 @@ async function updateAware(current) {
     await update.click();
     await page
       .getByRole("alert")
-      .filter({ hasText: "没有刷新。暂时无法保存草稿" })
+      .filter({ hasText: "为避免丢失草稿，暂未刷新。暂时无法保存草稿" })
       .waitFor();
     assert.equal(await revision(), current);
     assert.equal(await editor.inputValue(), prompt);
