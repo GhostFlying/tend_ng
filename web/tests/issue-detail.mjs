@@ -12,6 +12,11 @@ const seeking = "正在定位原消息…";
 const missing = "没有找到链接指向的原消息。";
 const unavailable = "概要暂不可用（测试注入）";
 
+const historicalPage = (target) =>
+  target.pathname === "/api/v1/issues/historical-parent/messages" &&
+  target.searchParams.get("timeline") === "activity" &&
+  target.searchParams.has("before");
+
 async function screenshot(page, name) {
   if (TEND_SCREENSHOTS) {
     await page.screenshot({ path: join(TEND_SCREENSHOTS, `${name}.png`) });
@@ -38,12 +43,11 @@ async function interleavedHistory(page, width) {
   const cursors = [];
   const issue = "/issues/historical-parent";
   const overviewPattern = `**/api/v1${issue}/overview?agent_roster=1`;
-  const historyPattern = `**/api/v1${issue}/messages?timeline=activity&before=*`;
   await page.route(overviewPattern, async (route) => {
     await overview.promise;
     await route.continue();
   });
-  await page.route(historyPattern, async (route) => {
+  await page.route(historicalPage, async (route) => {
     const cursor = new URL(route.request().url()).searchParams.get("before");
     cursors.push(cursor);
     if (cursors.length === 1) await manual.promise;
@@ -98,15 +102,13 @@ async function interleavedHistory(page, width) {
     manual.resolve();
     duplicate.resolve();
     await page.unroute(overviewPattern);
-    await page.unroute(historyPattern);
+    await page.unroute(historicalPage);
   }
 }
 
 async function cancelAnchorSearch(page) {
   const release = Promise.withResolvers();
-  const pattern =
-    "**/api/v1/issues/historical-parent/messages?timeline=activity&before=*";
-  await page.route(pattern, async (route) => {
+  await page.route(historicalPage, async (route) => {
     await release.promise;
     await route.continue();
   });
@@ -129,7 +131,7 @@ async function cancelAnchorSearch(page) {
     assert.equal(await next.isEnabled(), true);
   } finally {
     release.resolve();
-    await page.unroute(pattern);
+    await page.unroute(historicalPage);
   }
 }
 
