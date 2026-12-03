@@ -142,7 +142,7 @@ impl Store {
     }
 
     pub fn board_name_ready(&self, owner: &str, chat: &str) -> Result<bool> {
-        feishu::name_rules::name_ready(&self.db, owner, chat)
+        feishu::name_rules::queued_names_ready(&self.db, owner, chat)
     }
 
     pub fn board_retry_metadata(&self, owner: &str, chat: &str, now: i64) -> Result<()> {
@@ -159,6 +159,7 @@ impl Store {
         )?)
     }
 
+    #[cfg(test)]
     pub fn board_observe(
         &mut self,
         owner: &str,
@@ -168,20 +169,45 @@ impl Store {
         mention: bool,
         now: i64,
     ) -> Result<()> {
+        let sample = self.name_sample()?;
+        self.board_observe_message(owner, chat, name, message, mention, now, sample)
+    }
+
+    pub fn board_observe_message(
+        &mut self,
+        owner: &str,
+        chat: &str,
+        name: &str,
+        message: &FeishuEvidence,
+        mention: bool,
+        now: i64,
+        scan_sample: i64,
+    ) -> Result<()> {
         ensure!(
             protocol::valid_feishu_chat_id(chat) && !message.id.is_empty(),
             "Invalid Feishu observation"
         );
         let (tx, clock) = timing::begin(&mut self.db, "feishu_board_observe")?;
-        feishu::name_rules::observe_name(&tx, owner, chat, name)?;
-        if mention {
-            tx.execute("INSERT INTO feishu_chat_rules(owner,chat_id,version) VALUES(?1,?2,0) ON CONFLICT DO NOTHING",params![owner,chat])?;
-            ensure!(
-                feishu::name_rules::name_ready(&tx, owner, chat)?,
-                "Group name unavailable"
-            );
+        let source_ms = message
+            .source
+            .created_millis
+            .unwrap_or(message.created_at.saturating_mul(1000));
+        if !name.is_empty() {
+            let changed=tx.execute("INSERT INTO feishu_name_samples(owner,chat_id,hint_ms) VALUES(?1,?2,?3)
+                ON CONFLICT(owner,chat_id) DO UPDATE SET hint_ms=?3 WHERE sample<=?4 AND hint_ms<=?3",params![owner,chat,source_ms,scan_sample])?;
+            if changed != 0 {
+                feishu::name_rules::observe_name(&tx, owner, chat, name)?;
+            }
         }
         let rule = feishu::chat_rule(&tx, owner, chat)?;
+        if rule.accepts(message) && !feishu::name_rules::name_ready(&tx, owner, chat, source_ms)? {
+            if mention {
+                tx.execute("INSERT INTO feishu_unresolved_mentions(owner,chat_id,message_id,retry_at) VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",params![owner,chat,message.id,now+180])?;
+            }
+            timing::commit(tx, clock)?;
+            return Ok(());
+        }
+        tx.execute("DELETE FROM feishu_unresolved_mentions WHERE owner=?1 AND chat_id=?2 AND message_id=?3",params![owner,chat,message.id])?;
         let cutover: i64 =
             tx.query_row("SELECT cutover FROM feishu_board_epoch", [], |r| r.get(0))?;
         let version = version_key(message);
@@ -200,6 +226,8 @@ impl Store {
         }
         let direct = mention && !message.source.withdrawn;
         if direct {
+            // Keep legacy or temporarily nameless boards reachable for rule reconciliation.
+            tx.execute("INSERT INTO feishu_chat_rules(owner,chat_id,version) VALUES(?1,?2,0) ON CONFLICT DO NOTHING",params![owner,chat])?;
             tx.execute("INSERT INTO feishu_boards(owner_identity,chat_id,chat_name,task_id,observe_from,scanned_at,processed_at,source_at)
                 VALUES(?1,?2,coalesce((SELECT chat_name FROM feishu_chat_rules WHERE owner=?1 AND chat_id=?2),?3),?4,?5,?5,?6,?5) ON CONFLICT DO NOTHING",
                 params![owner,chat,name,protocol::new_id(),message.created_at,cutover])?;
@@ -251,10 +279,10 @@ impl Store {
                 |row| row.get::<_, i64>(0),
             )?
         };
-        let new_or_promoted=tx.execute("INSERT INTO feishu_board_inputs(owner_identity,chat_id,message_id,version_key,source_at,due_at,cause)
-            VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(owner_identity,chat_id,message_id,version_key)
+        let new_or_promoted=tx.execute("INSERT INTO feishu_board_inputs(owner_identity,chat_id,message_id,version_key,source_at,due_at,cause,source_created_ms)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(owner_identity,chat_id,message_id,version_key)
             DO UPDATE SET due_at=min(due_at,excluded.due_at),cause='mention' WHERE state='queued' AND cause<>'mention' AND excluded.cause='mention'",
-            params![owner,chat,message.id,version,message.updated_at.max(message.created_at),due_at,cause])?;
+            params![owner,chat,message.id,version,message.updated_at.max(message.created_at),due_at,cause,source_ms])?;
         if direct && new_or_promoted != 0 {
             tx.execute("UPDATE feishu_board_inputs SET due_at=min(due_at,?3) WHERE owner_identity=?1 AND chat_id=?2
                 AND state='queued' AND run_id IS NULL AND due_at>?3",params![owner,chat,now])?;
@@ -295,7 +323,7 @@ impl Store {
         now: i64,
     ) -> Result<Option<BoardRun>> {
         let (tx, clock) = timing::begin(&mut self.db, "feishu_board_claim")?;
-        if !feishu::name_rules::name_ready(&tx, owner, chat)? {
+        if !feishu::name_rules::queued_names_ready(&tx, owner, chat)? {
             return Ok(None);
         }
         let group=tx.query_row("SELECT b.chat_id,b.task_id,b.processed_at,b.session,b.session_home,g.resumed_at_ms,COALESCE(g.version,0),b.last_error,p.run_id

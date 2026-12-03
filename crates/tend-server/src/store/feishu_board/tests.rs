@@ -577,3 +577,50 @@ fn name_exclusions_fence_discovery_queue_and_results() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn delayed_names_honor_rule_release_and_newer_samples() -> Result<()> {
+    let mut s = db()?;
+    s.add_name_rule(
+        OWNER,
+        serde_json::from_value(json!({"pattern":"[Sample]"}))?,
+    )?
+    .unwrap();
+    let id = s.list_name_rules(OWNER)?[0]["id"].as_i64().unwrap();
+    let epoch = s.name_sample()?;
+    let old = message("om_delayed", 150);
+    s.board_observe_message(OWNER, CHAT, "", &old, true, 170, epoch)?;
+    assert_eq!(
+        s.due_unresolved_mentions(OWNER, 400)?,
+        [(CHAT.to_owned(), old.id.clone())]
+    );
+    s.remove_name_rule(OWNER, id)?;
+    for chat in [CHAT, "oc_unseen"] {
+        // A source discovered on a later page is bounded even if no group row existed at deletion.
+        s.board_group_info(OWNER, chat, "[Sample] lab", Some(4))?;
+        s.board_observe_message(OWNER, chat, "former title", &old, true, 171, epoch)?;
+        assert!(s.board_detail(false, OWNER, chat, None, 10)?.is_none());
+        assert_eq!(
+            s.feishu_chat_rule(OWNER, chat)?.resumed_at_ms.is_some(),
+            true
+        );
+    }
+    assert!(s.due_unresolved_mentions(OWNER, 600)?.is_empty());
+    s.board_observe_message(OWNER, "oc_unaffected", "other", &old, true, 171, epoch)?;
+    assert_eq!(s.board_claim(OWNER, 172)?.unwrap().chat_id, "oc_unaffected");
+    let future = crate::feishu::now() + 2;
+    s.board_observe_message(
+        OWNER,
+        CHAT,
+        "",
+        &message("om_after", future),
+        true,
+        future,
+        epoch,
+    )?;
+    assert_eq!(
+        s.board_claim(OWNER, future + 1)?.unwrap().triggers,
+        ["om_after"]
+    );
+    Ok(())
+}

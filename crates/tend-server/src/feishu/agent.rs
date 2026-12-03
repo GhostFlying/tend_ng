@@ -162,15 +162,22 @@ pub fn spawn(db: &Path, reader: Reader, config: Config) -> Result<()> {
                 else {
                     return Ok(None);
                 };
-                if ordinary || store.has_name_rules(&reader.owner_open_id)? {
+                if ordinary
+                    || store.has_name_rules(&reader.owner_open_id)?
+                    || !store.board_name_ready(&reader.owner_open_id, &chat)?
+                {
                     if reader.access().verify_identity().is_err() {
                         store.board_group_info(&reader.owner_open_id, &chat, "", None)?;
                         store.board_retry_metadata(&reader.owner_open_id, &chat, at)?;
                         return Ok(None);
                     }
-                    match super::board_scan::refresh_group(&mut store, &reader, &chat, "") {
+                    match super::board_scan::refresh_group(&mut store, &reader, &chat) {
                         Ok(false) if ordinary => return Ok(None),
                         Err(_) => {
+                            store.board_retry_metadata(&reader.owner_open_id, &chat, at)?;
+                            return Ok(None);
+                        }
+                        Ok(_) if !store.board_name_ready(&reader.owner_open_id, &chat)? => {
                             store.board_retry_metadata(&reader.owner_open_id, &chat, at)?;
                             return Ok(None);
                         }
