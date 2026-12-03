@@ -60,13 +60,16 @@ def save(name, value):
     temp.replace(target)
 
 
-def call(name, arguments, *, call_id=None, success=True):
+def call(name, arguments, *, call_id=None, success=True, on_steer=None):
     rpc = str(uuid.uuid4())
     send(id=rpc, method="item/tool/call", params={
         "threadId": thread, "turnId": turn, "callId": call_id or rpc,
         "tool": name, "arguments": arguments,
     })
     result = receive()
+    while on_steer is not None and result.get("method") == "turn/steer":
+        on_steer(result)
+        result = receive()
     assert result["id"] == rpc and result["result"]["success"] is success, result
     return json.loads(result["result"]["contentItems"][0]["text"])
 
