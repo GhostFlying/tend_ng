@@ -22,6 +22,7 @@
 - 按可信单用户部署。故障处理和测试覆盖正常运维中可发生的断线、进程重启、响应丢失等场景。Issue 及其持久关联是工作事实来源，session 可从原输入、Issue 事实和原操作回执恢复。 [工作记录](docs/design.md#工作记录) · [Session 接续](docs/agent-tools.md#session-接续)
 - 主 Chat 由 Server 本机的 Router 代理。单人可交付的顶层 Issue 由 Work Agent 直接领取，多个独立交付需协调时由 Issue Agent 委派。Owner 在 Runner 持久领取后生效，显式决定自己的 Issue 何时结案。交付与需用户决策的事项沿责任链回到 Router，再回到原 Chat。正常回合的最终答复自动显示在所属 Issue。Agent 可随时显式留言或关联原消息答复，子 Issue 的显式留言按已有规则通知上级。CLI 覆盖全部公开能力，与 Web 共用 API。 [产品与交互](docs/design.md#1-产品与交互) · [Agent 角色](docs/design.md#agent-角色)
 - 首次待安排 Issue 保存意图，尚未创建执行 Task。已开始的开放 Issue 可显式停放，保留历史且仅显式开工恢复停放的调度。看板以顶层 Issue 树的事实分列，有实际 Run 时显示进行中，有可安排工作或可处理输入时显示待推进，整棵树只等已登记的条件或回复时显示等待中。没有这些事实的开放 Issue 显示待安排，分列不改变业务状态或停放标记。已完成与已取消沿业务终态展示。已结案 Issue 自身的新 Run 确认开始时持久重开，Owner 明确结案才回到已完成。仅后代运行不重开父 Issue。人工检查通过原 Chat 的 Attention 处理，卡片显示待你决定。 [看板阶段](docs/plans/issue-board-phases.md)
+- 用户直接委托、以报告为交付的顶层独立调查默认等用户评阅。Router 将等待写进持久目标，Owner 交付后登记关联该版报告的普通 Attention，停妥归还 slot。明确要求交付即关或无需等待时照办。子调查由父 Owner 验收。
 - Issue Owner 在确认本 Issue 不再需要某个普通决定时，可以撤回原未答 Attention。普通留言不自动作答或撤回。Owner 结合原话、可信作者、刚问的问题和当前分工理解未引用的回复；部署者已明确下一步时，说明对象和动作，用原 Attention ID 和 Issue 留言 ID 撤回对应问题并在授权内推进。其他群成员不能代替部署者决定。撤回不替代批准或改变授权。 [Owner 工具](docs/agent-tools.md#调用接口)
 - Server 和 Runner 各自运行和持久化。已领取任务可以离线推进，按原 Task、Run 和操作身份全量对账或增量同步。工具写操作先在执行实例持久受理。业务状态、操作结果与待投递记录在所属实例的同一短事务提交，响应丢失时沿原身份查证。 [同步 API](docs/server-runner.md#一期同步-api) · [写入与故障边界](docs/storage.md#写入与故障边界)
 - 部署可热更新 Runner 的分类与具名 Agent。新 Task 依据当时有效的目录及执行配置受理；已绑定的 Task 在排队、重试、复审和同 Host 接替时保留原具名 Agent、CLI、模型及 effort。 [部署分类目录](docs/agent-selection.md#部署分类目录)

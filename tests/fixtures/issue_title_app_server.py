@@ -167,7 +167,7 @@ def serve_worker(assignment):
 
 
 def main():
-    global root, thread, turn, tools, text
+    global root, thread, turn, tools, text, instructions
     first_arg = Path(sys.argv[1])
     router = first_arg.name == "app.sqlite"
     root = first_arg.parent if router else first_arg
@@ -187,6 +187,7 @@ def main():
             start = receive("thread/start")
     if start is not None:
         assert start["method"] == "thread/start", start
+        instructions = start["params"].get("developerInstructions", "")
         tools = {entry["name"]: entry for entry in start["params"]["dynamicTools"]}
         thread = str(uuid.uuid4())
         if router:

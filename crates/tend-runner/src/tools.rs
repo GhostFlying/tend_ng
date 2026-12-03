@@ -160,6 +160,10 @@ pub fn catalogue(
         }
     });
     if assignment.owns_root() && stage_attention {
+        ask["inputSchema"]["properties"]["report_review"] = json!({
+            "type":"boolean",
+            "description":"Set true with after_report_id when asking the user to accept this investigation report. Retries reuse that version's original review question. Omit for other decisions."
+        });
         ask["inputSchema"]["properties"]["after_report_id"] = json!({
             "type":"string",
             "description":"For a decision that must follow a stage delivery, use the operation ID returned by this Task's tend_report_result. Tend publishes the question only after that report reaches the original Chat."
@@ -846,6 +850,15 @@ pub fn action(
             ensure!(
                 after_report_id.is_none() || stage_attention,
                 "The connected Server does not support report-bound Attention. Do not replace it with an independent question."
+            );
+            let report_review: Option<bool> = arguments
+                .as_object_mut()
+                .and_then(|fields| fields.remove("report_review"))
+                .map(serde_json::from_value)
+                .transpose()?;
+            ensure!(
+                report_review != Some(true) || after_report_id.is_some(),
+                "Report review requires after_report_id"
             );
             let request: AttentionRequest = serde_json::from_value(arguments)?;
             ensure!(

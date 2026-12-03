@@ -172,6 +172,8 @@ Router 按交付约定和当前对话分别转述各 Issue 的结果，也可以
 
 Router 不在 Server 本机制作交付文件。普通主 Chat 复用 routing-only 的原生生图禁用项，其他普通工具和 Work Agent 的生图能力不变。派发、工作摘要、本机路径和同步中的文件都不代表原件已交付。如果 Router 回合终结时仍未发表含新原件的报告，Server 在原 Chat 回交 Owner 的原报告和附件，保留实际 Router 结算。 [实施及验收计划](plans/main-chat-file-delivery.md)
 
+用户直接委托顶层独立调查并约定交付报告时，Router 默认把交付后等待用户评阅写入持久目标。「只读」和「交报告为止」限定调查范围。明确要求交付即关或不必等待时照办。用户用自然语言确认当前报告可结案，追问保留待答验收，补查沿原 Issue 和原 Owner 接续，改代码需要明确授权。
+
 用户明确要求当前 Issue 交付计划、报告或附件后原地等待确认或审阅时，Router 在派发的持续目标中注明这是阶段交付，等待用户决定是目标的一部分。要求先给用户看设计稿不授权实施稿件提出的变更。Router 先在原 Chat 回报实际结果和附件，再发布通过 `after_report_id` 与报告关联的普通 Attention。无关 Chat 和独立 Attention 不受该依赖阻塞。 若 Router 回合终结仍未发表该阶段报告，即使报告不含新原件，Server 也在原 Chat 回交 Owner 的原报告，并保留 Router 的实际结算。报告真实发布后，关联问题才可继续。交付回执不是整个 Issue 的完成条件，顶层 Issue 保持开放直到用户作答后由 Owner 决定下一步。用户只指定阶段终点、未要求原地等待时，不按阶段交付提问；到达终点后再按实际门槛处理。 [工作委派与 Issue 结案](task-lifecycle.md#工作委派与-issue-结案) · [当前步骤审批门槛](plans/owner-approval-gate-guidance.md)
 
 ### 普通报告的版本历史
