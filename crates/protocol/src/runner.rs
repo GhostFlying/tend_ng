@@ -169,34 +169,26 @@ pub fn remove_conclusion_echo(text: &mut String, body: &str) {
     }
     let mut result = String::new();
     let mut copied = 0;
-    let sentence =
-        body.ends_with(['。', '！', '？', '.', '!', '?']) || body.contains(char::is_whitespace);
     for (start, _) in text.match_indices(body) {
         let end = start + body.len();
-        let prefix = &text[copied..start];
-        let line = prefix.rsplit('\n').next().unwrap_or_default();
-        let label = line.trim_end().ends_with([':', '：']);
-        let separate = (line.trim().is_empty() || label)
-            && text[end..]
-                .split('\n')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .is_empty();
-        if !separate && !sentence {
+        let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+        let prefix = text[line_start..start].trim();
+        let suffix = text[end..].split('\n').next().unwrap_or_default().trim();
+        // A subject such as "iOS 样本：" can change the meaning of even
+        // a verbatim quotation. Remove only a standalone block or its
+        // explicitly identified conclusion caption.
+        let caption = prefix
+            .trim_matches('*')
+            .trim_end_matches([':', '：'])
+            .trim_end();
+        let conclusion_heading = caption != prefix
+            && (matches!(caption, "结论" | "调查结论")
+                || caption.eq_ignore_ascii_case("conclusion")
+                || caption.eq_ignore_ascii_case("investigation conclusion"));
+        if !suffix.is_empty() || !(prefix.is_empty() || prefix == ">" || conclusion_heading) {
             continue;
         }
-        // Strip a leading caption with the repeated block, keeping any
-        // preceding sentence and all text after the block.
-        if separate
-            && label
-            && prefix.trim() == line.trim()
-            && !line.contains(['。', '！', '？', '.', '!', '?'])
-        {
-            result.push_str(&prefix[..prefix.len() - line.len()]);
-        } else {
-            result.push_str(prefix);
-        }
+        result.push_str(&text[copied..line_start]);
         copied = end;
     }
     if copied != 0 {
@@ -216,8 +208,14 @@ fn conclusion_echo_preserves_the_followup_answer() {
         (
             "Original.",
             "Two weeks. Evidence: Original.",
-            "Two weeks. Evidence:",
+            "Two weeks. Evidence: Original.",
         ),
+        (
+            "未确认。",
+            "调查结论：未确认。\n\niOS 样本未确认。Android 已确认。",
+            "iOS 样本未确认。Android 已确认。",
+        ),
+        ("未确认。", "iOS 样本：未确认。", "iOS 样本：未确认。"),
         (
             "1.0",
             "The sample is version 1.0.1",

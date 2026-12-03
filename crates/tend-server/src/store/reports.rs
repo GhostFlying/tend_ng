@@ -56,7 +56,9 @@ pub(super) fn project_investigation_answers(
         JOIN issue_messages question ON question.id=answer.reply_to AND question.kind='relay'
         JOIN chat_messages source ON source.id=question.source_message_id
         WHERE {filter} AND question.issue_id=answer.issue_id
-        AND EXISTS(SELECT 1 FROM investigation_conclusions WHERE issue_id=answer.issue_id)
+        AND (EXISTS(SELECT 1 FROM task_runs r JOIN tasks t ON t.id=r.task_id
+                    WHERE r.id=answer.run_id AND t.issue_id=answer.issue_id AND t.category='investigation')
+             OR EXISTS(SELECT 1 FROM investigation_conclusions WHERE issue_id=answer.issue_id))
         ORDER BY answer.seq ON CONFLICT(id) DO NOTHING");
     db.execute(&sql, [answer.unwrap_or(issue)])?;
     Ok(())

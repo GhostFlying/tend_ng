@@ -91,6 +91,7 @@ def exercise(args, root):
                 "SELECT a.id FROM issue_messages a JOIN issue_messages q ON q.id=a.reply_to "
                 "WHERE q.source_message_id=? AND a.text=?", early, case.EARLY_ANSWER), bool)
             assert f.sql("SELECT message_id FROM investigation_conclusions WHERE issue_id=?", issue) == []
+            assert f.sql("SELECT id FROM chat_messages WHERE reply_to=? AND text=?", early, case.EARLY_ANSWER) == [(early_reply,)]
             f.gate("publish-now")
             first = f.read("v1.json")
             state(issue, "running")
@@ -191,6 +192,15 @@ def exercise(args, root):
             f.cli("issue", "feishu-group", group_issue, "bind", "oc_group2", "bind-second")
             f.gate("group-bound")
             group_review = f.read("group-review.json")["id"]
+            # The local tool receipt precedes sync of the native turn. Wait
+            # until the Server can target the running turn for the first steer.
+            attention(group_review, "awaiting_user")
+            for n, question in enumerate((case.DURATION, case.QUERY), 1):
+                source = f.cli("issue", "message", group_issue, question)["message_id"]
+                state(group_issue, "waiting", runs=n)
+                assert f.sql("SELECT text FROM issue_messages WHERE reply_to=? AND kind='agent'", source) == [(case.SHORT_ANSWER,)]
+            assert f.sql("SELECT count(*) FROM issue_messages WHERE issue_id=? AND text=?",
+                         group_issue, case.SHORT_BODY) == [(1,)]
             [(card_id,)] = wait_for(lambda: f.sql(
                 "SELECT provider_id FROM issue_group_outbox WHERE kind='attention' AND source=? AND provider_id IS NOT NULL",
                 group_review), bool, timeout=90)
