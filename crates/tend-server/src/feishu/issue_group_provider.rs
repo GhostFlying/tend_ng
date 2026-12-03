@@ -35,7 +35,7 @@ fn id_field<'a>(raw: &'a Value, field: &str, prefix: &str) -> Option<&'a str> {
 #[derive(Default)]
 pub(super) struct GroupBot {
     pub(super) app_id: Option<String>,
-    open_id: Option<String>,
+    pub(super) open_id: Option<String>,
 }
 
 impl GroupBot {
@@ -101,7 +101,7 @@ impl Reader {
             .map_err(|_| anyhow!("Feishu user identity unavailable or changed"))
     }
 
-    fn group_bot_api(
+    pub(super) fn group_bot_api(
         &self,
         method: &str,
         path: &str,

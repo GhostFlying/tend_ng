@@ -20,6 +20,7 @@ mod report;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    discussion: Option<super::group_discussion::Config>,
     app_id: String,
     owner_open_id: String,
     #[serde(default = "super::default_cli")]
@@ -28,7 +29,14 @@ struct Config {
     cq_cli: Option<std::path::PathBuf>,
 }
 
-pub(super) fn load(path: &Path) -> Result<(Reader, String, std::path::PathBuf)> {
+pub(super) fn load(
+    path: &Path,
+) -> Result<(
+    Reader,
+    String,
+    std::path::PathBuf,
+    Option<super::group_discussion::Gateway>,
+)> {
     let path = path
         .canonicalize()
         .context("resolve Feishu Issue group config")?;
@@ -58,10 +66,15 @@ pub(super) fn load(path: &Path) -> Result<(Reader, String, std::path::PathBuf)> 
         profile: config.profile,
         gate: Default::default(),
     };
+    let gateway = config
+        .discussion
+        .map(|cfg| super::group_discussion::Gateway::new(cfg, reader.clone(), &config.app_id))
+        .transpose()?;
     Ok((
         reader,
         config.app_id,
         resolve_cli(config.cq_cli.unwrap_or_else(|| "dev-lynx".into()))?,
+        gateway,
     ))
 }
 
@@ -133,6 +146,10 @@ fn cycle(
         return Ok(());
     }
     for mut g in groups {
+        if !store.group_profile_matches(&g.id, app, &reader.owner_open_id)? {
+            store.group_error(&g.id, Some("original_group_profile_required"))?;
+            continue;
+        }
         let user_count = if g.review_url.is_some() {
             let (Some(app), Some(chat)) = (app, g.chat.as_deref()) else {
                 store.group_error(&g.id, Some("dedicated_bot_profile_required"))?;
@@ -438,6 +455,9 @@ fn sync_history(
                 .then_with(|| a.id.cmp(&b.id))
         });
         for message in window {
+            if g.handoff_ms.is_some_and(|from| message.created_ms < from) {
+                continue;
+            }
             store.ingest_group_message(
                 g,
                 chat,

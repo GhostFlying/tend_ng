@@ -288,3 +288,5 @@ Web 和 CLI 共用 `/api/v1/feishu-suggestions/boards/<group>/items/<item>/todos
 飞书原文、入队和收件各占自己的时间位置，回执可沿原消息身份打开正文。执行中的 Run 按启动时刻固定在最下方，工具记录在原卡内展开。停止回执到达后，同一张卡按结束时刻归位。历史使用首次读取的快照续页，增量按变更版本补入迟到事件。CLI 续页可直接传回响应中的 `activity_cursor`。 [排序契约与隔离回放](plans/issue-activity-order.md)
 
 顶层调查通过 `tend_publish_investigation` 在 Issue 讨论中发表完整正文。原 Chat 收到同 ID 的正文，工作群按原绑定和线程收到正式报告投递。评阅引用原结论。普通追问在原渠道直接答复，追加或续跑沿用既有登记。
+
+专属 Bot 入群后，群 Discussion 按 chat_id 独立保存。本人在飞书的结构化提及进入该讨论，回复引用原群消息。明确交办在 Issue 派发事务内绑定已有群，将未完成的后续提及移交 Owner。群历史按当前 Bot 实际可见范围逐页获取。 [群 Discussion 契约](plans/feishu-group-discussion.md)

@@ -111,6 +111,8 @@ jobs:
         run: python3 -B tests/e2e/feishu_board_router.py target/release/tend-server target/release/tend
       - name: Check dedicated Issue group identity and navigation handover
         run: python3 -B tests/e2e/issue_feishu_groups.py target/release/tend-server target/release/tend target/release/tend-runner
+      - name: Check Feishu group Discussion and Issue takeover
+        run: python3 -B tests/e2e/feishu_group_discussion.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check bound Feishu formal reports and restart recovery
         run: |
           python3 -B tests/e2e/issue_feishu_reports.py target/release/tend-server target/release/tend target/release/tend-runner

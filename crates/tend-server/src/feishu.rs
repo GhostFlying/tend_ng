@@ -7,6 +7,7 @@ pub(crate) mod evidence;
 mod issue_group_provider;
 pub(crate) use issue_group_provider::{page_rows, request_key};
 mod board_reads;
+pub(crate) mod group_discussion;
 pub(crate) mod handoff_history;
 mod issue_groups;
 pub(crate) mod locator;
@@ -101,14 +102,21 @@ pub fn serve(
     groups_config: Option<&Path>,
     db: &Path,
     web_origin: Option<&str>,
-) -> Result<SyncSender<(Request, api::Endpoint)>> {
+) -> Result<(
+    SyncSender<(Request, api::Endpoint)>,
+    Option<group_discussion::Gateway>,
+)> {
     spawn_retention(db)?;
-    let (group_reader, group_app, cq_cli) = if let Some(path) = groups_config {
-        let (reader, app, cli) = issue_groups::load(path)?;
-        (Some(reader), Some(app), Some(cli))
+    let (group_reader, group_app, cq_cli, gateway) = if let Some(path) = groups_config {
+        let (reader, app, cli, gateway) = issue_groups::load(path)?;
+        (Some(reader), Some(app), Some(cli), gateway)
     } else {
-        (config.as_ref().map(|c| c.reader(&gate)), None, None)
+        (config.as_ref().map(|c| c.reader(&gate)), None, None, None)
     };
+    ensure!(
+        gateway.is_none() || web_origin.is_some(),
+        "group Discussion requires a Web origin"
+    );
     issue_groups::spawn(db, group_reader, group_app, cq_cli, web_origin)?;
     let (owner, assessor) = if let Some(config) = &mut config {
         if let Some(assessment) = config.agent.take() {
@@ -124,7 +132,7 @@ pub fn serve(
     let scan = config
         .map(|config| spawn_scanner(db, config.reader(&gate)))
         .transpose()?;
-    api::serve(db, owner, assessor, scan, gate)
+    Ok((api::serve(db, owner, assessor, scan, gate)?, gateway))
 }
 
 pub(crate) fn now() -> i64 {

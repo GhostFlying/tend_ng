@@ -249,13 +249,18 @@ fn main() -> Result<()> {
     let feishu_owner = feishu.as_ref().map(|config| config.owner().to_owned());
     let rule_gate = feishu::RuleGate::default();
     let feishu_reader = feishu.as_ref().map(|c| c.reader(&rule_gate));
-    let feishu_api = feishu::serve(
+    let (feishu_api, group_gateway) = feishu::serve(
         feishu,
         rule_gate,
         feishu_groups_config.as_deref(),
         &db,
         web_origin.as_deref(),
     )?;
+    if let (Some(profile), Some(gateway)) =
+        (feishu_groups_config.as_deref(), group_gateway.as_ref())
+    {
+        discussion.configure_group_gateway(gateway.clone(), profile)?;
+    }
     let discussion = std::sync::Arc::new(discussion);
     let history = store::agent_metering::spawn_history(&db, router_home.clone(), discussion_home)?;
     let token_usage_maintenance = token_usage_api::serve(&db, history)?;
@@ -307,6 +312,7 @@ fn main() -> Result<()> {
         discussion,
     })?;
     let foreground = Arc::new(Foreground {
+        group_gateway,
         sessions,
         auth: auth.clone(),
         web_dir,
@@ -369,6 +375,7 @@ fn main() -> Result<()> {
 }
 
 struct Foreground {
+    group_gateway: Option<feishu::group_discussion::Gateway>,
     auth: String,
     sessions: web_session::Sessions,
     web_dir: Option<PathBuf>,
@@ -397,6 +404,23 @@ fn enqueue<T>(queue: &SyncSender<(Request, T)>, job: (Request, T), busy: &str) {
 impl Foreground {
     fn process(&self, store: &mut Store, mut request: Request) -> Result<()> {
         use routes::Endpoint::*;
+        if request.method() == &Method::Post && request.url() == "/api/v1/feishu/group-events" {
+            let Some(gateway) = &self.group_gateway else {
+                request.reject(404, "Feishu group callbacks disabled");
+                return Ok(());
+            };
+            let Some(bytes) = request_bytes(&mut request)? else {
+                request.reject(413, "Event too large");
+                return Ok(());
+            };
+            let Ok(body) = serde_json::from_slice(&bytes) else {
+                request.reject(400, "Invalid JSON");
+                return Ok(());
+            };
+            let (status, body) = gateway.callback(store, &body)?;
+            request.respond(json_response(status, &body)?)?;
+            return Ok(());
+        }
         if let Some(root) = &self.web_dir
             && let Some(response) = web::asset(root, &request)
         {
@@ -1052,6 +1076,9 @@ impl Foreground {
                         "Quoted message not found in this conversation",
                     )),
                     Accepted::UnknownChat => Ok(unknown_chat_error()),
+                    Accepted::FeishuGroupChat => {
+                        Ok(api_error(409, "Send a mention in the source Feishu group"))
+                    }
                     Accepted::ArchivedChat => Ok(archived_chat_error()),
                 }
             }

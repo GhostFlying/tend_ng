@@ -10,6 +10,7 @@ const MIGRATIONS: &[Migration] = &[
     restricted_router_threads,
     startup_failure_inputs,
     activity_order,
+    super::group_discussion::migrate,
 ];
 
 fn activity_order(tx: &Transaction<'_>) -> Result<()> {

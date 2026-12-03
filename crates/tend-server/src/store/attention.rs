@@ -456,7 +456,13 @@ fn router_input(db: &Connection, attempt: &str, call: &ToolCall) -> Result<Optio
         .optional()?)
 }
 
-fn insert_question(db: &Connection, id: &str, chat: &str, source: &str, text: &str) -> Result<()> {
+pub(super) fn insert_question(
+    db: &Connection,
+    id: &str,
+    chat: &str,
+    source: &str,
+    text: &str,
+) -> Result<()> {
     db.execute(
         "INSERT INTO chat_messages(id, chat_id, text, reply_to) VALUES (?1, ?2, ?3, coalesce((
             SELECT c.message_id FROM attention_report_dependencies d JOIN investigation_conclusions c ON c.message_id=d.report_id
