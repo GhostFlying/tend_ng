@@ -1,6 +1,6 @@
 use super::{
-    Access, DAY, FeishuMessage, OVERLAP, Reader, SCAN_INTERVAL, ScanError, ScanResult, Store, now,
-    page_rows, parse_message, people, provider_id, rows, sender_open_id,
+    Access, CardContent, DAY, FeishuMessage, OVERLAP, Reader, SCAN_INTERVAL, ScanError, ScanResult,
+    Store, now, page_rows, parse_message, people, provider_id, rows, sender_open_id,
 };
 use crate::store::feishu::board_scan::ScanPage;
 use serde_json::{Value, json};
@@ -373,7 +373,7 @@ fn hydrate(
         scan_chats: Some((store, &chats)),
         ..access.reader.access()
     };
-    let response = scoped.mget(&ordered)?;
+    let response = scoped.mget(&ordered, CardContent::Visible)?;
     let mut result = Vec::new();
     for raw in rows(&response)? {
         let id = raw["message_id"].as_str().ok_or(ScanError::Coverage)?;

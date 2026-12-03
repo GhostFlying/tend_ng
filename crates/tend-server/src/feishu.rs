@@ -229,6 +229,11 @@ impl Reader {
     }
 }
 
+enum CardContent {
+    Visible,
+    Raw,
+}
+
 struct Access<'a> {
     reader: &'a Reader,
     metadata_only: bool,
@@ -326,8 +331,8 @@ impl Access<'_> {
         })
     }
 
-    // Native reads retain parent_id alongside thread_id. Use the default
-    // card representation (visible title and elements) on both mget and list.
+    // Native reads retain parent_id alongside thread_id. Suggestion reads
+    // use the default visible card representation on both mget and list.
     fn message_api(&self, path: &str, params: Value) -> ScanResult<Value> {
         self.messages(&[
             "api",
@@ -340,13 +345,12 @@ impl Access<'_> {
         ])
     }
 
-    fn mget(&self, ids: &[&str]) -> ScanResult<Value> {
-        self.message_api(
-            "/open-apis/im/v1/messages/mget",
-            json!({
-                "message_ids": ids, "with_sender_name": true,
-            }),
-        )
+    fn mget(&self, ids: &[&str], cards: CardContent) -> ScanResult<Value> {
+        let mut params = json!({"message_ids": ids, "with_sender_name": true});
+        if matches!(cards, CardContent::Raw) {
+            params["card_msg_content_type"] = json!("raw_card_content");
+        }
+        self.message_api("/open-apis/im/v1/messages/mget", params)
     }
 
     fn messages(&self, args: &[&str]) -> ScanResult<Value> {

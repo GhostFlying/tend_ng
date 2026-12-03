@@ -1,4 +1,6 @@
-use super::{Access, ScanResult, Store, evidence, locator, parse_excerpt, parse_message, rows};
+use super::{
+    Access, CardContent, ScanResult, Store, evidence, locator, parse_excerpt, parse_message, rows,
+};
 use crate::store::feishu::source_since;
 use protocol::FeishuEvidence;
 use serde_json::{Value, json};
@@ -15,7 +17,7 @@ pub(super) fn exact(
     let mut messages = Vec::new();
     for chunk in ids.chunks(20) {
         let ids: Vec<_> = chunk.iter().map(String::as_str).collect();
-        let data = reader.mget(&ids)?;
+        let data = reader.mget(&ids, CardContent::Visible)?;
         for raw in rows(&data)? {
             if let Some(m) = parse_exact(store, raw, chat, excerpt_limit)
                 && chunk.contains(&m.id)

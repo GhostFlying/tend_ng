@@ -1,5 +1,6 @@
 use super::{
-    Reader, locator, message_text, provider_id, provider_process, sender_open_id, timestamp_ms,
+    CardContent, Reader, locator, message_text, provider_id, provider_process, sender_open_id,
+    timestamp_ms,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -413,7 +414,7 @@ impl Reader {
                     let mut ordered: Vec<_> = ids.iter().copied().collect();
                     ordered.sort_unstable();
                     let details = access
-                        .mget(&ordered)
+                        .mget(&ordered, CardContent::Raw)
                         .map_err(|_| anyhow!("Feishu group message lookup unavailable"))?;
                     for raw in details["items"]
                         .as_array()
@@ -449,7 +450,7 @@ impl Reader {
         let requested = ids.iter().map(String::as_str).collect::<Vec<_>>();
         let data = self
             .access()
-            .mget(&requested)
+            .mget(&requested, CardContent::Raw)
             .map_err(|_| anyhow!("native review original lookup failed"))?;
         let rows = data["items"]
             .as_array()
@@ -558,7 +559,7 @@ impl Reader {
     pub(super) fn owns_group_navigation(&self, chat: &str, id: &str, app: &str) -> Result<bool> {
         let data = self
             .access()
-            .mget(&[id])
+            .mget(&[id], CardContent::Raw)
             .map_err(|_| anyhow!("Feishu navigation sender unavailable"))?;
         let rows = data["items"]
             .as_array()

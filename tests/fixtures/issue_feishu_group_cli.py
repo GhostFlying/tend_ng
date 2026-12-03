@@ -182,6 +182,7 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
 elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1/messages/mget"):
     assert identity == "user"
     if path.endswith("mget"):
+        assert params["card_msg_content_type"] == "raw_card_content"
         ids = params["message_ids"]
         rows = [db.execute("SELECT * FROM messages WHERE id=?", (i,)).fetchone() for i in ids]
     else:
