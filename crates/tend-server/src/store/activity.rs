@@ -94,7 +94,8 @@ pub(super) fn original(
     let row = db.prepare_cached(&format!("{tree}
         SELECT i.id,n.number,i.title,o.source,o.at_ms,o.server_clock,o.detail FROM activity_originals o
         JOIN issues i ON i.id=o.issue_id JOIN issue_short_numbers n ON n.issue_id=i.id
-        WHERE o.entry=?2 AND o.issue_id IN (SELECT id FROM tree)
+        WHERE o.entry=?2 AND (o.issue_id IN (SELECT id FROM tree)
+            OR (o.source='tend_reviews' AND o.detail->>'target' IN (SELECT id FROM tree)))
         ORDER BY (i.id=?1) DESC,n.number LIMIT 1"))?
         .query_row(params![issue,entry], |r| Ok((
             protocol::IssueDeliveryIssue { id:r.get(0)?,number:r.get(1)?,title:r.get(2)? },

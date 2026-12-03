@@ -15,6 +15,7 @@ const names: Record<string, string> = {
   run_start: "Run 已启动",
   run_stop: "Run 已结束",
   received: "Agent 收件",
+  steer_result: "Steer 投递结果",
   steer_received: "当前回合收件",
   watch: "登记外部条件",
   withdraw: "撤回等待",
@@ -45,6 +46,7 @@ const names: Record<string, string> = {
   branch: "登记工作分支",
   reclaim: "请求回收工作区",
   reclaimed: "工作区回收结果",
+  router_handoff: "外部事实转交 Router",
   router_queue: "已进入 Router 队列",
   group_delivery: "飞书群投递已确认",
   pull_detail: "外部对象属性更新",
@@ -95,6 +97,8 @@ const fields: Record<string, string> = {
   target: "目标 Issue",
   binding: "群绑定",
   chat: "会话",
+  batch: "批次",
+  route: "来源路由",
   message: "消息",
   prior_report: "前版报告",
   merge_sha: "合入提交",
@@ -122,6 +126,10 @@ const states: Record<string, string> = {
   withdrawn: "已撤回",
   revoked: "已撤销",
   rejected: "已拒绝",
+  delivered: "已送达当前回合",
+  undelivered: "未送达",
+  unknown: "未确认",
+  queued: "已改排队",
   wait: "等待",
   required: "必送",
   optional: "订阅",
@@ -154,6 +162,7 @@ export function IssueActivityRow({
     if (f.thread && f.outcome === "failed") heading = "Run 启动失败";
     else heading = `Run 已结束 · ${label(f.outcome)}`;
   }
+  if (type === "steer_result") heading = `Steer · ${label(f.state)}`;
   if (type === "watch") heading = f.mode === "wait" ? "登记等待" : "登记订阅";
   const url =
     typeof f.url === "string" && /^https?:\/\//.test(f.url) ? f.url : undefined;

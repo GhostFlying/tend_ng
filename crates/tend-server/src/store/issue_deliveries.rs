@@ -207,7 +207,11 @@ pub(super) fn read_page(
         } else if review && let Some(receipt) = initial_review(db, seq)? {
             receipts.receipts.insert(0, receipt);
         }
-        let mut event = None;
+        let mut event = if activity && review && message_id.is_some() {
+            super::activity::original(db, issue, original_seq)?.map(|(event, _)| event)
+        } else {
+            None
+        };
         let approval = if let Some(answer) = receipts
             .receipts
             .iter()

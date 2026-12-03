@@ -195,6 +195,11 @@ def exercise(binary, screenshots, web):
             assert [(entry["message_id"], entry["approval"] is not None) for entry in approval] == [
                 ("approval-before", False), (None, True), ("approval-after", False)]
             [review] = [row for row in collect("mixed-child") if row["message_id"] == "mixed-review-request"]
+            for scope in ("mixed-child","mixed-review"):
+                entries=get(f"issues/{scope}/messages?timeline=activity")["delivery_entries"]
+                [request] = [r for r in entries if r["message_id"]=="mixed-review-request"]
+                assert request["event"]["fact"]["candidate"]=="fixture"
+                assert request["event"]["fact"]["scope"]=="复核交付材料"
             assert review["message_in_scope"] is False
             api(address, "issues/mixed-child/messages",
                 {"operation_id": "x-review", "text": "Out of scope", "reply_to": "mixed-review-request"},
@@ -265,6 +270,9 @@ def exercise(binary, screenshots, web):
             else:
                 sync(*followup)
 
+            activity = get("issues/child/messages?timeline=activity")["delivery_entries"]
+            assert sum((r["event"] or {}).get("fact",{}).get("input")==input_id and
+                       r["event"]["fact"]["type"]=="received" for r in activity)==1
             final = get(f"issues/parent/deliveries/{seq}")["receipts"]
             assert [(r["id"],r["state"],r["agent_name"]) for r in final] == [
                 ("parent-first", "received", "Laurel"), ("child-first", "received", "Cedar")]
