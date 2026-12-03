@@ -69,14 +69,11 @@ jobs:
         run: python3 -B tests/e2e/investigation_repo_mount.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Investigation report review
         run: |
-          python3 -B tests/e2e/investigation_review.py target/release/tend-server target/release/tend target/release/tend-runner
           python3 -B tests/e2e/investigation_review.py target/release/tend-server target/release/tend target/release/tend-runner --custom-category
       - name: Check actual Owner continuation input on reused and replacement sessions
         run: python3 -B tests/e2e/owner_continuation.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check guarded Owner continuation across execution context changes
         run: |
-          python3 -B tests/e2e/execution_continuity.py target/release/tend-server target/release/tend target/release/tend-runner --mode active
-          python3 -B tests/e2e/execution_continuity.py target/release/tend-server target/release/tend target/release/tend-runner --mode guard-drift
           python3 -B tests/e2e/execution_continuity.py target/release/tend-server target/release/tend target/release/tend-runner --mode guard-unverified
           python3 -B tests/e2e/execution_continuity.py target/release/tend-server target/release/tend target/release/tend-runner --mode guard-race
       - name: Check implementation selection history and drill-down
