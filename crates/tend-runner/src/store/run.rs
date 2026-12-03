@@ -811,6 +811,20 @@ impl Store {
             "UPDATE received_assignments SET execution_state = ?2, retains_workspace = ?3 WHERE id = ?1",
             params![assignment_id, next_state, waiting_for_external],
         )?;
+        // A native final can repeat the already-published message even after a steer
+        // or a recovered tool call. Its original remains in the native turn. Other
+        // answers, including a new answer following the publication, still sync.
+        let mut final_reply = native_turn
+            .filter(|_| outcome == RunOutcome::Completed)
+            .and_then(codex_app::Turn::final_reply);
+        if let Some(text) = &final_reply
+            && tx.query_row("SELECT EXISTS(SELECT 1 FROM local_work_operations o
+                 WHERE (o.run_id=?1 OR o.id IN (SELECT operation_id FROM local_report_review_replays WHERE run_id=?1))
+                 AND o.operation->'action'->>'kind'='publish_investigation'
+                 AND trim(o.operation->'action'->>'text')=trim(?2))", params![run.id,text], |r| r.get::<_,bool>(0))?
+        {
+            final_reply = None;
+        }
         save_event(
             &tx,
             run,
@@ -824,11 +838,7 @@ impl Store {
             },
             branches,
             None,
-            if outcome == RunOutcome::Completed {
-                native_turn.and_then(codex_app::Turn::final_reply)
-            } else {
-                None
-            },
+            final_reply,
         )?;
         for (command, state) in commands {
             super::control::finish(&tx, &command, state)?;

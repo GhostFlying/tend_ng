@@ -310,6 +310,7 @@ function ReportArticle({
   chat: string;
 }) {
   const history = report.history ?? [];
+  const inline = report.report_id === report.message_id;
   const timeRowId = `report:${report.message_id}`;
   const timeRow = useTimeRow(timeRowId);
   const imageArtifacts = report.artifacts.filter((file) =>
@@ -321,16 +322,20 @@ function ReportArticle({
     : report.artifacts;
   return (
     <article
-      id={`message-${report.message_id}`}
+      id={inline ? undefined : `message-${report.message_id}`}
       className="delivery-report"
       {...timeRow}
     >
       <div className="delivery-report-heading">
-        <span>来自原 Chat 的交付报告</span>
+        {inline ? (
+          <a href={`#message-${report.message_id}`}>查看讨论中的调查结论</a>
+        ) : (
+          <span>来自原 Chat 的交付报告</span>
+        )}
         <ChatLineTime timestamp={report.created_at} row={timeRowId} />
         <a href={chatLink(chat, report.message_id)}>查看原报告消息</a>
       </div>
-      <Markdown text={report.text} artifacts={report.artifacts} />
+      {!inline && <Markdown text={report.text} artifacts={report.artifacts} />}
       {gallery && (
         <div className="report-image-gallery">
           <ArtifactGallery

@@ -656,7 +656,9 @@ impl Store {
                 "Question {attention_id} has not been received by this Issue"
             );
         }
-        if let WorkAction::ReportIssue { artifact_ids, .. } = &action {
+        if let WorkAction::ReportIssue { artifact_ids, .. }
+        | WorkAction::PublishInvestigation { artifact_ids, .. } = &action
+        {
             let mut known = self.0.prepare(
                 "SELECT EXISTS(SELECT 1 FROM local_issue_inputs i JOIN received_assignments a ON a.id = i.assignment_id
                  WHERE i.id = ?1 AND json_extract(i.payload, '$.kind') = 'artifact_available'
@@ -674,15 +676,39 @@ impl Store {
                 );
             }
         }
-        if let WorkAction::AskStageAttention { report_id, .. } = &action {
+        if let WorkAction::AskStageAttention {
+            report_id,
+            investigation_review,
+            ..
+        } = &mut action
+        {
+            let report_id = report_id.as_str();
+            let inherited = run
+                .assignment
+                .investigation
+                .as_ref()
+                .filter(|c| c.message_id == report_id);
+            let inline: bool = self.0.query_row("SELECT EXISTS(SELECT 1 FROM local_work_operations o
+                JOIN received_assignments a ON a.id=o.assignment_id WHERE o.id=? AND a.contract->>'issue_id'=?
+                AND o.operation->'action'->>'kind'='publish_investigation')", params![report_id, run.assignment.issue_id],
+                |r| r.get(0))?;
+            *investigation_review =
+                (inline || inherited.is_some()) && call.arguments["report_review"] == true;
+            if *investigation_review
+                && let Some(id) = inherited.and_then(|c| c.review_attention_id.as_ref())
+            {
+                anyhow::bail!(
+                    "The saved investigation already has review Attention {id}. Use that original receipt."
+                );
+            }
             let known = self.0.query_row(
                 "SELECT EXISTS(SELECT 1 FROM local_work_operations o JOIN received_assignments a ON a.id = o.assignment_id
-                 WHERE o.id = ?1 AND a.task_id = ?2 AND json_extract(o.operation, '$.action.kind') = 'report_issue')",
+                 WHERE o.id = ?1 AND a.task_id = ?2 AND json_extract(o.operation, '$.action.kind') IN ('report_issue','publish_investigation'))",
                 params![report_id, run.assignment.task_id],
                 |row| row.get::<_, bool>(0),
             )?;
             ensure!(
-                known,
+                known || inline || inherited.is_some(),
                 "Reference the report operation returned by this Task"
             );
         }
@@ -774,6 +800,45 @@ impl Store {
         // A replacement native turn can rephrase the review or supply a new call ID.
         // Keep this identity local to admission: the Server already reconciles the
         // returned operation ID and publishes it after the referenced report.
+        if let WorkAction::PublishInvestigation { corrects, .. } = &operation.action {
+            ensure!(
+                run.assignment.owns_root() && super::server_feature(&tx, "inline_investigations")?,
+                "Publishing an inline investigation requires a top-level Owner and Server support"
+            );
+            let inherited = run.assignment.investigation.as_ref();
+            if let Some(receipt) = inherited
+                && corrects.is_none()
+            {
+                anyhow::bail!(
+                    "The Issue already has saved investigation {}. Reuse it or explicitly correct it.",
+                    receipt.message_id
+                );
+            }
+            if let Some(previous) = corrects {
+                ensure!(inherited.is_some_and(|c| c.message_id == *previous) || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM local_work_operations o JOIN received_assignments a ON a.id=o.assignment_id
+                     WHERE a.task_id=? AND o.id=? AND o.operation->'action'->>'kind'='publish_investigation')",
+                    params![run.assignment.task_id, previous], |r| r.get::<_,bool>(0))?,
+                    "Correct a saved investigation conclusion of this Task");
+            }
+            let prior: Option<String> = tx.query_row(
+                "SELECT o.operation FROM local_work_operations o JOIN received_assignments a ON a.id=o.assignment_id
+                 WHERE a.task_id=?1 AND o.operation->'action'->>'kind'='publish_investigation'
+                    AND o.operation->'action'->>'corrects' IS ?2 LIMIT 1",
+                params![run.assignment.task_id, corrects], |r| r.get(0)).optional()?;
+            if let Some(prior) = prior {
+                let original: WorkOperation = serde_json::from_str(&prior)?;
+                ensure!(
+                    original.action == operation.action,
+                    "A conclusion already exists here ({}). Reuse it or explicitly correct it.",
+                    original.operation_id
+                );
+                tx.execute("INSERT INTO local_report_review_replays(run_id,call_id,request,operation_id) VALUES (?,?,?,?)",
+                    params![run.id, call.call_id, request, original.operation_id])?;
+                tx.commit()?;
+                return Ok(Some(original));
+            }
+        }
         if let WorkAction::AskStageAttention { report_id, .. } = &operation.action
             && call.arguments["report_review"] == true
             && let Some(original) = tx
@@ -1439,6 +1504,7 @@ mod feishu_group_tests {
                 false,
                 false,
                 enabled,
+                false,
                 false,
                 false,
                 false,

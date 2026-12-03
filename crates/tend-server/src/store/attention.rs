@@ -436,8 +436,10 @@ fn router_input(db: &Connection, attempt: &str, call: &ToolCall) -> Result<Optio
 
 fn insert_question(db: &Connection, id: &str, chat: &str, source: &str, text: &str) -> Result<()> {
     db.execute(
-        "INSERT INTO chat_messages(id, chat_id, text, reply_to) VALUES (?1, ?2, ?3, ?4)",
-        params![protocol::new_id(), chat, text, source],
+        "INSERT INTO chat_messages(id, chat_id, text, reply_to) VALUES (?1, ?2, ?3, coalesce((
+            SELECT c.message_id FROM attention_report_dependencies d JOIN investigation_conclusions c ON c.message_id=d.report_id
+            WHERE d.attention_id=?5),?4))",
+        params![protocol::new_id(), chat, text, source, id],
     )?;
     db.execute(
         "UPDATE attentions SET question_seq = ?2 WHERE id = ?1",

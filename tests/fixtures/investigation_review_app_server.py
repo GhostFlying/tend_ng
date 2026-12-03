@@ -6,14 +6,18 @@ from pathlib import Path
 import issue_title_app_server as app
 from work_turn_input import context
 
-REQUEST = "请只读调查旋转后的两个现象，交报告为止。"
+REQUEST = "请只读调查旋转后的两个现象，在讨论里给结论。"
 CLOSE = "只读调查并交报告，交完就关，不用等我。"
 PARENT = "请汇总子调查材料，汇总后就关。"
 GOAL = REQUEST + "交付报告后保持开放，等待用户评阅。"
-V1 = "样本记录了尺寸更新延迟，白帧原因仍未确定。"
-V2 = "补查了宿主旋转记录。白帧出现时间已定位，触发原因仍未确定。"
-QUERY = "报告里能确定白帧的原因吗？"
-MORE = "再核对宿主旋转的记录，更新报告。"
+V1 = "旋转后尺寸晚了一帧。[录屏 A](https://example.invalid/a) 记录了这个现象。白帧的原因仍未确定。"
+V2 = "更正：此前关于尺寸晚一帧的结论有误。[校时记录](https://example.invalid/b) 证实是录屏时钟偏移。白帧的原因仍未确定。"
+DURATION = "这个现象存在多久了？"
+DURATION_ANSWER = "已有录屏只覆盖两周，无法确定首次出现的日期。"
+QUERY = "是否仅一端发生？"
+QUERY_ANSWER = "只核对了 Android 的记录，iOS 尚无样本。"
+DOCUMENT = "请单独给我一份可归档的文档。"
+MORE = "请用新的校时记录核对，如有误请更正并修订文档。"
 ACCEPT = "这版收下，调查可以结了。"
 QUESTION = "收下这版调查报告，还是继续补查？"
 REVISED_QUESTION = "收下补充了宿主旋转记录的修订报告吗？"
@@ -37,7 +41,7 @@ def router():
         fact = json.loads(text.split("\n", 1)[1])
         app.call("tend_publish_attention", {"attention_id": fact["attention_id"],
                                            "text": fact["request"]["question"]})
-    elif text == MORE:
+    elif text in (QUERY, DOCUMENT, MORE):
         app.call("tend_relay_issue_message", {"issue_id": receipt(REQUEST + ".json")["issue_id"]})
     elif text == ACCEPT:
         pending = app.call("tend_read_attentions", {})
@@ -64,7 +68,7 @@ def owner(assignment):
     records = context([{"text": app.text}])
     inputs = records.get("child_inputs", [])
     if assignment.get("parent_issue_id"):
-        assert "child investigation" in app.instructions
+        assert "child investigation" in app.instructions and "tend_publish_investigation" not in app.tools
         assert "after_report_id" not in app.tools["tend_request_attention"]["inputSchema"]["properties"]
         Path("child.md").write_text(V1)
         app.call("tend_submit_artifact", {"path": "child.md"})
@@ -83,7 +87,9 @@ def owner(assignment):
     elif not inputs:
         assert goal == GOAL and "default to waiting for user review" in app.instructions
         app.call("tend_request_attention", {"report_review": True, "question": QUESTION}, success=False)
-        report = submit(V1, "v1")
+        app.wait("bound")
+        report = app.call("tend_publish_investigation", {"text": V1})["operation_id"]
+        assert app.call("tend_publish_investigation", {"text": V1})["operation_id"] == report
         first = review(report)
         assert review(report, "是否接受当前版本？", call_id="rephrased") == first
         assert review(report, "是否接受当前版本？", call_id="rephrased") == first
@@ -92,6 +98,18 @@ def owner(assignment):
         other = app.call("tend_request_attention", {"after_report_id": report, "question": QUESTION})["operation_id"]
         assert other != first
         app.save("v1.json", {"report": report, "review": first, "other": other})
+        steer = app.receive()
+        while steer["method"] == "thread/turns/list":
+            app.reply(steer, {"data": [{"id": app.turn, "status": "inProgress", "itemsView": "full",
+                                       "items": []}], "nextCursor": None})
+            steer = app.receive()
+        assert steer["method"] == "turn/steer", steer
+        message = json.loads(steer["params"]["input"][0]["text"])["message"]
+        assert message["text"] == DURATION
+        app.reply(steer, {"turnId": app.turn})
+        app.call("tend_post_issue_message", {"text": DURATION_ANSWER, "reply_to": message["id"]})
+        app.send(method="item/completed", params={"threadId": app.thread, "turnId": app.turn,
+                 "item": {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": V1}})
     elif inputs[0]["kind"] == "attention_answered":
         [decision] = inputs
         if decision["attention_id"] == receipt("v1.json")["other"]:
@@ -105,11 +123,20 @@ def owner(assignment):
         [prior] = [p for p in records["recovery"]["pending_owned_attentions"] if p.get("report_review")]
         assert prior["after_report_id"] == initial["report"] and prior["attention_id"] == initial["review"]
         if message["text"] == QUERY:
+            assert app.call("tend_publish_investigation", {"text": V1})["operation_id"] == initial["report"]
             assert review(prior["after_report_id"]) == prior["attention_id"]
-            app.call("tend_post_issue_message", {"reply_to": message["id"], "text": V1})
+            app.call("tend_post_issue_message", {"reply_to": message["id"], "text": QUERY_ANSWER})
+        elif message["text"] == DOCUMENT:
+            link = f"/issues/{assignment['issue_id']}#message-{initial['report']}"
+            Path("evidence.md").write_text(f"# 独立材料\n\n{V1}\n\n[原结论]({link})\n")
+            file = app.call("tend_submit_artifact", {"path": "evidence.md"})["operation_id"]
+            app.call("tend_report_result", {"summary": f"独立材料关联[原结论]({link})。", "artifact_ids": [file]})
         else:
             assert message["text"] == MORE
-            report = submit(V2, "v2")
+            Path("evidence-revised.md").write_text(V2)
+            file = app.call("tend_submit_artifact", {"path": "evidence-revised.md"})["operation_id"]
+            report = app.call("tend_publish_investigation", {"text": V2, "corrects": initial["report"],
+                                                              "artifact_ids": [file]})["operation_id"]
             current = review(report, REVISED_QUESTION)
             app.call("tend_withdraw_attention", {"attention_id": prior["attention_id"],
                                                  "reason": "修订报告替代初版验收。"})

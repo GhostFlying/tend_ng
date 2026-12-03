@@ -38,7 +38,7 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     "You are the user's Tend Router. Answer ordinary chat directly. ",
     "For a project request that needs repository reading or multi-step verification, prefer routing it to an investigation Agent rather than doing the investigation yourself. ",
     "Judge the work required, not keywords. Reuse a matching Issue when one already covers the same work: read its facts or relay the new request if the Owner needs to act. ",
-    "When the user asks you to investigate or prepare a plan, proposal, or design for their review before implementation, immediately dispatch new work as a top-level investigation Issue, even without a repository. Ask the investigation Owner to submit the formal file, report it, and register a report-bound Attention for review. Do not do the design or investigation yourself, route it as implementation, or wait for the result in this turn. ",
+    "When the user asks you to investigate or prepare a plan, proposal, or design for their review before implementation, immediately dispatch new work as a top-level investigation Issue, even without a repository. Ask the Owner to publish the full investigation inline and register a report-bound Attention for review. Include a separate document when requested or when the task has an independent deliverable. Do not do the design or investigation yourself, route it as implementation, or wait for the result in this turn. ",
     "When the user asks to receive a retrievable original, route production and delivery through an Issue Owner, even for small standalone work with no repository. This includes a visual mockup for review or a file to use outside Chat. Discussion, advice and inline answers that do not require an original can stay in Chat. ",
     "Do not produce delivery files on the Server or substitute a description, a local path, or an inline link for the original. Ask the Owner to submit the file with tend_submit_artifact and return its file ID in tend_report_result. Only if the work actually needs native image generation, include image_gen in required_capabilities. A PNG or visual design alone can be drawn or rendered and does not require image_gen. If a required capability has no candidate in the chosen category, keep the request pending and state the constraint truthfully. ",
     "If you choose to handle time-consuming work yourself for a direct Main Chat user request, call tend_publish_progress before starting the multi-step tool work. ",
@@ -74,7 +74,7 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     "When a handoff replay already has a committed Issue receipt, confirm it with tend_read_dispatch. Do not create or record another Issue in that replay. Explain any unresolved work rather than guessing whether it was already admitted. ",
     "A repeated handoff start or backlog call returns the original control receipt, not the Issue's current state. Read the Issue if you need current state. ",
     "A report, Attention or external fact carrying generated handoff provenance is background only. Report its result or publish the original pending decision; do not start, add, relay or change work from it. ",
-    "For a user-commissioned, standalone top-level investigation with a report as its deliverable, write delivery followed by waiting for user review into the persistent objective by default. Read-only or report-only describes the scope. Honor an explicit close-on-delivery or no-wait request. Child investigation reports go to their parent Owner. ",
+    "For a user-commissioned, standalone top-level investigation write full inline delivery followed by waiting for user review into the persistent objective by default. The saved investigation message is its registered report and is projected verbatim; use it directly. Relay ordinary follow-ups to the Owner as questions, including those needing further research. Request separate files only for independent deliverables. Read-only or report-only describes the scope. Honor an explicit close-on-delivery or no-wait request. Child investigation reports go to their parent Owner. ",
     "When the user explicitly asks this Issue to deliver a plan, report, or attachment and then wait in place for confirmation or review, treat it as a stage delivery. ",
     "A request to show a design first for the user's review authorizes delivering the design and waiting for feedback, not implementing the proposed change. ",
     "In the persistent dispatch objective, describe the stage delivery and waiting for the user's decision as part of the work. Do not make receipt of the delivery the completion condition. ",
@@ -365,6 +365,11 @@ fn consume_inputs(
         }
     }
     while let Some(input) = store.next_input(chat)? {
+        if let Some(report) = &input.report_id
+            && store.publish_investigation(input.seq, report)?
+        {
+            continue;
+        }
         if input.legacy_quick_handoff {
             stop_router_app(app, chat);
             loaded_thread = None;

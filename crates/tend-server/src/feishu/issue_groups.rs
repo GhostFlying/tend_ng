@@ -323,8 +323,11 @@ fn send_outgoing(
             let (part, content) = match store.next_group_report_part(out.seq)? {
                 Some(pending) => pending,
                 None => {
-                    let (summary, files) = store.group_report(&source)?;
-                    let issue_link = format!("{origin}/issues/{}", g.number);
+                    let (summary, files, inline) = store.group_report(&source)?;
+                    let mut issue_link = format!("{origin}/issues/{}", g.number);
+                    if inline {
+                        issue_link.push_str(&format!("#message-{source}"));
+                    }
                     let parts =
                         report::render(&source, &summary, &issue_link, origin, artifacts, &files);
                     store.prepare_group_report(out.seq, &parts)?;

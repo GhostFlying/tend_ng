@@ -14,6 +14,7 @@ const MANAGE_FEISHU_GROUP: &str = "tend_manage_feishu_group";
 const RENAME: &str = "tend_rename_issue";
 const CLOSE: &str = "tend_close_issue";
 const SUBMIT: &str = "tend_submit_artifact";
+const INVESTIGATION: &str = "tend_publish_investigation";
 const REPORT: &str = "tend_report_result";
 const WITHDRAW: &str = "tend_withdraw_attention";
 const ASK: &str = "tend_request_attention";
@@ -36,6 +37,7 @@ pub fn catalogue(
     additional_work_delegation: bool,
     review_group_replies: bool,
     independent_group_posts: bool,
+    inline_investigations: bool,
     cq_watches: bool,
     timer_waits: bool,
 ) -> (&'static str, Vec<Value>) {
@@ -166,7 +168,7 @@ pub fn catalogue(
         });
         ask["inputSchema"]["properties"]["after_report_id"] = json!({
             "type":"string",
-            "description":"For a decision that must follow a stage delivery, use the operation ID returned by this Task's tend_report_result. Tend publishes the question only after that report reaches the original Chat."
+            "description":"Use the saved investigation message ID or this Task's tend_report_result operation ID. Tend publishes the question only after that report reaches the original Chat."
         });
     }
     let review_handoff = if role == Some(AgentRole::Review) {
@@ -273,6 +275,17 @@ pub fn catalogue(
                 "type":"string",
                 "description":"Only for newly added implementation work the current tier cannot deliver appropriately. State the concrete new difficulty and independent acceptance boundary. Omit for ordinary splits, review, retry and continuation."
             });
+        }
+        if inline_investigations {
+            catalogue.push(json!({
+                "type":"function","name":INVESTIGATION,
+                "description":"Publish the complete investigation in the original discussion. The saved message ID (operation_id) also registers its formal result. Use that ID as after_report_id for its review. Reuse the receipt on recovery. Use corrects only to correct an earlier conclusion. Attach separately requested or independently needed materials. Answer ordinary follow-ups in the discussion.",
+                "inputSchema":{"type":"object","properties":{
+                    "text":{"type":"string","description":"Full conclusion, linked evidence and remaining uncertainty."},
+                    "corrects":{"type":"string","description":"Original message ID whose conclusion the new evidence changes."},
+                    "artifact_ids":{"type":"array","items":{"type":"string"}}
+                },"required":["text"],"additionalProperties":false}
+            }));
         }
         let report = json!({
             "type": "function",
@@ -792,6 +805,32 @@ pub fn action(
             let args: Submission = serde_json::from_value(call.arguments.clone())?;
             crate::artifacts::snapshot(artifacts, cwd, &args.path, operation)
         }
+        INVESTIGATION if run.assignment.owns_root() => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Conclusion {
+                text: String,
+                corrects: Option<String>,
+                #[serde(default)]
+                artifact_ids: Vec<String>,
+            }
+            let mut args: Conclusion = serde_json::from_value(call.arguments.clone())?;
+            ensure!(
+                !args.text.trim().is_empty(),
+                "Provide the complete conclusion"
+            );
+            ensure!(
+                args.corrects.as_deref().is_none_or(protocol::valid_id),
+                "Use the saved conclusion ID"
+            );
+            let mut seen = HashSet::new();
+            args.artifact_ids.retain(|id| seen.insert(id.clone()));
+            Ok(WorkAction::PublishInvestigation {
+                text: args.text,
+                corrects: args.corrects,
+                artifact_ids: args.artifact_ids,
+            })
+        }
         REPORT if run.assignment.owns_root() => {
             let mut args: Report = serde_json::from_value(call.arguments.clone())?;
             ensure!(!args.summary.trim().is_empty(), "Summarize the result");
@@ -866,7 +905,11 @@ pub fn action(
                 "Specify the decision needed"
             );
             Ok(match after_report_id {
-                Some(report_id) => WorkAction::AskStageAttention { request, report_id },
+                Some(report_id) => WorkAction::AskStageAttention {
+                    investigation_review: false,
+                    request,
+                    report_id,
+                },
                 None => WorkAction::AskAttention {
                     request,
                     proposal: None,

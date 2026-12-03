@@ -192,6 +192,7 @@ impl Store {
                 ("issue_feishu_group", reply.issue_feishu_group),
                 ("review_group_replies", reply.review_group_replies),
                 ("independent_group_posts", reply.independent_group_posts),
+                ("inline_investigations", reply.inline_investigations),
                 ("cq_watches", reply.cq_watches),
                 ("timer_waits", reply.timer_waits),
                 (

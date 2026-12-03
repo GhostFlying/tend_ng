@@ -2,11 +2,16 @@
 
 import argparse
 import json
+import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 import tempfile
 from threading import Event
 
-from chat import lose_first_response, wait_for
+from chat import lose_first_response, server, wait_for
+from issue_feishu_groups import fixture_process_lifetime, setup_provider
+from issue_chat import WEB
+from web_session import tls_proxy
 from child_windows import expire_child_window
 from issue_title import Fixture, TESTS
 import investigation_review_app_server as case
@@ -17,6 +22,10 @@ def exercise(args, root):
     f.settings["agents"][1]["category"] = "investigation"
     (root / "runner.json").write_text(json.dumps(f.settings))
     lost = Event()
+    env, _, config = setup_provider(root, f.address)
+    f.env = env
+    (root / "lose-report-receipt").write_text("交付报告")
+    (root / "group-counts.json").write_text('{"user_count":"2"}')
 
     def drop_review_response(request, reply):
         if lost.is_set() or not reply.get("confirmed_operations"):
@@ -42,24 +51,41 @@ def exercise(args, root):
         wait_for(lambda: f.sql("SELECT id FROM attentions WHERE id=?", id), bool)
         return wait_for(lambda: f.cli("attention", "read", "main", id), lambda a: a["state"] == expected)
 
-    def delivery(source, version, label):
+    def delivery(source, version, body):
         question = attention(version["review"], "awaiting_user")
-        messages = [m for m in f.cli("chat", "read", "main")["messages"] if m.get("reply_to") == source]
-        [report] = [m for m in messages if any(a["name"] == label + ".md" for a in m.get("artifacts", []))]
-        assert report["artifacts"][0]["available"]
-        assert messages.index(report) < next(i for i, m in enumerate(messages) if m["id"] == question["question_message_id"])
+        messages = f.cli("chat", "read", "main")["messages"]
+        [report] = [m for m in messages if m["text"] == body]
+        assert report["id"] == version["report"] and report["reply_to"] == source
+        [asked] = [m for m in messages if m["id"] == question["question_message_id"]]
+        assert asked["reply_to"] == report["id"] and messages.index(report) < messages.index(asked)
         assert f.sql("SELECT report_id FROM attention_report_dependencies WHERE attention_id=?",
-                     version["review"]) == [(version["report"],)]
+                     version["review"]) == [(report["id"],)]
         return question
 
-    with f.start_server(), lose_first_response(f.address, drop_when=lambda _: False,
-                                               hold_response=drop_review_response) as (proxy, posted):
+    browser = nullcontext(("https://tend.example", None))
+    if args.screenshot:
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=tend-fixture", "-keyout", root / "key.pem", "-out", root / "cert.pem"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        browser = tls_proxy(root, "cert.pem", "key.pem")
+    with browser as (origin, tls), fixture_process_lifetime() as fds, server(
+                args.server, root, env, pass_fds=fds, listen=f.address, feishu_config=config, web_origin=origin,
+                web_dir=WEB / "dist" if args.screenshot else None,
+                router_fixture=f.app_fixture, github_cli="/bin/false", codebase_cli="/bin/false"), lose_first_response(
+                f.address, drop_when=lambda _: False, hold_response=drop_review_response) as (proxy, posted):
+        if tls:
+            tls.upstream = f.address
         with f.run(proxy):
             f.owners_ready()
             source = f.send(case.REQUEST)
             issue = f.read(case.REQUEST + ".json")["issue_id"]
+            f.cli("issue", "feishu-group", issue, "bind", "oc_group", "fixture-bind")
+            f.gate("bound")
             first = f.read("v1.json")
-            q = delivery(source, first, "v1")
+            state(issue, "running")
+            wait_for(lambda: f.sql("SELECT id FROM issue_reports WHERE id=?", first["report"]), bool)
+            during = f.cli("issue", "message", issue, case.DURATION)["message_id"]
+            q = delivery(source, first, case.V1)
             other = attention(first["other"], "awaiting_user")
             initial = state(issue, "waiting", runs=1)
             assert initial["issue_state"] == "open" and initial["objective"] == case.GOAL
@@ -68,10 +94,18 @@ def exercise(args, root):
             wait_for(lambda: sum(first["review"] in reply.get("confirmed_operations", [])
                                  for _, _, reply in posted), lambda n: n >= 2)
             task = initial["task_id"]
+            answers = f.cli("issue", "messages", issue)["messages"]
+            assert [m["id"] for m in answers if m["text"] == case.V1] == [first["report"]]
+            assert any(m.get("reply_to") == during and m["text"] == case.DURATION_ANSWER for m in answers)
+            assert f.sql("SELECT run_id FROM issue_inputs WHERE id=?", during) == [(initial["run"]["run_id"],)]
             card = next(c for c in f.request("/api/v1/issue-board")["issues"] if c["id"] == issue)
             assert card["stage"] == "waiting" and card["running"] == 0, card
             assert card["attention"]["chat_id"] == "main"
             assert card["attention"]["question_message_id"] in (q["question_message_id"], other["question_message_id"])
+            if args.screenshot:
+                subprocess.run(["node", WEB / "tests/inline-investigation.mjs"], check=True, timeout=40, env={
+                    **env, "TEND_URL": origin, "TEND_ISSUE": issue, "TEND_MESSAGE": first["report"],
+                    "TEND_SCREENSHOT": str(args.screenshot)})
             # The only slot can now run a separate investigation with explicit close-on-delivery.
             immediate_source = f.send(case.CLOSE)
             immediate = f.read(case.CLOSE + ".json")["issue_id"]
@@ -82,24 +116,40 @@ def exercise(args, root):
 
         with f.run():
             # A replacement native session recovers the review and its report from the Runner ledger.
-            clarification = f.cli("issue", "message", issue, case.QUERY)["message_id"]
+            clarification = f.send(case.QUERY)
             state(issue, "waiting", runs=2)
             answers = f.cli("issue", "messages", issue)["messages"]
-            assert any(m.get("reply_to") == clarification and m["text"] == case.V1 for m in answers), answers
+            [relay] = [m for m in answers if m.get("source_message_id") == clarification]
+            assert any(m.get("reply_to") == relay["id"] and m["text"] == case.QUERY_ANSWER for m in answers)
+            assert f.sql("SELECT text FROM chat_messages WHERE reply_to=? AND text=?", clarification,
+                         case.QUERY_ANSWER) == [(case.QUERY_ANSWER,)]
+            assert f.sql("SELECT id FROM issue_reports WHERE issue_id=?", issue) == [(first["report"],)]
+            assert f.sql("SELECT id FROM artifacts WHERE issue_id=?", issue) == []
+            assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", issue)) == 2
+            f.send(case.DOCUMENT)
+            state(issue, "waiting", runs=3)
+            [(document,)] = f.sql("SELECT id FROM artifacts WHERE issue_id=? AND name='evidence.md'", issue)
+            wait_for(lambda: f.sql("SELECT m.text FROM chat_artifacts a JOIN chat_messages m ON m.id=a.message_id"
+                                   " WHERE a.artifact_id=?", document), bool)
+            assert first["report"] in (root / "server.artifacts" / document).read_text()
             attention(first["review"], "awaiting_user")
             f.send(case.MORE)
             revised = f.read("v2.json")
-            delivery(source, revised, "v2")
-            state(issue, "waiting", runs=3)
+            delivery(source, revised, case.V2)
+            state(issue, "waiting", runs=4)
+            assert f.sql("SELECT reply_to FROM issue_messages WHERE id=?", revised["report"]) == [(first["report"],)]
+            assert f.sql("SELECT previous_report_id FROM report_revisions WHERE report_id=?",
+                         revised["report"]) == [(first["report"],)]
+            assert f.sql("SELECT artifact_id FROM chat_artifacts WHERE message_id=?", revised["report"])
             old = attention(first["review"], "withdrawn")
             assert old["answer"] is None
             attention(first["other"], "awaiting_user")
             assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", issue)) == 3
             assert revised["report"] != first["report"] and revised["review"] != first["review"]
             f.cli("issue", "answer", issue, first["other"], "保留独立记录。")
-            state(issue, "waiting", runs=4)
+            state(issue, "waiting", runs=5)
             f.send(case.ACCEPT)
-            closed = state(issue, "completed", runs=5)
+            closed = state(issue, "completed", runs=6)
             assert closed["issue_state"] == "closed" and closed["task_id"] == task
             assert closed["placement"]["agent"] == initial["placement"]["agent"]
             assert f.sql("SELECT id FROM tasks WHERE issue_id=?", issue) == [(task,)]
@@ -113,12 +163,19 @@ def exercise(args, root):
             wait_for(lambda: f.cli("chat", "read", "main")["messages"],
                      lambda rows: any(m.get("reply_to") == parent_source and m.get("artifacts") for m in rows))
             assert f.sql("SELECT id FROM attentions WHERE issue_id IN (?,?)", parent, child) == []
+            wait_for(lambda: f.sql("SELECT provider_id FROM issue_group_outbox WHERE source=? AND kind='report_parts'",
+                                   first["report"]), lambda r: r and r[0][0], timeout=90)
+            assert f.sql("SELECT count(*) FROM messages WHERE instr(text,?)>0 AND chat='oc_group'",
+                         "旋转后尺寸晚了一帧", database="provider") == [(1,)]
+            assert f.sql("SELECT count(*),count(DISTINCT key) FROM attempts WHERE instr(text,?)>0",
+                         "旋转后尺寸晚了一帧", database="provider") == [(2, 1)]
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for executable in ("server", "cli", "runner"):
         parser.add_argument(executable, type=lambda p: Path(p).resolve())
+    parser.add_argument("--screenshot", type=lambda path: Path(path).resolve())
     with tempfile.TemporaryDirectory(prefix="tend-investigation-review-") as directory:
-        exercise(parser.parse_args(namespace=argparse.Namespace(web=False)), Path(directory))
+        exercise(parser.parse_args(), Path(directory))
     print("PASS report review publication, released slot, retry, recovery, feedback, revision and parent acceptance")

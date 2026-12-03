@@ -126,6 +126,7 @@ pub(super) fn refresh_primary(db: &Connection, run: &str) -> Result<()> {
             (SELECT report.id FROM task_runs r JOIN tasks t ON t.id = r.task_id
              JOIN issue_reports report ON report.issue_id = t.issue_id JOIN runner_operations op ON op.id = report.id
              WHERE r.id = f.run_id AND json_extract(op.operation, '$.run_id') = f.run_id
+               AND NOT EXISTS (SELECT 1 FROM investigation_conclusions c WHERE c.message_id=report.id)
              ORDER BY report.rowid DESC LIMIT 1),
             (SELECT json_extract(input.payload, '$.source_id') FROM task_runs r
              JOIN tend_reviews v ON v.review_task_id = r.task_id JOIN issue_inputs input ON input.id = v.result_input_id

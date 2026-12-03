@@ -118,3 +118,5 @@ Server 前沿之后如果存在本地已送入但来源仍未核实的旧转达�
 - `tend_read_discussion_delivery` 核对已附加的确切 Issue 与文件身份，读取同步完成的文本原件。大文件和非文本原件沿原下载入口查看。
 
 GitHub PR 查询沿 Server 的只读凭据。受支持格式的 Codebase 或 GitLab MR 规范化并保留来源链接，目前没有内置 MR 读取 provider，显示不可读原因。已附加 Issue 的作用域不会改变 Router 工具原有的 Chat 检查。 [讨论与转交](chat-routing.md#独立讨论与显式转交)
+
+顶层 Owner 的 `tend_publish_investigation(text, corrects?, artifact_ids?)` 返回已保存消息和正式结论共用的操作 ID。评阅以此 ID 调用 `tend_request_attention(after_report_id, report_review=true, question)`。首发及每一条被更正消息分别只接受一份结论。子调查通过原责任链向父 Owner 交付。
