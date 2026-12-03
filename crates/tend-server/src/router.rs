@@ -677,13 +677,13 @@ fn check_todo_targets(goal: &str, args: &Value) -> Result<(), &'static str> {
             let Some(id) = id.as_str() else {
                 return Err("Invalid resource identifier");
             };
+            // Keep dots inside resource names, but allow a sentence to end
+            // immediately after the exact name (including inside parentheses).
             let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/');
-            if id.is_empty()
-                || !goal.match_indices(id).any(|(at, _)| {
-                    !goal[..at].chars().next_back().is_some_and(part)
-                        && !goal[at + id.len()..].chars().next().is_some_and(part)
-                })
-            {
+            let named = goal
+                .split(|c| !part(c))
+                .any(|token| token == id || token.trim_end_matches('.') == id);
+            if id.is_empty() || !named {
                 return Err(
                     "The selected todo does not name this resource. Use only the confirmed task scope, or clarify the target if needed.",
                 );

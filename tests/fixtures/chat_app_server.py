@@ -470,6 +470,8 @@ for line in sys.stdin:
                                    {"agent":{"id":"foreign","runner_id":"foreign"}}, {"required_capabilities":["foreign"]}):
                         decision_tool("tend_dispatch_issue", {**args, **fields}, thread_id, turn_id, token, success=False)
                     if todo["id"] == "implement":
+                        decision_tool("tend_dispatch_issue", {**args, "repo_ids":["fixture"]}, thread_id,
+                                      turn_id, token, success=False)
                         args["repo_ids"] = ["example"]
                     receipt = decision_tool("tend_dispatch_issue", args, thread_id, turn_id, token)
                     assert receipt["status"] == "awaiting_assignment"
