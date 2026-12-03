@@ -18,6 +18,8 @@ QUERY = "是否仅一端发生？"
 QUERY_ANSWER = "只核对了 Android 的记录，iOS 尚无样本。"
 DOCUMENT = "请单独给我一份可归档的文档。"
 MORE = "请用新的校时记录核对，如有误请更正并修订文档。"
+FORMAL_QUERY = "这个评阅里说的校时包括两端吗？"
+FORMAL_ANSWER = "校时只核对了已收到的 Android 录屏。"
 ACCEPT = "这版收下，调查可以结了。"
 QUESTION = "收下这版调查报告，还是继续补查？"
 REVISED_QUESTION = "收下补充了宿主旋转记录的修订报告吗？"
@@ -43,6 +45,8 @@ def router():
                                            "text": fact["request"]["question"]})
     elif text in (QUERY, DOCUMENT, MORE):
         app.call("tend_relay_issue_message", {"issue_id": receipt(REQUEST + ".json")["issue_id"]})
+    elif text == FORMAL_QUERY:
+        app.call("tend_answer_attention", {"attention_id": receipt("v1.json")["other"], "answer": FORMAL_QUERY})
     elif text == ACCEPT:
         pending = app.call("tend_read_attentions", {})
         [current] = [a for a in pending if a["request"]["question"] == REVISED_QUESTION]
@@ -109,11 +113,12 @@ def owner(assignment):
         app.reply(steer, {"turnId": app.turn})
         app.call("tend_post_issue_message", {"text": DURATION_ANSWER, "reply_to": message["id"]})
         app.send(method="item/completed", params={"threadId": app.thread, "turnId": app.turn,
-                 "item": {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": V1}})
+                 "item": {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": V1 + "\n\n上述结果等待评阅。"}})
     elif inputs[0]["kind"] == "attention_answered":
         [decision] = inputs
         if decision["attention_id"] == receipt("v1.json")["other"]:
-            assert decision["answer"] == "保留独立记录。"
+            assert decision["user_text"] == FORMAL_QUERY
+            app.call("tend_post_issue_message", {"reply_to": decision["user_message_id"], "text": FORMAL_ANSWER})
             return
         assert decision["attention_id"] == receipt("v2.json")["review"] and decision["user_text"] == ACCEPT
         app.call("tend_close_issue", {"summary": "用户收下修订报告。"})

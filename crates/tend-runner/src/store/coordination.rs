@@ -604,21 +604,49 @@ impl Store {
         if let WorkAction::PostIssueMessage {
             reply_to: Some(reply),
             ..
-        } = &action
+        } = &mut action
         {
-            let known: bool = self.0.query_row(
-                "SELECT EXISTS(
-                   SELECT 1 FROM local_issue_inputs i JOIN received_assignments a ON a.id = i.assignment_id
-                   WHERE (i.payload->'message'->>'id'=?1 OR i.payload->'review_message'->>'id'=?1
-                        OR (i.id=?1 AND i.payload->'comment'->'feishu_source' IS NOT NULL AND ?3))
-                      AND json_extract(a.contract, '$.issue_id') = ?2
-                   UNION ALL
-                   SELECT 1 FROM local_task_intents o JOIN received_assignments a ON a.id = o.assignment_id
-                   WHERE o.id = ?1 AND json_extract(o.operation, '$.action.kind') = 'post_issue_message'
-                     AND json_extract(a.contract, '$.issue_id') = ?2
-                )", params![reply, run.assignment.issue_id,self.server_feature("review_group_replies")?], |row| row.get(0),
-            )?;
-            ensure!(known, "Reply to a message received or posted by this Issue");
+            // Normalize the optional Chat alias to one real input. A single
+            // user message can answer several Attentions, so never guess one.
+            let attention_input =
+                if run.assignment.owns_root() && self.server_feature("inline_investigations")? {
+                    let mut stmt = self.0.prepare(
+                        "SELECT i.id FROM local_issue_inputs i
+                    JOIN received_assignments a ON a.id=i.assignment_id
+                    WHERE a.contract->>'issue_id'=?1 AND i.payload->>'kind'='attention_answered'
+                      AND (i.id=?2 OR i.payload->>'user_message_id'=?2)
+                    ORDER BY i.id=?2 DESC LIMIT 2",
+                    )?;
+                    let inputs = stmt
+                        .query_map(params![run.assignment.issue_id, reply.as_str()], |r| {
+                            r.get::<_, String>(0)
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    ensure!(
+                        inputs.len() < 2 || inputs[0] == *reply,
+                        "Use the specific answered Attention input_id"
+                    );
+                    inputs.into_iter().next()
+                } else {
+                    None
+                };
+            if let Some(input) = attention_input {
+                *reply = input;
+            } else {
+                let known: bool = self.0.query_row(
+                    "SELECT EXISTS(
+                       SELECT 1 FROM local_issue_inputs i JOIN received_assignments a ON a.id = i.assignment_id
+                       WHERE (i.payload->'message'->>'id'=?1 OR i.payload->'review_message'->>'id'=?1
+                            OR (i.id=?1 AND i.payload->'comment'->'feishu_source' IS NOT NULL AND ?3))
+                          AND json_extract(a.contract, '$.issue_id') = ?2
+                       UNION ALL
+                       SELECT 1 FROM local_task_intents o JOIN received_assignments a ON a.id = o.assignment_id
+                       WHERE o.id = ?1 AND json_extract(o.operation, '$.action.kind') IN ('post_issue_message','publish_investigation')
+                         AND json_extract(a.contract, '$.issue_id') = ?2
+                    )", params![reply.as_str(), run.assignment.issue_id,self.server_feature("review_group_replies")?], |row| row.get(0),
+                )?;
+                ensure!(known, "Reply to a message received or posted by this Issue");
+            }
         }
         let review_reply = match &action {
             WorkAction::ReportIssue { reply_to, .. } => reply_to.as_ref(),

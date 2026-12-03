@@ -267,6 +267,16 @@ pub fn apply(
         params![operation.operation_id, runner_id, serialized],
     )?;
     use super::feishu_groups::review;
+    let attention_reply = if owns_root
+        && let WorkAction::PostIssueMessage {
+            reply_to: Some(input),
+            ..
+        } = &operation.action
+    {
+        super::attention::discussion_reply(db, &source_issue, input)?
+    } else {
+        None
+    };
     let route = match &operation.action {
         WorkAction::PublishInvestigation { corrects, .. } => Some((corrects.as_deref(), false)),
         WorkAction::ReportIssue { reply_to, .. } => Some((reply_to.as_deref(), reply_to.is_some())),
@@ -711,7 +721,9 @@ pub fn apply(
             // A native-first comment can be referenced before Feishu has
             // confirmed its local Issue message. Keep the delivery origin on
             // the operation while the timeline waits for a real message ID.
-            let local_reply = if let Some(id) = reply_to {
+            let local_reply = if let Some(reply) = &attention_reply {
+                reply.issue_message.clone()
+            } else if let Some(id) = reply_to {
                 db.query_row("SELECT local_id FROM issue_review_routes WHERE source=? AND source=native_input",[id],|r|r.get::<_,Option<String>>(0)).optional()?.unwrap_or_else(||Some(id.clone()))
             } else {
                 None
@@ -724,7 +736,13 @@ pub fn apply(
                 text,
                 local_reply.as_deref(),
             )?;
-            if owns_root && local_reply.is_some() {
+            if let Some(chat_message) = attention_reply.and_then(|reply| reply.chat_message) {
+                db.execute(
+                    "INSERT INTO chat_messages(id,chat_id,text,reply_to)
+                    SELECT ?1,chat_id,?2,id FROM chat_messages WHERE id=?3",
+                    params![operation.operation_id, text, chat_message],
+                )?;
+            } else if owns_root && local_reply.is_some() {
                 // A question relayed from Chat keeps that original destination. Issue-only
                 // questions and work-group posts have no such Chat message to answer.
                 db.execute("INSERT INTO chat_messages(id,chat_id,text,reply_to)

@@ -127,7 +127,9 @@ fn publication(
         .ok_or(Rejection::Invalid(label))?;
     let (belongs, owner) = db
         .query_row(
-            "SELECT m.chat_id = ?2 AND m.reply_to IS ?3 AND m.operation_id IS NULL
+            "SELECT m.chat_id = ?2 AND (m.reply_to IS ?3 OR EXISTS (
+                    SELECT 1 FROM investigation_conclusions c WHERE c.message_id=m.id AND c.corrects=m.reply_to
+                )) AND m.operation_id IS NULL
                     AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.question_seq = m.seq),
                     p.report_id
              FROM chat_messages m LEFT JOIN issue_report_publications p ON p.message_id = m.id
@@ -199,6 +201,11 @@ fn record(tx: &Transaction<'_>, request: &BackfillReportRevision) -> Result<Repo
     }
     if !topic_old.user_request {
         return Err(Rejection::Conflict("the Issue source is not an original user request").into());
+    }
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM investigation_conclusions WHERE message_id IN (?1,?2))
+            AND NOT EXISTS(SELECT 1 FROM investigation_conclusions WHERE message_id=?2 AND corrects=?1)",
+            params![old,new], |r| r.get::<_,bool>(0))? {
+        return Err(Rejection::Conflict("inline investigation revisions follow the saved correction message").into());
     }
     check_ordinary(tx, old, &topic_old)?;
     check_ordinary(tx, new, &topic_new)?;
