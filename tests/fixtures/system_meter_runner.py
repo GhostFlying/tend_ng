@@ -37,6 +37,8 @@ for line in sys.stdin:
             result(request, {})
         case "initialized":
             pass
+        case "config/read":
+            result(request, {"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
         case "thread/start":
             assert request["params"]["experimentalRawEvents"]
             path = record(root, "session_meta", id=root, session_id=root, source="vscode")

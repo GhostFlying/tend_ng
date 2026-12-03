@@ -212,13 +212,8 @@ enabled = true
                     SELECT 'main',seq,'context-fixture' FROM chat_messages WHERE text=?""", (MAIN_ONLY,))
             cold, context = actual_turn("Tend external facts collected for this Chat.\n[]")
             assert cold != original_router
-            assert_exchange(context)
-            lines = context.splitlines()
-            [index] = [i for i,l in enumerate(lines) if l.startswith("Recent settled messages")]
-            assert all(SUMMARY not in entry["text"] and REPLY not in entry["text"]
-                       for entry in json.loads(lines[index + 1]))
-            assert MAIN_ONLY in lines[index + 1]
-            print("PASS external-event Router recovery replays generated exchanges once, outside human history")
+            assert all(original not in (context or "") for original in (MAIN_ONLY, SUMMARY, REPLY))
+            print("PASS cold external-event Router receives no prior Chat window")
 
             overlapping_chat = cli("discussion", "create")["chat_id"]
             overlapping_prompt = cli("chat", "send", overlapping_chat, OVERLAP_PROMPT)["message_id"]

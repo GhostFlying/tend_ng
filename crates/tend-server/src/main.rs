@@ -301,7 +301,7 @@ fn main() -> Result<()> {
         model: router_model,
         name: router_name,
         discussion,
-    });
+    })?;
     let foreground = Arc::new(Foreground {
         sessions,
         auth: auth.clone(),

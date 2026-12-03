@@ -23,7 +23,7 @@ def server(binary, root, env, listen="127.0.0.1:0", web_dir=None, github_cli=Non
            discussion_config=None, router_name=None, router_fixture=FIXTURE, codebase_cli=None,
            router_launcher=None, router_model=None, router_effort=None, feishu_config=None,
            category_config=None, pid_file=None, main_channels_config=None, feishu_groups_config=None,
-           pass_fds=(), cq_cli=None, router_app_server_id=None):
+           pass_fds=(), cq_cli=None, router_app_server_id=None, log_file=None):
     origin = ["--web-origin", web_origin] if web_origin is not None else []
     web = ["--web-dir", web_dir] if web_dir is not None else []
     provider = ["--github-cli", github_cli] if github_cli is not None else []
@@ -58,6 +58,15 @@ def server(binary, root, env, listen="127.0.0.1:0", web_dir=None, github_cli=Non
         assert line.startswith("Tend Server listening on "), line
         if pid_file is not None:
             pid_file.write_text(str(process.pid))
+        if log_file:
+            def capture():
+                with log_file.open("a") as out:
+                    for entry in process.stderr:
+                        out.write(entry)
+                        out.flush()
+            log_file.touch()
+            reader = threading.Thread(target=capture, daemon=True)
+            reader.start()
         yield line.rsplit(" ", 1)[1]
     finally:
         process.terminate()
@@ -67,6 +76,8 @@ def server(binary, root, env, listen="127.0.0.1:0", web_dir=None, github_cli=Non
             process.kill()
             process.wait(timeout=5)
         # A held App Server can outlive the Server under test.
+        if log_file:
+            reader.join(timeout=2)
         os.set_blocking(process.stderr.fileno(), False)
         raw = process.stderr.buffer.read()
         process.stderr.close()
@@ -339,7 +350,7 @@ def main():
             ).fetchall()
             assert len(replay_attempts) == 2
             assert replay_attempts[0][0] != replay_attempts[1][0]
-            assert "The held turn finished." in replay_attempts[1][1]
+            assert "The held turn finished." not in replay_attempts[1][1]
             assert database.execute(
                 "SELECT COUNT(*) FROM start_requests WHERE input = 'Hold across restart.'"
             ).fetchone()[0] == 1

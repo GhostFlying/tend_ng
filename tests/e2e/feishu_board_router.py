@@ -239,21 +239,8 @@ def run(binary, cli, baseline, root, web_dir=None):
                  lambda rows: any(r["reply_to"] == followup for r in rows))
         [(new_thread,context)] = sql(root/"app.sqlite", "SELECT thread_id,context FROM start_requests WHERE input=?", prompt)
         assert new_thread != thread
-        lines = context.splitlines()
-        def section(header):
-            return json.loads(lines[next(i for i,line in enumerate(lines) if line.startswith(header)) + 1])
-        ordinary = section("Recent settled messages")
-        history = section("Historical Feishu board todo")
-        for d in deliveries:
-            assert all(r["message_id"] != d["message_id"] for r in ordinary)
-            records = [r for r in history if r["handoff_message_id"] == d["message_id"]]
-            assert any(r["message_id"] == d["message_id"] and r["record_type"] == "delivery" for r in records)
-            assert all(r["mode"] == d["mode"] and r["provenance"] == "feishu_todo_handoff"
-                       and r["authorizes_work"] is False for r in records)
-            if d["reply_id"]:
-                assert any(r["message_id"] == d["reply_id"] and r["record_type"] == "reply" for r in records)
-        assert any(r["handoff_message_id"] == admitted["message_id"] and r["text"].endswith(body)
-                   for r in history)
+        assert "Recent settled messages" not in context and "Historical Feishu board todo" not in context
+        assert all(d["message_id"] not in context for d in deliveries)
         assert sql(db, "SELECT count(*) FROM router_dispatches") == [(2,)]
 
         assert call("attention","read","main","review")["question_message_id"] == review_message

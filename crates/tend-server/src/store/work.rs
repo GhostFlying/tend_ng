@@ -137,6 +137,18 @@ impl Store {
             };
         }
 
+        // A replacement native turn generates new call IDs. Return the existing
+        // receipt for the exact same admission on this input, while allowing a
+        // separate, still outstanding part of a multi-Issue request.
+        if attempt_number > 1 && let Some(operation) = tx.query_row(
+            "SELECT d.operation_id FROM router_attempts old JOIN router_dispatches d ON d.attempt_id=old.id
+             WHERE old.seq=?1 AND old.number<?2 AND d.request=?3 AND d.recorded=?4
+             ORDER BY old.number,d.rowid LIMIT 1",
+            params![input_seq, attempt_number, request, record_only], |row| row.get::<_,String>(0),
+        ).optional()? {
+            return Ok(Some(receipt(&tx, &operation)?));
+        }
+
         if record_only {
             // A backlog record has no Task yet. Check enablement on explicit start.
             protocol::admitted_agent_category(

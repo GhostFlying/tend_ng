@@ -193,6 +193,8 @@ for raw in sys.stdin:
             reply(request, {})
         case "initialized":
             continue
+        case "config/read":
+            reply(request, {"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
         case "thread/start":
             thread = str(uuid.uuid4())
             model = params.get("model")

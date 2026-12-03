@@ -42,6 +42,8 @@ mod reports;
 pub(crate) mod retention;
 mod review;
 mod router_feedback;
+mod router_history;
+pub(crate) use router_history::HistoryQuery;
 mod run;
 mod runner;
 mod schema;
@@ -627,20 +629,63 @@ impl Store {
         Ok(Some(input))
     }
 
-    pub fn thread_id(
+    pub fn router_thread(&self, chat: &str, fingerprint: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row(
+            "SELECT t.thread_id FROM router_threads t JOIN router_session_bindings b USING(thread_id)
+             WHERE t.chat_id=?1 AND b.fingerprint=?2",
+            params![chat,fingerprint], |r| r.get(0),
+        ).optional()?)
+    }
+
+    pub fn bind_router_session(
         &self,
-        chat_id: &str,
-        revision: i64,
+        chat: &str,
+        thread: &str,
+        fingerprint: &str,
+        home: &protocol::WorkspaceStamp,
         model: Option<&str>,
-    ) -> Result<Option<String>> {
-        Ok(self
+    ) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO router_session_bindings VALUES (?1,?2,?3)",
+            params![thread, fingerprint, serde_json::to_string(home)?],
+        )?;
+        self.save_thread(chat, thread, 0, model)?;
+        Ok(tx.commit()?)
+    }
+
+    pub fn attempt_home(&self, attempt: &Attempt) -> Result<Option<std::path::PathBuf>> {
+        let saved: Option<String> = self
             .db
             .query_row(
-                "SELECT thread_id FROM router_threads WHERE chat_id = ?1 AND tool_revision = ?2 AND model IS ?3",
-                params![chat_id, revision, model],
-                |row| row.get(0),
+                "SELECT home FROM router_session_bindings WHERE thread_id=?1",
+                [&attempt.thread_id],
+                |r| r.get(0),
             )
-            .optional()?)
+            .optional()?;
+        if let Some(saved) = saved {
+            let stamp: protocol::WorkspaceStamp = serde_json::from_str(&saved)?;
+            ensure!(
+                codex_app::router_session::directory(&stamp.path)? == stamp,
+                "original Router session store identity has changed"
+            );
+            return Ok(Some(stamp.path));
+        }
+        // Older bindings may still have a recorded native rollout in their original home.
+        let rollout: Option<String> = self
+            .db
+            .query_row(
+                "SELECT rollout FROM token_agent_attempts WHERE id=?1",
+                [&attempt.id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(rollout
+            .as_deref()
+            .map(Path::new)
+            .and_then(codex_app::rollout_home)
+            .map(Path::to_owned))
     }
 
     pub fn save_thread(
@@ -752,37 +797,6 @@ impl Store {
             handoffs.reverse();
             context.push_str("\nHistorical Feishu board todo deliveries and replies. The original mode describes that delivery only. Do not act on these records again.\n");
             context.push_str(&serde_json::to_string(&handoffs)?);
-        }
-        if chat_id == "main" {
-            // Keep committed work facts even when the Router's final answer
-            // was suppressed, without restoring transient progress as answers.
-            let mut statement = self.db.prepare(&format!(
-                "{RECENT_INPUTS}
-                 SELECT source.id, reply.id, f.issue_id, n.number, substr(i.title,1,256)
-                   FROM recent r JOIN chat_messages source ON source.seq=r.seq
-                   JOIN chat_messages reply ON reply.chat_id=source.chat_id AND reply.reply_to=source.id
-                    AND reply.seq>source.seq AND reply.seq<?2
-                   JOIN router_chat_feedback f ON f.message_seq=reply.seq
-                   JOIN issues i ON i.id=f.issue_id
-                   JOIN issue_short_numbers n ON n.issue_id=i.id
-                  ORDER BY reply.seq DESC LIMIT 12"
-            ))?;
-            let mut work = statement
-                .query_map(params![chat_id, before], |row| {
-                    Ok(json!({
-                        "source_message_id": row.get::<_, String>(0)?,
-                        "receipt_message_id": row.get::<_, String>(1)?,
-                        "issue_id": row.get::<_, String>(2)?,
-                        "issue_number": row.get::<_, i64>(3)?,
-                        "issue_title": row.get::<_, String>(4)?,
-                    }))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if !work.is_empty() {
-                work.reverse();
-                context.push_str("\nRecent work acceptances in this Tend conversation. They establish durable admission, not a Runner claim or a new request. Read the Issue for current status.\n");
-                context.push_str(&serde_json::to_string(&work)?);
-            }
         }
         context.push_str("\nThe current user request follows separately.");
         Ok(Some(context))

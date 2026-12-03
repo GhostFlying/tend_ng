@@ -274,12 +274,16 @@ for line in sys.stdin:
         case "initialized":
             pass
         case "config/read":
-            assert routing_only and params["cwd"]
+            assert params["cwd"]
+            if not routing_only:
+                respond(request, {"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
+                continue
             config = {"approval_policy": "never", "web_search": "disabled", "agents":{"enabled": routing_config.get("agents.enabled") != "false"},
                       "mcp_servers": {}, "features": {k.removeprefix("features."): False
                             for k, v in routing_config.items() if k.startswith("features.") and v == "false"}}
             if release.with_suffix(".configured-mcp").exists():
                 config["mcp_servers"] = {"fixture": {"command": "unused"}}
+            config.update(model="fixture-model", model_provider="fixture", model_reasoning_effort="low")
             respond(request, {"config": config})
         case "thread/start":
             assert params["ephemeral"] is False and params["historyMode"] == "legacy"
