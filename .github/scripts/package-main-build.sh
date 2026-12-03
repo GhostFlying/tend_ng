@@ -9,7 +9,7 @@ trap 'rm -rf "$staging"' EXIT
 
 mkdir -p "$staging/bin" "$staging/web" "$output"
 install -m 755 "$components/rust/"{tend-server,tend-runner,tend} "$staging/bin/"
-install -m 755 "$components/tsnet/tend-tsnet" "$staging/bin/"
+install -m 755 "$components/tsnet/"{tend-tsnet,tend-router-view} "$staging/bin/"
 test -s "$components/web/index.html"
 cp -R "$components/web/." "$staging/web/"
 printf '%s\n' "$GITHUB_SHA" > "$staging/REVISION"

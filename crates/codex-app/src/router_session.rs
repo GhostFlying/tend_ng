@@ -305,18 +305,32 @@ impl Client {
                 start["config"]["model_providers"][provider][field] = json!(headers);
                 for (name, value) in headers {
                     let name = name.to_ascii_lowercase();
-                    if !credentials.contains(&name) {
-                        let value = if field == "env_http_headers" {
-                            value
-                                .as_str()
-                                .and_then(|key| writer_env.get(key))
-                                .map(|value| Value::from(value.as_str()))
+                    if credentials.contains(&name) {
+                        continue;
+                    }
+                    let value = value.as_str().and_then(|value| {
+                        if field == "env_http_headers" {
+                            writer_env
+                                .get(value)
+                                .map(String::as_str)
+                                .filter(|v| !v.trim().is_empty())
                         } else {
-                            Some(value.clone())
-                        };
-                        let digest = value.map(|v| {
-                            format!("{:x}", sha2::Sha256::digest(v.to_string().as_bytes()))
-                        });
+                            Some(value)
+                        }
+                    });
+                    // Native HeaderMap first inserts valid static fields, then only
+                    // replaces them when the environment supplies a valid value.
+                    if let Some(value) =
+                        value.filter(|v| v.bytes().all(|b| b == b'\t' || (b >= 32 && b != 127)))
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                        && !name.is_empty()
+                    {
+                        let digest = format!(
+                            "{:x}",
+                            sha2::Sha256::digest(json!(value).to_string().as_bytes())
+                        );
                         routes.insert(name, digest);
                     }
                 }
@@ -410,11 +424,9 @@ impl Client {
             if let Some(sep) = entry.iter().position(|b| *b == b'=')
                 && let Ok(name) = std::str::from_utf8(&entry[..sep])
                 && names.contains(name)
+                && let Ok(value) = std::str::from_utf8(&entry[sep + 1..])
             {
-                routes.insert(
-                    name.to_owned(),
-                    std::str::from_utf8(&entry[sep + 1..])?.to_owned(),
-                );
+                routes.insert(name.to_owned(), value.to_owned());
             }
         }
         ensure!(

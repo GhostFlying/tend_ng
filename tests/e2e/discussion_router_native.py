@@ -73,6 +73,7 @@ def provider():
                 assert self.headers.get("X-Private-Proof") == f"tend-fake-proof-{transport}"
                 expected = "changed" if phase.startswith("env") else "initial"
                 assert self.headers.get("X-Launcher-Upstream") == expected
+                assert self.headers.get("X-Collision-Route") == ("south" if phase.startswith("env-south") else "north")
                 kind, answer = phase, transport
                 if phase == "held":
                     warm_waiting.set()
@@ -157,18 +158,28 @@ enabled = true
                 (home / "config.toml").write_text(config)
             router_config = (config.replace("/v1", "/frozen?transport=fixture")
                              .replace("shell_tool = true\n", "")
-                             .replace("[features]", 'http_headers = { X-Review-Upstream = "blue", X-Private-Proof = "tend-fake-proof-fixture" }\nenv_http_headers = { X-Launcher-Upstream = "TEND_FIXTURE_LAUNCH_ROUTE" }\n[features]'))
+                             .replace("[features]", 'http_headers = { X-Review-Upstream = "blue", X-Private-Proof = "tend-fake-proof-fixture", X-Collision-Route = "north" }\nenv_http_headers = { X-Launcher-Upstream = "TEND_FIXTURE_LAUNCH_ROUTE", X-Collision-Route = "TEND_FIXTURE_COLLISION" }\n[features]'))
             (router_home / "config.toml").write_text(router_config)
             (discussion_home / "key").write_text("fixture-only")
             launches = root / "router-launches.jsonl"
             route_file = root / "launcher-route"
             route_file.write_text("initial")
             launcher = root / "router-launcher"
-            launcher.write_text("#!/usr/bin/python3\nimport json,os,sys\n"
+            launcher.write_text("#!/usr/bin/python3\nimport json,os,sys\nfrom pathlib import Path\n"
+                                f"if Path({str(root / 'verify-writable-store')!r}).exists():\n"
+                                f"    store = Path({str(router_home)!r})\n"
+                                "    (store/'probe.tmp').write_text('recovered')\n"
+                                "    (store/'probe.tmp').replace(store/'probe.state')\n"
+                                "    fd = os.open(store, os.O_RDONLY | os.O_DIRECTORY)\n"
+                                "    try: os.fsync(fd)\n"
+                                "    finally: os.close(fd)\n"
                                 f"with open({str(launches)!r}, 'a') as log:\n"
                                 "    print(json.dumps([os.getpid(), sys.argv[1:]]), file=log)\n"
                                 f"env = dict(os.environ, CODEX_HOME={str(router_home)!r})\n"
                                 f"env['TEND_FIXTURE_LAUNCH_ROUTE'] = open({str(route_file)!r}).read()\n"
+                                "env.pop('TEND_FIXTURE_COLLISION', None)\n"
+                                f"if Path({str(root / 'override-static-route')!r}).exists():\n"
+                                "    env['TEND_FIXTURE_COLLISION'] = 'south'\n"
                                 f"os.execve({str(args.codex)!r}, [{str(args.codex)!r}, *sys.argv[1:]], env)\n")
             launcher.chmod(0o700)
             github = root / "fixture-gh"
@@ -333,6 +344,16 @@ enabled = true
                 reload_config(second)
                 probe = cli("chat", "send", "main", "Check transport second env-reuse")["message_id"]
                 assert settled_transport(probe, "second") == env_thread
+                second = second.replace('"north"', '"south"')
+                reload_config(second)
+                probe = cli("chat", "send", "main", "Check transport second env-south")["message_id"]
+                south_thread = settled_transport(probe, "second")
+                assert south_thread != env_thread
+                (root/"override-static-route").touch()
+                second = second.replace('"south"', '"west"')
+                reload_config(second)
+                probe = cli("chat", "send", "main", "Check transport second env-south-masked")["message_id"]
+                assert settled_transport(probe, "second") == south_thread
                 moved = config_file.rename(root / "moved-router.toml")
                 with sqlite3.connect(root/"server.sqlite") as db:
                     [(writer_pid,)] = db.execute("""SELECT a.process_pid FROM router_attempts a
@@ -342,10 +363,26 @@ enabled = true
                 status = dict(line.split(":", 1) for line in Path(f"/proc/{writer_pid}/status").read_text().splitlines() if ":" in line)
                 assert all(int(status[key], 16) == 0 for key in ("CapEff", "CapPrm", "CapBnd", "CapAmb"))
                 os.kill(writer_pid, signal.SIGKILL)
-                recover = cli("chat", "send", "main", "Check transport second env-recovery")["message_id"]
-                assert settled_transport(recover, "second") == env_thread
+                wait_for(lambda: Path(f"/proc/{writer_pid}").exists(), lambda alive: not alive)
+                backup = root / "original-native-index"
+                backup.mkdir()
+                databases = list(router_home.glob("state_*.sqlite*"))
+                assert any(path.suffix == ".sqlite" for path in databases)
+                for path in databases:
+                    path.rename(backup/path.name)
+                (router_home/"probe.state").write_text("before recovery")
+                recovery_log = (root/"server.log").stat().st_size
+                (root/"verify-writable-store").touch()
+                recover = cli("chat", "send", "main", "Check transport second env-south-recovery")["message_id"]
+                assert settled_transport(recover, "second") == south_thread
+                assert b"failed to initialize sqlite state" not in (root/"server.log").read_bytes()[recovery_log:]
                 assert not config_file.exists() and moved.read_text() == second
-                print("PASS launcher-only routing change selects a new thread and missing deployment file stays absent after writer recovery")
+                assert (router_home/"probe.state").read_text() == "recovered" and not (router_home/"probe.tmp").exists()
+                for database in backup.glob("*.sqlite"):
+                    with sqlite3.connect(f"file:{router_home / database.name}?mode=rw", uri=True) as native_db:
+                        assert native_db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                print("PASS effective header changes select a new thread and masked changes reuse it")
+                print("PASS native recovery rebuilds SQLite and atomically replaces a store file while the deployment config stays absent")
                 assert all(b"tend-fake-proof-" not in file.read_bytes() for file in (router_home/"sessions").rglob("*.jsonl"))
                 with sqlite3.connect(root/"server.sqlite") as db:
                     assert all("tend-fake-proof-" not in line for line in db.iterdump())

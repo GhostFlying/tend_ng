@@ -103,6 +103,7 @@ pub(super) fn connect(
             "router-view",
         ])
         .arg(&stage.0)
+        .arg(std::env::current_exe()?.with_file_name("tend-router-view"))
         .arg(layers.len().to_string())
         .args(layers.keys())
         .arg(&config.program);
