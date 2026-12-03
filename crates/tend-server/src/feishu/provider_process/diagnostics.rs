@@ -3,10 +3,11 @@ use std::{
     io::{self, Write},
 };
 
+use super::RESPONSE_LIMIT;
+
 const LOG_PREFIX: &str = "Feishu CLI failure ";
 const SUMMARY_LIMIT: usize = 512;
 const SAMPLE_LIMIT: usize = 4096;
-const STRUCTURED_LIMIT: usize = 64 * 1024;
 
 pub(super) struct Stderr {
     bytes: Vec<u8>,
@@ -19,7 +20,7 @@ impl Stderr {
         Self {
             bytes: Vec::new(),
             limit: if structured {
-                STRUCTURED_LIMIT
+                RESPONSE_LIMIT
             } else {
                 SAMPLE_LIMIT
             },

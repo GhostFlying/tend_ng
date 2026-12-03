@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import tempfile
 
@@ -25,11 +26,12 @@ def run(binary, root):
         fixture.write_text("#!/bin/sh\n" + body)
         fixture.chmod(0o700)
 
-    def supervise(*args, limit=3000, diagnose=True):
+    def supervise(*args, limit=3000, grace=10, diagnose=True, payload=None):
         flags = ["--tend-feishu-failure-diagnostics"] if diagnose else []
         return subprocess.run(
-            [binary, "--internal-feishu-provider", str(limit), "10", fixture, *flags, *args],
-            stdin=subprocess.DEVNULL,
+            [binary, "--internal-feishu-provider", str(limit), str(grace), fixture, *flags, *args],
+            stdin=subprocess.DEVNULL if payload is None else None,
+            input=payload,
             capture_output=True,
             timeout=6,
         )
@@ -95,13 +97,31 @@ def run(binary, root):
                 PREFIX + b"operation=api.GET.messages.resources phase=exit exit_code=7 "
                 b'stderr_truncated=false stderr="' + expected + b'"'
             ], result
-        script(f"printf '%s' '{full}' >&2\nhead -c 131072 /dev/zero >&2\nexit 7\n")
+        long = json.dumps({**envelope, "error": {
+            "code": code, "message": "request failed fixture-secret" + "x" * 70_000,
+        }})
+        script(f"printf '%s' '{long}' >&2\nexit 7\n")
         result = supervise(flag, *args)
-        assert result.returncode != 0 and result.stdout == b"\x01", result
-        assert b"stderr_truncated=true" in failures(result.stderr)[0], result
+        assert result.returncode == 0 and result.stdout[:1] == b"\x01", result
+        assert json.loads(result.stdout[1:]) == envelope, result
+        assert failures(result.stderr) == [
+            PREFIX + b"operation=api.GET.messages.resources phase=exit exit_code=7 "
+            b'stderr_truncated=true stderr="request failed"'
+        ], result
+        assert b"fixture-secret" not in result.stderr, result
         script(f"printf 'unexpected stdout'; printf '%s' '{full}' >&2\nexit 7\n")
         result = supervise(flag, *args)
         assert result.returncode != 0 and result.stdout == b"\x01", result
+
+    # A complete but oversized envelope still fails closed, even with all the
+    # routing fields present in the sampled prefix.
+    script(
+        "{ printf '%s' '{\"ok\":false,\"identity\":\"bot\",\"error\":{\"code\":230075,\"message\":\"request failed '; "
+        "head -c 33554432 /dev/zero | tr '\\000' x; printf '%s' '\"}}'; } >&2\nexit 7\n"
+    )
+    result = supervise(edit, *args)
+    assert result.returncode != 0 and result.stdout == b"\x01", result
+    assert b"stderr_truncated=true" in failures(result.stderr)[0], result
 
     script("printf 'request failed fixture-secret' >&2\nprintf 'success'\n")
     result = supervise(edit, *args)
@@ -119,6 +139,41 @@ def run(binary, root):
         assert b"operation=whoami phase=" + phase + b" timeout_ms=600 " in lines[0], result
         assert lines[0].endswith(b'stderr="connection refused"'), result
         assert b"fixture-secret" not in result.stderr, result
+
+    script("head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2; wc -c\n")
+    result = supervise("whoami", payload=b"x" * 1048576)
+    assert result.returncode == 0 and not result.stderr, result
+    assert result.stdout.startswith(b"\x01" + b"\0" * 262144), result
+    assert int(result.stdout[262145:]) == 1048576
+
+    # The CLI never reads the large input. Its child inherits ignored TERM
+    # and holds the output pipes, so the existing KILL phase must still run.
+    pidfile = root / "provider-descendant.pid"
+    script(
+        "trap '' TERM\n"
+        f"sh -c 'echo $$ > \"$1\"; exec sleep 30' sh '{pidfile}' &\n"
+        "printf 'connection refused' >&2\nwait\n"
+    )
+    try:
+        result = supervise("whoami", limit=800, grace=100, payload=b"x" * 1048576)
+        assert result.returncode != 0 and result.stdout == b"\x01", result
+        assert failures(result.stderr) == [
+            PREFIX + b"operation=whoami phase=read_output timeout_ms=800 "
+            b'stderr_truncated=false stderr="connection refused"'
+        ], result
+        assert pidfile.exists(), "fixture did not start the descendant before timeout"
+    finally:
+        if hasattr(os, "pidfd_open") and pidfile.exists():
+            try:
+                pidfd = os.pidfd_open(int(pidfile.read_text()))
+            except ProcessLookupError:
+                pass  # Already reaped.
+            else:
+                try:
+                    stopped, _, _ = select.select([pidfd], [], [], 2)
+                    assert stopped, "Feishu CLI descendant survived its supervisor"
+                finally:
+                    os.close(pidfd)
     print("PASS Feishu CLI failure diagnostics, structured errors, and bounded process lifetime")
 
 

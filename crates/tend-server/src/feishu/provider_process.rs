@@ -23,7 +23,7 @@ const STARTED: u8 = 1;
 const DIAGNOSE: &str = "--tend-feishu-failure-diagnostics";
 // Uploads/downloads use files or stdin. This is ample for one paged API
 // response and prevents a runaway writer from exhausting memory before timeout.
-const STDOUT_LIMIT: usize = 32 * 1024 * 1024;
+const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
 pub(crate) const MEMBERSHIP_ERROR_CODE: &str = "--tend-membership-error-code";
 pub(crate) const EDIT_ERROR_CODE: &str = "--tend-feishu-edit-error-code";
 
@@ -176,7 +176,7 @@ pub(crate) fn supervise(mut args: impl Iterator<Item = OsString>) -> io::Result<
         deadline,
         grace,
         &mut stderr,
-        diagnose.then_some(STDOUT_LIMIT),
+        diagnose.then_some(RESPONSE_LIMIT),
     ) {
         Ok(result) => result,
         Err((phase, error)) => {
@@ -207,12 +207,7 @@ pub(crate) fn supervise(mut args: impl Iterator<Item = OsString>) -> io::Result<
     if status.success() {
         stdout.write_all(&output)?;
     } else if membership {
-        let failure: serde_json::Value =
-            serde_json::from_slice(stderr.structured_response(&output))
-                .map_err(|_| ErrorKind::InvalidData)?;
-        let code = failure["error"]["code"]
-            .as_i64()
-            .filter(|_| failure["identity"] == "user" && failure["ok"] == false)
+        let code = error_code(stderr.structured_response(&output), Identity::User)
             .ok_or(ErrorKind::InvalidData)?;
         serde_json::to_writer(
             &mut stdout,
@@ -232,11 +227,34 @@ pub(crate) fn supervise(mut args: impl Iterator<Item = OsString>) -> io::Result<
     stdout.flush()
 }
 
+#[derive(serde::Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Identity {
+    Bot,
+    User,
+}
+
+fn error_code(output: &[u8], identity: Identity) -> Option<i64> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        ok: bool,
+        identity: Identity,
+        error: ProviderError,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ProviderError {
+        code: i64,
+    }
+
+    // Validate the complete JSON without constructing a Value tree of the
+    // provider's potentially large or sensitive ancillary fields.
+    let failure: Envelope = serde_json::from_str(std::str::from_utf8(output).ok()?).ok()?;
+    (!failure.ok && failure.identity == identity).then_some(failure.error.code)
+}
+
 fn edit_limit_code(output: &[u8]) -> Option<i64> {
-    let data: serde_json::Value = serde_json::from_slice(output).ok()?;
-    let code = data["error"]["code"].as_i64()?;
-    (data["identity"] == "bot" && data["ok"] == false && matches!(code, 230072 | 230075))
-        .then_some(code)
+    error_code(output, Identity::Bot).filter(|&code| matches!(code, 230072 | 230075))
 }
 
 /// Wait with one deadline for both pipe output and the actual CLI exit. The
@@ -410,6 +428,22 @@ mod tests {
     }
 
     #[test]
+    fn structured_error_requires_complete_utf8_json_and_the_expected_identity() {
+        let envelope = br#"{"ok":false,"identity":"user","error":{"code":232006}}"#;
+        assert_eq!(error_code(envelope, Identity::User), Some(232006));
+        assert!(error_code(envelope, Identity::Bot).is_none());
+        let mut incomplete = envelope.to_vec();
+        incomplete.pop();
+        assert!(error_code(&incomplete, Identity::User).is_none());
+        let mut bad_utf8 = incomplete.clone();
+        bad_utf8.extend_from_slice(b",\"details\":\"\xff\"}");
+        assert!(error_code(&bad_utf8, Identity::User).is_none());
+        let mut extra = envelope.to_vec();
+        extra.extend_from_slice(b"true");
+        assert!(error_code(&extra, Identity::User).is_none());
+    }
+
+    #[test]
     fn drains_both_streams_and_returns_cli_exit_status() {
         let mut stderr = Stderr::new(false);
         let (status, bytes) = wait(
@@ -417,7 +451,7 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
             Duration::ZERO,
             &mut stderr,
-            Some(STDOUT_LIMIT),
+            Some(RESPONSE_LIMIT),
         )
         .unwrap();
         assert_eq!(status.code(), Some(42));
