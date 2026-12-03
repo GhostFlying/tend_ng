@@ -1062,7 +1062,7 @@ try {
     const origin = await visible(
       page
         .getByRole("region", { name: "当前讨论" })
-        .getByRole("link", { name: "主对话消息", exact: true }),
+        .getByRole("link", { name: "查看原对话", exact: true }),
     );
     await activate(origin);
     await page.waitForURL(/\/#message-[a-zA-Z0-9_-]+$/);

@@ -387,6 +387,11 @@ function DiscussionView({
         <p role={error ? "alert" : "status"}>{error || "正在打开讨论…"}</p>
       </main>
     );
+  const originLabel =
+    meta.origin?.href.startsWith("/#message-") &&
+    meta.origin.label === "主 Chat 消息"
+      ? "查看原对话"
+      : meta.origin?.label;
   return (
     <div className="discussion-view" ref={frame}>
       <button
@@ -443,7 +448,7 @@ function DiscussionView({
                 className="text-button discussion-desktop"
                 href={meta.origin.href}
               >
-                {meta.origin.label}
+                {originLabel}
               </a>
             )}
             <span className="discussion-mode discussion-desktop">只读讨论</span>
@@ -531,7 +536,7 @@ function DiscussionView({
                         className="text-button discussion-phone"
                         href={meta.origin.href}
                       >
-                        {meta.origin.label}
+                        {originLabel}
                       </a>
                     )}
                     <button
