@@ -71,6 +71,8 @@ def provider():
                 assert WARM in prompts and any(SUMMARY in prompt for prompt in prompts)
             else:
                 raise AssertionError(f"unexpected synthetic model prompt {last!r}")
+            if kind in ("ordinary_before", "ordinary_after", "handoff"):
+                assert self.path.startswith("/frozen?transport=fixture"), self.path
             requests.setdefault(kind, []).append([t.get("name", t["type"]) for t in data.get("tools", [])])
             item = tool_call or {"type": "message", "role": "assistant", "phase": "final_answer",
                     "content": [{"type": "output_text", "text": answer, "annotations": []}]}
@@ -138,7 +140,8 @@ enabled = true
 '''
             for home in (router_home, discussion_home):
                 (home / "config.toml").write_text(config)
-            (router_home / "config.toml").write_text(config + "\n[agents]\nenabled = true\n")
+            router_config = config.replace("/v1", "/frozen?transport=fixture") + "\n[agents]\nenabled = true\n"
+            (router_home / "config.toml").write_text(router_config)
             (discussion_home / "key").write_text("fixture-only")
             launches = root / "router-launches.jsonl"
             launcher = root / "router-launcher"
@@ -159,7 +162,7 @@ enabled = true
             env = {**os.environ, "TEND_TOKEN": "test-only-native-router", "FIXTURE_API_KEY": "fixture-only",
                    "CODEX_HOME": str(router_home)}
             with server(args.server, root, env, router_launcher=launcher, router_model=MODEL,
-                        discussion_config=discussion_config, github_cli=github) as address:
+                        discussion_config=discussion_config, github_cli=github, log_file=root/"server.log") as address:
                 def cli(*words, at=address):
                     result = subprocess.run([args.cli, *words], env=dict(env, TEND_URL=f"http://{at}"),
                                             capture_output=True, text=True, timeout=10)
@@ -174,6 +177,10 @@ enabled = true
                 cli("discussion", "attach", chat, "pull", REFERENCE)
                 source = cli("chat", "send", chat, DISCUSS)["message_id"]
                 reply(chat, source)
+                wait_for(lambda: "Main Router configuration reloaded" in (root/"server.log").read_text(), bool)
+                # The process has loaded its snapshot. Replace the file before its first thread/start.
+                (router_home/"config.toml").write_text(router_config.replace("/frozen?", "/unloaded?")
+                                                       .replace("[agents]\nenabled = true", "[agents]\nenabled = false"))
                 warm = cli("chat", "send", "main", WARM)["message_id"]
                 try:
                     assert warm_waiting.wait(12), "first turn did not reach the local provider"
@@ -217,7 +224,7 @@ enabled = true
                 assert len(requests["generation"]) == 1, requests
                 [tools] = requests["ordinary_before"]
                 assert requests["handoff"] == [tools, tools] and requests["ordinary_after"] == [tools], requests
-                assert {"exec_command", "tend_dispatch_issue", "tend_read_handoff_source"} <= set(tools), tools
+                assert {"exec_command", "multi_agent_v1", "tend_dispatch_issue", "tend_read_handoff_source"} <= set(tools), tools
                 with sqlite3.connect(root / "server.sqlite") as db:
                     attempts = db.execute("""SELECT m.id,a.thread_id,a.process_pid,a.process_start,a.turn_id,i.outcome
                         FROM router_attempts a JOIN router_inputs i ON i.seq=a.seq
@@ -236,6 +243,7 @@ enabled = true
                 [[launcher_pid, flags]] = [json.loads(line) for line in launches.read_text().splitlines()]
                 assert launcher_pid == pid and "--strict-config" not in flags, (launcher_pid, flags)
                 [rollout] = (router_home / "sessions").rglob(f"*{thread}*.jsonl")
+                assert "transport=fixture" not in rollout.read_text()
                 entries = [json.loads(line) for line in rollout.read_text().splitlines()]
                 assert any(r["type"] == "session_meta" and r["payload"]["id"] == thread for r in entries)
                 contexts = [r["payload"] for r in entries if r["type"] == "turn_context"]
