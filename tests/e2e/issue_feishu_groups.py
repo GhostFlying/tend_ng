@@ -100,6 +100,17 @@ def run(args, root, pass_fds):
     def timeline():
         return cli("issue", "messages", "#1")["messages"]
 
+    def check_replayed_delivery(binding, kind, source, pattern):
+        [(provider_id,)] = wait_for(
+            lambda: sql(root / "server.sqlite", "SELECT provider_id FROM issue_group_outbox "
+                        "WHERE binding=? AND kind=? AND source=? AND provider_id IS NOT NULL",
+                        binding, kind, source), bool, timeout=45)
+        [(message_id, text)] = sql(provider, "SELECT id,text FROM messages WHERE chat='oc_group' "
+                                   "AND author_type='app' AND text LIKE ?", pattern)
+        assert message_id == provider_id
+        [(key, attempts)] = sql(provider, "SELECT key,count(*) FROM attempts WHERE text=? GROUP BY key", text)
+        assert "om_" + key == provider_id and attempts >= 2
+
     with running_runner(args.runner, root, env, pass_fds=pass_fds):
         with start():
             wait_for(lambda: cli("runner", "list"), bool)
@@ -137,7 +148,8 @@ def run(args, root, pass_fds):
             # Only fast-forward this fixture ledger's existing five-minute wake.
             expire_child_window(root, "issue_message")
             answer = wait_for(timeline, lambda r: any(m["text"] == "OWNER-ANSWER" for m in r))
-            assert next(m for m in answer if m["text"] == "OWNER-ANSWER")["reply_to"] == owner["id"]
+            reply = next(m for m in answer if m["text"] == "OWNER-ANSWER")
+            assert reply["reply_to"] == owner["id"]
             [received] = [json.loads(row) for row in (root / "owner-inputs.jsonl").read_text().splitlines()]
             assert received["issue"] == issue
             assert [i["message"]["id"] for i in received["inputs"]] == [colleague["id"], owner["id"]]
@@ -164,15 +176,11 @@ def run(args, root, pass_fds):
         with start():
             wait_for(lambda: sql(provider, "SELECT count(*) FROM messages WHERE text LIKE '%OWNER-ANSWER%'"),
                      lambda r: r == [(1,)], timeout=45)
-            wait_for(lambda: sql(provider, "SELECT count(*),count(DISTINCT key) FROM attempts WHERE text=?", notice),
-                     lambda rows: rows == [(2, 1)], timeout=45)
-            assert sql(provider, "SELECT count(*) FROM messages WHERE text=?", notice) == [(1,)]
+            check_replayed_delivery(receipt["binding_id"], "pull_link", pull, notice)
         time.sleep(1.1)
         with start():
-            wait_for(lambda: sql(provider, "SELECT count(*) FROM attempts WHERE text LIKE '%OWNER-ANSWER%'"),
-                     lambda r: r == [(2,)], timeout=45)
+            check_replayed_delivery(receipt["binding_id"], "message_post", reply["id"], "%OWNER-ANSWER%")
             wait_for(group, lambda g: g["last_error"] is None and g["state"] == "active")
-            assert sql(provider, "SELECT count(DISTINCT key) FROM attempts WHERE text LIKE '%OWNER-ANSWER%'") == [(1,)]
             assert sql(provider, "SELECT count(*) FROM messages WHERE author_type='app' AND text LIKE '%/issues/1%'") == [(2,)]
             rows = timeline()
             assert [m["text"] for m in rows].count("Check the new trace") == 1

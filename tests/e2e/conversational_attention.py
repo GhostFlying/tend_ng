@@ -8,7 +8,7 @@ import time
 
 from chat import server, wait_for
 from child_windows import expire_child_window
-from issue_feishu_groups import setup_provider
+from issue_feishu_groups import fixture_process_lifetime, setup_provider
 from issue_title import Fixture, TESTS
 import conversational_attention_app_server as sample
 
@@ -31,9 +31,10 @@ def exercise(args, root, origin, words, expected):
         worker = f.settings["agents"][1]
         worker.update(model=args.owner_model, reasoning_effort="low")
     (root / "runner.json").write_text(json.dumps(f.settings))
-    with server(args.server, root, f.env, listen=f.address, router_fixture=APP,
-                feishu_config=config, web_origin="https://tend.example",
-                github_cli="/bin/false", codebase_cli="/bin/false"), f.run():
+    with fixture_process_lifetime() as pass_fds, server(
+            args.server, root, f.env, listen=f.address, router_fixture=APP,
+            feishu_config=config, web_origin="https://tend.example",
+            github_cli="/bin/false", codebase_cli="/bin/false", pass_fds=pass_fds), f.run():
         f.owners_ready()
         f.send(sample.WORK)
         issue = f.read("dispatch.json")["issue_id"]
