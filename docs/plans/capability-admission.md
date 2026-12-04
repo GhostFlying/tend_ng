@@ -8,3 +8,5 @@
 4. 以隔离的 Server/Runner 和 App Server fixture 核对拒绝无记录、修正后一次受理、满槽与离线恢复、热更新与重放。同步更新配置、选择和工具契约，独立复审后提交 PR。
 
 5. 针对 #328–331 形态，Router 可按 Issue 和预期旧值只纠正未发出 Task 的 required_capabilities。短写事务核对原 Chat、原 Task、所有 assignment 和 Run 记录，保留派发原件，记录修改前后要求，并与调度串行。拒绝与并发领取不产生第二份任务。真实数据处理留待上线后由 Router 按原授权执行。
+
+CI 复验覆盖由 Runner 先启动的 fixture。派发前显式等待首次注册，直接 Work 场景通过 Router 的 category 参数创建，以便实测原生接续而不依赖心跳时序或事后改写 Task 的 category。

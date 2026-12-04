@@ -130,6 +130,7 @@ def exercise(args, root):
             processes.enter_context(runner(proxy))
         if args.mode == "drift":
             with server(args.server, root, env, listen=address):
+                wait_for(lambda: cli("runner", "list"), bool)
                 cli("chat", "send", "main", "Dispatch from Chat.")
                 gate("author-before-review")
                 wait_for(delayed, lambda rows: len(rows) == 2)
@@ -145,13 +146,20 @@ def exercise(args, root):
             processes.enter_context(runner(proxy))
         with server(args.server, root, env, listen=address):
             if args.mode != "drift":
+                if fallback:
+                    # Admit a real Work configuration while the only Runner is offline.
+                    (root / "direct-work-author").touch()
+                    subprocess.run([args.runner, "--config", config, "--db", root / "runner.sqlite",
+                                    "--once", "--app-server", sys.executable, FIXTURE, root, args.mode],
+                                   env=env, check=True)
+                    sql("server", "UPDATE runners SET last_seen=0 WHERE id=?", settings["runner_id"])
+                else:
+                    wait_for(lambda: cli("runner", "list"), bool)
                 cli("chat", "send", "main", "Dispatch from Chat.")
                 if fallback:
-                    # Top-level tasks start as coordinators, which cannot submit
-                    # files. Set up a top-level work author before any allocation,
-                    # leaving both workspace selectors absent on the real contract.
+                    # Exercise the historical root workspace selector before allocation.
                     wait_for(lambda: sql("server", "SELECT id FROM tasks WHERE current_assignment IS NULL"), bool)
-                    sql("server", "UPDATE tasks SET category = 'implementation' WHERE current_assignment IS NULL")
+                    sql("server", "UPDATE tasks SET workspace_key=NULL WHERE current_assignment IS NULL")
                     processes.enter_context(runner(proxy))
                 first = stop_author(1, 0)
             else:

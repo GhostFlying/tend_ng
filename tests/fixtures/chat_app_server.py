@@ -199,6 +199,8 @@ def dispatch(thread_id, turn_id, token, *, remaining=False, guide=False, pending
             "repo_ids": ["example"], "required_capabilities": ["image_gen"],
         },
     }
+    if Path(sys.argv[1]).with_name("direct-work-author").exists():
+        params["arguments"]["category"] = "implementation"
     if guide:
         params["arguments"].update(title="示例仓库上手指南", objective="整理示例仓库的快速上手指南。")
     if issue_attention:
