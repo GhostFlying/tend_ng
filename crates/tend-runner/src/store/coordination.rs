@@ -795,30 +795,14 @@ impl Store {
             _ => None,
         };
         let admission = if let Some((id, work)) = target {
-            if let Some(raw) = self.saved_agent_categories()? {
-                let catalogue: Vec<protocol::AgentCategory> = serde_json::from_str(&raw)?;
-                let category = protocol::check_agent_category(&catalogue, id, Some(false))
-                    .map_err(anyhow::Error::msg)?;
-                let profile = config.profile(0);
-                let agent = protocol::matching_task_agent(
-                    &profile,
-                    category,
-                    &catalogue,
-                    work,
-                    work.agent.as_ref().map(|pin| pin.id.as_str()),
-                )
-                .cloned();
-                Some(protocol::ChildTaskAdmission { agent })
-            } else {
-                // N-1 Server owns built-in matching and must receive its original operation shape.
-                protocol::check_agent_category(
-                    &protocol::default_agent_categories(),
-                    id,
-                    Some(false),
-                )
-                .map_err(anyhow::Error::msg)?;
-                None
-            }
+            let catalogue = self.agent_categories()?;
+            let directory = self.capabilities()?;
+            let profile = config.registered_profile(0, &directory)?;
+            let agent = protocol::admit_child_agent(&profile, &catalogue, &directory, id, work)?;
+            self.saved_agent_categories()?
+                .map(|_| protocol::ChildTaskAdmission {
+                    agent: Some(agent.clone()),
+                })
         } else {
             None
         };

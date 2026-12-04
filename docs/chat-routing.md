@@ -99,7 +99,7 @@ Router 空闲时按这个顺序选取已到达的输入。一轮可处理多条�
 | 询问已有进展，或提出可以用当前事实回答的问题 | Router 可以直接回答，带上所依据的状态或结果。 |
 | 发起需要调查、操作或产出的新工作 | Router 建立或复用顶层 Issue。一人可交付时由 Work Agent 直接领取，独立交付需协调时由 Issue Agent 委派。 |
 | 要求先调查、出方案或设计稿给用户评审 | Router 立即派发顶层 `investigation` Issue，若已有对应 Issue 则转达给原 Owner。无需仓库也走此路径。Owner 用正式文件和报告交付，通过报告绑定的 Attention 等评审，不开始实施。 |
-| 要求拿到可取回的文件原件 | Router 派发或复用 Issue，由满足能力要求的 Owner 制作或取回，并用 `tend_submit_artifact` 和 `tend_report_result` 回交。只有确需原生生图时才要求 `image_gen`，文件格式本身不决定能力要求。无匹配候选时如实保留待分配状态。普通讨论和不要求原件的正文仍可直接回答。 |
+| 要求拿到可取回的文件原件 | Router 派发或复用 Issue，由满足能力要求的 Owner 制作或取回，并用 `tend_submit_artifact` 和 `tend_report_result` 回交。只有确需原生生图时才要求 `image_gen`，文件格式本身不决定能力要求。缺少合格配置时向原 Chat 说明拒绝原因；有配置但离线或满槽时返回排队回执。普通讨论和不要求原件的正文仍可直接回答。 |
 | 在主 Chat 回复已关联 Issue 的消息 | Router 接收原话和关联，依据内容答复或沿原 Issue 转达。 |
 | 主动在某个 Issue Chat 补充要求或追问 | 直接交给对应 Issue 的 Owner。回复子 Issue 留言时沿原留言归属送达。 |
 | 同一条消息交代多个独立目标 | Router 可以分别委派。每项工作都有自己的归属，仍能从同一条原消息看到进度和结果。 |
@@ -239,7 +239,7 @@ Agent 可以用 `tend_post_issue_message` 在当前回合中途留言、主动�
 
 顶层 Issue Agent 将需要用户决定的事项提交给 Router，Server 持久记录原话题、责任 Agent、问题、已有证据以及已知的选项和影响。Router 用原 Attention ID 在原 Chat 提问，结合任务优先级、时限和延迟答复的影响安排提醒。用户答复由 Router 沿原决策项送回责任 Agent。Work Agent 只有在输入直接证明用户亲答时才归因给用户，否则只陈述决定。依赖答案的动作等待，其余可做的工作照常推进。
 
-派发无候选时，Router 可以根据 Server 保存的原因判断等待、调整选择或请求用户介入。相关问题沿原任务和原 Chat 关联。 [无候选时的处理讨论](agent-selection.md#无候选时的反馈与改选)
+新派发缺少配置时，Router 根据同步返回的原因修正自行选择的条件，或向用户说明仍缺少的必要条件。相关问题沿原任务和原 Chat 关联。 [无候选时的处理讨论](agent-selection.md#无候选时的反馈与改选)
 
 ## Chat 内处理 Attention
 

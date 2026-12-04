@@ -98,8 +98,7 @@ def main():
                         runner.terminate()
                         runner.wait(timeout=7)
                         runner = start_runner(target, stderr)
-                    if args.scenario != "no-candidate":
-                        expire_child_window(root, "issue_closed" if child_closes else "task_stopped")
+                    expire_child_window(root, "issue_closed" if child_closes else "task_stopped")
                     final = wait_for(lambda: cli("issue", "read", parent),
                                      lambda view: view["status"] == "completed"
                                      and (view["task_id"] != first["task_id"] if late else True))
@@ -110,13 +109,10 @@ def main():
                     assert work["parent_issue_id"] == parent
                     assert work["task_id"] == delegated["action"]["task_id"]
                     observed = [(first["run"]["run_id"], "stopped")]
-                    if args.scenario == "no-candidate":
-                        assert work["status"] == "awaiting_assignment" and work.get("run") is None
-                    else:
-                        assert work["status"] == "completed"
-                        observed.append((work["run"]["run_id"], "stopped"))
-                        assert (root / "runner.runs" / "workspaces" / parent
-                                / "repos" / "example" / "guide.txt").read_text() == "A fixture guide.\n"
+                    assert work["status"] == "completed"
+                    observed.append((work["run"]["run_id"], "stopped"))
+                    assert (root / "runner.runs" / "workspaces" / parent
+                            / "repos" / "example" / "guide.txt").read_text() == "A fixture guide.\n"
                     assert work["issue_state"] == ("closed" if child_closes else "open")
                     observed.append((final["run"]["run_id"], "stopped"))
                     assert sql("runner", "SELECT id, state FROM local_runs ORDER BY rowid") == observed

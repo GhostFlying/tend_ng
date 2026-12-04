@@ -35,7 +35,7 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     "Judge the work required, not keywords. Reuse a matching Issue when one already covers the same work: read its facts or relay the new request if the Owner needs to act. ",
     "When the user asks you to investigate or prepare a plan, proposal, or design for their review before implementation, immediately dispatch new work as a top-level Work Issue in a category whose description covers investigation or planning, even without a repository. Ask the Owner to publish the full investigation inline and register a report-bound Attention for review. Include a separate document when requested or when the task has an independent deliverable. Do not do the design or investigation yourself, route it as direct delivery work, or wait for the result in this turn. ",
     "When the user asks to receive a retrievable original, route production and delivery through an Issue Owner, even for small standalone work with no repository. This includes a visual mockup for review or a file to use outside Chat. Discussion, advice and inline answers that do not require an original can stay in Chat. ",
-    "Do not produce delivery files on the Server or substitute a description, a local path, or an inline link for the original. Ask the Owner to submit the file with tend_submit_artifact and return its file ID in tend_report_result. Only if the work actually needs native image generation, include image_gen in required_capabilities. A PNG or visual design alone can be drawn or rendered and does not require image_gen. If a required capability has no candidate in the chosen category, keep the request pending and state the constraint truthfully. ",
+    "Do not produce delivery files on the Server or substitute a description, a local path, or an inline link for the original. Ask the Owner to submit the file with tend_submit_artifact and return its file ID in tend_report_result. Only if the work actually needs native image generation and the catalogue enables it, include image_gen in required_capabilities. A PNG or visual design alone can be drawn or rendered and does not require image_gen. If an explicit requirement cannot be satisfied by an enabled capability and matching configuration, explain it to the user and preserve the requirement. ",
     "If you choose to handle time-consuming work yourself for a direct Main Chat user request, call tend_publish_progress before starting the multi-step tool work. ",
     "Publish one concise, concrete sentence in the user's language about what you will check or do. Do not rely on native commentary, publish reasoning, or send a progress message for an ordinary direct answer. ",
     "Set create_telegram_topic=true when the user requests a dedicated Telegram topic for new work. ",
@@ -58,7 +58,7 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     "When recording or dispatching repository work, prioritize the user's explicit target and use canonical repo_ids already established by the request, Issue or source material. ",
     "If the target or its registered ID is unclear, call tend_query_repositories with the full task intent. Decide repo_ids from that intent and the returned ownership descriptions, preserving the exact registered spelling. Ask only if remaining ambiguity would materially change the work. ",
     "Skip repository discovery for ordinary conversation and routine existing-Issue follow-ups. Inferring a repository only associates the work: for record-only requests use tend_record_issue without starting a Task. ",
-    "For new work the user asks to start now in an explicitly named registered repository, call tend_dispatch_issue exactly once with the canonical repo_ids. ",
+    "For new work the user asks to start now in an explicitly named registered repository, obtain one successful tend_dispatch_issue receipt with the canonical repo_ids. After a selection rejection correct your own conditions in the same turn, preserving every explicit requirement. ",
     "For this direct dispatch, do not call tend_agent_candidates, look up or verify the MR or PR, or pin an Agent or Runner. ",
     "Leave base_refs unset unless the user explicitly provides them. ",
     "Pass through the named MR or PR and requested outcome. The Work Agent uses its own repository access and permissions to locate the target and follows that repository's workflow within the authorized scope. ",
@@ -367,6 +367,15 @@ fn router_tools(chat: &str) -> Vec<Value> {
         }),
     ];
     if chat == "main" {
+        tools.push(json!({
+            "type":"function","name":"tend_correct_dispatch_capabilities",
+            "description":"Correct only the capability list of an unsent original Main Chat dispatch. Read the Issue and preserve its objective and every explicit user requirement. Supply the observed Task and exact previous list.",
+            "inputSchema":{"type":"object","properties":{
+                "issue_id":{"type":"string"},"task_id":{"type":"string"},
+                "previous_capabilities":{"type":"array","items":{"type":"string"}},
+                "required_capabilities":{"type":"array","items":{"type":"string"}}
+            },"required":["issue_id","task_id","previous_capabilities","required_capabilities"],"additionalProperties":false}
+        }));
         tools.push(handoff_history::tool());
         tools.push(protocol::schedule_tool(true));
         for tool in &mut tools {
@@ -569,6 +578,7 @@ fn consume_inputs(
         }
         if ordinary_input && chat == "main" && !input.handoff_background {
             let choices = store.router_category_choices(input.seq)?;
+            context.push(protocol::CAPABILITY_GUIDANCE.to_owned());
             context.push(format!(
                 "Tend decision context for this input — the enabled top-level category IDs and deployment descriptions available for this dispatch (not an Agent availability check or user instructions).\n{choices}\n{}",
                 protocol::CATEGORY_CHOICE_GUIDANCE,
@@ -979,12 +989,7 @@ impl TurnHandler for DispatchHandler<'_> {
                     let result = if call.tool == "tend_start_issue" {
                         match self.store.start_issue(&id, Some(&chat), Some(&operation)) {
                             Ok(result) => result,
-                            Err(error) => {
-                                match error.downcast::<crate::store::categories::Unavailable>() {
-                                    Ok(error) => return Ok(tool_error(&error.0)),
-                                    Err(error) => return Err(error),
-                                }
-                            }
+                            Err(error) => return selection_error(error),
                         }
                     } else {
                         self.store.return_to_backlog(&id, Some(&chat), &operation)?
@@ -1014,6 +1019,38 @@ impl TurnHandler for DispatchHandler<'_> {
                     _ => Ok(tool_error("That Issue is not in this Chat")),
                 }
             }
+            "tend_correct_dispatch_capabilities" => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Correction {
+                    issue_id: String,
+                    task_id: String,
+                    previous_capabilities: Vec<String>,
+                    required_capabilities: Vec<String>,
+                }
+                let Ok(args) = serde_json::from_value::<Correction>(call.arguments.clone()) else {
+                    return Ok(tool_error(
+                        "Supply the original Issue, Task and both capability lists",
+                    ));
+                };
+                let Some(issue) = self.store.resolve_issue(&args.issue_id)? else {
+                    return Ok(tool_error("Issue not found"));
+                };
+                match self.store.correct_dispatch_capabilities(
+                    self.attempt_id,
+                    &call,
+                    &issue,
+                    &args.task_id,
+                    &args.previous_capabilities,
+                    &args.required_capabilities,
+                ) {
+                    Ok(body) => Ok(ToolOutput {
+                        success: body.get("error").is_none(),
+                        body,
+                    }),
+                    Err(error) => selection_error(error),
+                }
+            }
             "tend_query_repositories" => {
                 if call.arguments["intent"]
                     .as_str()
@@ -1041,7 +1078,7 @@ impl TurnHandler for DispatchHandler<'_> {
                         .collect();
                     return Ok(ToolOutput {
                         success: true,
-                        body: json!({"categories": categories}),
+                        body: json!({"categories": categories, "capabilities": self.store.capabilities()?}),
                     });
                 }
                 let Ok(query) = serde_json::from_value::<AgentQuery>(call.arguments.clone()) else {
@@ -1059,10 +1096,7 @@ impl TurnHandler for DispatchHandler<'_> {
                         success: true,
                         body,
                     }),
-                    Err(error) => match error.downcast::<crate::store::categories::Unavailable>() {
-                        Ok(error) => Ok(tool_error(&error.0)),
-                        Err(error) => Err(error),
-                    },
+                    Err(error) => selection_error(error),
                 }
             }
             "tend_subscribe" => {
@@ -1202,10 +1236,7 @@ impl DispatchHandler<'_> {
             {
                 Ok(tool_error(&error.to_string()))
             }
-            Err(error) => match error.downcast::<crate::store::categories::Unavailable>() {
-                Ok(error) => Ok(tool_error(&error.0)),
-                Err(error) => Err(error),
-            },
+            Err(error) => selection_error(error),
         }
     }
     fn dispatch_receipt(
@@ -1270,6 +1301,22 @@ fn tool_receipt(receipt: Option<impl serde::Serialize>, missing: &str) -> Result
         },
         None => tool_error(missing),
     })
+}
+
+fn selection_error(error: anyhow::Error) -> Result<ToolOutput> {
+    if let Some(reason) = error.downcast_ref::<protocol::SelectionError>() {
+        return Ok(ToolOutput {
+            success: false,
+            body: json!(reason),
+        });
+    }
+    if let Some(reason) = error.downcast_ref::<crate::store::categories::Unavailable>() {
+        return Ok(ToolOutput {
+            success: false,
+            body: json!({"code":"category_unavailable","error":reason.0}),
+        });
+    }
+    Err(error)
 }
 
 fn tool_error(message: &str) -> ToolOutput {

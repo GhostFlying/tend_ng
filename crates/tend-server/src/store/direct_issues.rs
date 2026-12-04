@@ -375,6 +375,7 @@ mod tests {
         let messages = store.issue_messages(&recorded.issue_id, i64::MAX)?.unwrap();
         assert_eq!(messages.messages[0].id, detail.source_message_id);
         assert_eq!(messages.messages[0].text, prompt);
+        store.register_full_fixture_runner(&recorded.category)?;
         store
             .start_recorded_issue(&recorded.issue_id, None)?
             .unwrap();

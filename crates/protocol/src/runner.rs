@@ -320,6 +320,8 @@ pub struct RunnerSyncReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_categories: Option<Vec<AgentCategory>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_capabilities: Option<Vec<crate::Capability>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_slot_limit: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain_acknowledged: Option<bool>,
@@ -722,6 +724,34 @@ pub fn runner_sync_path(runner_id: &str) -> String {
 
 pub fn reconcile_path(runner_id: &str, task_id: &str) -> String {
     format!("/api/v1/runners/{runner_id}/reconcile/{task_id}")
+}
+
+pub fn admit_child_agent<'a>(
+    profile: &'a RunnerProfile,
+    catalogue: &[AgentCategory],
+    capabilities: &[crate::Capability],
+    id: &str,
+    work: &DispatchIssue,
+) -> Result<&'a AgentProfile, crate::SelectionError> {
+    crate::check_capabilities(capabilities, &work.required_capabilities)?;
+    let category = crate::check_agent_category(catalogue, id, Some(false)).map_err(|error| {
+        crate::SelectionError {
+            code: "category_unavailable",
+            error,
+        }
+    })?;
+    if profile.supports_category(category, false)
+        && let Some(agent) = matching_task_agent(
+            profile,
+            category,
+            catalogue,
+            work,
+            work.agent.as_ref().map(|pin| pin.id.as_str()),
+        )
+    {
+        return Ok(agent);
+    }
+    Err(crate::SelectionError::no_match(id))
 }
 
 pub fn matching_task_agent<'a>(

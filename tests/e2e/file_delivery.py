@@ -87,6 +87,10 @@ def exercise(args, root):
         assert reply["text"] == case.DIRECT_ANSWER, reply
 
     with server(args.server, root, env, router_fixture=case.__file__) as address:
+        api("/api/v1/runners/file-runner/sync", {"protocol":2,"receipts":[],"records":[],
+            "profile":{"host_id":"file-host","runner_id":"file-runner","slot_limit":1,"running_slots":1,
+                       "available_for_assignment":0,"direct_issue_owners":True,"repos":[],
+                       "agents":[{"id":"investigator","category":"investigation","revision":"one","model":"fixture"}]}})
         design = send(case.DESIGN)
         source, [ack] = wait_for(lambda: topic(design), lambda pair: bool(pair[1]))
         [design_issue] = ack["issue_ids"]
@@ -143,15 +147,10 @@ def exercise(args, root):
                                for id in (png["id"], file["id"])], uploads
 
             native = send(case.NATIVE_DESIGN)
-            _, [native_ack, pending] = wait_for(lambda: topic(native),
-                                                lambda pair: pair[0]["router_state"] == "completed")
-            [native_issue] = native_ack["issue_ids"]
-            blocked = issue(native_issue)
-            assert native_ack["text"] == ACCEPTANCE and pending["text"] == case.NATIVE_PENDING
+            source, [pending] = wait_for(lambda: topic(native),
+                                         lambda pair: pair[0]["router_state"] == "completed")
+            assert pending["text"] == case.NATIVE_PENDING and not source.get("issue_ids")
             assert not pending.get("artifacts") and not pending.get("attention"), pending
-            assert blocked["category"] == "investigation" and blocked["required_capabilities"] == ["image_gen"], blocked
-            assert blocked["status"] == "awaiting_assignment" and blocked.get("assignment_reason"), blocked
-            assert not blocked.get("placement") and not blocked.get("run"), blocked
 
 
 def main():

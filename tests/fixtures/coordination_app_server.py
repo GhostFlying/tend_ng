@@ -25,14 +25,14 @@ def respond(call, result):
     send({"id": call["id"], "result": result})
 
 
-def tool(name, arguments, rpc_id, call_id):
+def tool(name, arguments, rpc_id, call_id, *, success=True):
     send({
         "id": rpc_id, "method": "item/tool/call",
         "params": {"threadId": thread_id, "turnId": turn_id,
                    "callId": call_id, "tool": name, "arguments": arguments},
     })
     response = json.loads(sys.stdin.readline())
-    assert response["id"] == rpc_id and response["result"]["success"], response
+    assert response["id"] == rpc_id and response["result"]["success"] is success, response
     return json.loads(response["result"]["contentItems"][0]["text"])
 
 
@@ -303,7 +303,9 @@ if role == "parent":
         assert [candidate["id"] for candidate in found["candidates"]] == ["worker", "selected-worker"]
         args["agent_id"] = "selected-worker"
     if scenario == "no-candidate":
-        args["required_capabilities"] = ["missing-capability"]
+        rejected = tool("tend_delegate_work", {**args, "required_capabilities":["missing-capability"]},
+                        "reject", "reject", success=False)
+        assert rejected["code"] == "unknown_capability"
     delegated = tool("tend_delegate_work", args, "delegate", "original-delegate")
     assert tool("tend_delegate_work", args, "replay-delegate", "original-delegate") == delegated
     (root / "delegation.json").write_text(json.dumps(delegated))
@@ -657,9 +659,6 @@ else:
     elif attention or scenario in {"explicit-close", "late-close", "parent-failed", "delivery", "pull-board", "codebase-pull", "pull-discovery", "external-wait", "native-review"}:
         assert result["kind"] == "issue_closed"
         assert result["summary"] == "The requested guide is ready."
-    elif scenario == "no-candidate":
-        assert result["kind"] == "no_candidate"
-        assert result["required_capabilities"] == ["missing-capability"]
     else:
         assert result["kind"] == "task_stopped"
         assert result["outcome"] == "completed"

@@ -2262,6 +2262,7 @@ fn backlog_restores_provider_order_without_extending_the_fixed_batch_window() ->
             SELECT provider_id='om_parent' FROM issue_group_inbox WHERE local_id=q.local_id)",
         [opened],
     )?;
+    store.register_full_fixture_runner(&recorded.category)?;
     store
         .start_recorded_issue(&recorded.issue_id, None)?
         .unwrap();

@@ -426,7 +426,7 @@ impl Server {
         backfill: Option<&mut backfill::Worker>,
     ) -> Result<SyncExchange> {
         let running = store.running_slots()?;
-        let mut profile = config.profile(store.unfinished()?);
+        let mut profile = config.registered_profile(store.unfinished()?, &store.capabilities()?)?;
         profile.running_slots = running;
         // Completion can occur between the two reads. Keep the advertised
         // capacity valid for the running count in this snapshot.

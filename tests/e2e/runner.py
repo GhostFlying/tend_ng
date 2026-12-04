@@ -62,6 +62,9 @@ def main():
         config("backup", ["image_gen"])
         with server(args.server, root, env) as address:
             sync(address, "wrong")
+            sync(address, "matching")
+            with sqlite3.connect(root / "server.sqlite") as ledger:
+                ledger.execute("UPDATE runners SET last_seen=0 WHERE id='matching'")
             receipt = execute(address, args.cli, "chat", "send", "main", "Dispatch from Chat.")
             timeline = wait_for(
                 lambda: execute(address, args.cli, "chat", "read", "main")["messages"],

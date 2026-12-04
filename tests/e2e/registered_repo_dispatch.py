@@ -37,7 +37,8 @@ def exercise(args, root, env):
         payload = {
             "protocol": 2, "receipts": [], "records": [],
             "profile": {
-                "runner_id": runner, "host_id": "fixture-host", "repos": repos, "agents": [],
+                "runner_id": runner, "host_id": "fixture-host", "repos": repos, "direct_issue_owners": True,
+                "agents": [{"id": kind, "category": kind, "revision":"one"} for kind in ("implementation", "investigation")],
                 "slot_limit": 1, "running_slots": 0, "available_for_assignment": 1,
                 "workspace_root": str(root / "workspaces"),
             },
@@ -135,7 +136,7 @@ def exercise(args, root, env):
             "Ask only if remaining ambiguity would materially change the work",
             "Skip repository discovery for ordinary conversation and routine existing-Issue follow-ups",
             "for record-only requests use tend_record_issue",
-            "call tend_dispatch_issue exactly once",
+            "obtain one successful tend_dispatch_issue receipt",
             "canonical repo_ids",
             "do not call tend_agent_candidates",
             "look up or verify the MR or PR",

@@ -35,6 +35,17 @@ impl Store {
         Ok(store)
     }
 
+    pub(crate) fn register_full_fixture_runner(&self, category: &str) -> Result<()> {
+        let profile = serde_json::json!({"runner_id":"fixture-full","host_id":"host","repos":[],
+            "agents":[{"id":"owner","category":category,"revision":"one"}],
+            "slot_limit":1,"running_slots":1,"available_for_assignment":0,"direct_issue_owners":true});
+        self.db.execute(
+            "INSERT INTO runners(id,host_id,profile,last_seen) VALUES ('fixture-full','host',?,0)",
+            [profile.to_string()],
+        )?;
+        Ok(())
+    }
+
     // Override only the current-time forms on this test's connection. SQLite
     // defaults, views and triggers see the same timestamp as the caller.
     pub(super) fn set_test_now(&self, seconds: i64) -> Result<()> {

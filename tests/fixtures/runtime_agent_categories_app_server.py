@@ -101,7 +101,7 @@ def route(name):
             # Leave no fallback; use an impossible pin so the Issue stays
             # pending even after a real matching profile is published.
             result["dispatch"] = tool("tend_dispatch_issue", work(
-                name, category, agent={"id": "not-registered", "runner_id": "hot"}))
+                name, category, agent={"id": "not-registered", "runner_id": "hot"}), success=False)
         else:
             result["dispatch"] = tool("tend_dispatch_issue", work(name, category))
     elif name in ("owner", "delayed-owner", "new-owner"):

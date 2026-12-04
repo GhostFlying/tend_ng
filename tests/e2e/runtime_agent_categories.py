@@ -178,8 +178,7 @@ def exercise(args, root):
             wait_for(directory, lambda entries: entries.get("hot-work") and not entries["early-work"]["enabled"])
             (root / "router-hot.release").touch()
             pending = read("route-no-candidate")
-            assert pending["dispatch"]["status"] == "awaiting_assignment"
-            assert pending["dispatch"]["assignment_reason"]
+            assert pending["dispatch"]["code"] == "no_matching_configuration"
             assert pending["candidates"]["candidates"] == []
             hot_settings = settings("hot", agent("hot-first", "hot-work", model="fixture-first"),
                                     agent("hot-reviewer", "hot-review"),
@@ -271,7 +270,7 @@ def exercise(args, root):
             assert sql("server", "SELECT id FROM tasks WHERE issue_id=?", issue) == [(task,)]
             assert sql("server", "SELECT count(*) FROM issues WHERE title='must-not-create'") == [(0,)]
             assert sql("server", "SELECT count(*) FROM issues WHERE title='hot-child'") == [(1,)]
-            assert cli("issue", "read", pending["dispatch"]["issue_id"])["status"] == "awaiting_assignment"
+            assert sql("server", "SELECT count(*) FROM issues WHERE title='no-candidate'") == [(0,)]
             # Re-enable the same category. A newly created Task must launch with
             # the current revision, while the earlier offer and resume used the old one.
             write(catalogue, [early, review, coordinator])

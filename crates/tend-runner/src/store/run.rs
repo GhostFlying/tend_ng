@@ -391,7 +391,11 @@ impl Store {
         {
             Some(saved) => saved,
             None => {
-                let choices = protocol::category_choices(&self.agent_categories()?, false);
+                let choices = protocol::selection_choices(
+                    &self.agent_categories()?,
+                    self.capabilities()?,
+                    false,
+                );
                 self.0.query_row(
                     "INSERT INTO run_category_choices VALUES (?1, ?2)
                      ON CONFLICT(run_id) DO UPDATE SET choices = run_category_choices.choices

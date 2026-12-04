@@ -47,6 +47,19 @@ impl DispatchRequest {
         })
     }
 
+    fn check_new_work(&self, db: &Connection) -> Result<()> {
+        let pin = self.work.agent.as_ref();
+        super::runner::check_new_work(
+            db,
+            self.category(),
+            true,
+            &self.work,
+            pin.and_then(|a| a.runner_id.as_deref()),
+            pin.map(|a| a.id.as_str()),
+            None,
+        )
+    }
+
     pub(crate) fn category(&self) -> &str {
         self.category.as_deref().unwrap_or("issue-router")
     }
@@ -77,6 +90,71 @@ const RECORD_QUERY: &str =
        JOIN chat_messages m ON m.seq = i.source_seq";
 
 impl Store {
+    pub(crate) fn correct_dispatch_capabilities(
+        &mut self,
+        attempt: &str,
+        call: &ToolCall,
+        issue: &str,
+        task: &str,
+        previous: &[String],
+        required: &[String],
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let origin = tx.prepare_cached("SELECT 1 FROM router_attempts a JOIN router_inputs i ON i.seq=a.seq
+            WHERE a.id=?1 AND a.thread_id=?2 AND a.turn_id=?3 AND i.chat_id='main' AND i.is_request AND i.outcome IS NULL")?
+            .exists(params![attempt,call.thread_id,call.turn_id])?;
+        let conflict = || json!({"code":"dispatch_not_correctable","error":"Read the original Main Chat dispatch and current Task. Correction requires an open, unsent first Task with the expected capabilities and no Run."});
+        if !origin {
+            return Ok(conflict());
+        }
+        let receipt = json!({"issue_id":issue,"task_id":task,"previous_capabilities":previous,"required_capabilities":required});
+        if let Some(saved) = tx.query_row("SELECT receipt FROM dispatch_capability_corrections WHERE attempt=?1 AND call_id=?2",
+            params![attempt,call.call_id], |r| r.get::<_,String>(0)).optional()? {
+            return Ok(if saved == receipt.to_string() { receipt } else { conflict() });
+        }
+        let eligible = tx.prepare_cached("SELECT 1 FROM tasks t JOIN issues i ON i.id=t.issue_id
+            JOIN router_dispatches d ON d.task_id=t.id AND d.issue_id=i.id
+            JOIN chat_messages m ON m.seq=i.source_seq
+            WHERE i.id=?1 AND t.id=?2 AND i.state='open' AND i.parent_issue_id IS NULL AND m.chat_id='main'
+            AND json(t.required_capabilities)=?3 AND t.previous_task_id IS NULL
+            AND ((t.status='awaiting_assignment' AND t.current_assignment IS NULL) OR
+                 (t.status='reserved' AND EXISTS(SELECT 1 FROM runner_assignments a WHERE a.id=t.current_assignment AND a.task_id=t.id AND a.state='reserved')))
+            AND NOT EXISTS(SELECT 1 FROM runner_assignments a WHERE a.task_id=t.id AND a.state NOT IN ('reserved','revoked'))
+            AND NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.task_id=t.id)
+            AND NOT EXISTS(SELECT 1 FROM tasks other WHERE other.issue_id=i.id AND other.id!=t.id)
+            AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=i.id)")?
+            .exists(params![issue,task,serde_json::to_string(previous)?])?;
+        if !eligible {
+            return Ok(conflict());
+        }
+        // Roll back this tentative edit (including existing reservations) on rejection.
+        tx.execute(
+            "UPDATE tasks SET required_capabilities=?2 WHERE id=?1",
+            params![task, serde_json::to_string(required)?],
+        )?;
+        super::runner::validate_task_requirements(&tx, task)?;
+        tx.execute(
+            "UPDATE runner_assignments SET state='revoked' WHERE task_id=?1 AND state='reserved'",
+            [task],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET current_assignment=NULL,status='awaiting_assignment' WHERE id=?1",
+            [task],
+        )?;
+        tx.execute("DELETE FROM task_agent_versions WHERE task_id=?1", [task])?;
+        super::runner::freeze_task_agents(&tx, task)?;
+        super::runner::assign_task(&tx, task)?;
+        tx.execute(
+            "INSERT INTO dispatch_capability_corrections VALUES (?1,?2,?3,?4)",
+            params![attempt, call.call_id, task, receipt.to_string()],
+        )?;
+        super::board::commit(tx)?;
+        Ok(receipt)
+    }
+
     pub fn dispatch_issue(
         &mut self,
         attempt_id: &str,
@@ -203,6 +281,9 @@ impl Store {
                 Some(true),
             )
             .map_err(super::categories::Unavailable)?;
+        }
+        if !record_only {
+            dispatch.check_new_work(&tx)?;
         }
         let issue_id = protocol::new_id();
         let operation_id = protocol::new_id();
@@ -371,6 +452,7 @@ pub(super) fn start_first_recorded(
             return Ok(None);
         }
         let dispatch = DispatchRequest::parse(serde_json::from_str(&raw)?)?;
+        dispatch.check_new_work(db)?;
         start_first_task(db, id, &dispatch, &protocol::new_id())?;
     }
     Ok(Some(receipt(db, &operation)?))
@@ -478,7 +560,9 @@ fn receipt(db: &Connection, operation: &str) -> Result<IssueDetail> {
             // This is a projection of the original dispatch receipt.
             // The live Issue read and newly issued assignments use i.title instead.
             let raw: String = row.get(11)?;
-            issue.work.title = original_dispatch(11, &raw)?.work.title;
+            let original = original_dispatch(11, &raw)?.work;
+            issue.work.title = original.title;
+            issue.work.required_capabilities = original.required_capabilities;
             Ok(issue)
         })?;
         return Ok(IssueDetail::Dispatched(Box::new(issue)));
