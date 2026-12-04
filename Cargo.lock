@@ -952,6 +952,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "icu_properties",
  "libc",
  "linkify",
  "protocol",

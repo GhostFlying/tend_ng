@@ -114,6 +114,7 @@ impl Wake {
     }
 }
 
+// Issue milestones also drive Telegram's dedicated topic titles.
 pub(crate) fn wake() {
     crate::main_channels::wake();
     WAKE.notify();

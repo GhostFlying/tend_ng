@@ -226,9 +226,11 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut linked = false;
         for result in results {
             if let Some(pull) = result.url.as_deref().and_then(PullRef::parse) {
                 super::pull::bind(&tx, &request.issue, &pull, baselines.get(&pull.url()))?;
+                linked = true;
             }
         }
         tx.execute(
@@ -236,6 +238,9 @@ impl Store {
             params![request.id, serde_json::to_string(results)?],
         )?;
         tx.commit()?;
+        if linked {
+            crate::feishu::wake_issue_groups();
+        }
         Ok(())
     }
 }
