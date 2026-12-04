@@ -22,7 +22,7 @@
 
 比例相同时，优先选择最久未获此类自动预分配的 Runner。没有这类记录时优先，仍并列才按 Runner ID。轮换顺序与预分配同一事务持久化，跨 Server 重启保留。显式指定 Runner、子 Issue、已绑定接续和交接不参与轮换，继续沿原选择和归属调度。
 
-尚未明确的要求在具体子 Issue 派发时核对。领取后新增工作能力要求时，仍在所属 Runner 上匹配。缺少合格工作配置时，保留原派发的待分配状态，并让派发方看到缺少的能力。 [绑定后新增能力的 TODO](design-questions.md#todo-绑定后缺少必需能力)
+尚未明确的要求在具体子 Issue 派发时核对。领取后新增工作能力要求时，仍在所属 Runner 上匹配。所属 Runner 缺少合格配置时，新委派在本地返回原因，Owner 可在原授权内改选。
 
 ## 部署分类目录
 
@@ -36,7 +36,7 @@ Server 和 Runner 在启动时加载本机配置，默认每 60 秒复读。Runn
 
 **何时生效。** 临时停用分类会阻止下一次顶层派发、新子项委派和首次申请独立审阅。Backlog 在开始工作时检查分类。已经受理的 Task 可以继续排队、领取、重送、复审和在同 Host 接替。继续既有 Issue 的 Owner 工作沿用原执行身份。工具查询实时反映新工作可选择的类别。
 
-**具名 Agent 配置。** 对当时已登记且匹配的 Host，Server 在 Task 受理时记录具名 Agent 版本，空闲槽位稍后再分配。当时没有匹配配置的 Task 在首次匹配时绑定。Runner 在对外发布前保存可恢复的启动配置。调整同名 Agent 的模型、effort、CLI、参数或 Codex home 后，新 Task 使用新版；旧 Task 在后续 Run 以及同机换代时按原配置启动。运行旧版本期间应保留其程序、依赖及 Codex home。 [运行与验证计划](plans/runtime-agent-categories.md)
+**具名 Agent 配置。** 对当时已登记且匹配的 Host，Server 在 Task 受理时记录具名 Agent 版本，空闲槽位稍后再分配。历史上没有绑定版本的 Task 继续使用原首次匹配路径。Runner 在对外发布前保存可恢复的启动配置。调整同名 Agent 的模型、effort、CLI、参数或 Codex home 后，新 Task 使用新版；旧 Task 在后续 Run 以及同机换代时按原配置启动。运行旧版本期间应保留其程序、依赖及 Codex home。 [运行与验证计划](plans/runtime-agent-categories.md)
 
 ## Category 与 capability
 
@@ -50,35 +50,25 @@ Server 和 Runner 在启动时加载本机配置，默认每 60 秒复读。Runn
 | `investigation` | Work Agent | 独立交付调查结论、复现结果、证据，或先给用户评审的方案和设计稿。 |
 | `review` | Review Agent | 通过子 Issue 委派独立审阅，交付指定候选和范围的审阅结果。 |
 
-`investigation` 和 `review` 按实际需要派发。缺少合格候选时，Server 保留原派发要求，并在分配结果中提供待分配原因。派发方决定是否改选。模型和 effort 只取自实际具名配置，顶层或子项角色不覆盖该配置。
+`investigation` 和 `review` 按实际需要派发。新派发缺少合格配置时，调用方收到拒绝原因。派发方决定是否改选。模型和 effort 只取自实际具名配置，顶层或子项角色不覆盖该配置。
 
 旧 Tend 用跨 Runner 的 category 表达工作分类，Runner 本机定义具名 Agent、runtime、模型和 effort。后来普通派发用 `category_id` 和 `required_capabilities` 说明要求，由调度器解析为具体执行配置。共享 PR 审阅出现过真实执行已选出 Agent、报告也已持久保存，登记入口仍因创建时缺少 `spec.agent_id` 无法使用的回归。修复沿实际执行的冻结配置登记原报告。 [旧 Agent 定义](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/agent-definitions.md#L3-L25) · [旧工作要求](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/plans/task-work-requirements.md#L3-L21) · [审阅身份绑定回归](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/plans/category-shared-review-binding.md#L3-L14)
 
 任务可以叠加必需 capability，例如用 `image_gen` 请求原生生图。Codex 源码会根据配置、模型和 provider 条件决定工具可用性。Runner 按具体 App Server 配置上报，接收时核对所选版本和实际能力。 [Codex 的工具可用性判定](https://github.com/openai/codex/blob/cc7ba33601286a751477832b01de7b6f8de0dd9c/codex-rs/core/src/tools/spec_plan.rs#L800-L825)
 
-例如某项修改需要在 repo X 里加入一张用 `image_gen` 生成的图。Issue 树已绑定 A，如果只有 B 的 Agent 有 `image_gen`，该子 Issue 等待 A 的配置满足要求，或由派发方决定如何调整。候选查询、自动分配和指名提交应用同一组条件。结果、回执和后续业务处理沿实际执行配置查证。
-
 ## 无候选时的反馈与改选
 
-**已确认。** Server 持久记录原任务的待分配状态和具体原因，关联原派发、当前工作要求及可核对的候选事实。派发方可以读取结果。需要派发方判断的变化异步送回原工作上下文，离线时保留待投递记录。可用性报告过期时，沿最近证据标出待确认的条件。旧 Tend 的同一条无候选消息可来自 category、指定 Agent 或容量等多种条件，新设计保留真正影响选择的原因。 [旧候选路径](https://github.com/GhostFlying/tend/blob/83bc15ae/internal/scheduler/agent_execution.go#L77-L86)
+Router 每项输入和顶层 Owner 每个 Run 的决策快照同时列出分类和启用的能力。技能、技术栈和验收方式写入目标，只有确实必需且已登记的执行能力才填入 `required_capabilities`。普通派发直接提交选择。派发错误时可以在同轮修正自行推断的条件，用户明确要求的能力或验收方式继续约束工作。
 
-首次匹配在 Server 应用派发后用当前事实进行。后续心跳可更新候选和交付进度，Server 自己处理未交付预分配的到期。 [匹配时机与预分配有效期](server-runner.md#匹配时机与预分配有效期)
-
-| 情形 | 建议处理 |
+| 条件 | 新派发结果 |
 | --- | --- |
-| **有合格配置，暂时忙或离线** | 原任务保留在待分配状态。已绑定 Runner 的任务等该 Runner 恢复可用，再按原要求匹配。派发方按任务优先级和时限判断是否需要调整或汇报。 |
-| **当前组合缺条件，派发方可以调整** | 给派发方一次需要判断的反馈，标明缺少的 repo、cap 或指定配置。派发方可在原目标和授权内改选自己决定的 Agent，或调整工作拆分以满足要求。 |
-| **需要用户选择或操作** | Router 在原 Chat 发出 Attention，说明卡住的工作、已知原因、可选动作及影响。例如需要用户注册仓库，或同意变更其明确指定的 Agent。 |
+| 能力未知或已停用 | 返回 `unknown_capability` 或 `disabled_capability` 和具体 ID。 |
+| 完整条件没有配置能满足 | 返回 `no_matching_configuration`。分类、仓库、全部能力、Host 归属和显式 Agent 要求必须同时满足。协调类 Owner 的工作能力由同 Runner 上一个合格的工作配置提供。 |
+| 配置匹配，Runner 暂时离线或容量已满 | 受理并冻结执行版本，恢复后在原 Task 上分配。 |
 
-Server 对同一任务的同一等待原因合并反馈。心跳、普通排队和重复同步只更新实际观察。影响选择的新事实才通知原派发方。旧 Tend 的观测唤醒复盘可作为验证样本。 [旧 PR 观测唤醒复盘](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/plans/pr-external-waits.md#L5-L14)
+主 Chat 在原派发事务中核对，首次开工的 Backlog 在启动时核对。Owner 用本机最近同步的目录和实际配置受理。同步重放与已受理 Task 的调度保留原操作和执行版本。只读候选查询依旧返回列表，可以区分空列表与有配置但暂不可用。
 
-改选沿原任务提交，Server 核对当前工作要求、原派发状态和所属 Runner。确认原派发尚未送达或已拒收时可以应用改选。原接收或执行结果未知时沿原身份查证。用户明确的条件依其授权变化。若 repo X 的配图能由同一 Runner 上另一具名 Agent 独立生成，负责集成的 Work Agent 可将生成素材委派给子 Issue。
-
-## 定向验收提案
-
-用两个 Runner 模拟协调配置、repo、`image_gen` 和容量分散的情况。首次派发带有明确的工作要求时，核对顶层 Issue 只匹配同时具备所需 repo 和对应工作配置的 Runner。首次领取后才新增必需能力时，核对原 Runner 缺少配置的原因回到派发方，即使另一台 Runner 有该能力也沿原 Runner 等待。用同一组事实验证子 Issue 指名提交。若 Runner 在取件前撤下所选配置版本，原任务保留配置引用及实际不能执行的原因。用真实 App Server 定向验证标记 `image_gen` 的配置可以生成并回交产物。
-
-用同一 fixture 验证三条候选恢复路径。暂忙后恢复可用时分配原任务。缺少能力时多次心跳只向原派发方反馈一次。改选与原任务送达并发时，以实际接收或拒收事实结算，用户明确指定的 Agent 保持原选择，等待其授权变更。
+历史未发出的原派发可以由主 Chat Router 纠正能力要求。工具参数、并发边界和回读见 [Agent 工具契约](agent-tools.md#纠正未发出的派发)。
 
 ## Web 定义链接
 

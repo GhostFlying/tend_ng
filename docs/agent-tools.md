@@ -125,3 +125,9 @@ Web 在全局定时页、Issue 详情与看板提供只读视图。看板显示�
 ### 挂载时的仓库补充指引
 
 部署为登记 repo ID 配置补充指引后，`tend_mount_repo` 的成功回执在原有 `repo_id`、`path`、`base` 之外返回 `owner_repo_guidance`、`repo_guidance_version`、`task_id` 和 `guidance_scope`。重复挂载使用当前 Task 固定的版本。无匹配配置、列仓和 Git 失败沿用原回执。配置文件和同步方式见 [Server 与 Runner 契约](server-runner.md#task-的仓库补充指引)。
+
+## 纠正未发出的派发
+
+主 Chat Router 的 `tend_correct_dispatch_capabilities` 接受 `issue_id`（可用 `#N`）、`task_id`、`previous_capabilities` 和 `required_capabilities`。Router 先用 `tend_read_issue` 回读原正文、原 Task 和当前能力列表。用原列表作预期值，只替换误填的标签，保留正文里的验收和明确要求。没有必需的已登记工具能力时传空数组。
+
+Server 将条件核对、更新、修正回执和重新调度放在同一写事务里。仅可针对本主 Chat 的开放原始派发，且须能证实该 Task 从未发出、领取或运行。未发出的预留可原子撤销。已发出、已拒领、运行过或无法确认时返回 `dispatch_not_correctable`。修正条件无法匹配时返回同一准入错误，原记录保留。成功回执含原 Issue、Task、前后要求；原派发回执保留其原要求，Issue 读取显示当前有效要求。按原调用重试返回同一修正回执。

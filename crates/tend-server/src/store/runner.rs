@@ -9,6 +9,95 @@ use protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+// Registered configurations eligible to take new work, including offline/full Runners.
+fn registered_profiles(db: &Connection) -> Result<Vec<(RunnerProfile, u32)>> {
+    let mut q = db.prepare(
+        "SELECT r.profile, r.protocol FROM runners r
+        WHERE NOT EXISTS (SELECT 1 FROM runner_replacements p WHERE p.predecessor=r.id)
+        AND (coalesce(json_extract(r.profile,'$.standby'),0)=0 OR EXISTS (
+            SELECT 1 FROM runner_replacements p WHERE p.successor=r.id))
+        ORDER BY r.last_seen DESC, r.id",
+    )?;
+    q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
+        .map(|row| {
+            let (raw, version) = row?;
+            Ok((serde_json::from_str(&raw)?, version))
+        })
+        .collect()
+}
+
+struct Requirements<'a> {
+    category: &'a protocol::AgentCategory,
+    catalogue: &'a [protocol::AgentCategory],
+    repos: &'a [String],
+    capabilities: &'a [String],
+    top_level: bool,
+    guidance: bool,
+}
+
+impl Requirements<'_> {
+    fn matches<'a>(
+        &self,
+        profile: &'a RunnerProfile,
+        version: u32,
+    ) -> Vec<&'a protocol::AgentProfile> {
+        if !profile.supports_category(self.category, self.top_level)
+            || (self.guidance && !profile.repo_guidance)
+            || (self.category.role == AgentRole::Review && version < 2)
+        {
+            return Vec::new();
+        }
+        matching_agents(
+            profile,
+            self.category,
+            self.catalogue,
+            self.repos,
+            self.capabilities,
+        )
+        .collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_new_work(
+    db: &Connection,
+    id: &str,
+    top_level: bool,
+    work: &protocol::DispatchIssue,
+    pinned_runner: Option<&str>,
+    named: Option<&str>,
+    task: Option<&str>,
+) -> Result<()> {
+    protocol::check_capabilities(&categories::capabilities(db)?, &work.required_capabilities)?;
+    let catalogue = categories::read(db)?;
+    let category = protocol::check_agent_category(&catalogue, id, Some(top_level))
+        .map_err(categories::Unavailable)?;
+    let mountable = protocol::can_mount_registered_repo(category.role, id, top_level);
+    let guidance = match task {
+        Some(task) => super::repo_guidance::required(db, task, &work.repo_ids, mountable)?,
+        None => super::repo_guidance::required_for_new(db, &work.repo_ids, mountable)?,
+    };
+    let required = Requirements {
+        category,
+        catalogue: &catalogue,
+        repos: &work.repo_ids,
+        capabilities: &work.required_capabilities,
+        top_level,
+        guidance,
+    };
+    for (profile, version) in registered_profiles(db)? {
+        if pinned_runner.is_none_or(|id| id == profile.runner_id)
+            && required
+                .matches(&profile, version)
+                .iter()
+                .any(|agent| named.is_none_or(|id| id == agent.id))
+        {
+            return Ok(());
+        }
+    }
+    Err(protocol::SelectionError::no_match(id).into())
+}
+
 // Use the same profile/Agent matching as first-Task binding, but no live
 // heartbeat, capacity, or reservation test. This informs the default only.
 pub(super) fn preferred_registered_category<'a>(
@@ -17,18 +106,9 @@ pub(super) fn preferred_registered_category<'a>(
     preferred: &[&'a protocol::AgentCategory],
     work: &protocol::DispatchIssue,
 ) -> Result<Option<&'a protocol::AgentCategory>> {
-    let mut query = db.prepare(
-        "SELECT r.profile FROM runners r
-         WHERE NOT EXISTS (SELECT 1 FROM runner_replacements p WHERE p.predecessor=r.id)
-         AND (coalesce(json_extract(r.profile,'$.standby'),0)=0
-              OR EXISTS (SELECT 1 FROM runner_replacements p WHERE p.successor=r.id))",
-    )?;
-    let profiles = query
-        .query_map([], |r| r.get::<_, String>(0))?
-        .map(|raw| Ok(serde_json::from_str::<RunnerProfile>(&raw?)?))
-        .collect::<Result<Vec<_>>>()?;
+    let profiles = registered_profiles(db)?;
     Ok(preferred.iter().copied().find(|category| {
-        profiles.iter().any(|profile| {
+        profiles.iter().any(|(profile, _)| {
             profile.supports_category(category, true)
                 && protocol::matching_task_agent(profile, category, catalogue, work, None).is_some()
         })
@@ -120,9 +200,29 @@ impl RunnerLoad {
     }
 }
 
+pub(super) fn validate_task_requirements(db: &Connection, task: &str) -> Result<()> {
+    let dispatch = db.query_row(
+        &format!("{DISPATCH_QUERY} WHERE t.id=?1"),
+        [task],
+        read_dispatch,
+    )?;
+    let (runner, named): (Option<String>, Option<String>) = db.query_row(
+        "SELECT coalesce(h.runner_id,t.pinned_runner_id), t.pinned_agent_id FROM tasks t JOIN issues i ON i.id=t.issue_id LEFT JOIN handoff_roots h ON h.root_id=coalesce(i.parent_issue_id,i.id) WHERE t.id=?1",
+        [task], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    check_new_work(
+        db,
+        &dispatch.category,
+        dispatch.parent_issue_id.is_none(),
+        &dispatch.work,
+        runner.as_deref(),
+        named.as_deref(),
+        Some(task),
+    )
+}
+
 // Store one matching execution profile per Host, independently of free slots.
 // Host balancing remains a scheduling decision. A later Host can supply the
-// same execution profile, and work without a known match binds on first placement.
+// same execution profile, including after same-Host replacement.
 pub(super) fn freeze_task_agents(db: &Connection, task: &str) -> Result<()> {
     let dispatch = db.query_row(
         &format!("{DISPATCH_QUERY} WHERE t.id = ?1"),
@@ -137,31 +237,31 @@ pub(super) fn freeze_task_agents(db: &Connection, task: &str) -> Result<()> {
         return Ok(());
     };
     let (pinned_runner, named): (Option<String>, Option<String>) = db.query_row(
-        "SELECT pinned_runner_id, pinned_agent_id FROM tasks WHERE id=?1",
+        "SELECT coalesce(h.runner_id,t.pinned_runner_id), t.pinned_agent_id FROM tasks t JOIN issues i ON i.id=t.issue_id LEFT JOIN handoff_roots h ON h.root_id=coalesce(i.parent_issue_id,i.id) WHERE t.id=?1",
         [task],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let mut query = db.prepare(
-        "SELECT profile FROM runners r WHERE (?1 IS NULL OR r.id = ?1)
-         AND EXISTS(SELECT 1 FROM json_each(r.profile, '$.agents') agent
-                    WHERE json_extract(agent.value, '$.category') = ?2)
-         AND NOT EXISTS (SELECT 1 FROM runner_replacements p WHERE p.predecessor = r.id)
-         AND (coalesce(json_extract(profile, '$.standby'), 0) = 0
-              OR EXISTS (SELECT 1 FROM runner_replacements p WHERE p.successor = r.id))
-         ORDER BY r.last_seen DESC, r.id",
-    )?;
-    for raw in query.query_map(params![pinned_runner, dispatch.category], |row| {
-        row.get::<_, String>(0)
-    })? {
-        let profile: RunnerProfile = serde_json::from_str(&raw?)?;
-        if profile.supports_category(category, top_level)
-            && let Some(agent) = protocol::matching_task_agent(
-                &profile,
-                category,
-                &catalogue,
-                &dispatch.work,
-                named.as_deref(),
-            )
+    let required = Requirements {
+        category,
+        catalogue: &catalogue,
+        repos: &dispatch.work.repo_ids,
+        capabilities: &dispatch.work.required_capabilities,
+        top_level,
+        guidance: super::repo_guidance::required(
+            db,
+            task,
+            &dispatch.work.repo_ids,
+            protocol::can_mount_registered_repo(category.role, &category.id, top_level),
+        )?,
+    };
+    for (profile, version) in registered_profiles(db)? {
+        if pinned_runner
+            .as_ref()
+            .is_none_or(|id| id == &profile.runner_id)
+            && let Some(agent) = required
+                .matches(&profile, version)
+                .into_iter()
+                .find(|a| named.as_ref().is_none_or(|id| id == &a.id))
         {
             db.execute(
                 "INSERT OR IGNORE INTO task_agent_versions VALUES (?1, ?2, ?3)",
@@ -586,35 +686,33 @@ impl Store {
             .into_iter()
             .map(|runner| runner.profile.runner_id)
             .collect();
-        let mut statement = snapshot.prepare(
-            "SELECT profile, protocol FROM runners
-             WHERE NOT EXISTS(SELECT 1 FROM runner_replacements p WHERE p.predecessor = runners.id)
-             ORDER BY id",
+        let top_level = root_only || !category.delegated;
+        let directory = categories::capabilities(&snapshot)?;
+        protocol::check_capabilities(&directory, &query.required_capabilities)?;
+        let guidance = super::repo_guidance::required_for_new(
+            &snapshot,
+            &query.repo_ids,
+            protocol::can_mount_registered_repo(category.role, &category.id, top_level),
         )?;
+        let required = Requirements {
+            category,
+            catalogue: &catalogue,
+            repos: &query.repo_ids,
+            capabilities: &query.required_capabilities,
+            top_level,
+            guidance,
+        };
         let mut candidates = Vec::new();
-        for row in statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
-        })? {
-            let (raw, version) = row?;
-            let profile: RunnerProfile = serde_json::from_str(&raw)?;
-            if !profile.supports_category(category, root_only || !category.delegated)
-                || category.role == AgentRole::Review && version < 2
-            {
-                continue;
-            }
+        for (profile, version) in registered_profiles(&snapshot)? {
             candidates.extend(
-                matching_agents(
-                    &profile,
-                    category,
-                    &catalogue,
-                    &query.repo_ids,
-                    &query.required_capabilities,
-                )
-                .map(|agent| AgentCandidate {
-                    runner_id: profile.runner_id.clone(),
-                    available: available.contains(&profile.runner_id),
-                    agent: agent.clone(),
-                }),
+                required
+                    .matches(&profile, version)
+                    .into_iter()
+                    .map(|agent| AgentCandidate {
+                        runner_id: profile.runner_id.clone(),
+                        available: available.contains(&profile.runner_id),
+                        agent: agent.clone(),
+                    }),
             );
         }
         let reason = if candidates.is_empty() {
@@ -626,7 +724,9 @@ impl Store {
         } else {
             None
         };
-        Ok(serde_json::json!({"category": category, "candidates": candidates, "reason": reason}))
+        Ok(
+            serde_json::json!({"category": category, "candidates": candidates, "reason": reason, "code": candidates.is_empty().then_some("no_matching_configuration")}),
+        )
     }
 
     pub fn reconcile_scope(&self, task: &str, request: &RunnerSync) -> Result<bool> {
@@ -868,6 +968,10 @@ impl Store {
                 cq_watches: profile.cq_watches,
                 timer_waits: profile.timer_waits,
                 additional_work_delegation: true,
+                agent_capabilities: profile
+                    .dynamic_categories
+                    .then(|| categories::capabilities(&snapshot))
+                    .transpose()?,
                 agent_categories: profile
                     .dynamic_categories
                     .then(|| categories::read(&snapshot))
@@ -1206,6 +1310,10 @@ impl Store {
             None
         };
         let repo_guidance_delta = super::repo_guidance::delta(&tx, &request.repo_guidance_cursors)?;
+        let synced_capabilities = profile
+            .dynamic_categories
+            .then(|| categories::capabilities(&tx))
+            .transpose()?;
         let execution_slot_limit = super::handoff::execution_slot_limit(&tx, profile)?;
         super::board::refresh(&tx)?;
         super::timing::commit(tx, timing)?;
@@ -1234,6 +1342,7 @@ impl Store {
             cq_watches: profile.cq_watches,
             timer_waits: profile.timer_waits,
             additional_work_delegation: true,
+            agent_capabilities: synced_capabilities,
             agent_categories: catalogue.filter(|_| profile.dynamic_categories),
             workspace_reclaims,
             confirmed_reclaims,

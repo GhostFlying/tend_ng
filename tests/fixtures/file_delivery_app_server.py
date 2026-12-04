@@ -12,7 +12,7 @@ import zlib
 
 DESIGN = "chat 里的 png 不能只提供下载，至少需要缩略图预览吧，先出个设计图我看看"
 NATIVE_DESIGN = "请用原生生图做一张设计稿给我评审，先不要实施。"
-NATIVE_PENDING = "已受理。当前没有同时满足调查类别和原生生图要求的 Agent，设计稿尚未交付。"
+NATIVE_PENDING = "当前没有同时满足调查类别和原生生图要求的 Agent，设计稿尚未交付。"
 FILE = "请发我一份能下载的 checklist.txt，交付后结案。"
 ALBUM = "Deliver the fixture album and its report."
 DISCUSSION = "只在聊天里说说 PNG 缩略图有哪些取舍，不用出稿。"
@@ -62,7 +62,7 @@ def serve():
     def send(**value):
         print(json.dumps(value), flush=True)
 
-    def tool(name, **arguments):
+    def tool(name, *, success=True, **arguments):
         assert name in tools, name
         call = str(uuid.uuid4())
         send(id=call, method="item/tool/call", params={
@@ -70,7 +70,7 @@ def serve():
             "tool": name, "arguments": arguments,
         })
         response = receive()
-        assert response["id"] == call and response["result"]["success"], response
+        assert response["id"] == call and response["result"]["success"] is success, response
         return json.loads(response["result"]["contentItems"][0]["text"])
 
     tools = {}
@@ -137,6 +137,9 @@ def serve():
                         tool("tend_close_issue", summary=summary)
                     answer = summary
                 elif text == DESIGN:
+                    rejected = tool("tend_dispatch_issue", title=DESIGN_TITLE, objective=DESIGN_GOAL,
+                                    category="investigation", required_capabilities=["rendering"], success=False)
+                    assert rejected["code"] == "unknown_capability"
                     tool("tend_dispatch_issue", title=DESIGN_TITLE, objective=DESIGN_GOAL,
                          category="investigation")
                     deadline = time.monotonic() + 20
@@ -145,8 +148,8 @@ def serve():
                         time.sleep(0.02)
                 elif text == NATIVE_DESIGN:
                     receipt = tool("tend_dispatch_issue", title="原生生图设计稿待评审", objective=NATIVE_DESIGN,
-                                   category="investigation", required_capabilities=["image_gen"])
-                    assert receipt["status"] == "awaiting_assignment" and "placement" not in receipt, receipt
+                                   category="investigation", required_capabilities=["image_gen"], success=False)
+                    assert receipt["code"] == "no_matching_configuration", receipt
                     answer = NATIVE_PENDING
                 elif text == FILE:
                     tool("tend_dispatch_issue", title=FILE_TITLE, objective=FILE, category="implementation-economy")

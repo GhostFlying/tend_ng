@@ -18,6 +18,64 @@ pub(super) fn read(db: &Connection) -> Result<Vec<AgentCategory>> {
     )
 }
 
+pub(super) fn capabilities(db: &Connection) -> Result<Vec<protocol::Capability>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT catalogue FROM agent_capability_snapshot WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map_or_else(
+        || Ok(protocol::default_capabilities()),
+        |s| Ok(serde_json::from_str(&s)?),
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Declaration {
+    Categories(Vec<AgentCategory>),
+    Directory(Directory),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Directory {
+    #[serde(default)]
+    categories: Vec<AgentCategory>,
+    #[serde(default)]
+    capabilities: Vec<protocol::Capability>,
+}
+
+fn update_capabilities(
+    previous: Vec<protocol::Capability>,
+    declared: Vec<protocol::Capability>,
+) -> Result<Vec<protocol::Capability>> {
+    let mut entries = std::collections::BTreeMap::new();
+    for cap in declared {
+        ensure!(
+            protocol::valid_id(&cap.id)
+                && !cap.description.trim().is_empty()
+                && cap.description.len() <= 1024,
+            "invalid capability declaration for {}",
+            cap.id
+        );
+        ensure!(
+            entries.insert(cap.id.clone(), cap).is_none(),
+            "duplicate capability ID"
+        );
+    }
+    for builtin in protocol::default_capabilities() {
+        entries.entry(builtin.id.clone()).or_insert(builtin);
+    }
+    for mut old in previous {
+        old.enabled = false;
+        entries.entry(old.id.clone()).or_insert(old);
+    }
+    Ok(entries.into_values().collect())
+}
+
 #[derive(Debug)]
 pub(crate) struct Unavailable(pub String);
 
@@ -77,6 +135,10 @@ fn update(
 }
 
 impl Store {
+    pub fn capabilities(&self) -> Result<Vec<protocol::Capability>> {
+        capabilities(&self.db)
+    }
+
     pub fn agent_categories(&self) -> Result<Vec<AgentCategory>> {
         read(&self.db)
     }
@@ -95,7 +157,9 @@ impl Store {
         {
             return Ok(choices);
         }
-        let choices = protocol::category_choices(&self.agent_categories()?, true).to_string();
+        let choices =
+            protocol::selection_choices(&self.agent_categories()?, self.capabilities()?, true)
+                .to_string();
         Ok(self.db.query_row(
             "INSERT INTO router_category_choices VALUES (?1, ?2)
              ON CONFLICT(input_seq) DO UPDATE SET choices = router_category_choices.choices
@@ -107,7 +171,7 @@ impl Store {
 
     pub fn has_saved_category_snapshot(&self) -> Result<bool> {
         Ok(self.db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM agent_category_snapshot)",
+            "SELECT EXISTS (SELECT 1 FROM agent_category_snapshot) OR EXISTS(SELECT 1 FROM agent_capability_snapshot)",
             [],
             |row| row.get(0),
         )?)
@@ -120,17 +184,28 @@ impl Store {
                 result.with_context(|| format!("open category configuration {}", path.display()))?
             }
         };
-        let declared: Vec<AgentCategory> =
+        let declaration: Declaration =
             serde_json::from_reader(file).context("parse category configuration")?;
+        let (declared, caps) = match declaration {
+            Declaration::Categories(categories) => (categories, Vec::new()),
+            Declaration::Directory(entries) => (entries.categories, entries.capabilities),
+        };
+        let previous_caps = self.capabilities()?;
+        let next_caps = update_capabilities(previous_caps.clone(), caps)?;
         let previous = self.agent_categories()?;
         let next = update(previous.clone(), declared)?;
+        let tx = self.db.transaction()?;
+        if next_caps != previous_caps {
+            tx.execute("INSERT INTO agent_capability_snapshot VALUES (1,?1) ON CONFLICT(singleton) DO UPDATE SET catalogue=excluded.catalogue", [serde_json::to_string(&next_caps)?])?;
+        }
         if next != previous {
-            self.db.execute(
+            tx.execute(
                 "INSERT INTO agent_category_snapshot VALUES (1, ?1)
                  ON CONFLICT(singleton) DO UPDATE SET catalogue = excluded.catalogue",
                 [serde_json::to_string(&next)?],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 }

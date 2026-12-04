@@ -88,6 +88,9 @@ impl Store {
                  attention_id TEXT PRIMARY KEY,
                  operation_id TEXT NOT NULL UNIQUE
              );
+             CREATE TABLE IF NOT EXISTS local_agent_capabilities (
+                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1), catalogue TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS local_agent_categories (
                  singleton INTEGER PRIMARY KEY CHECK(singleton = 1), catalogue TEXT NOT NULL
              );",
@@ -180,6 +183,24 @@ impl Store {
         )
     }
 
+    fn saved_capabilities(&self) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT catalogue FROM local_agent_capabilities WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn capabilities(&self) -> Result<Vec<protocol::Capability>> {
+        self.saved_capabilities()?.map_or_else(
+            || Ok(protocol::default_capabilities()),
+            |raw| Ok(serde_json::from_str(&raw)?),
+        )
+    }
+
     fn saved_agent_categories(&self) -> Result<Option<String>> {
         Ok(self
             .0
@@ -208,6 +229,12 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()?;
         let categories_changed = ordered && self.saved_agent_categories()? != category_snapshot;
+        let caps_snapshot = reply
+            .agent_capabilities
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let caps_changed = ordered && self.saved_capabilities()? != caps_snapshot;
         let mut changed_features = Vec::new();
         if ordered {
             for (name, advertised) in [
@@ -257,6 +284,7 @@ impl Store {
             && execution_limit.is_none()
             && changed_features.is_empty()
             && reply.applied_attention_withdrawals.is_empty()
+            && !caps_changed
             && !categories_changed
         {
             return Ok(());
@@ -271,6 +299,16 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if caps_changed {
+            if let Some(raw) = caps_snapshot {
+                tx.execute(
+                    "INSERT OR REPLACE INTO local_agent_capabilities VALUES (1, ?)",
+                    [raw],
+                )?;
+            } else {
+                tx.execute("DELETE FROM local_agent_capabilities", [])?;
+            }
+        }
         if categories_changed {
             if let Some(raw) = category_snapshot {
                 tx.execute(

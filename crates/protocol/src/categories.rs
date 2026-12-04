@@ -129,6 +129,85 @@ pub fn category_choices(categories: &[AgentCategory], top_level: bool) -> serde_
     )
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Capability {
+    pub id: String,
+    pub description: String,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+}
+
+pub fn default_capabilities() -> Vec<Capability> {
+    vec![Capability {
+        id: "image_gen".into(),
+        description: "Native image generation".into(),
+        enabled: true,
+    }]
+}
+
+#[derive(Debug, Serialize)]
+pub struct SelectionError {
+    pub code: &'static str,
+    pub error: String,
+}
+
+impl SelectionError {
+    pub fn no_match(category: &str) -> Self {
+        Self {
+            code: "no_matching_configuration",
+            error: format!(
+                "No registered configuration matches category {category} and all requested repositories, capabilities and pins"
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for SelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)
+    }
+}
+
+impl std::error::Error for SelectionError {}
+
+pub fn check_capabilities(
+    directory: &[Capability],
+    required: &[String],
+) -> Result<(), SelectionError> {
+    for id in required {
+        match directory.iter().find(|entry| entry.id == *id) {
+            None => {
+                return Err(SelectionError {
+                    code: "unknown_capability",
+                    error: format!("Unknown capability {id}"),
+                });
+            }
+            Some(entry) if !entry.enabled => {
+                return Err(SelectionError {
+                    code: "disabled_capability",
+                    error: format!("Capability {id} is disabled"),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn selection_choices(
+    categories: &[AgentCategory],
+    capabilities: Vec<Capability>,
+    top_level: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "categories": category_choices(categories, top_level),
+        "enabled_capabilities": capabilities.into_iter().filter(|c| c.enabled).collect::<Vec<_>>(),
+    })
+}
+
+pub const CAPABILITY_GUIDANCE: &str = "Use required_capabilities only for indispensable tools from enabled_capabilities. Technical keywords, skills, languages and acceptance criteria belong in the objective. After rejection correct your own selections in this turn and preserve every explicit user requirement.";
+
 pub const CATEGORY_CHOICE_GUIDANCE: &str = "Choose by the actual work in the original delegation, not by a target category mix. Use only the category IDs and descriptions provided for this decision. Their descriptions define deployment-specific scope and fit, so do not assume any other category or tier exists. Explain any concrete difficulty that supports the chosen category in the objective. No directory lookup is needed just to discover an ID; use candidate lookup only for current availability or a named configuration.";
 
 pub fn valid_additional_work_reason(reason: &str) -> bool {

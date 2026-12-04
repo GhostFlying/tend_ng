@@ -822,6 +822,50 @@ fn delegate(
     work: &protocol::DispatchIssue,
 ) -> Result<Option<String>> {
     let runner_id = &runner.runner_id;
+    // Older Runners can upload a durable intent without a matching version.
+    // Acknowledge its synchronization and deliver the admission result on the
+    // originating Task, without materializing a child that cannot be claimed.
+    if matches!(operation.action, WorkAction::Delegate { .. })
+        && operation
+            .admission
+            .as_ref()
+            .and_then(|a| a.agent.as_ref())
+            .is_none()
+        && let Err(reason) = protocol::admit_child_agent(
+            runner,
+            &super::categories::read(db)?,
+            &super::categories::capabilities(db)?,
+            requested,
+            work,
+        )
+    {
+        let summary = format!(
+            "Delegation was rejected ({}): {}",
+            reason.code, reason.error
+        );
+        enqueue(
+            db,
+            source_task,
+            IssueInput {
+                input_id: operation.operation_id.clone(),
+                child_issue_id: issue_id.into(),
+                child_task_id: task_id.into(),
+                cause: IssueInputCause::NoCandidate {
+                    category: requested.into(),
+                    required_capabilities: work.required_capabilities.clone(),
+                    agent_id: work.agent.as_ref().map(|a| a.id.clone()),
+                    missing_repo_ids: work
+                        .repo_ids
+                        .iter()
+                        .filter(|id| !runner.repos.contains(id))
+                        .cloned()
+                        .collect(),
+                },
+                summary: summary.clone(),
+            },
+        )?;
+        return Ok(Some(summary));
+    }
     db.execute(
         "INSERT INTO issues (id, source_seq, title, objective, parent_issue_id)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1661,11 +1705,9 @@ mod tests {
             [], |r| r.get::<_, String>(0),
         )?;
         assert_eq!(version, "original");
-        assert_eq!(
-            db.query_row("SELECT status FROM tasks WHERE id = 'legacy'", [], |r| {
-                r.get::<_, String>(0)
-            })?,
-            "cancelled"
+        assert!(
+            !db.prepare("SELECT 1 FROM issues WHERE id='legacy'")?
+                .exists([])?
         );
         let input: String = db.query_row(
             "SELECT payload FROM issue_inputs WHERE id = 'legacy' AND task_id = 'owner'",

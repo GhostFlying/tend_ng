@@ -913,6 +913,12 @@ impl Foreground {
                 } else {
                     match store.start_issue(&issue_id, None, input.operation_id.as_deref()) {
                         Ok(result) => result,
+                        Err(error) if error.is::<protocol::SelectionError>() => {
+                            return Ok((
+                                409,
+                                json!(error.downcast_ref::<protocol::SelectionError>()),
+                            ));
+                        }
                         Err(error) => match error.downcast::<store::categories::Unavailable>() {
                             Ok(error) => return Ok(api_error(409, &error.0)),
                             Err(error) => return Err(error),
@@ -1224,7 +1230,10 @@ fn admin(
         };
     }
     if path == protocol::AGENT_CATEGORIES_PATH && request.method() == &Method::Get {
-        return Ok((200, json!({"categories": store.agent_categories()?})));
+        return Ok((
+            200,
+            json!({"categories": store.agent_categories()?, "capabilities": store.capabilities()?}),
+        ));
     }
     if path == "/api/v1/agent-candidates" {
         if request.method() != &Method::Post {
@@ -1241,6 +1250,9 @@ fn admin(
         }
         return Ok(match store.agent_candidates(&query, false) {
             Ok(result) => (200, result),
+            Err(error) if error.is::<protocol::SelectionError>() => {
+                (400, json!(error.downcast_ref::<protocol::SelectionError>()))
+            }
             Err(error) => match error.downcast::<store::categories::Unavailable>() {
                 Ok(error) => api_error(400, &error.0),
                 Err(error) => return Err(error),

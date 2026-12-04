@@ -229,6 +229,7 @@ impl Store {
                  WHERE t.id = ?2",
                 params![task, previous],
             )?;
+            super::runner::validate_task_requirements(&tx, &task)?;
             super::runner::freeze_task_agents(&tx, &task)?;
             super::coordination::move_pending(&tx, &previous, &task)?;
             tx.execute("DELETE FROM issue_parks WHERE issue_id = ?1", [issue])?;
@@ -343,6 +344,7 @@ mod tests {
         store
             .db
             .execute("DELETE FROM agent_category_snapshot", [])?;
+        store.register_full_fixture_runner("issue-router")?;
         let ResultState::Found(continued) = store.start_issue("root", None, Some("start"))? else {
             panic!("expected restart")
         };

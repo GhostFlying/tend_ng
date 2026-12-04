@@ -166,7 +166,7 @@ def exercise(args, root, verify_browser=None):
         old_choices = f.sql("SELECT choices FROM router_category_choices c JOIN router_inputs r "
                             "ON r.seq=c.input_seq JOIN chat_messages m ON m.seq=r.message_seq WHERE m.id=?",
                             original_msg)
-        assert json.loads(old_choices[0][0]) == first_router["choices"]
+        assert json.loads(old_choices[0][0])["categories"] == first_router["choices"]
 
         publish([*unchanged, category(ECONOMY, enabled=False), category(sample.COMPLEX),
                  category(sample.PARTNER, top=False), category(sample.UNCLAIMED, top=False)])
@@ -208,7 +208,7 @@ def exercise(args, root, verify_browser=None):
         assert current_descriptions[sample.COMPLEX] == "Fixture purpose for implementation-complex"
         assert current_descriptions[sample.PARTNER] == "Fixture purpose for partner-specialist"
         assert small["assignment"]["delegation_decision"]["category_guidance"] == first_router["guidance"]
-        assert f.sql("SELECT choices FROM run_category_choices WHERE run_id=?",
+        assert f.sql("SELECT choices->'categories' FROM run_category_choices WHERE run_id=?",
                      first_run, database="runner") == [(json.dumps(initial_choices, separators=(",", ":"), ensure_ascii=False),)]
         assert not f.sql("SELECT id FROM issues WHERE parent_issue_id=?", issue)
 
@@ -230,7 +230,8 @@ def exercise(args, root, verify_browser=None):
         assert later_thread == thread and later_key == resume_key and later_run != small_run
         assert later["assignment"]["placement"] == first["assignment"]["placement"]
         assert f.sql("SELECT id FROM tasks WHERE issue_id=?", issue) == [(task,)]
-        assert f.cli("issue", "read", ops["unclaimed"]["action"]["issue_id"])["status"] == "awaiting_assignment"
+        assert ops["unclaimed"]["code"] == "no_matching_configuration"
+        assert not f.sql("SELECT id FROM issues WHERE title=?", sample.CHILDREN["unclaimed"][0])
         wait_for(lambda: f.sql("SELECT result_input_id FROM tend_reviews WHERE review_issue_id=?",
                               review["action"]["issue_id"]),
                  lambda rows: bool(rows and rows[0][0]), timeout=25)

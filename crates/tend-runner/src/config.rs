@@ -31,7 +31,7 @@ pub struct Config {
     pub standby: bool,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct Inventory {
     pub(super) agents: Vec<AgentProfile>,
     #[serde(default)]
@@ -138,6 +138,29 @@ impl Config {
 
     pub fn profile(&self, unfinished: u32) -> RunnerProfile {
         self.profile_with_inventory(unfinished, &self.inventory())
+    }
+
+    pub fn registered_profile(
+        &self,
+        unfinished: u32,
+        capabilities: &[protocol::Capability],
+    ) -> Result<RunnerProfile> {
+        let inventory = self.inventory();
+        let registered = |id: &String| capabilities.iter().any(|entry| &entry.id == id);
+        if inventory
+            .agents
+            .iter()
+            .all(|a| a.capabilities.iter().all(registered))
+        {
+            return Ok(self.profile_with_inventory(unfinished, &inventory));
+        }
+        // The wire profile is also the launcher's immutable lookup key.
+        let mut filtered = (*inventory).clone();
+        for agent in &mut filtered.agents {
+            agent.capabilities.retain(registered);
+        }
+        self.versions().publish(&mut filtered)?;
+        Ok(self.profile_with_inventory(unfinished, &filtered))
     }
 
     pub fn profile_with_inventory(&self, unfinished: u32, inventory: &Inventory) -> RunnerProfile {

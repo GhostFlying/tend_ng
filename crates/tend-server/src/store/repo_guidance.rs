@@ -20,6 +20,11 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn required_for_new(db: &Connection, repos: &[String], mountable: bool) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM json_each((SELECT repositories FROM repo_guidance_snapshots ORDER BY seq DESC LIMIT 1)) g
+        WHERE ?1 OR g.key IN (SELECT value FROM json_each(?2)))", params![mountable,serde_json::to_string(repos)?], |r| r.get(0))?)
+}
+
 pub(super) fn required(
     db: &Connection,
     task: &str,

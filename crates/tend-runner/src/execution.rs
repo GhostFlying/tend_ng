@@ -823,8 +823,11 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             if run.assignment.owns_root() {
                 let can_mark_additional = additional_work_delegation
                     && run.assignment.role() == Some(protocol::AgentRole::Work);
+                let choices = store.run_category_choices(&run.id)?;
                 input["delegation_decision"] = json!({
-                    "enabled_work_categories": store.run_category_choices(&run.id)?,
+                    "enabled_work_categories": choices.get("categories").unwrap_or(&choices),
+                    "enabled_capabilities": choices.get("enabled_capabilities").cloned().unwrap_or_else(|| json!(protocol::default_capabilities())),
+                    "capability_guidance": protocol::CAPABILITY_GUIDANCE,
                     "category_guidance": protocol::CATEGORY_CHOICE_GUIDANCE,
                     "selection_scope": "These are the only enabled delegated Work categories available for new work from this Run. Use candidate lookup only for current availability or a named configuration. Independent review is a separate action.",
                     "additional_work_guidance": "When scope grows, reassess the work yourself. Keep small additions toward the same outcome on this Task and native session. Delegate only genuinely new work with its own acceptance boundary when the current tier is unsuitable. Keep responsibility and the agreed endpoint on the original Task.",
@@ -1314,7 +1317,7 @@ impl TurnHandler for Handler<'_> {
                 return Ok(ToolOutput {
                     success: true,
                     body: json!({
-                        "runner_id": self.config.runner_id, "categories": categories,
+                        "runner_id": self.config.runner_id, "categories": categories, "capabilities": self.store.capabilities()?,
                     }),
                 });
             }
@@ -1322,6 +1325,15 @@ impl TurnHandler for Handler<'_> {
             let error = if let Ok(query) = query
                 && query.valid()
             {
+                let directory = self.store.capabilities()?;
+                if let Err(reason) =
+                    protocol::check_capabilities(&directory, &query.required_capabilities)
+                {
+                    return Ok(ToolOutput {
+                        success: false,
+                        body: json!(reason),
+                    });
+                }
                 match protocol::check_agent_category(&catalogue, &query.category, Some(false)) {
                     Ok(category) => {
                         let repos = if call.arguments.get("repo_ids").is_some() {
@@ -1329,7 +1341,7 @@ impl TurnHandler for Handler<'_> {
                         } else {
                             &self.run.assignment.work.repo_ids
                         };
-                        let profile = self.config.profile(0);
+                        let profile = self.config.registered_profile(0, &directory)?;
                         let candidates: Vec<_> = protocol::matching_agents(
                             &profile,
                             category,
@@ -1345,7 +1357,7 @@ impl TurnHandler for Handler<'_> {
                             success: true,
                             body: json!({
                                 "runner_id": profile.runner_id, "category": category,
-                                "candidates": candidates, "reason": reason,
+                                "candidates": candidates, "reason": reason, "code": candidates.is_empty().then_some("no_matching_configuration"),
                             }),
                         });
                     }
@@ -1382,7 +1394,12 @@ impl TurnHandler for Handler<'_> {
             }),
             Err(error) => Ok(ToolOutput {
                 success: false,
-                body: json!({"error": format!("{error:#}")}),
+                body: error
+                    .downcast_ref::<protocol::SelectionError>()
+                    .map_or_else(
+                        || json!({"error": format!("{error:#}")}),
+                        |reason| json!(reason),
+                    ),
             }),
         }
     }

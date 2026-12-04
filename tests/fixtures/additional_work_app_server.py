@@ -49,7 +49,7 @@ def router(is_router):
     body = next(item["text"] for item in p["input"] if "enabled top-level category IDs" in item["text"])
     decision = body.split("Tend decision context for this input", 1)[1]
     _, choices, guidance = decision.split("\n", 2)
-    app.save(f"router-{title}.json", {"choices": json.loads(choices), "thread": p["threadId"],
+    app.save(f"router-{title}.json", {"choices": json.loads(choices)["categories"], "thread": p["threadId"],
                                      "input_id": p["clientUserMessageId"], "guidance": guidance,
                                      "prior_message": any(PRIOR_MESSAGE in item["text"] for item in p["input"])})
     app.save(f"dispatch-{title}.json", app.call("tend_dispatch_issue", {
@@ -97,8 +97,8 @@ def worker():
                     "category": category, "isolated_workspace": True}
             if label != "ordinary":
                 args["additional_work_reason"] = "Cross-runner deletion ownership. Verify no shared path is removed before the successor acknowledges it."
-            op = app.call("tend_delegate_work", args, call_id=f"decision-{label}")
-            assert app.call("tend_delegate_work", args, call_id=f"decision-{label}") == op
+            op = app.call("tend_delegate_work", args, call_id=f"decision-{label}", success=label != "unclaimed")
+            assert app.call("tend_delegate_work", args, call_id=f"decision-{label}", success=label != "unclaimed") == op
             app.save(f"delegated-{label}.json", op)
         sha = subprocess.check_output(["git", "-C", "repos/example", "rev-parse", "HEAD"], text=True).strip()
         app.save("review.json", app.call("tend_request_review", {

@@ -182,6 +182,14 @@ Router 根必填 `router` 和 `app_servers` 对象，`router.app_server` 是必�
 - 根必填 `runner_id`、`host_id`（均为 1–128 个 ASCII 字母、数字、横线或下划线的字符串）、`slot_limit`（`u32` 整数）、`repos` 和 `agents`（数组）。后两个可以分别填 `[]`，但不能省略或填 `null`。每代 `runner_id` 唯一，`host_id` 在同机换代时保持不变。`slot_limit` 为 0 不启动执行调度。
 - `workspace_root` 是可空路径。未设时，从 Runner 原始 `--db` 参数替换扩展名为 `.runs`，以 Runner 的 cwd 为基准，不换成解析软链接后的 DB 路径。同 Host 要保留实际使用的 workspace 根。`standby` 是布尔值，默认 `false`，交接脚本派生的 `true` 不能手改。
 - `repos` 每项必填字符串 `id`（非空白且唯一）和 `path`（路径字符串），`default_branch` 是可空字符串。登记可用的本机 clone（含 `origin`），Runner 负责 Git 访问。未指定 `default_branch` 且未指定起点时，按 `main`、`master`、`develop` 顺序找已 fetch 的 `origin` 分支。空 repo 数组不阻止无预选仓库的任务。
+Server 的 `--agent-categories` 沿用原文件和热加载周期，接受原分类数组，也接受同时声明两种目录的对象。例如仅声明内置生图能力的说明可写为：
+
+```json
+{"categories":[],"capabilities":[{"id":"image_gen","description":"原生生图","enabled":true}]}
+```
+
+部署者在 Server 配置能力 ID、说明及启停，在相应 Runner 具名配置中声明已验证可用的工具。内置 `image_gen` 默认启用。删除自定义条目保留停用记录，任一声明无效则保留整份上次有效快照。用 `tend agent categories` 读取两个目录，用 `tend agent candidates implementation '{"required_capabilities":["image_gen"]}'` 核对组合。目录文件与具名配置独立生效。
+
 - `agents` 每项必填字符串 `id`（同一 Runner 内唯一，且遵循上述 ID 字符范围）、`category`（有效分类 ID）、`revision`（非空字符串）。`model`、`reasoning_effort`、`description` 和 `app_server` 是可空字符串，未设模型和 effort 时不作覆盖。`capabilities` 是字符串数组，默认 `[]`，可填已验证能力（如 `image_gen`）。`app_servers` 是 launcher 对象表，默认 `{}`。不选 `app_server` 时用命令行默认 launcher；选择时须为表中已定义的 ID。所选 launcher 没有 `codex_home` 时回退到 Runner 进程的 `CODEX_HOME`。
 - `inspect` 是可空对象。设置后须同时提供可解析为 Runner 本机监听 socket 的 `listen` 字符串和 Server 可达的 `http://` 基地址 `url` 字符串。示例要求 Server 同机；异机时改为可信网络可达的转发地址。inspect 供 Server 读原 Run 记录，不用于 Runner 向 Server 的同步。
 

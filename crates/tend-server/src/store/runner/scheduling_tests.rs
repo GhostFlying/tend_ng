@@ -290,6 +290,7 @@ fn equal_load_rotates_across_reopen_and_ignores_pinned_assignments() -> Result<(
 #[test]
 fn a_batch_observes_earlier_reservations_and_issued_work_still_counts() -> Result<()> {
     let mut store = fixture(Path::new(":memory:"))?;
+    announce(&mut store, runner("a", 6, 0), 2)?;
     let first = top_level(&mut store, "first", &work())?;
     let second = top_level(&mut store, "second", &work())?;
     assert_eq!(first.status, "awaiting_assignment");
@@ -318,6 +319,7 @@ fn a_batch_observes_earlier_reservations_and_issued_work_still_counts() -> Resul
 #[test]
 fn a_cursor_write_failure_rolls_back_the_reservation() -> Result<()> {
     let mut store = fixture(Path::new(":memory:"))?;
+    announce(&mut store, runner("a", 6, 0), 2)?;
     let waiting = top_level(&mut store, "waiting", &work())?;
     announce(&mut store, runner("a", 6, 6), 2)?;
     store.db.execute_batch(
@@ -655,6 +657,12 @@ fn category_disable_preserves_reserved_issued_and_same_host_handoff() -> Result<
             .agent_categories
             .is_none()
     );
+    assert!(dispatch_category(&mut store, "variant", &work(), false, Some(TIER)).is_err());
+    let mut current = old;
+    current.runner_id = "new".into();
+    current.dynamic_categories = true;
+    current.available_for_assignment = 0;
+    announce(&mut store, current.clone(), 2)?;
     let IssueDetail::Dispatched(pending) =
         dispatch_category(&mut store, "variant", &work(), false, Some(TIER))?
     else {
@@ -663,9 +671,7 @@ fn category_disable_preserves_reserved_issued_and_same_host_handoff() -> Result<
     assert_eq!(pending.status, "awaiting_assignment");
     assert!(pending.placement.is_none());
 
-    let mut current = old;
-    current.runner_id = "new".into();
-    current.dynamic_categories = true;
+    current.available_for_assignment = 4;
     announce(&mut store, current.clone(), 2)?;
     store.schedule_assignments(&mut 0)?;
     let first: String = store.db.query_row(
@@ -841,6 +847,9 @@ fn legacy_runner_with_unusable_registrations_cannot_drop_guidance() -> Result<()
         "INSERT INTO repo_guidance_snapshots(id,repositories) VALUES ('original',?1)",
         [r#"{"absent":"fixture"}"#],
     )?;
+    let mut compatible = runner("offline-guided", 1, 0);
+    compatible.repo_guidance = true;
+    announce(&mut store, compatible, 2)?;
     let waiting = top_level(&mut store, "guided", &work())?;
     assert!(waiting.placement.is_none());
     // A fixed-repo child with no matching entry remains compatible.
@@ -942,6 +951,9 @@ fn legacy_replacement_can_move_a_tree_with_already_waiting_guidance() -> Result<
         "INSERT INTO repo_guidance_snapshots(id,repositories) VALUES ('original',?1)",
         [r#"{"repo":"fixture"}"#],
     )?;
+    let mut compatible = runner("offline-guided", 1, 0);
+    compatible.repo_guidance = true;
+    announce(&mut store, compatible, 2)?;
     let waiting = top_level(&mut store, "waiting", &work())?;
     assert!(waiting.placement.is_none());
     store.db.execute(
@@ -957,5 +969,303 @@ fn legacy_replacement_can_move_a_tree_with_already_waiting_guidance() -> Result<
             .replace_runner(&old.runner_id, &next.runner_id, None)?
             .is_some()
     );
+    Ok(())
+}
+
+fn selection_code(error: &anyhow::Error) -> &str {
+    error
+        .downcast_ref::<protocol::SelectionError>()
+        .expect("structured selection rejection")
+        .code
+}
+
+#[test]
+fn dispatch_rejects_before_writes_and_replays_after_disable() -> Result<()> {
+    let mut store = fixture(Path::new(":memory:"))?;
+    store.configure_issue_groups(true)?;
+    let path = std::env::temp_dir().join(protocol::new_id());
+    let publish = |store: &mut Store, enabled| -> Result<()> {
+        std::fs::write(
+            &path,
+            json!({"capabilities":[
+                {"id":"capture","description":"capture output"},
+                {"id":"image_gen","description":"generate images","enabled":enabled}
+            ]})
+            .to_string(),
+        )?;
+        store.refresh_agent_categories(&path, false)
+    };
+    publish(&mut store, true)?;
+    let mut profile = runner("provider", 2, 0);
+    let mut other = profile.agents[1].clone();
+    other.id = "capture-agent".into();
+    other.capabilities = vec!["capture".into()];
+    profile.agents.push(other);
+    announce(&mut store, profile.clone(), 2)?;
+    store.db.execute("UPDATE runners SET last_seen=0", [])?;
+    let submit = |store: &mut Store, caps: &[&str], runner: &str| -> Result<_> {
+        let args = json!({"category":"implementation","title":"original","objective":"deliver on hardware","repo_ids":["repo"],
+            "required_capabilities":caps,"create_feishu_group":true,"agent":{"id":"worker","runner_id":runner}});
+        let req = crate::store::DispatchRequest::parse(args.as_object().unwrap().clone())?;
+        let call = ToolCall {
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            call_id: "corrected".into(),
+            tool: "tend_dispatch_issue".into(),
+            namespace: None,
+            arguments: args,
+        };
+        store.dispatch_issue("attempt", &call, &req, false, None)
+    };
+    for (caps, pin, code) in [
+        (vec!["fabricated-tag"], "provider", "unknown_capability"),
+        (vec!["capture"], "provider", "no_matching_configuration"),
+        (
+            vec!["image_gen", "capture"],
+            "provider",
+            "no_matching_configuration",
+        ),
+        (
+            vec!["image_gen"],
+            "another-host",
+            "no_matching_configuration",
+        ),
+    ] {
+        assert_eq!(
+            selection_code(&submit(&mut store, &caps, pin).unwrap_err()),
+            code
+        );
+    }
+    publish(&mut store, false)?;
+    assert_eq!(
+        selection_code(&submit(&mut store, &["image_gen"], "provider").unwrap_err()),
+        "disabled_capability"
+    );
+    for table in [
+        "issues",
+        "tasks",
+        "issue_group_bindings",
+        "router_dispatches",
+        "router_chat_feedback",
+    ] {
+        assert_eq!(
+            store
+                .db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, u32>(0))?,
+            0
+        );
+    }
+    publish(&mut store, true)?;
+    let Some(IssueDetail::Dispatched(accepted)) = submit(&mut store, &["image_gen"], "provider")?
+    else {
+        panic!("expected new Task")
+    };
+    assert_eq!(accepted.status, "awaiting_assignment");
+    publish(&mut store, false)?;
+    let Some(IssueDetail::Dispatched(replay)) = submit(&mut store, &["image_gen"], "provider")?
+    else {
+        panic!("expected original Task")
+    };
+    assert_eq!(accepted.task_id, replay.task_id);
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, u32>(0))?,
+        1
+    );
+    profile.available_for_assignment = 1;
+    announce(&mut store, profile.clone(), 2)?;
+    store.schedule_assignments(&mut 0)?;
+    let sent = beat(&mut store, profile.clone(), 2, vec![])?.assignments;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].task_id, accepted.task_id);
+    beat(
+        &mut store,
+        profile,
+        2,
+        vec![protocol::ClaimReceipt {
+            assignment_id: sent[0].placement.assignment_id.clone(),
+            decision: ClaimDecision::Accepted,
+        }],
+    )?;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn correct_old_unsent_dispatch_keeps_issue_task_and_original_receipt() -> Result<()> {
+    let mut store = fixture(Path::new(":memory:"))?;
+    let mut profile = runner("owner-host", 4, 0);
+    announce(&mut store, profile.clone(), 2)?;
+    let old = vec!["device-testing".to_owned()];
+    let mut tasks = Vec::new();
+    for number in 328..=331 {
+        let mut scope = work();
+        scope.title = format!("fixture {number}");
+        scope.objective = "Perform the original physical-device verification".into();
+        scope.repo_ids = vec!["repo".into()];
+        scope.required_capabilities = old.clone();
+        // Materialize the historical dispatch with the pre-validation insertion path.
+        let IssueDetail::Recorded(record) =
+            dispatch(&mut store, &number.to_string(), &scope, true)?
+        else {
+            unreachable!()
+        };
+        let task = protocol::new_id();
+        let request =
+            crate::store::DispatchRequest::parse(json!(scope).as_object().unwrap().clone())?;
+        super::super::work::start_first_task(&store.db, &record.issue_id, &request, &task)?;
+        store.db.execute(
+            "UPDATE router_dispatches SET recorded=0 WHERE issue_id=?",
+            [&record.issue_id],
+        )?;
+        let call = ToolCall {
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            call_id: format!("correct-{number}"),
+            tool: "tend_correct_dispatch_capabilities".into(),
+            namespace: None,
+            arguments: json!({}),
+        };
+        let correct = |s: &mut Store, caps: &[String]| {
+            s.correct_dispatch_capabilities("attempt", &call, &record.issue_id, &task, &old, caps)
+        };
+        assert_eq!(
+            selection_code(&correct(&mut store, &["typo".into()]).unwrap_err()),
+            "unknown_capability"
+        );
+        assert_eq!(
+            store.db.query_row(
+                "SELECT required_capabilities FROM tasks WHERE id=?",
+                [&task],
+                |r| r.get::<_, String>(0)
+            )?,
+            json!(old).to_string()
+        );
+        let fixed = correct(&mut store, &[])?;
+        assert_eq!(fixed["task_id"], task);
+        assert_eq!(correct(&mut store, &[])?, fixed);
+        let IssueDetail::Dispatched(replay) =
+            dispatch(&mut store, &number.to_string(), &scope, false)?
+        else {
+            unreachable!()
+        };
+        assert_eq!(replay.work.required_capabilities, old);
+        assert_eq!(replay.operation_id, record.operation_id);
+        tasks.push((record.issue_id, task));
+    }
+    profile.available_for_assignment = 4;
+    announce(&mut store, profile.clone(), 2)?;
+    store.schedule_assignments(&mut 0)?;
+    let assignments = beat(&mut store, profile.clone(), 2, vec![])?.assignments;
+    assert_eq!(assignments.len(), 4);
+    for a in &assignments {
+        assert!(tasks.contains(&(a.issue_id.clone(), a.task_id.clone())));
+        assert!(a.work.required_capabilities.is_empty());
+        assert_eq!(a.work.repo_ids, ["repo"]);
+        assert_eq!(
+            a.work.objective,
+            "Perform the original physical-device verification"
+        );
+    }
+    beat(
+        &mut store,
+        profile,
+        2,
+        assignments
+            .into_iter()
+            .map(|a| protocol::ClaimReceipt {
+                assignment_id: a.placement.assignment_id,
+                decision: ClaimDecision::Accepted,
+            })
+            .collect(),
+    )?;
+    assert_eq!(
+        store.db.query_row(
+            "SELECT count(*) FROM runner_assignments WHERE state='accepted'",
+            [],
+            |r| r.get::<_, u32>(0)
+        )?,
+        4
+    );
+    assert_eq!(
+        store.db.query_row(
+            "SELECT count(*) FROM dispatch_capability_corrections",
+            [],
+            |r| r.get::<_, u32>(0)
+        )?,
+        4
+    );
+    Ok(())
+}
+
+#[test]
+fn correcting_and_issuing_a_reservation_serialize() -> Result<()> {
+    let path = std::env::temp_dir().join(protocol::new_id());
+    let mut store = fixture(&path)?;
+    let profile = runner("one", 1, 1);
+    announce(&mut store, profile.clone(), 2)?;
+    let root = top_level(&mut store, "race", &work())?;
+    let mut issuer = Store::open(&path)?;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let start = barrier.clone();
+    let sync = std::thread::spawn(move || {
+        start.wait();
+        beat(&mut issuer, profile, 2, vec![])
+    });
+    barrier.wait();
+    let call = ToolCall {
+        thread_id: "thread".into(),
+        turn_id: "turn".into(),
+        call_id: "race-fix".into(),
+        tool: "tend_correct_dispatch_capabilities".into(),
+        namespace: None,
+        arguments: json!({}),
+    };
+    let fixed = store.correct_dispatch_capabilities(
+        "attempt",
+        &call,
+        &root.issue_id,
+        &root.task_id,
+        &[],
+        &["image_gen".into()],
+    )?;
+    let sent = sync.join().unwrap()?.assignments;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].task_id, root.task_id);
+    if fixed.get("error").is_some() {
+        assert_eq!(fixed["code"], "dispatch_not_correctable");
+        assert!(sent[0].work.required_capabilities.is_empty());
+    } else {
+        assert_eq!(sent[0].work.required_capabilities, ["image_gen"]);
+    }
+    let conflict = ToolCall {
+        call_id: "after-issue".into(),
+        ..call
+    };
+    assert_eq!(
+        store
+            .correct_dispatch_capabilities(
+                "attempt",
+                &conflict,
+                &root.issue_id,
+                &root.task_id,
+                &sent[0].work.required_capabilities,
+                &[]
+            )?
+            .get("code"),
+        Some(&json!("dispatch_not_correctable"))
+    );
+    assert_eq!(
+        store.db.query_row(
+            "SELECT count(*) FROM runner_assignments WHERE state!='revoked'",
+            [],
+            |r| r.get::<_, u32>(0)
+        )?,
+        1
+    );
+    drop(store);
+    std::fs::remove_file(path)?;
     Ok(())
 }

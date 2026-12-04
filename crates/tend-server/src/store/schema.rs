@@ -23,6 +23,12 @@ const MIGRATIONS: &[Migration] = &[
     super::main_channels::migrate_feishu_references,
     super::feishu_realtime::migrate_progress_placement,
     super::feishu_groups::history::migrate,
+    |tx| {
+        tx.execute_batch("CREATE TABLE agent_capability_snapshot(singleton INTEGER PRIMARY KEY CHECK(singleton=1), catalogue TEXT NOT NULL);
+            CREATE TABLE dispatch_capability_corrections(attempt TEXT NOT NULL REFERENCES router_attempts(id), call_id TEXT NOT NULL,
+                task_id TEXT NOT NULL REFERENCES tasks(id), receipt TEXT NOT NULL, PRIMARY KEY(attempt,call_id));")?;
+        Ok(())
+    },
 ];
 
 fn migrate_group_discussion(tx: &Transaction<'_>) -> Result<()> {
