@@ -1,5 +1,4 @@
 .app[data-feishu="true"] {
-  --sidebar-width: 204px;
   --fs-ink: #202224;
   --fs-muted: #656a6c;
   --fs-line: #e4e6e7;
@@ -570,17 +569,6 @@
 }
 
 @media (min-width: 761px) and (max-width: 1100px) {
-  .app[data-feishu="true"] {
-    --sidebar-width: 156px;
-  }
-  .app[data-feishu="true"] .brand strong,
-  .app[data-feishu="true"] .brand .connection,
-  .app[data-feishu="true"] .sidebar nav a span {
-    display: inline-flex;
-  }
-  .app[data-feishu="true"] .sidebar nav a {
-    justify-content: start;
-  }
   .fs-intro {
     padding-inline: 23px;
   }
@@ -589,6 +577,37 @@
   }
   .fs-detail {
     padding-inline: 28px;
+  }
+}
+@media (min-width: 761px) and (max-width: 1023px) {
+  .app[data-feishu="true"] .brand {
+    padding: 20px 16px 16px;
+    margin-bottom: 0;
+    font-size: 18px;
+    letter-spacing: normal;
+  }
+  .app[data-feishu="true"] .brand-mark {
+    width: 28px;
+    height: 28px;
+    font-size: 14px;
+  }
+  .app[data-feishu="true"] .sidebar > nav {
+    padding: 12px;
+  }
+  .app[data-feishu="true"] .sidebar nav a,
+  .app[data-feishu="true"] .sidebar .resource-nav a {
+    height: 40px;
+    padding: 0;
+    justify-content: center;
+  }
+  .app[data-feishu="true"] .fs-rail-notice > button {
+    height: 40px;
+    padding: 0;
+    justify-content: center;
+    gap: 0;
+  }
+  .app[data-feishu="true"] .fs-rail-notice .notifications-label {
+    display: none;
   }
 }
 @media (max-width: 760px) {
