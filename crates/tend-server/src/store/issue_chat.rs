@@ -810,6 +810,9 @@ pub(super) fn post_message(
              VALUES (?1, ?2, 'user', 'user', ?3, ?4, ?5, ?6)",
             params![message_id, target, request.text, request.reply_to, request.operation_id, issue],
         )?;
+    if let Some(reply) = &request.reply_to {
+        super::feishu_groups::quote_work_group_reply(db, &message_id, reply, false)?;
+    }
     let message = IssueMessage {
         short_number: None,
         ..message(db, &message_id)?

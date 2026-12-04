@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 from chat import lose_first_response, server, wait_for
 from fixture_sql import sql
 from issue_chat import free_port, prepare
-from issue_feishu_groups import fixture_process_lifetime, running_runner, setup_provider
+from issue_feishu_groups import fixture_process_lifetime, reply_placement, running_runner, setup_provider
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fixtures"))
 from main_channel_telegram import telegram
@@ -896,7 +896,8 @@ def review_only_commentary(s, tg, *, mixed=False):
         if mixed:
             no_implicit_room_final(s, run)
         else:
-            wait_for(lambda: sql(s.provider, "SELECT 1 FROM messages WHERE chat='oc_review' AND parent='om_progress_source' AND text LIKE '%TG FINAL TG live%'"), bool)
+            [(answer,)] = wait_for(lambda: sql(s.provider, "SELECT id FROM messages WHERE chat='oc_review' AND text LIKE '%TG FINAL TG live%'"), bool)
+            assert reply_placement(s.provider, answer) == [("om_progress_source", 1, "omt_review_progress")]
         assert not sql(s.db, "SELECT 1 FROM telegram_issue_progress WHERE issue=? AND run=?", issue, run)
         assert not sql(s.db, "SELECT 1 FROM issue_group_progress WHERE binding=? AND run_id=?", work["binding_id"], run)
         assert not s.find("TG FIRST TG live", thread=thread)

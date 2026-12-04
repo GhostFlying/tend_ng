@@ -1,9 +1,9 @@
-use super::issue_group_provider::{GroupBot, ReviewMembership};
+use super::issue_group_provider::{GroupBot, GroupPostReceipt, ReviewMembership};
 use super::{Reader, now};
 use crate::store::{
     Store,
     feishu_groups::{Binding, Incoming, Outgoing, OutgoingBody},
-    feishu_realtime::{EntryLookup, Progress},
+    feishu_realtime::{EntryLookup, GroupPostLocation, Progress},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -538,16 +538,20 @@ fn reconcile(store: &mut Store, reader: &Reader, app: Option<&str>) -> Result<()
                 app.or_else(|| bot.get_or_init(|| reader.group_bot()).app_id.as_deref())
         {
             for pending in pending {
-                match reader.bounded(Duration::from_secs(2)).find_own_message(
-                    chat,
+                let route = store.group_progress_recovery(
+                    &g.id,
                     pending.reply.as_deref(),
+                    pending.attempt.as_ref(),
+                )?;
+                match reader.find_own_message(
+                    chat,
+                    route,
                     app,
                     pending.started,
-                    "post",
                     &progress_marker(&g.id, &pending.run)?,
                 ) {
-                    Ok(Some(id)) => {
-                        store.found_group_progress(&g.id, &pending.run, &id)?;
+                    Ok(Some((id, location))) => {
+                        store.found_group_progress(&g.id, &pending.run, &id, &location)?;
                         wake();
                     }
                     result => store.note_group_progress_lookup(
@@ -591,7 +595,7 @@ fn sync_navigation(
         }
         prior => {
             let key = prior.map_or_else(|| g.id.clone(), |id| format!("{}-{id}", g.id));
-            let id = reader.group_send(chat, None, &key, text)?;
+            let id = reader.group_send(chat, None, false, &key, text)?;
             store.group_nav_sent(&g.id, &id, text)?;
             pinned = false;
             id
@@ -637,6 +641,22 @@ fn sync_outbox(
     Ok(())
 }
 
+fn reply_location(
+    reader: &Reader,
+    chat: &str,
+    reply: Option<&str>,
+    known_thread: Option<String>,
+) -> Option<GroupPostLocation> {
+    match (reply, known_thread) {
+        (None, _) => Some(GroupPostLocation::Chat),
+        (_, Some(thread)) => Some(GroupPostLocation::Thread(thread)),
+        (Some(parent), None) => reader
+            .bounded(Duration::from_millis(850))
+            .group_message_location(chat, parent)
+            .ok(),
+    }
+}
+
 fn send_outgoing(
     store: &Store,
     reader: &Reader,
@@ -646,6 +666,19 @@ fn send_outgoing(
     artifacts: &Path,
     out: Outgoing,
 ) -> Result<()> {
+    // Group replies still send if a lookup fails. In that case the provider
+    // can route the reply, but its destination isn't safe to assume for edits.
+    let target = if g.review_url.is_none() && !matches!(&out.body, OutgoingBody::ReportCopy(_)) {
+        reply_location(reader, chat, out.reply_id.as_deref(), out.target_thread)
+    } else {
+        None
+    };
+    // Stopping sync must not wait for provider reads or let a stale binding
+    // begin a write after those reads return.
+    if !store.group_live(&g.id)? {
+        return Ok(());
+    }
+    let in_thread = out.in_thread || target.as_ref().is_some_and(GroupPostLocation::in_thread);
     let text = match out.body {
         OutgoingBody::ReportCopy(report) => return store.group_report_copy(out.seq, report),
         OutgoingBody::Report(source) => {
@@ -671,6 +704,7 @@ fn send_outgoing(
             let receipt = reader.group_send_post(
                 chat,
                 out.reply_id.as_deref(),
+                in_thread,
                 &format!("{}-part-{part}", out.key),
                 &content,
             )?;
@@ -680,84 +714,156 @@ fn send_outgoing(
         OutgoingBody::Message { author, text, link } => {
             let full = post::full_message(&author, &text, &link);
             if let Some(mut progress) = store.group_final_progress(out.seq)? {
-                if progress.same_destination
-                    && let Some(content) = &full
-                {
+                if let (Some(content), Some(target)) = (&full, &target) {
                     if progress.provider.is_none()
                         && let Some((pending, started)) =
                             store.pending_group_progress(&g.id, &progress.run)?
                     {
-                        let recovery = reader.bounded(Duration::from_secs(3));
                         let mut found = None;
-                        if started > now() - 3500 {
+                        // Maintain the original UUID and request location.
+                        // Never create a progress bubble solely to replace it
+                        // when its attempted destination doesn't match.
+                        if started > now() - 3500
+                            && pending.attempt.as_ref().is_some_and(|attempt| {
+                                progress.same_destination(attempt, target, out.reply_id.as_deref())
+                            })
+                        {
+                            if !store.group_live(&g.id)? {
+                                return Ok(());
+                            }
                             found = send_progress(
-                                &recovery.bounded(Duration::from_millis(1250)),
+                                &reader.bounded(Duration::from_millis(1250)),
                                 &g.id,
                                 chat,
                                 &pending,
                             )
                             .ok();
                         }
+                        // Resending or resolving the app cannot consume the
+                        // history search deadline.
                         if found.is_none()
-                            && let Some(app) = recovery.group_bot().app_id
+                            && let Some(app) = reader
+                                .bounded(Duration::from_millis(750))
+                                .group_bot()
+                                .app_id
                         {
-                            found = recovery
+                            let route = store.group_progress_recovery(
+                                &g.id,
+                                pending.reply.as_deref(),
+                                pending.attempt.as_ref(),
+                            )?;
+                            found = reader
                                 .find_own_message(
                                     chat,
-                                    pending.reply.as_deref(),
+                                    route,
                                     &app,
                                     started,
-                                    "post",
                                     &progress_marker(&g.id, &progress.run)?,
                                 )
                                 .ok()
-                                .flatten();
+                                .flatten()
+                                .map(|(id, location)| GroupPostReceipt {
+                                    id,
+                                    location: Some(location),
+                                });
+                            if !store.group_live(&g.id)? {
+                                return Ok(());
+                            }
                         }
-                        if let Some(id) = found {
-                            store.group_progress_rendered(&g.id, &pending, &id)?;
-                            progress.provider = Some(id);
+                        if let Some(receipt) = found {
+                            store.group_progress_rendered(
+                                &g.id,
+                                &pending,
+                                &receipt.id,
+                                receipt.location.as_ref(),
+                            )?;
+                            progress.provider = Some(receipt.id);
+                            progress.location = receipt.location;
                         }
                     }
                     if let Some(id) = &progress.provider {
-                        if reader.group_edit_post(id, content)? {
-                            store.group_progress_final_sent(out.seq, &g.id, &progress.run, id)?;
-                            wake();
-                            return Ok(());
+                        if progress.location.is_none() {
+                            let location = reader
+                                .bounded(Duration::from_millis(850))
+                                .group_message_location(chat, id);
+                            if !store.group_live(&g.id)? {
+                                return Ok(());
+                            }
+                            if let Ok(location) = location {
+                                store.confirm_group_progress_location(
+                                    &g.id,
+                                    &progress.run,
+                                    id,
+                                    &location,
+                                )?;
+                                progress.location = Some(location);
+                            }
                         }
-                        store.group_progress_finished(&g.id, &progress.run)?;
+                        if progress.location.as_ref().is_some_and(|location| {
+                            progress.same_destination(location, target, out.reply_id.as_deref())
+                        }) {
+                            if !store.group_live(&g.id)? {
+                                return Ok(());
+                            }
+                            if reader.group_edit_post(id, content)? {
+                                store.group_progress_final_sent(
+                                    out.seq,
+                                    &g.id,
+                                    &progress.run,
+                                    id,
+                                )?;
+                                wake();
+                                return Ok(());
+                            }
+                            store.group_progress_finished(&g.id, &progress.run)?;
+                        }
                     }
                 }
                 // Persist the separate-final choice before issuing its POST.
                 // Any older progress POST can only be reconciled read-side now.
+                if !store.group_live(&g.id)? {
+                    return Ok(());
+                }
                 store.fence_group_progress(&g.id, &progress.run)?;
                 if progress.provider.is_none() {
                     HISTORY_WAKE.notify();
                 }
             }
             let content = full.unwrap_or_else(|| post::message(&author, &text, &link));
-            let receipt =
-                reader.group_send_post(chat, out.reply_id.as_deref(), &out.key, &content)?;
+            if !store.group_live(&g.id)? {
+                return Ok(());
+            }
+            let receipt = reader.group_send_post(
+                chat,
+                out.reply_id.as_deref(),
+                in_thread,
+                &out.key,
+                &content,
+            )?;
             store.group_outcome(out.seq, Some(&receipt))?;
             return Ok(());
         }
         OutgoingBody::Text(text) => text,
     };
-    let receipt = text
-        .map(|text| {
-            // Keep the existing wire format for ordinary messages and
-            // in-flight legacy deliveries (which may already have been sent).
-            let text = if text.len() > 15_000 {
-                format!(
-                    "{}…\n{origin}/issues/{}",
-                    text.chars().take(3000).collect::<String>(),
-                    g.number
-                )
-            } else {
-                text
-            };
-            reader.group_send(chat, out.reply_id.as_deref(), &out.key, &text)
-        })
-        .transpose()?;
+    let receipt = if let Some(text) = text {
+        // Keep the existing wire format for ordinary messages and
+        // in-flight legacy deliveries (which may already have been sent).
+        let text = if text.len() > 15_000 {
+            format!(
+                "{}…\n{origin}/issues/{}",
+                text.chars().take(3000).collect::<String>(),
+                g.number
+            )
+        } else {
+            text
+        };
+        if !store.group_live(&g.id)? {
+            return Ok(());
+        }
+        Some(reader.group_send(chat, out.reply_id.as_deref(), in_thread, &out.key, &text)?)
+    } else {
+        None
+    };
     store.group_outcome(out.seq, receipt.as_deref())?;
     Ok(())
 }
@@ -903,10 +1009,20 @@ fn progress_content(binding: &str, p: &Progress) -> Result<String> {
     ))
 }
 
-fn send_progress(reader: &Reader, binding: &str, chat: &str, p: &Progress) -> Result<String> {
-    reader.group_send_post(
+fn send_progress(
+    reader: &Reader,
+    binding: &str,
+    chat: &str,
+    p: &Progress,
+) -> Result<GroupPostReceipt> {
+    let attempt = p
+        .attempt
+        .as_ref()
+        .context("missing frozen Feishu progress placement")?;
+    reader.group_post_receipt(
         chat,
         p.reply.as_deref(),
+        attempt.in_thread(),
         &format!("progress-{binding}-{}", p.run),
         &progress_content(binding, p)?,
     )
@@ -919,19 +1035,40 @@ fn sync_progress(store: &Store, reader: &Reader, g: &Binding, chat: &str) -> Res
     if p.wait_ms > 0 {
         return Ok(Duration::from_millis(p.wait_ms as u64));
     }
-    if p.provider.is_none() {
-        store.reserve_group_progress(&g.id, &mut p)?;
+    if !store.group_live(&g.id)? {
+        return Ok(RECONCILE);
+    }
+    if p.provider.is_none() && p.attempt.is_none() {
+        p.reply = store.group_progress_reply(&g.id, &p.run)?;
+        let known_thread = match p.reply.as_deref() {
+            Some(parent) => store.group_reply_thread(&g.id, parent)?,
+            None => None,
+        };
+        p.attempt = Some(
+            reply_location(reader, chat, p.reply.as_deref(), known_thread)
+                .unwrap_or(GroupPostLocation::Chat),
+        );
+        if !store.group_live(&g.id)? {
+            return Ok(RECONCILE);
+        }
+        store.reserve_group_progress(&g.id, &p)?;
     }
     if let Some(id) = &p.provider {
         let content = progress_content(&g.id, &p)?;
+        if !store.group_live(&g.id)? {
+            return Ok(RECONCILE);
+        }
         if reader.group_edit_post(id, &content)? {
-            store.group_progress_rendered(&g.id, &p, id)?;
+            store.group_progress_rendered(&g.id, &p, id, None)?;
         } else {
             store.group_progress_finished(&g.id, &p.run)?;
         }
     } else {
-        let id = send_progress(&reader.bounded(Duration::from_secs(2)), &g.id, chat, &p)?;
-        store.group_progress_rendered(&g.id, &p, &id)?;
+        if !store.group_live(&g.id)? {
+            return Ok(RECONCILE);
+        }
+        let receipt = send_progress(&reader.bounded(Duration::from_secs(2)), &g.id, chat, &p)?;
+        store.group_progress_rendered(&g.id, &p, &receipt.id, receipt.location.as_ref())?;
     }
     // Commentary can arrive while the provider call is in flight.
     Ok(store.next_group_progress(&g.id)?.map_or(RECONCILE, |p| {
@@ -941,6 +1078,9 @@ fn sync_progress(store: &Store, reader: &Reader, g: &Binding, chat: &str) -> Res
 
 fn settle_progress(store: &Store, reader: &Reader, g: &Binding) -> Result<()> {
     for p in store.group_settled_progress(&g.id)? {
+        if !store.group_live(&g.id)? {
+            return Ok(());
+        }
         reader.group_edit_post(&p.provider, &post::post("", &[post::literal(p.status)]))?;
         store.group_progress_finished(&g.id, &p.run)?;
     }

@@ -2,12 +2,18 @@ use super::{
     CardContent, Reader, locator, message_text, provider_id, provider_process, sender_open_id,
     timestamp_ms,
 };
-use crate::store::feishu_realtime::{EntryHistoryCursor, EntryLookup, EntryNotice};
+use crate::store::feishu_realtime::{
+    EntryHistoryCursor, EntryLookup, EntryNotice, GroupPostLocation, ProgressRecovery,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{cell::OnceCell, collections::HashSet};
+use std::{
+    cell::OnceCell,
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 pub(super) enum ReviewMembership {
     PendingApproval,
@@ -89,6 +95,20 @@ fn text_body(text: &str) -> Value {
 }
 
 pub(super) const POST_REQUEST_LIMIT: usize = 30_000;
+
+pub(super) struct GroupPostReceipt {
+    pub(super) id: String,
+    pub(super) location: Option<GroupPostLocation>,
+}
+
+fn group_message_location(message: &Value) -> Result<GroupPostLocation> {
+    match &message["thread_id"] {
+        Value::Null => Ok(GroupPostLocation::Chat),
+        Value::String(id) if id.is_empty() => Ok(GroupPostLocation::Chat),
+        Value::String(id) if provider_id(id, "omt_") => Ok(GroupPostLocation::Thread(id.clone())),
+        _ => anyhow::bail!("invalid Feishu topic ID"),
+    }
+}
 
 pub(super) fn post_body(chat: &str, uuid: &str, content: &str) -> Value {
     json!({"msg_type":"post", "content":content, "uuid":uuid, "receive_id":chat})
@@ -547,38 +567,62 @@ impl Reader {
         &self,
         chat: &str,
         reply: Option<&str>,
+        in_thread: bool,
         key: &str,
         text: &str,
     ) -> Result<String> {
         let mut body = text_body(text);
         body["uuid"] = json!(request_key(key)?);
         body["receive_id"] = json!(chat);
-        self.send_group_body(chat, reply, body)
+        Ok(self.send_group_body(chat, reply, in_thread, body)?.id)
     }
 
     pub(super) fn group_send_post(
         &self,
         chat: &str,
         reply: Option<&str>,
+        in_thread: bool,
         key: &str,
         content: &str,
     ) -> Result<String> {
+        Ok(self
+            .group_post_receipt(chat, reply, in_thread, key, content)?
+            .id)
+    }
+
+    pub(super) fn group_post_receipt(
+        &self,
+        chat: &str,
+        reply: Option<&str>,
+        in_thread: bool,
+        key: &str,
+        content: &str,
+    ) -> Result<GroupPostReceipt> {
         let body = post_body(chat, &request_key(key)?, content);
         ensure!(
             body.to_string().len() < POST_REQUEST_LIMIT,
             "Feishu group post exceeds request budget"
         );
-        self.send_group_body(chat, reply, body)
+        self.send_group_body(chat, reply, in_thread, body)
     }
 
-    fn send_group_body(&self, chat: &str, reply: Option<&str>, mut body: Value) -> Result<String> {
+    fn send_group_body(
+        &self,
+        chat: &str,
+        reply: Option<&str>,
+        in_thread: bool,
+        mut body: Value,
+    ) -> Result<GroupPostReceipt> {
         ensure!(provider_id(chat, "oc_"), "invalid Feishu group ID");
         let data = if let Some(parent) = reply {
-            ensure!(provider_id(parent, "om_"), "invalid review reply target");
+            ensure!(
+                provider_id(parent, "om_"),
+                "invalid Feishu group reply target"
+            );
             body.as_object_mut()
                 .expect("message body")
                 .remove("receive_id");
-            body["reply_in_thread"] = json!(true);
+            body["reply_in_thread"] = json!(in_thread);
             self.group_bot_api(
                 "POST",
                 &format!("/open-apis/im/v1/messages/{parent}/reply"),
@@ -595,9 +639,16 @@ impl Reader {
                 false,
             )?
         };
-        Ok(id_field(&data, "message_id", "om_")
+        let id = id_field(&data, "message_id", "om_")
             .context("missing delivered Feishu message ID")?
-            .into())
+            .into();
+        // A successful topic reply normally returns its thread ID. If the
+        // receipt did not identify that topic, resolve the sent message before
+        // using it as the final answer rather than assuming it landed in chat.
+        let location = group_message_location(&data)
+            .ok()
+            .filter(|location| !in_thread || location.in_thread());
+        Ok(GroupPostReceipt { id, location })
     }
 
     pub(super) fn owns_group_navigation(&self, chat: &str, id: &str, app: &str) -> Result<bool> {
@@ -819,35 +870,108 @@ impl Reader {
         }
     }
 
+    pub(super) fn group_message_location(&self, chat: &str, id: &str) -> Result<GroupPostLocation> {
+        ensure!(provider_id(id, "om_"), "invalid Feishu message ID");
+        let data = self.group_bot_api(
+            "GET",
+            &format!("/open-apis/im/v1/messages/{id}"),
+            None,
+            None,
+            false,
+        )?;
+        let message = data["items"]
+            .as_array()
+            .and_then(|rows| rows.as_slice().first().filter(|_| rows.len() == 1))
+            .filter(|m| m["message_id"] == id && m["chat_id"] == chat && m["deleted"] != true)
+            .context("Feishu message location unavailable")?;
+        group_message_location(message)
+    }
+
     pub(super) fn find_own_message(
         &self,
         chat: &str,
-        reply: Option<&str>,
+        route: ProgressRecovery<'_>,
         app: &str,
         started: i64,
-        kind: &str,
         marker: &str,
-    ) -> Result<Option<String>> {
-        let mut params = chat_recovery_params(chat, started)?;
-        if let Some(parent) = reply {
-            let data = self.group_bot_api(
-                "GET",
-                &format!("/open-apis/im/v1/messages/{parent}"),
-                None,
-                None,
-                false,
-            )?;
-            let message = data["items"]
-                .as_array()
-                .and_then(|v| v.first())
-                .filter(|m| m["message_id"] == parent && m["chat_id"] == chat)
-                .context("Feishu recovery parent unavailable")?;
-            let Some(thread) = id_field(message, "thread_id", "omt_") else {
-                return Ok(None);
-            };
-            params = json!({"container_id_type":"thread","container_id":thread,"page_size":50,
-                "card_msg_content_type":"raw_card_content"});
+    ) -> Result<Option<(String, GroupPostLocation)>> {
+        let inbox_topic = route.inbox_thread.map(GroupPostLocation::Thread);
+        let first_topic = match route.attempt {
+            Some(location @ GroupPostLocation::Thread(_)) => Some(location),
+            Some(GroupPostLocation::Chat) => None,
+            // Legacy quoted sends always requested a topic.
+            None => inbox_topic.as_ref(),
+        };
+        let later_topic = inbox_topic
+            .as_ref()
+            .filter(|location| Some(*location) != first_topic);
+        let unresolved_parent = route.reply.filter(|_| inbox_topic.is_none());
+        // Reserve time for every distinct container. Parent resolution gets
+        // its own slice and reserves another for a newly discovered topic.
+        let mut remaining_reads = 1
+            + u32::from(first_topic.is_some())
+            + u32::from(later_topic.is_some())
+            + 2 * u32::from(unresolved_parent.is_some());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = self.deadline.map_or(deadline, |outer| outer.min(deadline));
+        let next_slice = |remaining_reads: &mut u32| {
+            let budget = deadline.saturating_duration_since(Instant::now()) / *remaining_reads;
+            *remaining_reads -= 1;
+            self.bounded(budget)
+        };
+        let mut incomplete = None;
+        let mut scan = |location: &GroupPostLocation, remaining_reads: &mut u32| {
+            let reader = next_slice(remaining_reads);
+            let result = match location {
+                GroupPostLocation::Chat => chat_recovery_params(chat, started),
+                GroupPostLocation::Thread(thread) => Ok(json!({"container_id_type":"thread",
+                    "container_id":thread,"page_size":50,"card_msg_content_type":"raw_card_content"})),
+            }
+            .and_then(|params| reader.scan_own_progress(chat, app, marker, params));
+            match result {
+                Ok(id) => id.map(|id| (id, location.clone())),
+                Err(err) => {
+                    incomplete = Some(err);
+                    None
+                }
+            }
+        };
+        if let Some(location) = first_topic
+            && let Some(found) = scan(location, &mut remaining_reads)
+        {
+            return Ok(Some(found));
         }
+        if let Some(found) = scan(&GroupPostLocation::Chat, &mut remaining_reads) {
+            return Ok(Some(found));
+        }
+        if let Some(location) = later_topic
+            && let Some(found) = scan(location, &mut remaining_reads)
+        {
+            return Ok(Some(found));
+        }
+        // A main-timeline target can gain a topic after our first POST, and
+        // Feishu may have used an existing topic even for a false request.
+        // Never count those receipts absent until both plausible containers
+        // have completed a scan.
+        if let Some(parent) = unresolved_parent {
+            let location = next_slice(&mut remaining_reads).group_message_location(chat, parent)?;
+            if location.in_thread()
+                && Some(&location) != first_topic
+                && let Some(found) = scan(&location, &mut remaining_reads)
+            {
+                return Ok(Some(found));
+            }
+        }
+        incomplete.map_or(Ok(None), Err)
+    }
+
+    fn scan_own_progress(
+        &self,
+        chat: &str,
+        app: &str,
+        marker: &str,
+        mut params: Value,
+    ) -> Result<Option<String>> {
         let mut cursor = String::new();
         for _ in 0..20 {
             if !cursor.is_empty() {
@@ -861,7 +985,7 @@ impl Reader {
                 false,
             )?;
             let (rows, next) = page_rows(&data, &cursor)?;
-            if let Some(id) = own_marker(rows, chat, app, kind, marker) {
+            if let Some(id) = own_marker(rows, chat, app, "post", marker) {
                 return Ok(Some(id.into()));
             }
             let Some(next) = next else {

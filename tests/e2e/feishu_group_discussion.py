@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 from chat import server, wait_for
 from fixture_sql import sql
 from issue_chat import free_port, prepare
-from issue_feishu_groups import fixture_process_lifetime, running_runner, setup_provider
+from issue_feishu_groups import fixture_process_lifetime, reply_placement, running_runner, setup_provider
 
 
 def run(args, root, pass_fds):
@@ -52,7 +52,7 @@ def run(args, root, pass_fds):
         return event("im.message.receive_v1", {"sender": {"sender_id": {"open_id": sender}, "sender_type": "user"},
                      "message": {"chat_id": chat, "chat_type": "group", "message_id": mid,
                                  "create_time": str(timestamp), "message_type": "text",
-                                 "parent_id": parent, "thread_id": "omt_prior",
+                                 "parent_id": parent, "root_id": parent,
                                  "content": json.dumps({"text": text}),
                                  "mentions": [{"key": "@_user_1", "name": "Tend", "id": {"open_id": target}}] if mention else []}})
 
@@ -79,8 +79,11 @@ def run(args, root, pass_fds):
             with ThreadPoolExecutor(max_workers=5) as pool:
                 assert list(pool.map(post, [ask] * 5)) == [{}] * 5
             wait_for((root / "owner-read-original").exists, bool, timeout=45)
-            wait_for(lambda: sql(provider, "SELECT parent FROM messages WHERE text LIKE '%OWNER-FIRST-ANSWER%'"),
-                     lambda rows: rows == [("om_question",)], timeout=45)
+            [(answer,)] = wait_for(lambda: sql(provider, "SELECT id FROM messages WHERE text LIKE '%OWNER-FIRST-ANSWER%'"),
+                                   bool, timeout=45)
+            assert reply_placement(provider, answer) == [("om_question", 0, None)]
+            [(notice,)] = wait_for(lambda: sql(provider, "SELECT id FROM messages WHERE text LIKE '已建立 Issue #%'"), bool)
+            assert reply_placement(provider, notice) == [("om_question", 0, None)]
             [(issue, title, objective)] = sql(db, "SELECT id,title,objective FROM issues")
             assert title == "Read group history and mount the fixture repository"
             assert "om_question" in objective and "reference" in objective and "@_user_1" not in objective
@@ -105,8 +108,9 @@ def run(args, root, pass_fds):
             post(message("om_unmentioned", "Unmentioned owner request", mention=False))
             with ThreadPoolExecutor(max_workers=5) as pool:
                 assert list(pool.map(post, [followup] * 5)) == [{}] * 5
-            wait_for(lambda: sql(provider, "SELECT parent FROM messages WHERE text LIKE '%OWNER-NEXT-ANSWER%'"),
-                     lambda rows: rows == [("om_followup",)], timeout=45)
+            [(answer,)] = wait_for(lambda: sql(provider, "SELECT id FROM messages WHERE text LIKE '%OWNER-NEXT-ANSWER%'"),
+                                   bool, timeout=45)
+            assert reply_placement(provider, answer) == [("om_followup", 0, None)]
             assert sql(db, "SELECT id FROM issues") == [(issue,)]
             assert sql(db, "SELECT provider_id, is_owner FROM issue_group_inbox ORDER BY sent_ms") == [
                 ("om_question", 1), ("om_followup", 1)]

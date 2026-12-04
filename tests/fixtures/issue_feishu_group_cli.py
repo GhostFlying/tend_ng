@@ -77,7 +77,7 @@ with db:
 
 realtime = (root / "realtime-group-mode").exists()
 if realtime:
-    chats.update({"oc_main", "oc_multi", "oc_rebind"})
+    chats.update({"oc_main", "oc_multi", "oc_rebind", "oc_external_topic", "oc_external_hidden"})
     chats.update(f"oc_group{row[0] + 1}" for row in db.execute("SELECT rowid FROM creations"))
 
 
@@ -86,9 +86,7 @@ def dm_raw(row):
             "parent_id":row["parent"],"msg_type":"text",
             "sender":{"sender_type":row["author_type"],"id_type":"open_id","id":row["author"]},
             "body":{"content":json.dumps({"text":row["text"]})}}
-    extra = db.execute("SELECT fields FROM message_meta WHERE id=?", (row["id"],)).fetchone()
-    if extra:
-        item.update(json.loads(extra[0]))
+    item.update(message_fields(row["id"]))
     return item
 
 
@@ -104,6 +102,24 @@ def render_post(content):
             assert node["href"] == node["text"]
         rendered.append(node["text"])
     return "\n".join(rendered)
+
+
+def message_fields(mid):
+    extra = db.execute("SELECT fields FROM message_meta WHERE id=?", (mid,)).fetchone()
+    return json.loads(extra[0]) if extra else {}
+
+
+def history_rows(params):
+    # Chat history includes quote replies and thread roots, not thread replies.
+    container = params["container_id"]
+    thread = "json_extract(meta.fields,'$.thread_id')"
+    query = "SELECT m.* FROM messages m LEFT JOIN message_meta meta ON m.id=meta.id WHERE "
+    if params["container_id_type"] == "thread":
+        return db.execute(query + f"{thread}=? ORDER BY m.created,m.id", (container,)).fetchall()
+    end = int(params["end_time"]) if "end_time" in params else int(time.time()) + 1
+    return db.execute(query + f"m.chat=? AND (m.parent IS NULL OR {thread} IS NULL) "
+                      "AND m.created>=? AND m.created<? ORDER BY m.created,m.id",
+                      (container, int(params["start_time"]) * 1000, end * 1000)).fetchall()
 
 
 review = root / "review-members.json"
@@ -226,7 +242,9 @@ elif method == "POST" and path.endswith("/messages/search"):
         start, end = [int(datetime.fromisoformat(window[key].replace("Z", "+00:00")).timestamp()) * 1000
                       for key in ("start_time", "end_time")]
         items = [{"meta_data": {"message_id": row[0], "chat_id": chat}} for row in db.execute(
-            "SELECT id FROM messages WHERE chat=? AND author_type='user' AND created>=? AND created<? ORDER BY created DESC",
+            "SELECT m.id FROM messages m LEFT JOIN message_meta f ON f.id=m.id WHERE m.chat=? "
+            "AND (m.author_type='user' OR (m.parent IS NOT NULL AND json_extract(f.fields,'$.thread_id') IS NOT NULL)) "
+            "AND m.created>=? AND m.created<? ORDER BY m.created DESC",
             (chat, start, end))]
     data = {"has_more": False, "items": items}
 elif re.fullmatch(r"/open-apis/im/v1/messages/om_[^/]+/reactions(?:/[^/]+)?", path):
@@ -297,9 +315,10 @@ elif method == "PUT" and path.startswith("/open-apis/im/v1/messages/om_"):
 elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")):
     parent = path.split("/")[-2] if path.endswith("/reply") else None
     if parent:
-        [chat] = db.execute("SELECT chat FROM messages WHERE id=?", (parent,)).fetchone()
+        chat, parent_parent = db.execute("SELECT chat,parent FROM messages WHERE id=?", (parent,)).fetchone()
         assert "receive_id" not in body and params == {}
-        assert (realtime and chat == "oc_main") or body["reply_in_thread"]
+        flag = body.get("reply_in_thread")
+        assert flag is None or isinstance(flag, bool)
     else:
         chat = body["receive_id"]
         if realtime and params.get("receive_id_type") == "open_id":
@@ -338,8 +357,20 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
         sys.exit(1)
     with db:
         db.execute("INSERT INTO attempts VALUES(?,?)", (key, text))
-        db.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?,?,?,?,?,?)",
-                   (mid, int(time.time() * 1000), "app", app, "Tend", text, parent, chat))
+        if parent:
+            db.execute("INSERT INTO reply_attempts VALUES(?,?)", (mid, flag))
+        inserted = db.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                              (mid, int(time.time() * 1000), "app", app, "Tend", text, parent, chat)).rowcount
+        if inserted and parent:
+            fields = message_fields(parent)
+            thread = fields.get("thread_id")
+            root_id = fields.get("root_id") or parent_parent or parent
+            if not thread and flag is True:
+                thread, root_id = f"omt_{parent}", parent
+                db.execute("INSERT INTO message_meta VALUES(?,json_object('thread_id',?)) "
+                           "ON CONFLICT(id) DO UPDATE SET fields=json_patch(fields,excluded.fields)", (parent, thread))
+            db.execute("INSERT INTO message_meta VALUES(?,?)", (mid, json.dumps({"root_id":root_id, "thread_id":thread})))
+            db.execute("INSERT INTO reply_requests VALUES(?,?)", (mid, flag))
         assert tuple(db.execute("SELECT text,chat FROM messages WHERE id=?", (mid,)).fetchone()) == (text, chat)
         if body["msg_type"] == "post":
             db.execute("INSERT OR IGNORE INTO posts VALUES(?,?)", (mid, body["content"]))
@@ -386,21 +417,25 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
                     ("om_quote_part_2", received + 1, "Quote unconfirmed report part", mid, chat),
                 ])
         sys.exit(4)
-    data = {"message_id": mid}
+    data = {"message_id": mid, "thread_id": message_fields(mid).get("thread_id")}
 elif realtime and method == "GET" and identity == "bot" and "/resources/" in path:
     Path(flags[flags.index("--output") + 1]).write_bytes((root / path.rsplit("/", 1)[-1]).read_bytes())
     data = {}
-elif realtime and method == "GET" and identity == "bot" and path.startswith("/open-apis/im/v1/messages/om_"):
+elif method == "GET" and identity == "bot" and path.startswith("/open-apis/im/v1/messages/om_"):
     mid = path.split("/")[-1]
-    if (root / f"lark-detail-offline-{mid}").exists():
+    if (root / f"hold-location-{mid}").exists():
+        (root / f"location-reading-{mid}").touch()
+        until = time.monotonic() + 5
+        while not (root / f"release-location-{mid}").exists():
+            assert time.monotonic() < until
+            time.sleep(.01)
+        (root / f"location-released-{mid}").touch()
+    if (root / f"hide-location-{mid}").exists() or (root / f"lark-detail-offline-{mid}").exists():
         sys.exit(1)
     row = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
     if row is None:
         sys.exit(1)
-    thread = "omt_" + mid if db.execute("SELECT 1 FROM messages WHERE parent=?", (mid,)).fetchone() else None
-    item = {"message_id":mid,"chat_id":row["chat"],"thread_id":thread}
-    item.update(dm_raw(row))
-    data = {"items":[item]}
+    data = {"items": [dm_raw(row)]}
 elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bot":
     if (root / "hold-dm-history").exists() and params.get("container_id") == "oc_main" and "start_time" in params:
         sys.exit(1)
@@ -408,6 +443,8 @@ elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bo
         log.write(json.dumps(params) + "\n")
     container = params["container_id"]
     if realtime and params.get("card_msg_content_type") == "raw_card_content":
+        if params["container_id_type"] == "chat" and (root / f"slow-bot-history-{container}").exists():
+            time.sleep(5)
         if container == "oc_main" and (root / "slow-entry-pagination").exists():
             offset = int(params.get("page_token", "0"))
             with (root / "entry-page-calls").open("a") as log:
@@ -422,11 +459,7 @@ elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bo
                           "sender":{"sender_type":"user","id":owner},"body":{"content":"{}"}} for r in rows[:50]]}})
         if (root / "hold-recovery-history").exists():
             sys.exit(1)
-        if params["container_id_type"] == "thread":
-            rows = db.execute("SELECT * FROM messages WHERE parent=? ORDER BY created", (container.removeprefix("omt_"),))
-        else:
-            rows = db.execute("SELECT * FROM messages WHERE chat=? AND parent IS NULL AND created>=? ORDER BY created",
-                              (container, int(params["start_time"]) * 1000))
+        rows = history_rows(params)
         items = []
         for row in rows:
             post = db.execute("SELECT content FROM posts WHERE id=?", (row["id"],)).fetchone()
@@ -468,9 +501,7 @@ elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1
         if realtime and (root / "slow-history").exists():
             (root / "history-reading").touch()
             time.sleep(8)
-        # The threaded response is deliberately absent from chat history.
-        rows = db.execute("SELECT * FROM messages WHERE chat=? AND parent IS NULL AND created>=? AND created<? ORDER BY created",
-                          (chat, int(params["start_time"]) * 1000, int(params["end_time"]) * 1000)).fetchall()
+        rows = history_rows(params)
     items = []
     for row in rows:
         post = db.execute("SELECT content FROM posts WHERE id=?", (row["id"],)).fetchone()
@@ -480,12 +511,8 @@ elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1
                 "id_type": "app_id" if row["author_type"] == "app" else "open_id", "sender_name": row["name"]},
                 "body": {"content": post[0] if post else json.dumps({"text": row["text"]})}}
         if row["parent"]:
-            item.update(parent_id=row["parent"], thread_id="omt_discussion")
-            if realtime:
-                item["root_id"] = row["parent"]
-        extra = db.execute("SELECT fields FROM message_meta WHERE id=?", (row["id"],)).fetchone()
-        if extra:
-            item.update(json.loads(extra[0]))
+            item.update(parent_id=row["parent"], root_id=row["parent"])
+        item.update(message_fields(row["id"]))
         items.append(item)
     data = {"has_more": False, "items": items}
 else:

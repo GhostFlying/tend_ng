@@ -11,7 +11,7 @@ from chat import server, wait_for
 from child_windows import expire_child_window
 from fixture_sql import sql
 from issue_chat import free_port, prepare
-from issue_feishu_groups import fixture_process_lifetime, running_runner, setup_provider
+from issue_feishu_groups import fixture_process_lifetime, reply_placement, running_runner, setup_provider
 from issue_feishu_reports import ORIGIN, PROMPT
 
 
@@ -64,11 +64,16 @@ def exercise(args, root, fds):
                 JOIN issue_reports r ON r.id=delivery.source JOIN report_artifacts file ON file.report_id=r.id
                 JOIN issue_messages m ON m.id=post.source AND m.text=r.summary
                 JOIN runner_operations op ON op.id=r.id AND op.operation->>'run_id'=m.run_id
-                WHERE m.reply_to=? AND delivery.provider_id IS NOT NULL""", question), bool, timeout=45)
+                WHERE m.reply_to IS NULL AND post.reply_id IS NULL AND delivery.reply_id IS NULL
+                AND delivery.provider_id IS NOT NULL"""), bool, timeout=45)
+            [(quote_id, quote_receipt)] = wait_for(lambda: sql(ledger, """SELECT m.id,o.provider_id FROM issue_messages m
+                JOIN issue_group_outbox o ON o.source=m.id AND NOT o.skipped AND o.provider_id IS NOT NULL
+                WHERE m.run_id=? AND m.text=? AND m.reply_to=?""", run, summary, question), bool)
+            assert reply_placement(provider, quote_receipt) == [("om_question", 0, None)]
             [(native, primary)] = wait_for(lambda: sql(ledger, """SELECT f.message_id,f.explicit_message_id
                 FROM issue_native_replies f JOIN issue_group_outbox o ON o.source=f.message_id
                 WHERE f.run_id=? AND o.skipped AND o.provider_id IS NULL""", run), bool, timeout=45)
-            assert primary == copied
+            assert primary == quote_id
             for unsent in (copied, native):
                 assert sql(provider, "SELECT key FROM attempts WHERE instr(text,?)>0", f"#message-{unsent}") == []
             parts = sql(provider, "SELECT text,count(*),count(DISTINCT key) FROM attempts"
@@ -78,7 +83,7 @@ def exercise(args, root, fds):
             assert summary in body[0] and body[1:] == (2, 1), body
             assert "fixture-evidence.txt" in manifest[0] and manifest[1:] == (1, 1), manifest
             group_posts = sql(provider, "SELECT text FROM messages WHERE chat='oc_group' AND author_type='app'")
-            assert sum(summary in text for (text,) in group_posts) == 1
+            assert sum(summary in text for (text,) in group_posts) == 2
             assert any("fixture-evidence.txt" in text and "交付报告" in text for (text,) in group_posts)
             [(published,)] = wait_for(lambda: sql(ledger, "SELECT message_id FROM issue_report_publications"
                                                           " WHERE report_id=?", report), bool)
@@ -99,5 +104,5 @@ if __name__ == "__main__":
         parser.add_argument(name, type=lambda path: Path(path).resolve())
     with tempfile.TemporaryDirectory(prefix="tend-report-copy-") as directory, fixture_process_lifetime() as fds:
         exercise(parser.parse_args(), Path(directory), fds)
-    print("PASS explicit report copy, separate native final, file, additional reply, next Run, "
+    print("PASS unquoted report copy dedup, preserved explicit quote, separate native final, file, additional reply, next Run, "
           "lost report receipt and original Chat publication")

@@ -67,6 +67,8 @@ def setup_provider(root, address):
             CREATE TABLE calls(method,path,identity);
             CREATE TABLE messages(id PRIMARY KEY,created,author_type,author,name,text,parent,chat);
             CREATE TABLE message_meta(id PRIMARY KEY, fields);
+            CREATE TABLE reply_requests(id PRIMARY KEY, in_thread);
+            CREATE TABLE reply_attempts(id, in_thread);
             CREATE TABLE creations(key PRIMARY KEY,owner,type,avatar);
             CREATE TABLE attempts(key,text);
             CREATE TABLE posts(id PRIMARY KEY,content);
@@ -78,6 +80,11 @@ def setup_provider(root, address):
     config = root / "feishu.json"
     config.write_text(json.dumps({"owner_open_id": "ou_owner", "profile": "fixture-user", "cli": "./fixture-lark"}))
     return env, provider, config
+
+
+def reply_placement(provider, mid):
+    return sql(provider, """SELECT m.parent,r.in_thread,json_extract(f.fields,'$.thread_id') FROM messages m
+        JOIN reply_requests r ON r.id=m.id JOIN message_meta f ON f.id=m.id WHERE m.id=?""", mid)
 
 
 def run(args, root, pass_fds):
@@ -181,6 +188,8 @@ def run(args, root, pass_fds):
         time.sleep(1.1)
         with start():
             check_replayed_delivery(receipt["binding_id"], "message_post", reply["id"], "%OWNER-ANSWER%")
+            [(answer_id,)] = sql(provider, "SELECT id FROM messages WHERE author_type='app' AND text LIKE '%OWNER-ANSWER%'")
+            assert reply_placement(provider, answer_id) == [("om_owner", 0, None)]
             wait_for(group, lambda g: g["last_error"] is None and g["state"] == "active")
             assert sql(provider, "SELECT count(*) FROM messages WHERE author_type='app' AND text LIKE '%/issues/1%'") == [(2,)]
             rows = timeline()
@@ -272,4 +281,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="tend-issue-group-") as directory:
         with fixture_process_lifetime() as pass_fds:
             run(parser.parse_args(), Path(directory), pass_fds)
-    print("PASS Issue Feishu group: private bot-created group with avatar, lost creation receipt and reuse after stop, bound CLI, user history and thread replies, batched Owner turn, initial PR navigation, one new MR notice and updated pin after lost send receipt, bot reply, restart replay and stop")
+    print("PASS Issue Feishu group: private bot-created group with avatar, lost creation receipt and reuse after stop, bound CLI, user history and main-timeline quote replies, batched Owner turn, initial PR navigation, one new MR notice and updated pin after lost send receipt, restart replay and stop")

@@ -300,6 +300,8 @@ pub(crate) struct Outgoing {
     pub seq: i64,
     pub key: String,
     pub reply_id: Option<String>,
+    pub in_thread: bool,
+    pub target_thread: Option<String>,
     pub body: OutgoingBody,
 }
 
@@ -317,19 +319,37 @@ pub(crate) enum OutgoingBody {
 // The normal group dispatch has already staged its outbox row in this
 // transaction. Bind a quoted answer to the exact incoming provider message,
 // even when the Owner cited its Attention input instead of the Issue ID.
-pub(super) fn thread_work_group_reply(db: &Connection, message: &str, parent: &str) -> Result<()> {
+// Ordinary explicit posts can still be mirrored without a quote after a
+// rebind. Native and Attention replies keep their original binding scope.
+pub(super) fn quote_work_group_reply(
+    db: &Connection,
+    message: &str,
+    parent: &str,
+    require_original_binding: bool,
+) -> Result<()> {
     db.execute(
         "UPDATE issue_group_outbox AS o
         SET reply_id=f.provider_id, reply_thread=coalesce(f.thread_id,f.root_id,f.provider_id),
             skipped=(o.binding<>f.binding)
         FROM issue_group_inbox f JOIN issue_group_bindings b ON b.id=f.binding
-        WHERE o.kind='message_post' AND o.source=? AND f.local_id=? AND b.review_url IS NULL",
-        params![message, parent],
+        WHERE o.kind='message_post' AND o.source=? AND f.local_id=? AND b.review_url IS NULL
+          AND (? OR o.binding=f.binding)",
+        params![message, parent, require_original_binding],
     )?;
     Ok(())
 }
 
 impl Store {
+    pub(crate) fn group_reply_thread(&self, binding: &str, parent: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT f.thread_id FROM issue_group_inbox f JOIN issue_group_bindings b ON b.id=f.binding
+             WHERE b.id=? AND f.chat=b.chat_id AND f.provider_id=? AND f.thread_id IS NOT NULL",
+            )?
+            .query_row(params![binding, parent], |r| r.get(0)).optional()?)
+    }
+
     pub(crate) fn has_pending_owner_group_commands(&self) -> Result<bool> {
         Ok(self
             .db
@@ -962,6 +982,16 @@ impl Store {
         let Some((seq, key, kind, source, reply_id, candidate_run)) = next else {
             return Ok(None);
         };
+        // reply_thread in the outbox also holds main-timeline root IDs for
+        // ordering. Only an inbox thread ID means the target is in a topic.
+        let target_thread =
+            if let Some(parent) = reply_id.as_deref().filter(|_| binding.review_url.is_none()) {
+                self.group_reply_thread(&binding.id, parent)?
+            } else {
+                None
+            };
+        let in_thread =
+            reply_id.is_some() && (binding.review_url.is_some() || target_thread.is_some());
         if matches!(kind.as_str(), "discussion_issue" | "issue_opened") {
             // Start the provider UUID window before issuing the first request. An
             // expired unconfirmed notice remains inspectable and cannot be resent.
@@ -980,12 +1010,16 @@ impl Store {
                 seq,
                 key,
                 reply_id,
+                in_thread,
+                target_thread,
                 body: OutgoingBody::ReportCopy(report),
             }));
         }
         if kind == "report_parts" {
             return Ok(Some(Outgoing {
                 reply_id,
+                in_thread,
+                target_thread,
                 seq,
                 key,
                 body: OutgoingBody::Report(source),
@@ -1019,6 +1053,8 @@ impl Store {
                 key,
                 body,
                 reply_id,
+                in_thread,
+                target_thread,
             }));
         }
         let text = match kind.as_str() {
@@ -1086,6 +1122,8 @@ impl Store {
         };
         Ok(Some(Outgoing {
             reply_id,
+            in_thread,
+            target_thread,
             seq,
             key,
             body: OutgoingBody::Text(text),
