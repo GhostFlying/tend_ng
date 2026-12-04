@@ -10,6 +10,15 @@ const output = process.env.TEND_SCREENSHOTS;
 if (!base) throw new Error("Set TEND_URL to the locally served Web build.");
 if (output) await mkdir(output, { recursive: true });
 const now = Date.parse("2026-12-02T18:40:00+08:00") / 1000;
+const activity = {
+  seq: 1,
+  issue_id: "issue-329",
+  short_number: 329,
+  issue_title: "校验签名",
+  previous: "waiting",
+  current: "running",
+  changed_at: now,
+};
 const group = {
   chat_id: "oc_apps",
   chat_name: "移动端测试协作与跨端发布验收联合沟通群",
@@ -65,7 +74,7 @@ try {
       if (pathname === "/api/v1/chats/main/messages")
         return json({ messages: [], next_before: null });
       if (pathname === "/api/v1/chats/main/notifications")
-        return json({ activities: [], next_before: null });
+        return json({ activities: [activity], next_before: null });
       if (pathname === "/api/v1/feishu-suggestions/boards")
         return json({
           boards: [group],
@@ -147,6 +156,15 @@ try {
         assert.equal(metrics.sidebarDisplay, "none", "mobile rail is hidden");
         assert.equal(metrics.phoneDisplay, "flex", "phone nav is available");
       }
+      if (!mobile) {
+        for (const name of ["飞书建议", "维护建议"]) {
+          assert.equal(
+            await page.getByRole("link", { name, exact: true }).count(),
+            1,
+            `${name} keeps an accessible name at ${width}`,
+          );
+        }
+      }
     }
 
     await open("/", ".app.connected .content");
@@ -185,6 +203,26 @@ try {
       assert.ok(box, "notification popover is visible");
       assert.ok(box.x >= metrics.sidebarWidth - 1);
       assert.ok(box.x + box.width <= width + 1);
+      const activityLink = notifications.locator(".activity > a").first();
+      await activityLink.waitFor();
+      assert.equal(await activityLink.getAttribute("href"), "/issues/329");
+      const activityLayout = await activityLink.evaluate((link) => {
+        const style = globalThis.getComputedStyle(link);
+        return {
+          justifyContent: style.justifyContent,
+          paddingLeft: style.paddingLeft,
+        };
+      });
+      assert.equal(
+        activityLayout.justifyContent,
+        "start",
+        `popover links keep their alignment at ${width}`,
+      );
+      assert.equal(
+        activityLayout.paddingLeft,
+        "14px",
+        `popover links keep their inset at ${width}`,
+      );
       await page.locator(".fs-rail-notice > button").click();
     } else {
       const list = page.getByRole("region", { name: "群列表" });
