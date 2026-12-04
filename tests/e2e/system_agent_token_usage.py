@@ -146,6 +146,7 @@ def run(args, root):
                 "SELECT count(DISTINCT thread),count(DISTINCT turn),count(DISTINCT response) FROM token_agent_requests")
             assert (same_thread, num_turns, num_keys) == (1, 2, 1)
 
+            wait_for(lambda: cli("runner", "list"), bool)
             [issue] = speak("main", "Dispatch from Chat.")["issue_ids"]
             wait_for(lambda: requests("runner"), lambda n: n == 4)
             wait_for(lambda: any(reply.get("token_backfill") for _, _, reply in posted), bool)
