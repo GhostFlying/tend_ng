@@ -19,7 +19,15 @@ pub(crate) fn stage_post(db: &Connection, message: &str, run: &str) -> Result<()
     Ok(())
 }
 
-pub(super) fn classify(db: &Connection, seq: i64, run: &str) -> Result<Option<i64>> {
+pub(super) fn classify(
+    db: &Connection,
+    seq: i64,
+    run: &str,
+    historical: bool,
+) -> Result<Option<i64>> {
+    // A new group cannot quote another room's provider IDs. When both targets
+    // become NULL, use the original delivery routes to distinguish an explicit
+    // reply from a duplicate of an unquoted report.
     let report = db.query_row(
         "SELECT CASE WHEN count(*)=1 THEN min(delivery.seq) END
          FROM issue_group_outbox post CROSS JOIN issue_messages m ON m.id=post.source
@@ -27,8 +35,19 @@ pub(super) fn classify(db: &Connection, seq: i64, run: &str) -> Result<Option<i6
          CROSS JOIN issue_reports r ON r.id=op.id AND r.issue_id=m.issue_id AND r.summary=m.text
          CROSS JOIN issue_group_outbox delivery ON delivery.binding=post.binding
              AND delivery.kind='report_parts' AND delivery.source=r.id
-         WHERE post.seq=?1 AND post.reply_id IS delivery.reply_id",
-        params![seq, run],
+         WHERE post.seq=?1 AND post.reply_id IS delivery.reply_id
+           AND (NOT ?3 OR NOT EXISTS (
+               SELECT 1 FROM issue_group_bindings old
+               LEFT JOIN issue_group_outbox p ON p.binding=old.id AND p.kind='message_post' AND p.source=m.id
+               LEFT JOIN issue_group_outbox d ON d.binding=old.id AND d.kind='report_parts' AND d.source=r.id
+               WHERE old.issue_id=m.issue_id AND old.review_url IS NULL AND old.id!=post.binding
+                 AND (p.seq IS NOT NULL OR d.seq IS NOT NULL)
+                 AND (p.seq IS NULL OR d.seq IS NULL OR p.reply_id IS NOT d.reply_id OR p.provider_id IS NOT NULL)))
+           AND (NOT ?3 OR NOT EXISTS (SELECT 1 FROM issue_group_inbox f
+               WHERE f.local_id=m.reply_to AND NOT EXISTS (
+                   SELECT 1 FROM issue_group_outbox d WHERE d.binding=f.binding
+                     AND d.kind='report_parts' AND d.source=r.id AND d.reply_id=f.provider_id)))",
+        params![seq, run, historical],
         |row| row.get::<_, Option<i64>>(0),
     )?;
     if report.is_none() {

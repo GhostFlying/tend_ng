@@ -652,3 +652,27 @@ fn pr3_topic_upgrade_preserves_existing_room_and_channel_receipts() -> Result<()
     assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
     Ok(())
 }
+
+#[test]
+fn group_history_upgrade_does_not_seed_existing_bindings_or_replace_pending_uuids() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    migrate(&mut db, &MIGRATIONS[..(114 - BASELINE) as usize])?;
+    db.execute_batch("INSERT INTO chat_messages(id,chat_id,text) VALUES('original','main','Prior');
+        INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Prior','Original');
+        INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES('old','issue','agent','Pine','Original');
+        INSERT INTO issue_group_bindings(id,issue_id,state,creation_key) VALUES('binding','issue','pending','binding');
+        INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES('inflight','issue','user','user','Pending');")?;
+    let key: String = db.query_row("SELECT send_key FROM issue_group_outbox", [], |r| r.get(0))?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert!(
+        !db.prepare("SELECT 1 FROM issue_group_bindings WHERE history_end IS NOT NULL")?
+            .exists([])?
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM issue_group_outbox", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    assert!(db.prepare("SELECT 1 FROM issue_group_outbox WHERE source='inflight' AND send_key=? AND legacy_preview")?.exists([key])?);
+    Ok(())
+}

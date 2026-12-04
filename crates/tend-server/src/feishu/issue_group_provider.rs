@@ -822,15 +822,42 @@ impl Reader {
 
         // Checkpoint each successful page. The provider token belongs to this
         // exact chat, window and sort order, even across a Server restart.
-        let mut params =
-            chat_recovery_params(chat, notice.started.context("notice was not attempted")?)?;
-        let until = saved.map_or(super::now() + 1, |s| s.until);
-        params["end_time"] = json!(until.to_string());
-        let prior = saved.map_or("", |s| s.page.as_str());
+        reader.marker_history_page(
+            chat,
+            None,
+            &notice.app,
+            "interactive",
+            &notice.marker(),
+            notice.started.context("notice was not attempted")?,
+            saved.map_or(super::now() + 1, |s| s.until),
+            saved.map_or("", |s| s.page.as_str()),
+        )
+    }
+
+    pub(super) fn marker_history_page(
+        &self,
+        chat: &str,
+        thread: Option<&str>,
+        app: &str,
+        kind: &str,
+        marker: &str,
+        started: i64,
+        until: i64,
+        prior: &str,
+    ) -> Result<EntryLookup> {
+        let mut params = if let Some(thread) = thread {
+            ensure!(provider_id(thread, "omt_"), "invalid Feishu recovery topic");
+            json!({"container_id_type":"thread","container_id":thread,"page_size":50,
+                "card_msg_content_type":"raw_card_content"})
+        } else {
+            let mut params = chat_recovery_params(chat, started)?;
+            params["end_time"] = json!(until.to_string());
+            params
+        };
         if !prior.is_empty() {
             params["page_token"] = json!(prior);
         }
-        let response = reader
+        let response = self
             .access()
             .read(&[
                 provider_process::BOT_ERROR_CODE,
@@ -842,22 +869,22 @@ impl Reader {
                 "--params",
                 &params.to_string(),
             ])
-            .map_err(|_| anyhow!("Feishu entry DM history unavailable"))?;
+            .map_err(|_| anyhow!("Feishu message history unavailable"))?;
         ensure!(
             response["identity"] == "bot",
-            "Feishu entry DM history identity unavailable"
+            "Feishu message history identity unavailable"
         );
         if !prior.is_empty() && response["ok"] == false && response["error"]["code"] == 230001 {
             // A rejected continuation is not evidence of absence.
             return Ok(EntryLookup::Restart);
         }
-        ensure!(response["ok"] == true, "Feishu entry DM history declined");
+        ensure!(response["ok"] == true, "Feishu message history declined");
         let data = &response["data"];
         if !prior.is_empty() && data["has_more"] == true && data["page_token"] == prior {
             return Ok(EntryLookup::Restart);
         }
         let (rows, next) = page_rows(data, prior)?;
-        if let Some(id) = own_marker(rows, chat, &notice.app, "interactive", &notice.marker()) {
+        if let Some(id) = own_marker(rows, chat, app, kind, marker) {
             Ok(EntryLookup::Found(id.into()))
         } else if let Some(page) = next {
             Ok(EntryLookup::More(EntryHistoryCursor {

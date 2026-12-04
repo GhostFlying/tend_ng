@@ -99,7 +99,7 @@ def render_post(content):
         if node["tag"] == "text":
             assert node == {"tag": "text", "text": node["text"], "un_escape": False}
         elif node["tag"] == "a":
-            assert node["href"] == node["text"]
+            assert node["href"] == node["text"] or (node["text"].endswith("查看原记录") and "?delivery=" in node["href"])
         rendered.append(node["text"])
     return "\n".join(rendered)
 

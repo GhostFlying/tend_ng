@@ -6,7 +6,21 @@ fn setup() -> Result<(Store, Binding)> {
 }
 
 pub(super) fn setup_at(now: Option<i64>) -> Result<(Store, Binding)> {
-    let mut store = Store::test_fixture(Path::new(":memory:"))?;
+    let mut store = unbound(now)?;
+    let first = store.change_group("issue", "req", "create", None)?;
+    let id = first["binding_id"].as_str().unwrap();
+    assert_eq!(first["state"], "pending");
+    assert_eq!(
+        store.change_group("issue", "req2", "create", None)?["binding_id"],
+        id
+    );
+    store.activate_group(id, "oc_test")?;
+    let binding = store.active_groups()?.pop().unwrap();
+    Ok((store, binding))
+}
+
+fn unbound(now: Option<i64>) -> Result<Store> {
+    let store = Store::test_fixture(Path::new(":memory:"))?;
     if let Some(now) = now {
         store.set_test_now(now)?;
         store.db.execute(
@@ -29,16 +43,7 @@ pub(super) fn setup_at(now: Option<i64>) -> Result<(Store, Binding)> {
         UPDATE tasks SET current_assignment='assign' WHERE id='task';
         INSERT INTO runner_operations(id,runner_id,operation) VALUES('ask','runner','{}');
     "#)?;
-    let first = store.change_group("issue", "req", "create", None)?;
-    let id = first["binding_id"].as_str().unwrap();
-    assert_eq!(first["state"], "pending");
-    assert_eq!(
-        store.change_group("issue", "req2", "create", None)?["binding_id"],
-        id
-    );
-    store.activate_group(id, "oc_test")?;
-    let binding = store.active_groups()?.pop().unwrap();
-    Ok((store, binding))
+    Ok(store)
 }
 
 pub(super) fn input<'a>(
@@ -2512,5 +2517,191 @@ fn late_owner_parent_records_one_attention_answer_without_replaying_discussion()
         )?;
         assert_eq!(answer, ("Use the local trace".into(), local));
     }
+    Ok(())
+}
+
+#[test]
+fn first_dedicated_binding_replays_only_public_originals_and_keeps_decisions_settled() -> Result<()>
+{
+    let mut store = unbound(None)?;
+    let db = &store.db;
+    issue_chat::dispatch(
+        db,
+        "order",
+        "issue",
+        "router",
+        "Original assignment",
+        Some("origin"),
+        Some("Dispatcher"),
+    )?;
+    db.execute_batch("INSERT INTO task_runs VALUES('run','assign','task','{\"phase\":{\"state\":\"started\"}}');
+        INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES
+        ('note','issue','user','user','First note'),('child-message','child','user','user','Child only');
+        INSERT INTO issue_review_routes(source) VALUES('private');
+        INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES('private','issue','agent','Pine','Review only');")?;
+    apply_group_operation(
+        &store,
+        "copy",
+        json!({"kind":"post_issue_message","text":"Delivery"}),
+    )?;
+    apply_group_operation(
+        &store,
+        "result",
+        json!({"kind":"report_issue","summary":"Delivery","artifact_ids":[]}),
+    )?;
+    apply_group_operation(
+        &store,
+        "independent",
+        json!({"kind":"post_issue_message","text":"Progress","independent":true}),
+    )?;
+    db.execute_batch("UPDATE task_runs SET observation='{\"phase\":{\"state\":\"stopped\"}}';
+        UPDATE chat_messages SET created_at=unixepoch() WHERE seq=2;
+        INSERT INTO attentions(id,issue_id,task_id,source_seq,request) VALUES('ask','issue','task',1,'{\"question\":\"Proceed?\"}');
+        UPDATE attentions SET question_seq=2 WHERE id='ask';
+        INSERT INTO issue_inputs(id,task_id,payload) VALUES('answer','task','{}');
+        UPDATE attentions SET answer_input_id='answer',answer='Resolved' WHERE id='ask';")?;
+
+    let manual = store.change_group("issue", "bind", "bind", Some("oc_manual"))?;
+    let manual = manual["binding_id"].as_str().unwrap();
+    store.activate_group(manual, "oc_manual")?;
+    assert!(
+        store
+            .group_outgoing(
+                &store.active_groups()?.pop().unwrap(),
+                "https://tend.example"
+            )?
+            .is_none()
+    );
+    store.change_group("issue", "stop", "stop", None)?;
+    let first = store.change_group("issue", "create", "create", None)?;
+    let id = first["binding_id"].as_str().unwrap();
+    store.activate_group(id, "oc_first")?;
+    let group = store.active_groups()?.pop().unwrap();
+    let mut sent = Vec::new();
+    let mut question = String::new();
+    while let Some(out) = store.group_outgoing(&group, "https://tend.example")? {
+        assert!(out.historical);
+        let provider = format!("om_{}", out.seq);
+        match &out.body {
+            OutgoingBody::ReportCopy(report) => {
+                store.group_report_copy(out.seq, *report)?;
+                continue;
+            }
+            OutgoingBody::Report(id) => sent.push(id.clone()),
+            OutgoingBody::Message { author, text, .. } => {
+                if text == "Original assignment" {
+                    assert_eq!(author, "Dispatcher");
+                }
+                sent.push(text.clone());
+            }
+            OutgoingBody::Text(Some(text)) => {
+                if text.contains("Proceed?") {
+                    assert!(text.starts_with("历史记录") && !text.contains("请引用"));
+                    question = provider.clone();
+                }
+                sent.push(text.lines().next().unwrap().to_owned());
+            }
+            _ => panic!("unexpected history delivery"),
+        }
+        store.group_outcome(out.seq, Some(&provider))?;
+    }
+    assert_eq!(
+        sent,
+        [
+            "Original assignment",
+            "First note",
+            "result",
+            "Progress",
+            "历史记录 · 待决定问题",
+            "已答复待决定问题"
+        ]
+    );
+    let quote = quoted_delivery(&store.db, "issue", "oc_first", Some(&question))?.unwrap();
+    assert!(
+        quote.3.is_none(),
+        "settled history must have no decision target"
+    );
+    let before = count(
+        &store.db,
+        "SELECT count(*) FROM issue_inputs WHERE id='answer'",
+    )?;
+    store.ingest_group_message(
+        &group,
+        "oc_first",
+        input("om_stale", true, "同意", Some(&question)),
+    )?;
+    assert_eq!(before, 1);
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM attentions WHERE id='ask' AND answer_input_id='answer' AND answer='Resolved'"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM proposal_decisions")?,
+        0
+    );
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_attention_replies")?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn frozen_historical_question_remains_valid_when_answered_before_delivery() -> Result<()> {
+    let mut store = unbound(None)?;
+    attention::register(
+        &store.db,
+        "ask",
+        "issue",
+        "task",
+        1,
+        None,
+        &protocol::AttentionRequest {
+            reply_to: None,
+            question: "Proceed?".into(),
+            context: String::new(),
+            options: vec![],
+            priority: None,
+            due_at: None,
+        },
+    )?;
+    store
+        .db
+        .execute("UPDATE attentions SET question_seq=2 WHERE id='ask'", [])?;
+    let binding = store.create_group_from_web("issue", "first")?;
+    store.activate_group(binding["binding_id"].as_str().unwrap(), "oc_first")?;
+    let group = store.active_groups()?.pop().unwrap();
+    let first = store
+        .group_outgoing(&group, "https://tend.example")?
+        .unwrap();
+    assert!(text(&first).contains("历史记录") && !text(&first).contains("请引用"));
+    store.prepare_group_report(first.seq, &[text(&first).to_owned()])?;
+    assert!(matches!(
+        store.answer_issue_attention(
+            "issue",
+            "ask",
+            &AnswerIssueAttention {
+                operation_id: "answered-during-retry".into(),
+                text: "Decided from the Issue".into(),
+            }
+        )?,
+        attention::IssueReply::Recorded(_)
+    ));
+    let retry = store
+        .group_outgoing(&group, "https://tend.example")?
+        .unwrap();
+    let (part, frozen) = store.next_group_report_part(retry.seq)?.unwrap();
+    assert_eq!((retry.seq, &retry.key), (first.seq, &first.key));
+    assert_eq!(frozen, text(&retry));
+    store.group_report_receipt(retry.seq, part, "om_late")?;
+    let quote = quoted_delivery(&store.db, "issue", "oc_first", Some("om_late"))?.unwrap();
+    assert!(quote.3.is_none());
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_attention_replies")?,
+        1
+    );
     Ok(())
 }
