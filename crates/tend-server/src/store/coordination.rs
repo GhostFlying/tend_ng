@@ -943,7 +943,7 @@ fn delegate(
         .as_ref()
         .and_then(|admission| admission.agent.as_ref())
     {
-        super::runner::freeze_task_agent_for_host(db, task_id, &runner.host_id, agent)?;
+        super::runner::freeze_task_agent_for_runner(db, task_id, runner, agent)?;
         return Ok(None);
     }
     super::runner::freeze_task_agents(db, task_id)?;

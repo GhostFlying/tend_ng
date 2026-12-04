@@ -1070,15 +1070,14 @@ impl TurnHandler for DispatchHandler<'_> {
                     .as_object()
                     .is_some_and(|args| args.is_empty())
                 {
-                    let categories: Vec<_> = self
-                        .store
-                        .agent_categories()?
+                    let (categories, capabilities) = self.store.selection_directory()?;
+                    let categories: Vec<_> = categories
                         .into_iter()
                         .filter(|entry| entry.top_level)
                         .collect();
                     return Ok(ToolOutput {
                         success: true,
-                        body: json!({"categories": categories, "capabilities": self.store.capabilities()?}),
+                        body: json!({"categories": categories, "capabilities": capabilities}),
                     });
                 }
                 let Ok(query) = serde_json::from_value::<AgentQuery>(call.arguments.clone()) else {

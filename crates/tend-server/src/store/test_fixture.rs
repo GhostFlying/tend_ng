@@ -36,12 +36,13 @@ impl Store {
     }
 
     pub(crate) fn register_full_fixture_runner(&self, category: &str) -> Result<()> {
-        let profile = serde_json::json!({"runner_id":"fixture-full","host_id":"host","repos":[],
+        let id = format!("fixture-full-{category}");
+        let profile = serde_json::json!({"runner_id":id,"host_id":"host","repos":[],
             "agents":[{"id":"owner","category":category,"revision":"one"}],
             "slot_limit":1,"running_slots":1,"available_for_assignment":0,"direct_issue_owners":true});
         self.db.execute(
-            "INSERT INTO runners(id,host_id,profile,last_seen) VALUES ('fixture-full','host',?,0)",
-            [profile.to_string()],
+            "INSERT INTO runners(id,host_id,profile,last_seen) VALUES (?,'host',?,0)",
+            [id, profile.to_string()],
         )?;
         Ok(())
     }

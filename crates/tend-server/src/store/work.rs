@@ -124,7 +124,7 @@ impl Store {
                  (t.status='reserved' AND EXISTS(SELECT 1 FROM runner_assignments a WHERE a.id=t.current_assignment AND a.task_id=t.id AND a.state='reserved')))
             AND NOT EXISTS(SELECT 1 FROM runner_assignments a WHERE a.task_id=t.id AND a.state NOT IN ('reserved','revoked'))
             AND NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.task_id=t.id)
-            AND NOT EXISTS(SELECT 1 FROM tasks other WHERE other.issue_id=i.id AND other.id!=t.id)
+            AND NOT EXISTS(SELECT 1 FROM admitted_tasks other WHERE other.issue_id=i.id AND other.id!=t.id)
             AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=i.id)")?
             .exists(params![issue,task,serde_json::to_string(previous)?])?;
         if !eligible {

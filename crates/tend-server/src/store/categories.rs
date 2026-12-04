@@ -135,6 +135,11 @@ fn update(
 }
 
 impl Store {
+    pub fn selection_directory(&self) -> Result<(Vec<AgentCategory>, Vec<protocol::Capability>)> {
+        let snapshot = self.db.unchecked_transaction()?;
+        Ok((read(&snapshot)?, capabilities(&snapshot)?))
+    }
+
     pub fn capabilities(&self) -> Result<Vec<protocol::Capability>> {
         capabilities(&self.db)
     }
@@ -146,6 +151,10 @@ impl Store {
     /// A replay of this input sees the same decision context. Admission still
     /// checks the deployment's effective catalogue when it creates a Task.
     pub fn router_category_choices(&self, seq: i64) -> Result<String> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         if let Some(choices) = self
             .db
             .query_row(
@@ -160,13 +169,15 @@ impl Store {
         let choices =
             protocol::selection_choices(&self.agent_categories()?, self.capabilities()?, true)
                 .to_string();
-        Ok(self.db.query_row(
+        let saved = tx.query_row(
             "INSERT INTO router_category_choices VALUES (?1, ?2)
              ON CONFLICT(input_seq) DO UPDATE SET choices = router_category_choices.choices
              RETURNING choices",
             rusqlite::params![seq, choices],
             |row| row.get(0),
-        )?)
+        )?;
+        tx.commit()?;
+        Ok(saved)
     }
 
     pub fn has_saved_category_snapshot(&self) -> Result<bool> {
@@ -190,11 +201,13 @@ impl Store {
             Declaration::Categories(categories) => (categories, Vec::new()),
             Declaration::Directory(entries) => (entries.categories, entries.capabilities),
         };
-        let previous_caps = self.capabilities()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous_caps = capabilities(&tx)?;
         let next_caps = update_capabilities(previous_caps.clone(), caps)?;
-        let previous = self.agent_categories()?;
+        let previous = read(&tx)?;
         let next = update(previous.clone(), declared)?;
-        let tx = self.db.transaction()?;
         if next_caps != previous_caps {
             tx.execute("INSERT INTO agent_capability_snapshot VALUES (1,?1) ON CONFLICT(singleton) DO UPDATE SET catalogue=excluded.catalogue", [serde_json::to_string(&next_caps)?])?;
         }

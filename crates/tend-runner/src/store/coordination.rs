@@ -794,6 +794,7 @@ impl Store {
             } => Some(("review", work)),
             _ => None,
         };
+        let tx = rusqlite::Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
         let admission = if let Some((id, work)) = target {
             let catalogue = self.agent_categories()?;
             let directory = self.capabilities()?;
@@ -814,9 +815,6 @@ impl Store {
             action,
         };
         let serialized = serde_json::to_string(&operation)?;
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // A replacement native turn can rephrase the review or supply a new call ID.
         // Keep this identity local to admission: the Server already reconciles the
         // returned operation ID and publishes it after the referenced report.

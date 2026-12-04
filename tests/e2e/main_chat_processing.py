@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 
+from fixture_sql import register_full_runner
 from chat import server
 from main_chat_channels import Channels, FIXTURES, api, eventually, telegram
 
@@ -50,6 +51,7 @@ def exercise(binary, root, tg, screenshot):
     gate("processing-case")
     gate("lark-unavailable")
     with instance() as address:
+        register_full_runner(root/"server.sqlite", ["lynx"], {"investigation": []})
         tg.input(71, text=text)
         seen("attempt-A")
         [first] = api(address, path)["messages"]
@@ -133,6 +135,8 @@ def album_and_slow_reaction(binary, root, tg):
         (root / name).touch()
     with server(binary, root, env, main_channels_config=channels.file,
                 router_fixture=FIXTURES / "router_feedback_app_server.py") as address:
+        register_full_runner(root/"server.sqlite", ["lynx"], {"investigation": []})
+
         def users():
             return [m for m in api(address, path)["messages"] if m["author"] == "user"]
 

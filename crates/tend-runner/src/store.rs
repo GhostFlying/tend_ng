@@ -175,6 +175,13 @@ impl Store {
         server_feature(&self.0, name)
     }
 
+    pub fn selection_directory(&self) -> Result<(Vec<AgentCategory>, Vec<protocol::Capability>)> {
+        let snapshot = self.0.unchecked_transaction()?;
+        let directory = (self.agent_categories()?, self.capabilities()?);
+        snapshot.commit()?;
+        Ok(directory)
+    }
+
     pub fn agent_categories(&self) -> Result<Vec<AgentCategory>> {
         let saved = self.saved_agent_categories()?;
         saved.map_or_else(
@@ -289,8 +296,7 @@ impl Store {
         {
             return Ok(());
         }
-        let inventory = config.inventory();
-        let mut profile = config.profile_with_inventory(self.unfinished()?, &inventory);
+        let mut profile = config.registered_profile(self.unfinished()?, &self.capabilities()?)?;
         // Claim using the same eligibility rules the issuing Server negotiated.
         profile.dynamic_categories = reply.agent_categories.is_some();
         let catalogue = reply
@@ -416,7 +422,8 @@ impl Store {
             let agent = &assignment.placement.agent;
             let launch = config.versions().launcher(agent)?;
             let mut contract_profile;
-            let claim_profile = if profile.dynamic_categories
+            let claim_profile = if (profile.dynamic_categories
+                || config.inventory().agents.contains(agent))
                 && launch.is_some()
                 && !profile.agents.contains(agent)
             {

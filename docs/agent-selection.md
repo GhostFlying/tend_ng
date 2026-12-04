@@ -36,7 +36,7 @@ Server 和 Runner 在启动时加载本机配置，默认每 60 秒复读。Runn
 
 **何时生效。** 临时停用分类会阻止下一次顶层派发、新子项委派和首次申请独立审阅。Backlog 在开始工作时检查分类。已经受理的 Task 可以继续排队、领取、重送、复审和在同 Host 接替。继续既有 Issue 的 Owner 工作沿用原执行身份。工具查询实时反映新工作可选择的类别。
 
-**具名 Agent 配置。** 对当时已登记且匹配的 Host，Server 在 Task 受理时记录具名 Agent 版本，空闲槽位稍后再分配。历史上没有绑定版本的 Task 继续使用原首次匹配路径。Runner 在对外发布前保存可恢复的启动配置。调整同名 Agent 的模型、effort、CLI、参数或 Codex home 后，新 Task 使用新版；旧 Task 在后续 Run 以及同机换代时按原配置启动。运行旧版本期间应保留其程序、依赖及 Codex home。 [运行与验证计划](plans/runtime-agent-categories.md)
+**具名 Agent 配置。** 对当时已登记且匹配的 Runner，Server 在 Task 受理时记录 Host、Runner 与具名 Agent 版本，空闲槽位稍后再分配。同 Host 的独立 Runner 仍须提供合格配置。正式接替可沿原 Runner 的冻结版本接续。升级前仅有 Host 绑定的记录保留原归属。历史上没有绑定版本的 Task 继续使用原首次匹配路径。Runner 在对外发布前保存可恢复的启动配置。调整同名 Agent 的模型、effort、CLI、参数或 Codex home 后，新 Task 使用新版；旧 Task 在后续 Run 以及同机换代时按原配置启动。运行旧版本期间应保留其程序、依赖及 Codex home。 [运行与验证计划](plans/runtime-agent-categories.md)
 
 ## Category 与 capability
 

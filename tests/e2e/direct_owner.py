@@ -113,6 +113,13 @@ def exercise(server_bin, cli_bin, runner_bin, root, legacy_bin):
                 start("legacy", {**config, "runner_id": "legacy-runner"}, legacy_bin)
                 [old] = wait_for(lambda: cli("runner", "list"), bool)
                 assert old["protocol"] == 2 and "direct_issue_owners" not in old["profile"]
+                # Register the direct Owner before it goes offline. A first dispatch
+                # can wait for this configuration while the older Runner stays online.
+                (root / "runner.json").write_text(json.dumps(config))
+                subprocess.run([runner_bin, "--config", root / "runner.json", "--db",
+                                root / "runner.sqlite", "--once"], env=env, check=True)
+                with sqlite3.connect(root / "server.sqlite") as ledger:
+                    ledger.execute("UPDATE runners SET last_seen=0 WHERE id=?", (config["runner_id"],))
                 original, merge = send(MERGE)
                 # The old runner has the named implementation category and repo, but not direct work.
                 legacy_msg, legacy_issue = send(LEGACY)

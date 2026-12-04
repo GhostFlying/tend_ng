@@ -51,8 +51,9 @@ def main():
                     lambda rows: len(rows) == 2 and all(row["available"] for row in rows),
                 )
                 assert [row["agent"]["id"] for row in candidates] == ["coordinator", "selected-coordinator"]
-                assert cli("agent", "candidates", "review",
-                           '{"required_capabilities":["missing"]}') == {"candidates": []}
+                rejected = subprocess.run([cli_bin, "agent", "candidates", "review",
+                    '{"required_capabilities":["missing"]}'], env=env, capture_output=True, text=True)
+                assert rejected.returncode and "Unknown capability missing" in rejected.stderr, rejected
                 cli("chat", "send", "main", "Prepare a guide from the pinned demo branch.")
                 wait_for(lambda: (root / "review.json").exists(), bool)
                 child = json.loads((root / "delegation.json").read_text())["action"]["issue_id"]
