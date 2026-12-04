@@ -15,6 +15,7 @@ class Telegram:
         self.forum = -1001234567890
         self.topics = {}
         self.topic_calls = []
+        self.topic_state_requests = []
         self.topic_create_gate = None
         self.topic_state_errors = {}
         self.room_reactions = []
@@ -159,6 +160,7 @@ def telegram():
                     assert state.topic_create_gate.wait(20), "test did not release the create receipt"
                 result = {"message_thread_id": thread, "name": name}
             elif method in {"editForumTopic", "closeForumTopic", "reopenForumTopic"}:
+                state.topic_state_requests.append((method, fields))
                 assert fields["chat_id"] == state.forum
                 thread = fields["message_thread_id"]
                 topic = state.topics[thread]

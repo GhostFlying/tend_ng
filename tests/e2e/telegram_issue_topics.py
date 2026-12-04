@@ -8,6 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 import time
+from urllib.request import Request, urlopen
 
 from chat import lose_first_response, server, wait_for
 from fixture_sql import sql
@@ -101,6 +102,123 @@ def mention(text):
 
 def react(tg, chat, message, value):
     return wait_for(lambda:(chat,message,value) in tg.room_reactions,bool,timeout=10)
+
+
+def linked_pull_titles(s, tg):
+    mr, expose = s.mock_cq(849201)
+    expose("oc_review")
+    review_members = s.root / "review-members.json"
+    # Keep CQ-discovered bindings pending even if history runs before restart.
+    review_members.write_text(json.dumps({"oc_review": "approval"}))
+    (s.root / "realtime-group-mode").touch()
+    groups = json.loads(s.feishu.read_text())
+    groups["intake"] = {"bot_open_id": "ou_tend", "verification_token": "fixture-token"}
+    s.feishu.write_text(json.dumps(groups))
+    gh = s.root / "fixture-gh"
+    gh.write_text(f"#!{sys.executable}\n"
+                  "import json, sys\n"
+                  "if 'head=example:child-work' not in sys.argv: sys.exit(1)\n"
+                  "print(json.dumps([{'number': 46, 'head': {'ref': 'child-work', "
+                  "'repo': {'full_name': 'example/guide'}}}]))\n")
+    gh.chmod(0o700)
+    child_pr = "https://github.com/example/guide/pull/45"
+    discovered_pr = "https://github.com/example/guide/pull/46"
+
+    def create(prompt, *flags):
+        return s.cli("issue", "create", prompt, "--backlog", *flags)
+
+    def feishu_binding(issue):
+        return wait_for(lambda: s.cli("issue", "feishu-group", issue), lambda row: row["state"] == "active")
+
+    def start():
+        return s.start(feishu=True, github_cli=gh, codebase_cli="/bin/false")
+
+    with start():
+        root = create("Linked room titles", "--feishu-group", "--telegram-topic")
+        parent, number = root["issue_id"], root["short_number"]
+        child = create("Child work")["issue_id"]
+        # Public creation only supports top-level Issues. Seed the parent edge
+        # here, then exercise the real link endpoint and discovery worker.
+        with sqlite3.connect(s.db) as conn:
+            conn.execute("UPDATE issues SET parent_issue_id=? WHERE id=?", (parent, child))
+        chat = feishu_binding(parent)["chat_id"]
+        thread = s.topic(parent)["message_thread_id"]
+
+        def feishu_names():
+            return sql(s.provider, "SELECT method,name FROM title_history WHERE chat=? ORDER BY rowid", chat)
+
+        plain = f"#{number} Linked room titles"
+        assert feishu_names() == [("POST", plain + " · Tend")]
+        assert tg.topics[thread]["name"] == plain + " · Tend"
+
+        def wait_for_titles(suffix):
+            expected = plain + suffix + " · Tend"
+            wait_for(feishu_names, lambda names: names[-1] == ("PUT", expected), timeout=8)
+            wait_for(lambda: tg.topics[thread]["name"], lambda name: name == expected, timeout=4)
+
+        s.cli("pr", "link", child, child_pr, "child-room-title-pr")
+        wait_for_titles(" · PR #45")
+        s.cli("pr", "link", parent, mr, "parent-room-title-mr")
+        wait_for_titles(" · MR !849201 PR #45")
+
+        manual = create("Manual and shared review binding")["issue_id"]
+        s.cli("issue", "feishu-group", manual, "bind", "oc_rebind")
+        feishu_binding(manual)
+        s.cli("pr", "link", manual, mr, "manual-room-pr")
+
+        def review_states():
+            return sql(s.db, """SELECT state FROM issue_group_bindings
+                                WHERE issue_id IN (?,?) AND review_url=? AND chat_id='oc_review'""",
+                       parent, manual, mr)
+
+        # CQ publication and provider admission are independent loops. Wait
+        # only for the durable CQ rows here, then use startup reconciliation.
+        wait_for(review_states, lambda rows: rows == [("pending",)] * 2, timeout=25)
+
+    review_members.write_text(json.dumps({"oc_review": "joined"}))
+    with start():
+        wait_for(review_states, lambda rows: rows == [("active",)] * 2, timeout=8)
+
+        external_f = "@_user_1 External Feishu pull title"
+        body = {"schema": "2.0", "header": {"event_type": "im.message.receive_v1", "app_id": "cli_group",
+                "token": "fixture-token", "event_id": "external-pull-title-feishu"}, "event": {
+            "sender": {"sender_id": {"open_id": "ou_owner"}, "sender_type": "user"},
+            "message": {"chat_id": "oc_multi", "chat_type": "group", "message_id": "om_external_pull",
+                        "create_time": str(int(time.time() * 1000)), "message_type": "text",
+                        "content": json.dumps({"text": external_f}), "mentions": [
+                            {"key": "@_user_1", "name": "Tend", "id": {"open_id": "ou_tend"}}]}}}
+        request = Request(f"http://{s.address}/api/v1/feishu/group-events", data=json.dumps(body).encode(),
+                          headers={"Content-Type": "application/json"})
+        with urlopen(request, timeout=8) as response:
+            assert json.load(response) == {}
+        _, external_feishu = s.number("External Feishu pull title")
+        feishu_binding(external_feishu)
+        s.cli("pr", "link", external_feishu, child_pr, "external-feishu-pull-title")
+
+        external_t = "@fixture_bot External Telegram pull title"
+        tg.room_input(-1009876, 81, text=external_t, entities=mention(external_t))
+        _, external_telegram = s.number(external_t)
+        assert not s.topic(external_telegram)["dedicated"]
+        s.cli("pr", "link", external_telegram, child_pr, "external-telegram-pull-title")
+
+        # Seed an automatic discovery job as if Runner sync had recorded a
+        # pushed branch. No subsequent command wakes either room worker.
+        branches = [{"repo_id": "fixture-repo", "repository": "example/guide",
+                     "head_repository": "example/guide", "branch": "child-work"}]
+        with sqlite3.connect(s.db) as conn:
+            conn.execute("""INSERT INTO pull_discoveries (operation_id,issue_id,task_id,automatic,state,branches)
+                            VALUES ('child-room-title-discovery',?,'fixture-task',1,'pending',?)""",
+                         (child, json.dumps(branches)))
+        wait_for(lambda: sql(s.db, "SELECT url FROM issue_pulls WHERE issue_id=? AND url=?", child, discovered_pr), bool)
+        wait_for_titles(" · MR !849201 PR #45 #46")
+
+        assert not sql(s.provider, "SELECT chat FROM title_history WHERE method='PUT' AND chat<>?", chat)
+        assert [tid for method, tid, _ in tg.topic_calls if method == "editForumTopic"] == [thread] * 3
+        assert all(fields["chat_id"] == tg.forum for _, fields in tg.topic_state_requests)
+        for table in ("issue_group_bindings", "telegram_issue_topics"):
+            [(nav,)] = sql(s.db, f"SELECT nav_text FROM {table} WHERE issue_id=? AND nav_text IS NOT NULL", parent)
+            assert nav.splitlines()[-1] == mr and child_pr not in nav and discovered_pr not in nav
+    print("PASS direct and discovered child pull links rename both dedicated rooms while keeping shared and external rooms unchanged")
 
 
 def exercise(s, tg):
@@ -802,6 +920,8 @@ def review_only_commentary(s, tg, *, mixed=False):
 
 def main():
     args=args_for_test(__doc__)
+    with TemporaryDirectory(prefix="tend-linked-pull-titles-") as path, telegram() as tg, fixture_process_lifetime() as fds:
+        linked_pull_titles(Scenario(args, Path(path), tg, fds), tg)
     with TemporaryDirectory(prefix="tend-telegram-topics-") as path, telegram() as tg, fixture_process_lifetime() as fds:
         exercise(Scenario(args,Path(path),tg,fds),tg)
     with TemporaryDirectory(prefix="tend-telegram-room-media-") as path, telegram() as tg, fixture_process_lifetime() as fds:
