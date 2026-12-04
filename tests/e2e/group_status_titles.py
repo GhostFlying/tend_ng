@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 
 from chat import wait_for
 from fixture_sql import sql
-from issue_feishu_groups import fixture_process_lifetime
+from issue_feishu_groups import fixture_process_lifetime, runner_command
 from telegram_issue_topics import Scenario, args_for_test, mention, telegram
 
 
@@ -69,6 +69,9 @@ def check(s, tg):
         _, nav=wait_for(lambda:s.find(f"Tend #{n} · TG milestones",thread=thread),bool)
         assert nav["disable_notification"] is True
         assert "https://tend.example/issues/"+str(n) in (nav.get("text") or nav["rich_message"]["markdown"])
+        # Leave a registered, offline owner so start can queue the original task.
+        subprocess.run(runner_command(s.args.runner, s.root, "--once"), env=s.env, check=True)
+        sql(s.db, "UPDATE runners SET last_seen=0 WHERE id='demo-runner'")
         s.cli("issue","start",issue)
         wait_for(lambda:sql(s.db,"SELECT 1 FROM tasks WHERE issue_id=? AND status='awaiting_assignment'",issue),bool)
         assert titles(chat,thread)==([("POST",plain)],[("createForumTopic",plain)])
