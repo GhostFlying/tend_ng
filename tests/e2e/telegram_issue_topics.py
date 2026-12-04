@@ -618,11 +618,13 @@ def rejected_private_notice_does_not_block(s, tg):
 
 
 def review_message(s, provider_id, text):
+    created_ms = time.time_ns() // 1_000_000
     with sqlite3.connect(s.provider) as db:
         db.execute("INSERT INTO messages VALUES(?,?,'user','ou_reviewer','Ada',?,NULL,'oc_review')",
-                   (provider_id, int(time.time() * 1000), text))
+                   (provider_id, created_ms, text))
         db.execute("INSERT INTO message_meta VALUES(?,?)", (provider_id, json.dumps({
             "thread_id": "omt_review_progress", "mentions": [{"id": "cli_group", "id_type": "app_id"}]})))
+    return created_ms
 
 
 def no_implicit_room_final(s, run):
@@ -685,7 +687,9 @@ def reverse_mixed_commentary(s, tg, issue, thread, work, gate):
         gate.target = (mode, run)
         try:
             source = f"om_{name}"
-            review_message(s, source, "Scoped feedback after the ordinary bubble")
+            created_ms = review_message(s, source, "Scoped feedback after the ordinary bubble")
+            # The early history scan can only read messages before its whole-second end.
+            wait_for(lambda: int(time.time()), lambda end: end > created_ms // 1000)
             # Activating an independent work group wakes the existing history lane.
             if history_issue is None:
                 history_issue = s.cli("issue", "create", "Wake review history", "--backlog", "--feishu-group")["issue_id"]
