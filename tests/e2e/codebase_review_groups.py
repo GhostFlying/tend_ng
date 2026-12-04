@@ -88,9 +88,10 @@ print("Updated Time: 2026-01-01")
         with sqlite3.connect(provider) as db:
             db.executemany("INSERT INTO messages VALUES(?,?,'user','ou_reviewer','Ada',?,NULL,?)", [
                 ("om_a", stamp, "review A", "oc_review_a"), ("om_b", stamp+1, "review B", "oc_review_b")])
-            db.executemany("INSERT INTO message_meta VALUES(?,?)", [
-                ("om_a", json.dumps({"thread_id":"omt_a"})),
-                ("om_b", json.dumps({"thread_id":"omt_b", "mentions":[{"id":"cli_newgroup","id_type":"app_id"}]}))])
+            # A was posted on the main timeline. A review delivery must still
+            # create a topic; B already belongs to a topic.
+            db.execute("INSERT INTO message_meta VALUES(?,?)",
+                       ("om_b", json.dumps({"thread_id":"omt_b", "mentions":[{"id":"cli_newgroup","id_type":"app_id"}]})))
         time.sleep(1.1)
         with start():
             wait_for(lambda: sql(ledger, "SELECT count(*) FROM issue_group_outbox WHERE reply_id IS NOT NULL"),
@@ -112,6 +113,9 @@ print("Updated Time: 2026-01-01")
             assert sql(ledger, "SELECT count(*) FROM issue_group_inbox") == [(2,)]
             assert sql(provider, "SELECT chat,parent,count(*) FROM messages WHERE author_type='app' AND chat!='oc_group' GROUP BY chat,parent ORDER BY chat") == [
                 ("oc_review_a","om_a",1),("oc_review_b","om_b",2)]
+            assert sql(provider, """SELECT m.parent,r.in_thread,json_extract(f.fields,'$.thread_id') FROM messages m
+                JOIN reply_requests r ON r.id=m.id JOIN message_meta f ON f.id=m.id ORDER BY m.parent""") == [
+                ("om_a",1,"omt_om_a"),("om_b",1,"omt_b"),("om_b",1,"omt_b")]
             inputs = [i for line in (root / "review-inputs.jsonl").read_text().splitlines() for i in json.loads(line)]
             assert [i["message"]["owner_source"]["conversation_id"] for i in inputs] == ["oc_review_a","oc_review_b"]
             assert all(i["message"]["owner_source"]["origin"] == "feishu_participant" for i in inputs)

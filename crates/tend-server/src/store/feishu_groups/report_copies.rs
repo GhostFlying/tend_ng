@@ -27,7 +27,7 @@ pub(super) fn classify(db: &Connection, seq: i64, run: &str) -> Result<Option<i6
          CROSS JOIN issue_reports r ON r.id=op.id AND r.issue_id=m.issue_id AND r.summary=m.text
          CROSS JOIN issue_group_outbox delivery ON delivery.binding=post.binding
              AND delivery.kind='report_parts' AND delivery.source=r.id
-         WHERE post.seq=?1",
+         WHERE post.seq=?1 AND post.reply_id IS delivery.reply_id",
         params![seq, run],
         |row| row.get::<_, Option<i64>>(0),
     )?;

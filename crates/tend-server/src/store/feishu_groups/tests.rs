@@ -85,6 +85,94 @@ fn private_in_memory_stores_do_not_share_room_fences() -> Result<()> {
 }
 
 #[test]
+fn progress_replacement_respects_main_quotes_and_native_threads() -> Result<()> {
+    use crate::store::feishu_realtime::GroupPostLocation::*;
+    let (mut store, binding) = setup()?;
+    for (id, root, thread) in [
+        ("om_main", None, None),
+        ("om_main_quote", Some("om_main"), None),
+        ("om_unrelated", None, None),
+        ("om_topic", Some("om_main"), Some("omt_first")),
+        ("om_topic_reply", Some("om_main"), Some("omt_first")),
+        ("om_other_topic", Some("om_main"), Some("omt_second")),
+    ] {
+        store.ingest_group_message(
+            &binding,
+            "oc_test",
+            Incoming {
+                root,
+                thread,
+                ..input(id, true, "Question", root)
+            },
+        )?;
+    }
+    let db = &store.db;
+    db.execute_batch(
+        "INSERT INTO task_runs(id,assignment_id,task_id,observation) VALUES('run','assign','task','{}');
+         INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES('final','issue','agent','Owner','Answer');
+         INSERT INTO issue_native_replies(run_id,message_id,user_message_ids) VALUES('run','final','[]');",
+    )?;
+    db.execute(
+        "INSERT INTO issue_group_progress(binding,run_id,provider_id) VALUES(?,'run','om_progress')",
+        [&binding.id],
+    )?;
+    let seq: i64 = db.query_row(
+        "INSERT INTO issue_group_outbox(binding,kind,source) VALUES(?,'message_post','final')
+         ON CONFLICT(binding,kind,source) DO UPDATE SET provider_id=NULL RETURNING seq",
+        [&binding.id],
+        |r| r.get(0),
+    )?;
+    let topic = || Thread("omt_first".into());
+    for (progress, actual, final_reply, target, replace) in [
+        (None, Chat, None, Chat, true),
+        (None, Chat, Some("om_main"), Chat, false),
+        (Some("om_main"), Chat, None, Chat, true),
+        (Some("om_main"), Chat, Some("om_main"), Chat, true),
+        (Some("om_main"), Chat, Some("om_main_quote"), Chat, false),
+        (Some("om_main"), Chat, Some("om_unrelated"), Chat, false),
+        (Some("om_main"), Chat, Some("om_topic"), topic(), false),
+        (Some("om_topic"), Chat, Some("om_topic"), topic(), false), // late topic promotion
+        (Some("om_topic"), topic(), None, Chat, false),
+        (Some("om_topic"), topic(), Some("om_main"), Chat, false),
+        (Some("om_topic"), topic(), Some("om_topic"), topic(), true),
+        (
+            Some("om_topic"),
+            topic(),
+            Some("om_topic_reply"),
+            topic(),
+            true,
+        ),
+        (
+            Some("om_topic"),
+            topic(),
+            Some("om_other_topic"),
+            Thread("omt_second".into()),
+            false,
+        ),
+    ] {
+        db.execute(
+            "UPDATE issue_group_progress SET reply_to=?,provider_thread=? WHERE binding=?",
+            params![
+                progress,
+                match &actual {
+                    Chat => "",
+                    Thread(id) => id,
+                },
+                binding.id
+            ],
+        )?;
+        let stored = store.group_final_progress(seq)?.unwrap();
+        assert_eq!(stored.location.as_ref(), Some(&actual));
+        assert_eq!(
+            stored.same_destination(stored.location.as_ref().unwrap(), &target, final_reply),
+            replace,
+            "progress {progress:?}, final {final_reply:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn ordinary_progress_fences_assigned_review_steers_only_during_live_runs() -> Result<()> {
     let (store, _) = setup()?;
     let db = &store.db;
@@ -354,9 +442,15 @@ fn work_group_posts_wait_for_their_run_not_for_a_timer_or_a_report_receipt() -> 
         [&current],
     )?;
     let post = |reply: &str| json!({"kind":"post_issue_message","reply_to":reply,"text":"Result"});
-    apply_group_operation(&store, "copy", post(&current))?;
+    apply_group_operation(
+        &store,
+        "copy",
+        json!({"kind":"post_issue_message","text":"Result"}),
+    )?;
     apply_group_operation(&store, "other-question", post(&older))?;
     let other = store.group_outgoing(&first, origin)?.unwrap();
+    assert_eq!(other.reply_id.as_deref(), Some("older"));
+    assert!(!other.in_thread);
     assert!(
         matches!(other.body, OutgoingBody::Message {link, ..} if link.ends_with("other-question"))
     );
@@ -385,8 +479,9 @@ fn work_group_posts_wait_for_their_run_not_for_a_timer_or_a_report_receipt() -> 
     store.group_report_receipt(report.seq, 1, "om_report")?;
     apply_group_operation(&store, "late-copy", post(&current))?;
     let late = store.group_outgoing(&first, origin)?.unwrap();
-    assert!(matches!(late.body, OutgoingBody::ReportCopy(seq) if seq == report.seq));
-    store.group_report_copy(late.seq, report.seq)?;
+    assert!(matches!(late.body, OutgoingBody::Message { .. }));
+    assert_eq!(late.reply_id.as_deref(), Some("current"));
+    store.group_outcome(late.seq, Some("om_quote"))?;
     assert!(store.group_outgoing(&first, origin)?.is_none());
     store.change_group("issue", "stop", "stop", None)?;
     let next = store.change_group("issue", "bind-next", "bind", Some("oc_next"))?;
@@ -395,6 +490,7 @@ fn work_group_posts_wait_for_their_run_not_for_a_timer_or_a_report_receipt() -> 
     apply_group_operation(&store, "other-group", post(&current))?;
     let independent = store.group_outgoing(&second, origin)?.unwrap();
     assert!(matches!(independent.body, OutgoingBody::Message { .. }));
+    assert!(independent.reply_id.is_none());
     let retry = store.group_outgoing(&second, origin)?.unwrap();
     assert_eq!((retry.seq, &retry.key), (independent.seq, &independent.key));
     store.group_outcome(retry.seq, Some("om_other_group"))?;

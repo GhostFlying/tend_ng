@@ -398,6 +398,7 @@ elif messages and (root / "report-mirror.txt").exists():
         call("tend_report_result", {"summary": summary, "artifact_ids": [artifact]})
     call("tend_post_issue_message", {"text": summary, "reply_to": question["id"]})
     if question["text"] == "Report on the fixture.":
+        call("tend_post_issue_message", {"text": summary})
         wait_file("finish-report-turn")
     native_items = [{"id": "final", "type": "agentMessage", "phase": "final_answer",
                      "text": "I replied to the fixture question."}]

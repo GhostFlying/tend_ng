@@ -511,22 +511,80 @@ impl Store {
     }
 }
 
+pub(super) fn migrate_progress_placement(tx: &Transaction<'_>) -> Result<()> {
+    // NULL preserves uncertainty for existing rows. An empty string is a
+    // known main-timeline placement, while an omt_ ID names a specific topic.
+    tx.execute_batch(
+        "ALTER TABLE issue_group_progress ADD COLUMN attempt_thread TEXT;
+         ALTER TABLE issue_group_progress ADD COLUMN provider_thread TEXT;",
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GroupPostLocation {
+    Chat,
+    Thread(String),
+}
+
+impl GroupPostLocation {
+    fn decode(thread: String) -> Self {
+        if thread.is_empty() {
+            Self::Chat
+        } else {
+            Self::Thread(thread)
+        }
+    }
+
+    fn encode(&self) -> &str {
+        match self {
+            Self::Chat => "",
+            Self::Thread(thread) => thread,
+        }
+    }
+
+    pub(crate) fn in_thread(&self) -> bool {
+        matches!(self, Self::Thread(_))
+    }
+}
+
 pub(crate) struct FinalProgress {
     pub run: String,
     pub provider: Option<String>,
-    pub same_destination: bool,
+    pub reply: Option<String>,
+    pub location: Option<GroupPostLocation>,
+}
+
+impl FinalProgress {
+    pub(crate) fn same_destination(
+        &self,
+        progress: &GroupPostLocation,
+        target: &GroupPostLocation,
+        reply: Option<&str>,
+    ) -> bool {
+        progress == target
+            && (target.in_thread() || reply.is_none() || reply == self.reply.as_deref())
+    }
 }
 
 pub(crate) struct MissingProgress {
     pub run: String,
     pub reply: Option<String>,
+    pub attempt: Option<GroupPostLocation>,
     pub started: i64,
+}
+
+pub(crate) struct ProgressRecovery<'a> {
+    pub reply: Option<&'a str>,
+    pub attempt: Option<&'a GroupPostLocation>,
+    pub inbox_thread: Option<String>,
 }
 
 pub(crate) struct Progress {
     pub run: String,
     pub provider: Option<String>,
     pub reply: Option<String>,
+    pub attempt: Option<GroupPostLocation>,
     pub seq: i64,
     pub item: String,
     pub text: String,
@@ -540,6 +598,23 @@ pub(crate) struct SettledProgress {
 }
 
 impl Store {
+    pub(crate) fn group_progress_recovery<'a>(
+        &self,
+        binding: &str,
+        reply: Option<&'a str>,
+        attempt: Option<&'a GroupPostLocation>,
+    ) -> Result<ProgressRecovery<'a>> {
+        let inbox_thread = match reply {
+            Some(parent) => self.group_reply_thread(binding, parent)?,
+            None => None,
+        };
+        Ok(ProgressRecovery {
+            reply,
+            attempt,
+            inbox_thread,
+        })
+    }
+
     pub(crate) fn has_fast_group_work(&self, binding: &str) -> Result<bool> {
         if self.db.prepare_cached(
             "SELECT 1 FROM issue_group_outbox o WHERE binding=? AND provider_id IS NULL AND NOT skipped
@@ -557,14 +632,15 @@ impl Store {
         let ordinary = feishu_groups::review::ordinary_progress("r.id");
         let queued = self.db.query_row(
             &format!(
-            "SELECT run_id,reply_to,pending_seq,pending_item,pending_text FROM issue_group_progress p
+            "SELECT run_id,reply_to,pending_seq,pending_item,pending_text,p.attempt_thread FROM issue_group_progress p
              JOIN task_runs r ON r.id=p.run_id
              WHERE p.binding=? AND NOT p.finished AND NOT p.fenced AND p.provider_id IS NULL
-               AND r.observation->>'$.phase.state'='started'
+               AND p.attempt_thread IS NOT NULL AND r.observation->>'$.phase.state'='started'
                AND {ordinary}
                AND p.first_attempt>unixepoch()-3500 ORDER BY p.first_attempt LIMIT 1"),
             [binding], |r| Ok(Progress {
                 run:r.get(0)?,provider:None,reply:r.get(1)?,seq:r.get(2)?,item:r.get(3)?,text:r.get(4)?,wait_ms:0,
+                attempt:r.get::<_,Option<String>>(5)?.map(GroupPostLocation::decode),
             }),
         ).optional()?;
         if queued.is_some() {
@@ -586,33 +662,30 @@ impl Store {
                   AND (c.seq,c.item_id) IS NOT (p.rendered_seq,p.rendered_item)))
              ORDER BY c.seq DESC,c.item_id LIMIT 1"),
             [binding], |r| Ok(Progress {
-                run:r.get(0)?,provider:r.get(1)?,reply:None,seq:r.get(2)?,item:r.get(3)?,text:r.get(4)?,wait_ms:r.get(5)?,
+                run:r.get(0)?,provider:r.get(1)?,reply:None,attempt:None,seq:r.get(2)?,item:r.get(3)?,text:r.get(4)?,wait_ms:r.get(5)?,
             }),
         ).optional()?)
     }
 
-    pub(crate) fn reserve_group_progress(&self, binding: &str, p: &mut Progress) -> Result<()> {
-        if let Some((reply, seq, item, text)) = self.db.query_row(
-            "SELECT reply_to,pending_seq,pending_item,pending_text FROM issue_group_progress WHERE binding=? AND run_id=?",
-            params![binding,p.run], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
-        ).optional()? {
-            (p.reply,p.seq,p.item,p.text) = (reply,seq,item,text);
-            return Ok(());
-        }
-        p.reply = self.db.query_row(
-            "SELECT CASE WHEN count(*)=1 THEN min(provider_id) END FROM issue_group_inbox
-             WHERE binding=?1 AND local_id IN (
-                SELECT input.id FROM issue_inputs input WHERE input.run_id=?2 AND input.payload->>'$.kind'='issue_message'
-                UNION SELECT dmsg.attention_source_message FROM issue_inputs input
-                  JOIN issue_delivery_inputs dmsg ON dmsg.input_id=input.id WHERE input.run_id=?2
-                UNION SELECT x.local_id FROM issue_group_reactions x WHERE x.binding=?1 AND x.initial_task=(
-                  SELECT task_id FROM task_runs WHERE id=?2)
-                  AND ?2=(SELECT first.id FROM task_runs first WHERE first.task_id=x.initial_task ORDER BY first.rowid LIMIT 1))",
-            params![binding,p.run], |r| r.get(0),
-        )?;
+    pub(crate) fn group_progress_reply(&self, binding: &str, run: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row(
+                "SELECT CASE WHEN count(*)=1 THEN min(provider_id) END FROM issue_group_inbox
+                 WHERE binding=?1 AND local_id IN (
+                    SELECT input.id FROM issue_inputs input WHERE input.run_id=?2 AND input.payload->>'$.kind'='issue_message'
+                    UNION SELECT dmsg.attention_source_message FROM issue_inputs input
+                      JOIN issue_delivery_inputs dmsg ON dmsg.input_id=input.id WHERE input.run_id=?2
+                    UNION SELECT x.local_id FROM issue_group_reactions x WHERE x.binding=?1 AND x.initial_task=(
+                      SELECT task_id FROM task_runs WHERE id=?2)
+                      AND ?2=(SELECT first.id FROM task_runs first WHERE first.task_id=x.initial_task ORDER BY first.rowid LIMIT 1))",
+                params![binding,run], |r| r.get(0),
+            )?)
+    }
+
+    pub(crate) fn reserve_group_progress(&self, binding: &str, p: &Progress) -> Result<()> {
         self.db.execute(
-            "INSERT INTO issue_group_progress(binding,run_id,reply_to,pending_seq,pending_item,pending_text) VALUES(?,?,?,?,?,?)",
-            params![binding,p.run,p.reply,p.seq,p.item,p.text],
+            "INSERT INTO issue_group_progress(binding,run_id,reply_to,pending_seq,pending_item,pending_text,attempt_thread)
+             VALUES(?,?,?,?,?,?,?)",
+            params![binding,p.run,p.reply,p.seq,p.item,p.text,p.attempt.as_ref().map(GroupPostLocation::encode)],
         )?;
         Ok(())
     }
@@ -622,35 +695,42 @@ impl Store {
         binding: &str,
         p: &Progress,
         provider: &str,
+        location: Option<&GroupPostLocation>,
     ) -> Result<()> {
         self.db.execute(
             "UPDATE issue_group_progress SET provider_id=?3,rendered_seq=?4,rendered_item=?5,rendered_text=?6,
+                   provider_thread=coalesce(provider_thread,?7),
                    pending_seq=NULL,pending_item=NULL,pending_text=NULL,
                    edit_after=cast(unixepoch('subsec')*1000 AS INTEGER)+1750
              WHERE binding=?1 AND run_id=?2",
-            params![binding,p.run,provider,p.seq,p.item,p.text],
+            params![binding,p.run,provider,p.seq,p.item,p.text,location.map(GroupPostLocation::encode)],
         )?;
         Ok(())
     }
 
     pub(crate) fn group_final_progress(&self, seq: i64) -> Result<Option<FinalProgress>> {
-        Ok(self.db.query_row(
-            "SELECT p.run_id,p.provider_id,
-                 (p.reply_to IS o.reply_id OR (p.reply_to IS NOT NULL AND o.reply_id IS NOT NULL AND (
-                    (parent.thread_id IS NOT NULL AND parent.thread_id=coalesce(target.thread_id,o.reply_thread))
-                    OR coalesce(parent.root_id,parent.provider_id)=coalesce(target.root_id,target.provider_id)
-                    OR coalesce(parent.root_id,parent.provider_id)=o.reply_thread
-                 ))) IS TRUE
+        Ok(self
+            .db
+            .query_row(
+                "SELECT p.run_id,p.provider_id,p.reply_to,p.provider_thread
              FROM issue_group_outbox o
              JOIN issue_native_replies n ON o.source=coalesce(n.explicit_message_id,
                  CASE WHEN n.result_id IS NULL THEN n.message_id END)
              JOIN issue_group_progress p ON p.binding=o.binding AND p.run_id=n.run_id
-             LEFT JOIN issue_group_inbox parent ON parent.binding=p.binding AND parent.provider_id=p.reply_to
-             LEFT JOIN issue_group_inbox target ON target.binding=p.binding AND target.provider_id=o.reply_id
              WHERE o.seq=? AND NOT p.finished AND NOT p.fenced",
-            [seq],
-            |r| Ok(FinalProgress { run:r.get(0)?,provider:r.get(1)?,same_destination:r.get(2)? }),
-        ).optional()?)
+                [seq],
+                |r| {
+                    Ok(FinalProgress {
+                        run: r.get(0)?,
+                        provider: r.get(1)?,
+                        reply: r.get(2)?,
+                        location: r
+                            .get::<_, Option<String>>(3)?
+                            .map(GroupPostLocation::decode),
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub(crate) fn pending_group_progress(
@@ -659,11 +739,13 @@ impl Store {
         run: &str,
     ) -> Result<Option<(Progress, i64)>> {
         Ok(self.db.query_row(
-            "SELECT reply_to,pending_seq,pending_item,pending_text,first_attempt FROM issue_group_progress
-             WHERE binding=? AND run_id=? AND NOT finished AND NOT fenced AND provider_id IS NULL",
+            "SELECT p.reply_to,p.pending_seq,p.pending_item,p.pending_text,p.first_attempt,p.attempt_thread
+             FROM issue_group_progress p
+             WHERE p.binding=? AND p.run_id=? AND NOT p.finished AND NOT p.fenced AND p.provider_id IS NULL",
             params![binding,run],
             |r| Ok((Progress { run:run.into(),provider:None,reply:r.get(0)?,
-                seq:r.get(1)?,item:r.get(2)?,text:r.get(3)?,wait_ms:0 },r.get(4)?)),
+                seq:r.get(1)?,item:r.get(2)?,text:r.get(3)?,wait_ms:0,
+                attempt:r.get::<_,Option<String>>(5)?.map(GroupPostLocation::decode) },r.get(4)?)),
         ).optional()?)
     }
 
@@ -677,10 +759,11 @@ impl Store {
 
     pub(crate) fn missing_group_progress(&self, binding: &str) -> Result<Vec<MissingProgress>> {
         let mut stmt = self.db.prepare_cached(
-            "SELECT p.run_id,p.reply_to,p.first_attempt FROM issue_group_progress p
+            "SELECT p.run_id,p.reply_to,p.first_attempt,p.attempt_thread FROM issue_group_progress p
              JOIN task_runs r ON r.id=p.run_id
              WHERE p.binding=? AND NOT p.finished AND p.provider_id IS NULL AND p.reconcile_after<=unixepoch() AND (
-                 p.fenced OR (r.observation->>'$.phase.state'='stopped' AND NOT EXISTS(
+                 p.fenced OR (p.attempt_thread IS NULL AND r.observation->>'$.phase.state'='started')
+                 OR (r.observation->>'$.phase.state'='stopped' AND NOT EXISTS(
                     SELECT 1 FROM issue_group_outbox o JOIN issue_native_replies n ON n.run_id=p.run_id
                     WHERE o.binding=p.binding AND o.source=coalesce(n.explicit_message_id,
                        CASE WHEN n.result_id IS NULL THEN n.message_id END)
@@ -693,6 +776,9 @@ impl Store {
                     run: r.get(0)?,
                     reply: r.get(1)?,
                     started: r.get(2)?,
+                    attempt: r
+                        .get::<_, Option<String>>(3)?
+                        .map(GroupPostLocation::decode),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -724,12 +810,32 @@ impl Store {
         binding: &str,
         run: &str,
         provider: &str,
+        location: &GroupPostLocation,
     ) -> Result<()> {
         self.db.execute(
-            "UPDATE issue_group_progress SET provider_id=?3,fenced=1,
+            "UPDATE issue_group_progress SET provider_id=?3,provider_thread=?4,
+                fenced=(fenced OR NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.id=?2
+                   AND r.observation->>'$.phase.state'='started')),
+                rendered_seq=pending_seq,rendered_item=pending_item,rendered_text=pending_text,
+                edit_after=cast(unixepoch('subsec')*1000 AS INTEGER)+1750,
                 pending_seq=NULL,pending_item=NULL,pending_text=NULL
              WHERE binding=?1 AND run_id=?2 AND NOT finished AND provider_id IS NULL",
-            params![binding, run, provider],
+            params![binding, run, provider, location.encode()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn confirm_group_progress_location(
+        &self,
+        binding: &str,
+        run: &str,
+        provider: &str,
+        location: &GroupPostLocation,
+    ) -> Result<()> {
+        self.db.execute(
+            "UPDATE issue_group_progress SET provider_thread=?4
+             WHERE binding=?1 AND run_id=?2 AND provider_id=?3 AND provider_thread IS NULL",
+            params![binding, run, provider, location.encode()],
         )?;
         Ok(())
     }

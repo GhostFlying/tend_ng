@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 from chat import server, wait_for
 from fixture_sql import sql
 from issue_chat import free_port, prepare
-from issue_feishu_groups import fixture_process_lifetime, running_runner, setup_provider
+from issue_feishu_groups import fixture_process_lifetime, reply_placement, running_runner, setup_provider
 
 
 def run(args, root, pass_fds, *, rereview=False):
@@ -54,17 +54,20 @@ def run(args, root, pass_fds, *, rereview=False):
         except HTTPError as error:
             assert error.code == status, (error.code, error.read())
 
-    def incoming(chat, mid, text, *, sender="ou_owner", kind="user", mention=False, parent=None, dm=False):
+    def incoming(chat, mid, text, *, sender="ou_owner", kind="user", mention=False, parent=None, thread=None, dm=False):
         when = int(time.time()*1000)
         with sqlite3.connect(provider) as conn:
             conn.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?,?,'Fixture',?,?,?)",
                          (mid,when,kind,sender,text,parent,chat))
+            if thread:
+                conn.execute("INSERT OR IGNORE INTO message_meta VALUES(?,?)",
+                             (mid, json.dumps({"thread_id": thread})))
         mentions = [{"key":"@_user_1","name":"Tend","id":{"open_id":"ou_tend"}}] if mention else []
         return event("im.message.receive_v1", {
             "sender":{"sender_type":kind,"sender_id":{"open_id":sender}},
             "message":{"message_id":mid,"chat_id":chat,"chat_type":"p2p" if dm else "group",
                        "message_type":"text","create_time":str(when),"mentions":mentions,"parent_id":parent,
-                       "root_id":parent,"thread_id":"omt_fixture" if parent else None,
+                       "root_id":parent,"thread_id":thread,
                        "content":json.dumps({"text":text})},
         }, f"event-{mid}")
 
@@ -235,6 +238,7 @@ def run(args, root, pass_fds, *, rereview=False):
             assert sql(db, "SELECT count(*) FROM tasks WHERE issue_id=?", issue) == [(1,)]
             progress, parent = live(chat,"RT single","RT FIRST")
             assert parent == "om_single"
+            assert reply_placement(provider, progress) == [("om_single", 0, None)]
             allow(issue, "advance")
             assert live(chat,"RT single","RT LATEST")[0] == progress
             wait_for(lambda: sql(db, "SELECT applied FROM issue_group_reactions x JOIN issue_group_inbox f"
@@ -250,14 +254,23 @@ def run(args, root, pass_fds, *, rereview=False):
             wait_for(lambda: sql(provider, "SELECT id FROM reactions WHERE target='om_steer'"), bool, timeout=7)
             (root / "lose-remove-reaction").touch()
             allow(issue, "finish")
-            assert live(chat,"RT single","RT FINAL")[0] == progress
+            final, parent = live(chat,"RT single","RT FINAL")
+            assert final != progress and parent == "om_steer"
+            assert reply_placement(provider, final) == [("om_steer", 0, None)]
             wait_for(lambda: sql(db, "SELECT finished FROM issue_group_reactions ORDER BY local_id"),
                      lambda rows: rows == [(1,), (1,)], timeout=10)
             assert not sql(provider, "SELECT * FROM reactions")
             assert sql(provider, "SELECT count(*) FROM reaction_calls WHERE method='DELETE'") == [(2,)]
             assert sql(db, "SELECT provider_id,finished FROM issue_group_progress WHERE binding=?", group["binding_id"]) == [(progress,1)]
-            assert sql(db, "SELECT provider_id FROM issue_group_outbox WHERE provider_id=?", progress) == [(progress,)]
-            assert sql(provider, "SELECT count(*) FROM posts JOIN messages USING(id) WHERE chat=?", chat) == [(1,)]
+            assert sql(db, "SELECT reply_id FROM issue_group_outbox WHERE provider_id=?", final) == [("om_steer",)]
+            assert sql(provider, "SELECT count(*) FROM posts JOIN messages USING(id) WHERE chat=?", chat) == [(2,)]
+            assert "本轮已结束" in sql(provider,"SELECT text FROM messages WHERE id=?",progress)[0][0]
+
+            [(local,)] = sql(db, "SELECT local_id FROM issue_group_inbox WHERE provider_id='om_steer'")
+            sent = cli("issue", "message", "#1", "Reply from the Issue CLI", "fixture-cli-quote", "--reply-to", local)
+            [(quoted,)] = wait_for(lambda: sql(db, "SELECT provider_id FROM issue_group_outbox WHERE source=? AND provider_id IS NOT NULL",
+                                            sent["message_id"]), bool)
+            assert reply_placement(provider, quoted) == [("om_steer", 0, None)]
 
             assert callback(click)["toast"]["type"] == "success"
             assert callback(click)["toast"]["type"] == "success"
@@ -420,11 +433,12 @@ def run(args, root, pass_fds, *, rereview=False):
             progress, parent = live(chat,"RT single","RT FIRST")
             assert parent is None
             verified_singleton(routed)
-            group_intake_latency(incoming(chat,"om_new_topic","RT steer"),"om_new_topic")
+            group_intake_latency(incoming(chat,"om_new_topic","RT steer",thread="omt_new_topic"),"om_new_topic")
             wait_for((root / f"{issue}-steered").exists, bool)
             allow(issue,"advance"); allow(issue,"finish")
             final, parent = live(chat,"RT single","RT FINAL")
             assert final != progress and parent == "om_new_topic"
+            assert reply_placement(provider, final) == [("om_new_topic", 1, "omt_new_topic")]
             wait_for(lambda: sql(provider,"SELECT text FROM messages WHERE id=?",progress),
                      lambda rows: rows and "本轮已结束" in rows[0][0])
 
@@ -524,7 +538,154 @@ def run(args, root, pass_fds, *, rereview=False):
             (root / "entry-denied").unlink()
             card(rejected,21)
 
+            # Recover accepted quote replies from chat history, and accepted
+            # topic replies from thread history. No retried POST returns an ID.
+            cases = [(22, None, None), (23, "omt_recovery", None), (24, None, "oc_group"),
+                     (25, "omt_external", "oc_external_topic"), (26, "omt_hidden", "oc_external_hidden"),
+                     (27, "omt_legacy_fast", None), (28, "omt_legacy_periodic", None)]
+            for number, thread, external in cases:
+                if external:
+                    callback(incoming(external, f"om_external_open_{number}", "@_user_1 Open this external room", mention=True))
+                else:
+                    callback(new_menu(f"quote-recovery-{number}"))
+                recovered = bound(number)
+                issue, chat = recovered["issue_id"], recovered["chat_id"]
+                if external:
+                    wait_for(lambda: sql(db, """SELECT observation->>'$.phase.state' FROM task_runs r
+                        JOIN tasks t ON t.id=r.task_id WHERE t.issue_id=?""", issue), lambda rows: rows == [("stopped",)])
+                source, parent = f"om_lost_{number}", None
+                if thread:
+                    parent = f"om_recovery_root_{number}"
+                    incoming(chat, parent, "An existing topic", sender="ou_peer", thread=thread)
+                    with sqlite3.connect(provider) as conn:
+                        conn.execute("UPDATE messages SET created=created-60000 WHERE id=?", (parent,))
+                (root / "hold-progress-receipt").touch()
+                hide_location = root / f"hide-location-{source}"
+                if number == 26:
+                    hide_location.touch()
+                body = incoming(chat, source, "RT deleted", mention=bool(external), parent=parent, thread=thread)
+                if external:
+                    del body["event"]["message"]["thread_id"]
+                callback(body)
+                progress, _ = live(chat, "RT deleted", "RT FIRST")
+                frozen_thread = thread if thread and number != 26 else ""
+                assert reply_placement(provider, progress) == [(source, int(bool(frozen_thread)), thread)]
+                assert sql(db, "SELECT provider_id,attempt_thread FROM issue_group_progress WHERE binding=?",
+                           recovered["binding_id"]) == [(None, frozen_thread)]
+                hide_location.unlink(missing_ok=True)
+                slow_chat = root / f"slow-bot-history-{chat}"
+                if number in (26, 27, 28):
+                    slow_chat.touch()
+                if number in (27, 28):
+                    # Equivalent to the migrated row for a lost pre-upgrade
+                    # POST. The parent GET is down and chat history stalls,
+                    # but the inbox already names a healthy topic.
+                    assert sql(db, "SELECT thread_id FROM issue_group_inbox WHERE provider_id=?", source) == [(thread,)]
+                    hide_location.touch()
+                    with sqlite3.connect(db) as conn:
+                        conn.execute("UPDATE issue_group_progress SET attempt_thread=NULL,reconcile_after=unixepoch()+? WHERE binding=?",
+                                     (120 if number == 27 else 0, recovered["binding_id"]))
+                    if number == 28:
+                        # A new group wakes history reconciliation. Keep the
+                        # Run live to prove this is not final-path recovery.
+                        callback(new_menu("topic-after-progress-29"))
+                        bound(29)
+                        wait_for(lambda: sql(db, "SELECT provider_id,provider_thread FROM issue_group_progress WHERE binding=?",
+                                             recovered["binding_id"]), lambda rows: rows == [(progress, thread)], timeout=18)
+                allow(issue, "advance"); allow(issue, "finish")
+                assert live(chat, "RT deleted", "RT FINAL") == (progress, source)
+                (root / "hold-progress-receipt").unlink()
+                hide_location.unlink(missing_ok=True)
+                slow_chat.unlink(missing_ok=True)
+                assert sql(provider, "SELECT count(*) FROM posts JOIN messages USING(id) WHERE chat=?", chat) == [(1,)]
+                wait_for(lambda: sql(db, "SELECT provider_id,provider_thread,finished FROM issue_group_progress WHERE binding=?",
+                                     recovered["binding_id"]), lambda rows: rows == [(progress, thread or "", 1)])
+                assert sql(db, "SELECT provider_id FROM issue_group_outbox WHERE provider_id=?", progress) == [(progress,)]
+                assert not sql(db, "SELECT 1 FROM issue_group_inbox WHERE provider_id=?", progress)
+                logs = [json.loads(line) for line in (root / "bot-history-requests").read_text().splitlines()]
+                assert any((p["container_id_type"],p["container_id"]) == ("thread" if thread else "chat",thread or chat)
+                           for p in logs)
+                recovery_containers = [(p["container_id_type"], p["container_id"]) for p in logs
+                                       if p["container_id"] in (chat, thread)]
+                if number == 26:
+                    # A frozen chat attempt still tries chat first, but a
+                    # timeout leaves time to resolve and scan the real topic.
+                    assert recovery_containers[:2] == [("chat", chat), ("thread", thread)]
+                if number in (27, 28):
+                    assert recovery_containers == [("thread", thread)]
+                    assert not sql(provider, "SELECT 1 FROM calls WHERE method='GET' AND path=?",
+                                   f"/open-apis/im/v1/messages/{source}")
+
+            for number, lost in [(29, False), (30, True)]:
+                if number != 29:  # Already opened to wake the history worker.
+                    callback(new_menu(f"topic-after-progress-{number}"))
+                group = bound(number)
+                issue, chat = group["issue_id"], group["chat_id"]
+                source, thread = f"om_promoted_{number}", f"omt_late_{number}"
+                hold = root / "hold-progress-receipt"
+                if lost:
+                    hold.touch()
+                body = incoming(chat, source, "RT deleted")
+                callback(body)
+                progress, _ = live(chat, "RT deleted", "RT FIRST")
+                assert reply_placement(provider, progress) == [(source, 0, None)]
+                wait_for(lambda: sql(db, "SELECT provider_id,attempt_thread,provider_thread FROM issue_group_progress WHERE binding=?",
+                                     group["binding_id"]), lambda rows: rows == [(None, "", None) if lost else (progress, "", "")])
+                with sqlite3.connect(provider) as conn:
+                    conn.execute("INSERT INTO message_meta VALUES(?,?)", (source, json.dumps({"thread_id": thread})))
+                body["event"]["message"]["thread_id"] = thread
+                callback(body)
+                assert sql(db, "SELECT thread_id FROM issue_group_inbox WHERE provider_id=?", source) == [(thread,)]
+                allow(issue, "advance")
+                if lost:
+                    wait_for(lambda: sql(provider, "SELECT in_thread FROM reply_attempts WHERE id=?", progress),
+                             lambda attempts: len(attempts) >= 2 and set(attempts) == {(0,)})
+                allow(issue, "finish")
+                final, _ = live(chat, "RT deleted", "RT FINAL")
+                hold.unlink(missing_ok=True)
+                assert final != progress and reply_placement(provider, final) == [(source, 1, thread)]
+                wait_for(lambda: sql(db, "SELECT provider_id,provider_thread,finished FROM issue_group_progress WHERE binding=?",
+                                     group["binding_id"]), lambda rows: rows == [(progress, "", 1)])
+                assert "本轮已结束" in sql(provider, "SELECT text FROM messages WHERE id=?", progress)[0][0]
+
+            def stop_during_location(number, source):
+                wait_for((root / f"location-reading-{source}").exists, bool)
+                stopped = cli("issue", "feishu-group", f"#{number}", "stop", f"stop-during-location-{number}")
+                assert stopped["state"] == "stopped"
+                (root / f"release-location-{source}").touch()
+                wait_for((root / f"location-released-{source}").exists, bool)
+                (root / f"hold-location-{source}").unlink()
+                # The same outbound worker must get past the held read before
+                # it can create and send the next group's entry card.
+                callback(new_menu(f"outbound-barrier-{number}"))
+                following = bound(number + 1)
+                card(following, number + 1)
+                assert not sql(provider, "SELECT 1 FROM calls WHERE method='POST' AND path=?",
+                               f"/open-apis/im/v1/messages/{source}/reply")
+                return following
+
+            callback(new_menu("stop-quoted-message"))
+            group = bound(31)
+            source = "om_stop_quoted_message"
+            callback(incoming(group["chat_id"], source, "Seed a quiet work group"))
+            [(local,)] = sql(db, "SELECT local_id FROM issue_group_inbox WHERE provider_id=?", source)
+            (root / f"hold-location-{source}").touch()
+            sent = cli("issue", "message", "#31", "Quote stays pending after stop", "quote-races-stop", "--reply-to", local)
+            progress_group = stop_during_location(31, source)
+            assert sql(db, "SELECT provider_id,skipped,reply_id FROM issue_group_outbox WHERE source=?",
+                       sent["message_id"]) == [(None, 0, source)]
+
+            source = "om_stop_progress"
+            (root / f"hold-location-{source}").touch()
+            callback(incoming(progress_group["chat_id"], source, "RT deleted"))
+            stop_during_location(32, source)
+            assert not sql(db, "SELECT 1 FROM issue_group_progress WHERE binding=?", progress_group["binding_id"])
+            allow(progress_group["issue_id"], "advance")
+            allow(progress_group["issue_id"], "finish")
+
     print("PASS real-time admission, scoped one-click groups, paginated reaction recovery and one-bubble progress")
+    print("PASS dedicated and external quote-reply recovery from chat history and existing-topic recovery from thread history")
+    print("PASS known legacy topic recovery with slow chat and no parent GET, bounded chat fallback, and stop during location reads")
     print("PASS explicit group and DM entry, Router dispatch, silent/report cleanup and rejected final edit fallback")
 
 

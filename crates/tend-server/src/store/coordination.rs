@@ -760,11 +760,16 @@ pub fn apply(
                 text,
                 local_reply.as_deref(),
             )?;
-            if let Some(local) = attention_reply
+            let feishu_answer = attention_reply
                 .as_ref()
-                .and_then(|r| r.feishu_message.as_deref())
-            {
-                super::feishu_groups::thread_work_group_reply(db, &operation.operation_id, local)?;
+                .and_then(|r| r.feishu_message.as_deref());
+            if let Some(local) = feishu_answer.or(local_reply.as_deref()) {
+                super::feishu_groups::quote_work_group_reply(
+                    db,
+                    &operation.operation_id,
+                    local,
+                    feishu_answer.is_some(),
+                )?;
             }
             if let Some(chat_message) = attention_reply.and_then(|reply| reply.chat_message) {
                 db.execute(

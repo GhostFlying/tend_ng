@@ -431,6 +431,80 @@ fn realtime_groups_upgrade_preserves_bindings_and_outbox_receipts() -> Result<()
 }
 
 #[test]
+fn progress_placement_upgrade_keeps_legacy_attempts_unknown_and_preserves_new_receipts()
+-> Result<()> {
+    const FEISHU_REFERENCES_VERSION: i64 = 113;
+    const FEISHU_PROGRESS_PLACEMENT_VERSION: i64 = 114;
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    migrate(
+        &mut db,
+        &MIGRATIONS[..(FEISHU_REFERENCES_VERSION - 1 - BASELINE) as usize],
+    )?;
+    db.execute_batch(
+        "INSERT INTO chat_messages(id,chat_id,text) VALUES ('original','main','Old group');
+         INSERT INTO issues(id,source_seq,title,objective) SELECT 'issue',seq,'Title','Scope' FROM chat_messages;
+         INSERT INTO issue_group_bindings(id,issue_id,chat_id,state) VALUES ('binding','issue','oc_group','active');
+         INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+            VALUES ('task','issue','implementation','accepted','[]','[]');
+         INSERT INTO runners(id,host_id,profile,last_seen) VALUES ('runner','host','{}',0);
+         INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+            VALUES ('assign','task','runner','{}','accepted',0);
+         INSERT INTO task_runs(id,assignment_id,task_id,observation)
+            VALUES ('pending','assign','task','{}'),('known','assign','task','{}');
+         INSERT INTO issue_group_progress(binding,run_id,reply_to,provider_id,first_attempt)
+            VALUES ('binding','pending','om_original',NULL,42),('binding','known','om_other','om_progress',43);",
+    )?;
+    migrate(
+        &mut db,
+        &MIGRATIONS[..(FEISHU_REFERENCES_VERSION - BASELINE) as usize],
+    )?;
+    assert_eq!(version(&db)?, FEISHU_REFERENCES_VERSION);
+    assert!(
+        !db.prepare(
+            "SELECT 1 FROM pragma_table_info('issue_group_progress') WHERE name='attempt_thread'"
+        )?
+        .exists([])?
+    );
+    db.execute_batch(
+        "INSERT INTO main_channel_bindings(id,platform,enabled) VALUES ('dm','feishu',1);
+         INSERT INTO main_channel_feishu_references(binding,event,target,first_seen_ms,outbound_through,body)
+            VALUES ('dm','om_dm_reply','om_dm_parent',42,9,'{}');",
+    )?;
+    let migrations = &MIGRATIONS[..(FEISHU_PROGRESS_PLACEMENT_VERSION - BASELINE) as usize];
+    migrate(&mut db, migrations)?;
+    assert_eq!(version(&db)?, FEISHU_PROGRESS_PLACEMENT_VERSION);
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM issue_group_progress WHERE run_id='pending' AND reply_to='om_original'
+        AND first_attempt=42 AND attempt_thread IS NULL AND provider_thread IS NULL"
+        )?
+        .exists([])?
+    );
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM issue_group_progress WHERE run_id='known' AND provider_id='om_progress'
+        AND first_attempt=43 AND attempt_thread IS NULL AND provider_thread IS NULL"
+        )?
+        .exists([])?
+    );
+    db.execute("UPDATE issue_group_progress SET attempt_thread='',provider_thread='omt_actual' WHERE run_id='known'", [])?;
+    migrate(&mut db, migrations)?;
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM issue_group_progress WHERE run_id='known'
+        AND attempt_thread='' AND provider_thread='omt_actual'"
+        )?
+        .exists([])?
+    );
+    assert!(db.prepare("SELECT 1 FROM main_channel_feishu_references
+        WHERE binding='dm' AND event='om_dm_reply' AND target='om_dm_parent' AND first_seen_ms=42 AND outbound_through=9")?
+        .exists([])?);
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    Ok(())
+}
+
+#[test]
 fn baseline_and_later_steps_commit_together_and_resume_once() -> Result<()> {
     fn add_column(tx: &Transaction<'_>) -> Result<()> {
         tx.execute_batch("ALTER TABLE web_sessions ADD COLUMN label TEXT DEFAULT 'existing'")?;

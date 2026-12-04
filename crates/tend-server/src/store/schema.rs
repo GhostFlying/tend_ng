@@ -21,6 +21,7 @@ const MIGRATIONS: &[Migration] = &[
     super::telegram_topics::migrate,
     super::repo_guidance::migrate,
     super::main_channels::migrate_feishu_references,
+    super::feishu_realtime::migrate_progress_placement,
 ];
 
 fn migrate_group_discussion(tx: &Transaction<'_>) -> Result<()> {

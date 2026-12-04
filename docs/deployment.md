@@ -402,6 +402,8 @@ Agent 修改文件时用同目录临时文件（保留服务所需权限），�
 
 先留可恢复的 SQLite 备份及对应二进制、配置、交付副本。用旧服务的 `tend server upgrade-check <目标协议代>` 预检，目标协议 `N` 是正 `u32` 整数，兼容范围为 `max(1, N−1)` 到 `N`（含两端）。包括离线/退役前收尾在内的不兼容 Runner 会阻塞。目标版本的协议代见 `RUNNER_PROTOCOL`。确认 `allowed` 为真后，保持 Runner 已领取工作继续执行，切换单一 Server 服务到目标版本，让 Server 按程序自动迁移原库。重启后查 API、Runner 注册和积压。不要让旧 Server 打开新版本已迁移的库；版本回退须按快照的恢复范围决策。 [兼容窗口](server-runner.md#server-升级兼容窗口) · [协议常量](../crates/protocol/src/runner.rs)
 
+Server schema 114 随常规启动自动迁移飞书进展记录。它保留升级前未确认的发送及原消息 ID，后续由 Server 在相关会话和话题历史中核实，不要求部署者改配置或应用权限。可对 Server 库执行 `sqlite3 -readonly /srv/tend/server.sqlite 'PRAGMA user_version;'` 核对 schema 版本，并用 `tend issue feishu-group <issue>` 核对原群绑定。
+
 ### Runner 常规同机接替
 
 1. 先确认 Server 支持共享接替预算和退役确认，`tend runner list` 可见前驱在线、`execution_slot_limit` 和 `host_data_policy: 1`。首次接替要求前驱配置里的 `slot_limit` 大于 0，且注册记录里的 `successor` 为 `null`；已有接替则按原 journal 恢复。解出目标 main-build，保留完整 `bin/` 与 40 位提交 `REVISION`，不覆盖前驱二进制。必须在前驱所在 Linux 主机、相同服务用户和 PID 命名空间运行，保持前驱运行。

@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 from chat import server, wait_for
 from fixture_sql import sql
 from issue_chat import free_port, prepare
-from issue_feishu_groups import fixture_process_lifetime, running_runner, setup_provider
+from issue_feishu_groups import fixture_process_lifetime, reply_placement, running_runner, setup_provider
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fixtures"))
 from feishu_event_stream import publish, publish_status
@@ -62,15 +62,17 @@ def run(args, root, fds):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def event(chat, mid, text, *, dm=False, sender="ou_owner", sender_type="user",
-              mention=None, parent=None, ty="text", content=None, queued=True, created=None,
+              mention=None, parent=None, thread=None, ty="text", content=None, queued=True, created=None,
               raw_text=None, extra_mentions=None):
         when = created if created is not None else int(time.time() * 1000)
         with sqlite3.connect(provider) as conn:
             conn.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?,?,'Fixture',?,?,?)",
                          (mid, when, sender_type, sender, raw_text if raw_text is not None else
                           text.replace("@Tend", "@_user_1", 1) if mention else text, parent, chat))
-            if content is not None or mention:
+            if content is not None or mention or thread is not None:
                 fields = {}
+                if thread is not None:
+                    fields.update(thread_id=thread, root_id=parent)
                 if content is not None:
                     fields.update(msg_type=ty, body={"content":json.dumps(content)})
                 if mention:
@@ -80,7 +82,7 @@ def run(args, root, fds):
         payload = {"chat_id":chat,"chat_type":"p2p" if dm else "group","message_id":mid,
                    "message_type":ty,"sender_id":sender,"sender_type":sender_type,
                    "content":text,"create_time":str(when),"reply_to":parent,
-                   "root_id":parent,"thread_id":"omt_fixture" if parent else None,
+                   "root_id":parent,"thread_id":thread,
                    "mentions":[{"id":mention,"key":"@_user_1","name":"Tend"}] if mention else []}
         if queued:
             publish(root, MESSAGE, payload)
@@ -234,9 +236,14 @@ def run(args, root, fds):
             ("RT single",)]
         assert sql(db, "SELECT count(*) FROM tasks WHERE issue_id=?",group["issue_id"]) == [(1,)]
 
+        [(progress,)] = wait_for(lambda: sql(provider, "SELECT id FROM messages WHERE chat=? AND text LIKE '%RT FIRST RT single%'", chat), bool)
+        assert reply_placement(provider, progress) == [("om_single_live", 0, None)]
         wait_for(lambda: sql(provider, "SELECT id FROM reactions WHERE target='om_single_live'"), bool)
         (root / f"{group['issue_id']}-advance").touch()
         (root / f"{group['issue_id']}-finish").touch()
+        wait_for(lambda: sql(db, "SELECT provider_id,attempt_thread,provider_thread,finished FROM issue_group_progress WHERE binding=?", binding),
+                 lambda rows: rows == [(progress, "", "", 1)])
+        assert "RT FINAL RT single" in sql(provider, "SELECT text FROM messages WHERE id=?", progress)[0][0]
 
         counts = root / "group-counts.json"
         generation = sql(db, "SELECT membership_generation FROM issue_group_bindings WHERE id=?", binding)[0][0]
@@ -264,6 +271,21 @@ def run(args, root, fds):
                           WHERE f.provider_id='om_live_card'""") == [("**卡片** Review this card",)]
         assert not sql(db, """SELECT 1 FROM issue_group_reactions r JOIN issue_group_inbox f USING(local_id)
                             WHERE f.provider_id='om_live_literal'""")
+
+        # The flattened event's reply_to and thread_id are distinct. The CLI
+        # mirrors both shapes without changing where the original appeared.
+        topic = "omt_live_original"
+        event(chat, "om_live_topic_root", "Existing topic", thread=topic)
+        group_received("om_live_topic_root")
+        for source, parent, thread in [("om_live_main_quote", "om_single_live", None),
+                                       ("om_live_topic_child", "om_live_topic_root", topic)]:
+            event(chat, source, "Original to quote from the Issue", parent=parent, thread=thread)
+            [(local,)] = group_received(source)
+            assert sql(db, "SELECT parent_id,thread_id FROM issue_group_inbox WHERE local_id=?", local) == [(parent, thread)]
+            sent = cli("issue", "message", "#1", "Quoted with the long connection active", f"quote-{source}", "--reply-to", local)
+            [(receipt,)] = wait_for(lambda: sql(db, "SELECT provider_id FROM issue_group_outbox WHERE source=? AND provider_id IS NOT NULL",
+                                              sent["message_id"]), bool)
+            assert reply_placement(provider, receipt) == [(source, int(thread is not None), thread)]
 
         generation = sql(db, "SELECT membership_generation FROM issue_group_bindings WHERE id=?", binding)[0][0]
         counts.write_text('{"user_count":1}')

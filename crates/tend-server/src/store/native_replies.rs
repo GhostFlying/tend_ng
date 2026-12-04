@@ -155,7 +155,7 @@ pub(super) fn record(db: &Connection, run: &RunObservation) -> Result<()> {
         params![run.event_id, run.run_id, text, user_messages],
     )?;
     if let [parent] = serde_json::from_str::<Vec<String>>(&user_messages)?.as_slice() {
-        super::feishu_groups::thread_work_group_reply(db, &run.event_id, parent)?;
+        super::feishu_groups::quote_work_group_reply(db, &run.event_id, parent, true)?;
     }
     db.execute(
         "INSERT INTO issue_native_replies(run_id,message_id,user_message_ids) VALUES(?1,?2,?3)",
