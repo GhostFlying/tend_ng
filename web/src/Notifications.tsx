@@ -116,6 +116,7 @@ export function Notifications({ mobileIcon }: { mobileIcon?: ReactNode }) {
       <button
         type="button"
         className={mobileIcon ? "phone-item" : "text-button"}
+        aria-label="通知"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
         onPointerDown={() => {
@@ -130,7 +131,7 @@ export function Notifications({ mobileIcon }: { mobileIcon?: ReactNode }) {
         }}
       >
         {mobileIcon}
-        通知
+        <span className="notifications-label">通知</span>
       </button>
       {open && (
         <section
