@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from chat import lose_first_response, server, wait_for
-from fixture_sql import sql
+from fixture_sql import register_full_runner, sql
 from issue_chat import TESTS, free_port
 
 
@@ -41,6 +41,7 @@ def run(binary, cli, root, web_dir=None):
               "evidence": [{"id": "om_synthetic", "text": "fixture-original"}],
               "todos": [{"id": "recover", "text": "Recover this selection", "status": "open", "assignee": "me"}]}
     with server(binary, root, env, **options):
+        register_full_runner(db, ["tend_ng", "lynx"], {"investigation": [], "implementation": ["image_gen"]})
         call("chat", "send", "main", "Hello, Tend.")
         wait_for(lambda: call("chat", "read", "main")["messages"],
                  lambda rows: any(r["text"] == "Hello from the Router." for r in rows))
@@ -124,8 +125,6 @@ def run(binary, cli, root, web_dir=None):
                              [("investigate","核对样例数据的来源并交付调查报告"),("implement","Generate an original illustration for the Tend NG export button."),
                               ("format","把三个阶段整理为 Markdown 列表"),("unused","sibling-only")]])
         sql(db, "UPDATE feishu_board_items SET revision=4,body=? WHERE id=?", json.dumps(source), item)
-        sql(db, """INSERT INTO runners(id,host_id,profile,last_seen)
-            VALUES('catalog','fixture','{"repos":["tend_ng","lynx"]}',0)""")
         failed_turn.unlink()
         args = (group, item, 4)
         for other_args in [(group,item,3,"format"),(group,item,4,"missing"),("oc_other",item,4,"format")]:

@@ -115,15 +115,15 @@ fn admit(db: &Connection, task: &str, issue: &str) -> Result<()> {
     } else {
         // A recorded Issue has no admitted Owner yet. Its first start follows
         // the same live category check as an explicit start from Backlog.
-        let category: String =
-            db.query_row("SELECT category FROM tasks WHERE id=?", [task], |r| {
-                r.get(0)
-            })?;
-        let catalogue = super::super::categories::read(db)?;
-        if let Err(reason) = protocol::check_agent_category(&catalogue, &category, Some(true)) {
+        if let Err(reason) = super::super::runner::validate_task_requirements(db, task) {
+            if !reason.is::<protocol::SelectionError>()
+                && !reason.is::<super::super::categories::Unavailable>()
+            {
+                return Err(reason);
+            }
             db.execute(
                 "UPDATE schedule_occurrences SET reason=? WHERE task_id=?",
-                params![reason, task],
+                params![reason.to_string(), task],
             )?;
             db.execute("UPDATE tasks SET status='failed' WHERE id=?", [task])?;
             return Ok(());

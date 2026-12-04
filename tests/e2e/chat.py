@@ -338,6 +338,8 @@ def main():
                 restarted[-2:], in_flight, "Hold across restart.", "The original turn finished."
             )
 
+            from fixture_sql import register_full_runner
+            register_full_runner(root/"server.sqlite", ["example"], {"issue-router": [], "implementation": ["image_gen"]})
             for text in ("Dispatch from Chat.", "Recover dispatched work."):
                 receipt = seed_archived_input(root, "dispatch", text)
                 dispatched = wait_for(

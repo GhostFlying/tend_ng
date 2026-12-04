@@ -33,7 +33,8 @@ def main():
                 "slot_limit": 1,
                 "repos": [{"id": "example", "path": "example"}],
                 "agents": [
-                    {"id": "coordinator", "category": "issue-router", "revision": "coord-1"},
+                    {"id": "coordinator", "category": "issue-router", "revision": "coord-1",
+                     "capabilities": ["old-unregistered-label"] if runner_id == "matching" else []},
                     {"id": "worker", "category": "review" if args.legacy_review_capability else "implementation",
                      "revision": "worker-1", "capabilities": capabilities},
                 ],
@@ -62,9 +63,10 @@ def main():
         config("backup", ["image_gen"])
         with server(args.server, root, env) as address:
             sync(address, "wrong")
-            sync(address, "matching")
-            with sqlite3.connect(root / "server.sqlite") as ledger:
-                ledger.execute("UPDATE runners SET last_seen=0 WHERE id='matching'")
+            if not args.legacy_review_capability:
+                sync(address, "matching")
+                with sqlite3.connect(root / "server.sqlite") as ledger:
+                    ledger.execute("UPDATE runners SET last_seen=0 WHERE id='matching'")
             receipt = execute(address, args.cli, "chat", "send", "main", "Dispatch from Chat.")
             timeline = wait_for(
                 lambda: execute(address, args.cli, "chat", "read", "main")["messages"],
@@ -80,7 +82,7 @@ def main():
             placement = reserved["placement"]
             assignment = placement["assignment_id"]
             assert placement["runner_id"] == "matching", placement
-            assert placement["agent"]["revision"] == "coord-1", placement
+            assert placement["agent"]["revision"].startswith("coord-1@") and not placement["agent"]["capabilities"], placement
 
             # First delivery enters the durable issued state before the response.
             with lose_first_response(address) as (proxy, posted):
@@ -101,7 +103,11 @@ def main():
             sync(address, "backup")
             assert issue(address)["placement"] == placement
 
-            sync(address, "matching")
+            # Replay the issued assignment with a pre-directory Server's reply shape.
+            def legacy_directory(reply):
+                return {k: v for k, v in reply.items() if k not in ("agent_categories", "agent_capabilities")}
+            with lose_first_response(address, drop_when=lambda _: False, rewrite_reply=legacy_directory) as (proxy, _):
+                sync(proxy, "matching")
             # The Runner owns this receipt before another HTTP request is made.
             with sqlite3.connect(root / "matching.sqlite") as local:
                 rows = local.execute(

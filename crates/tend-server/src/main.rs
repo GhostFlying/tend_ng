@@ -1230,9 +1230,10 @@ fn admin(
         };
     }
     if path == protocol::AGENT_CATEGORIES_PATH && request.method() == &Method::Get {
+        let (categories, capabilities) = store.selection_directory()?;
         return Ok((
             200,
-            json!({"categories": store.agent_categories()?, "capabilities": store.capabilities()?}),
+            json!({"categories": categories, "capabilities": capabilities}),
         ));
     }
     if path == "/api/v1/agent-candidates" {

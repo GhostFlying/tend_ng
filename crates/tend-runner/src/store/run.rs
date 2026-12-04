@@ -380,6 +380,10 @@ impl Store {
     }
 
     pub(crate) fn run_category_choices(&self, id: &str) -> Result<serde_json::Value> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.0,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let choices: String = match self
             .0
             .query_row(
@@ -405,6 +409,7 @@ impl Store {
                 )?
             }
         };
+        tx.commit()?;
         Ok(serde_json::from_str(&choices)?)
     }
 

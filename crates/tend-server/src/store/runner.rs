@@ -10,20 +10,26 @@ use protocol::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 // Registered configurations eligible to take new work, including offline/full Runners.
-fn registered_profiles(db: &Connection) -> Result<Vec<(RunnerProfile, u32)>> {
+fn registered_profiles(
+    db: &Connection,
+    category: Option<&str>,
+) -> Result<Vec<(RunnerProfile, u32)>> {
     let mut q = db.prepare(
         "SELECT r.profile, r.protocol FROM runners r
         WHERE NOT EXISTS (SELECT 1 FROM runner_replacements p WHERE p.predecessor=r.id)
         AND (coalesce(json_extract(r.profile,'$.standby'),0)=0 OR EXISTS (
             SELECT 1 FROM runner_replacements p WHERE p.successor=r.id))
+        AND (?1 IS NULL OR EXISTS (SELECT 1 FROM json_each(r.profile,'$.agents') a WHERE a.value->>'category'=?1))
         ORDER BY r.last_seen DESC, r.id",
     )?;
-    q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
-        .map(|row| {
-            let (raw, version) = row?;
-            Ok((serde_json::from_str(&raw)?, version))
-        })
-        .collect()
+    q.query_map([category], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+    })?
+    .map(|row| {
+        let (raw, version) = row?;
+        Ok((serde_json::from_str(&raw)?, version))
+    })
+    .collect()
 }
 
 struct Requirements<'a> {
@@ -85,7 +91,7 @@ pub(super) fn check_new_work(
         top_level,
         guidance,
     };
-    for (profile, version) in registered_profiles(db)? {
+    for (profile, version) in registered_profiles(db, Some(id))? {
         if pinned_runner.is_none_or(|id| id == profile.runner_id)
             && required
                 .matches(&profile, version)
@@ -106,7 +112,7 @@ pub(super) fn preferred_registered_category<'a>(
     preferred: &[&'a protocol::AgentCategory],
     work: &protocol::DispatchIssue,
 ) -> Result<Option<&'a protocol::AgentCategory>> {
-    let profiles = registered_profiles(db)?;
+    let profiles = registered_profiles(db, None)?;
     Ok(preferred.iter().copied().find(|category| {
         profiles.iter().any(|(profile, _)| {
             profile.supports_category(category, true)
@@ -220,7 +226,7 @@ pub(super) fn validate_task_requirements(db: &Connection, task: &str) -> Result<
     )
 }
 
-// Store one matching execution profile per Host, independently of free slots.
+// Store one matching execution profile per registered Runner, independently of free slots.
 // Host balancing remains a scheduling decision. A later Host can supply the
 // same execution profile, including after same-Host replacement.
 pub(super) fn freeze_task_agents(db: &Connection, task: &str) -> Result<()> {
@@ -254,7 +260,7 @@ pub(super) fn freeze_task_agents(db: &Connection, task: &str) -> Result<()> {
             protocol::can_mount_registered_repo(category.role, &category.id, top_level),
         )?,
     };
-    for (profile, version) in registered_profiles(db)? {
+    for (profile, version) in registered_profiles(db, Some(&category.id))? {
         if pinned_runner
             .as_ref()
             .is_none_or(|id| id == &profile.runner_id)
@@ -264,8 +270,13 @@ pub(super) fn freeze_task_agents(db: &Connection, task: &str) -> Result<()> {
                 .find(|a| named.as_ref().is_none_or(|id| id == &a.id))
         {
             db.execute(
-                "INSERT OR IGNORE INTO task_agent_versions VALUES (?1, ?2, ?3)",
-                params![task, profile.host_id, serde_json::to_string(agent)?],
+                "INSERT OR IGNORE INTO task_agent_versions VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    task,
+                    profile.host_id,
+                    profile.runner_id,
+                    serde_json::to_string(agent)?
+                ],
             )?;
         }
     }
@@ -273,16 +284,21 @@ pub(super) fn freeze_task_agents(db: &Connection, task: &str) -> Result<()> {
 }
 
 // An offline delegation may have already bound a version on its originating Host.
-pub(super) fn freeze_task_agent_for_host(
+pub(super) fn freeze_task_agent_for_runner(
     db: &Connection,
     task: &str,
-    host: &str,
+    profile: &RunnerProfile,
     agent: &protocol::AgentProfile,
 ) -> Result<()> {
     db.execute(
-        "INSERT INTO task_agent_versions VALUES (?1, ?2, ?3)
-         ON CONFLICT(task_id, host_id) DO UPDATE SET agent = excluded.agent",
-        params![task, host, serde_json::to_string(agent)?],
+        "INSERT INTO task_agent_versions VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(task_id, host_id, runner_id) DO UPDATE SET agent = excluded.agent",
+        params![
+            task,
+            profile.host_id,
+            profile.runner_id,
+            serde_json::to_string(agent)?
+        ],
     )?;
     Ok(())
 }
@@ -332,8 +348,13 @@ fn task_agent(
         Some(bound) => Some(bound),
         None => db
             .query_row(
-                "SELECT agent FROM task_agent_versions WHERE task_id=?1 AND host_id=?2",
-                params![dispatch.task_id, profile.host_id],
+                "WITH RECURSIVE origin(id,depth) AS (
+                    VALUES (?3,0) UNION ALL SELECT r.predecessor, o.depth+1 FROM runner_replacements r
+                    JOIN origin o ON r.successor=o.id)
+                 SELECT v.agent FROM task_agent_versions v LEFT JOIN origin o ON o.id=v.runner_id
+                 WHERE v.task_id=?1 AND v.host_id=?2 AND (v.runner_id='' OR o.id IS NOT NULL)
+                 ORDER BY o.depth IS NULL, o.depth LIMIT 1",
+                params![dispatch.task_id, profile.host_id, profile.runner_id],
                 |r| r.get::<_, String>(0),
             )
             .optional()?,
@@ -519,7 +540,7 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
     }
     if let Some((available, agent)) = selected {
         let profile = available.profile;
-        freeze_task_agent_for_host(db, &dispatch.task_id, &profile.host_id, &agent)?;
+        freeze_task_agent_for_runner(db, &dispatch.task_id, &profile, &agent)?;
         let placement = Placement {
             assignment_id: protocol::new_id(),
             runner_id: profile.runner_id,
@@ -679,6 +700,8 @@ impl Store {
     ) -> Result<serde_json::Value> {
         let snapshot = self.db.unchecked_transaction()?;
         let catalogue = categories::read(&snapshot)?;
+        let directory = categories::capabilities(&snapshot)?;
+        protocol::check_capabilities(&directory, &query.required_capabilities)?;
         let category =
             protocol::check_agent_category(&catalogue, &query.category, root_only.then_some(true))
                 .map_err(categories::Unavailable)?;
@@ -687,8 +710,6 @@ impl Store {
             .map(|runner| runner.profile.runner_id)
             .collect();
         let top_level = root_only || !category.delegated;
-        let directory = categories::capabilities(&snapshot)?;
-        protocol::check_capabilities(&directory, &query.required_capabilities)?;
         let guidance = super::repo_guidance::required_for_new(
             &snapshot,
             &query.repo_ids,
@@ -703,17 +724,19 @@ impl Store {
             guidance,
         };
         let mut candidates = Vec::new();
-        for (profile, version) in registered_profiles(&snapshot)? {
-            candidates.extend(
-                required
-                    .matches(&profile, version)
-                    .into_iter()
-                    .map(|agent| AgentCandidate {
-                        runner_id: profile.runner_id.clone(),
-                        available: available.contains(&profile.runner_id),
-                        agent: agent.clone(),
-                    }),
-            );
+        for (profile, version) in registered_profiles(&snapshot, Some(&category.id))? {
+            for agent in required.matches(&profile, version) {
+                let mut agent = agent.clone();
+                // Older Runners may still advertise undeclared labels.
+                agent
+                    .capabilities
+                    .retain(|id| directory.iter().any(|c| c.id == *id));
+                candidates.push(AgentCandidate {
+                    runner_id: profile.runner_id.clone(),
+                    available: available.contains(&profile.runner_id),
+                    agent,
+                });
+            }
         }
         let reason = if candidates.is_empty() {
             Some(

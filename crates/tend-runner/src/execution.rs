@@ -1304,7 +1304,7 @@ impl TurnHandler for Handler<'_> {
             && call.namespace.is_none()
             && self.run.assignment.owns_root()
         {
-            let catalogue = self.store.agent_categories()?;
+            let (catalogue, directory) = self.store.selection_directory()?;
             if call
                 .arguments
                 .as_object()
@@ -1317,7 +1317,7 @@ impl TurnHandler for Handler<'_> {
                 return Ok(ToolOutput {
                     success: true,
                     body: json!({
-                        "runner_id": self.config.runner_id, "categories": categories, "capabilities": self.store.capabilities()?,
+                        "runner_id": self.config.runner_id, "categories": categories, "capabilities": directory,
                     }),
                 });
             }
@@ -1325,7 +1325,6 @@ impl TurnHandler for Handler<'_> {
             let error = if let Ok(query) = query
                 && query.valid()
             {
-                let directory = self.store.capabilities()?;
                 if let Err(reason) =
                     protocol::check_capabilities(&directory, &query.required_capabilities)
                 {

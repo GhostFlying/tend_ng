@@ -16,6 +16,8 @@ fn create(name: &str, rule: &str) -> ScheduleChange {
     }
 }
 fn seed(store: &Store) -> Result<()> {
+    store.register_full_fixture_runner("implementation")?;
+    store.register_full_fixture_runner("issue-router")?;
     store.db.execute_batch(r#"INSERT INTO chat_messages(id,chat_id,text) VALUES ('source','main','Weekday CI');
     INSERT INTO router_inputs(seq,chat_id,message_seq) VALUES (1,'main',1);
     INSERT INTO router_attempts(seq,number,id,thread_id,turn_id) VALUES (1,1,'attempt','thread','turn');
@@ -263,7 +265,18 @@ fn first_admission_checks_live_catalogue_and_other_schedules_keep_advancing() ->
         |r| r.get::<_, bool>(0)
     )?);
     s.db.execute("DELETE FROM agent_category_snapshot", [])?;
+    s.db.execute("UPDATE router_dispatches SET request=json_set(request,'$.required_capabilities',json_array('legacy-label')) WHERE issue_id='ci'", [])?;
     s.release_schedules_at(start + 1000 + 86_400_000)?;
+    let denied = s.schedule_history("ci", "digest", i64::MAX)?;
+    assert_eq!(denied["items"][0]["result"], "failed");
+    assert!(
+        denied["items"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("legacy-label")
+    );
+    s.db.execute("UPDATE router_dispatches SET request=json_remove(request,'$.required_capabilities') WHERE issue_id='ci'", [])?;
+    s.release_schedules_at(start + 1000 + 2 * 86_400_000)?;
     let history = s.schedule_history("ci", "digest", i64::MAX)?;
     assert_eq!(history["items"][0]["result"], "awaiting_assignment");
     assert_ne!(history["items"][0]["task_id"], failed["task_id"]);
