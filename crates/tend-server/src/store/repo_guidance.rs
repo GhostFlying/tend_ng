@@ -1,6 +1,6 @@
 use super::Store;
 use anyhow::{Context, Result};
-use protocol::{AgentCategory, RepoGuidanceDelta, RepoGuidanceEdit};
+use protocol::{RepoGuidanceDelta, RepoGuidanceEdit};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
@@ -23,24 +23,23 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
 pub(super) fn required(
     db: &Connection,
     task: &str,
-    category: &AgentCategory,
-    top_level: bool,
+    repo_ids: &[String],
+    mountable: bool,
 ) -> Result<bool> {
     // A legacy profile omits temporarily unusable registrations. Its mount
     // tool can use those clones immediately after an ordinary repair.
-    let mountable = protocol::can_mount_registered_repo(category.role, &category.id, top_level);
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks t JOIN repo_guidance_snapshots s ON s.id=t.repo_guidance_version
          WHERE t.id=?1 AND (?2 OR EXISTS(
-             SELECT 1 FROM json_each(s.repositories) guide JOIN json_each(t.repo_ids) repo
+             SELECT 1 FROM json_each(s.repositories) guide JOIN json_each(?3) repo
              ON repo.value=guide.key)))",
-        params![task,mountable], |r| r.get(0))?)
+        params![task,mountable,serde_json::to_string(repo_ids)?], |r| r.get(0))?)
 }
 
 pub(super) fn needed_for_replacement(db: &Connection, old: &str) -> Result<bool> {
     let categories = super::categories::read(db)?;
     let mut tasks = db.prepare(
-        "SELECT t.id,t.category,i.parent_issue_id IS NULL FROM tasks t JOIN issues i ON i.id=t.issue_id
+        "SELECT t.id,t.category,i.parent_issue_id IS NULL,t.repo_ids FROM tasks t JOIN issues i ON i.id=t.issue_id
          LEFT JOIN handoff_roots h ON h.root_id=coalesce(i.parent_issue_id,i.id)
          LEFT JOIN runner_assignments a ON a.id=t.current_assignment
          WHERE t.repo_guidance_version IS NOT NULL AND t.status NOT IN ('completed','failed','cancelled')
@@ -51,9 +50,16 @@ pub(super) fn needed_for_replacement(db: &Connection, old: &str) -> Result<bool>
     while let Some(row) = rows.next()? {
         let task: String = row.get(0)?;
         let category: String = row.get(1)?;
-        if let Some(category) = categories.iter().find(|c| c.id == category)
-            && required(db, &task, category, row.get(2)?)?
-        {
+        let Some(category) = categories.iter().find(|c| c.id == category) else {
+            continue;
+        };
+        let repo_ids = match super::tend_review::binding(db, &task)? {
+            Some(review) => super::tend_review::work_for_round(db, &review)?.repo_ids,
+            None => serde_json::from_str(&row.get::<_, String>(3)?)?,
+        };
+        let mountable =
+            protocol::can_mount_registered_repo(category.role, &category.id, row.get(2)?);
+        if required(db, &task, &repo_ids, mountable)? {
             return Ok(true);
         }
     }

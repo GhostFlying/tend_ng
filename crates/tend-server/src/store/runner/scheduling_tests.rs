@@ -844,14 +844,10 @@ fn legacy_runner_with_unusable_registrations_cannot_drop_guidance() -> Result<()
     let waiting = top_level(&mut store, "guided", &work())?;
     assert!(waiting.placement.is_none());
     // A fixed-repo child with no matching entry remains compatible.
-    let leaf = categories::read(&store.db)?
-        .into_iter()
-        .find(|c| c.id == "implementation")
-        .unwrap();
     assert!(!super::super::repo_guidance::required(
         &store.db,
         &waiting.task_id,
-        &leaf,
+        &["other".into()],
         false
     )?);
     profile.repos.push("absent".into());
@@ -924,6 +920,38 @@ fn replacement_checks_pinned_guidance_before_draining() -> Result<()> {
     assert_eq!(placement(&store, &task)?.as_deref(), Some("predecessor"));
     next.repo_guidance = true;
     announce(&mut store, next.clone(), 2)?;
+    assert!(
+        store
+            .replace_runner(&old.runner_id, &next.runner_id, None)?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_replacement_can_move_a_tree_with_already_waiting_guidance() -> Result<()> {
+    let mut store = fixture(Path::new(":memory:"))?;
+    let mut old = runner("predecessor", 3, 3);
+    old.workspace_root = Some("/shared-workspace".into());
+    let mut next = old.clone();
+    next.runner_id = "successor".into();
+    next.standby = true;
+    announce(&mut store, old.clone(), 2)?;
+    announce(&mut store, next.clone(), 2)?;
+    store.db.execute(
+        "INSERT INTO repo_guidance_snapshots(id,repositories) VALUES ('original',?1)",
+        [r#"{"repo":"fixture"}"#],
+    )?;
+    let waiting = top_level(&mut store, "waiting", &work())?;
+    assert!(waiting.placement.is_none());
+    store.db.execute(
+        "UPDATE tasks SET pinned_runner_id=?2 WHERE id=?1",
+        params![waiting.task_id, old.runner_id],
+    )?;
+    assert!(super::super::repo_guidance::needed_for_replacement(
+        &store.db,
+        &old.runner_id
+    )?);
     assert!(
         store
             .replace_runner(&old.runner_id, &next.runner_id, None)?

@@ -152,7 +152,7 @@ jobs:
           python3 -B tests/e2e/runner_upgrade.py "$bundle" --trailing-dot-db
       - name: Check native author continuity and fresh explicit reviews across Runner replacement
         run: |
-          for scenario in artifact-replacement replacement replacement-queued; do
+          for scenario in guidance artifact-replacement replacement replacement-queued; do
             python3 -B tests/e2e/review_transition.py target/release/tend-server target/release/tend target/release/tend-runner --scenario "$scenario"
           done
       - name: Check Issue token usage and Runner replay

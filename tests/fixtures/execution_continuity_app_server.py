@@ -13,7 +13,7 @@ import uuid
 root = Path(sys.argv[1])
 mode = sys.argv[2]
 fallback = mode in {"fallback", "workspace-missing", "workspace-replaced"}
-two_rounds = mode in {"resume", "review-missing", "review-unknown", "replacement"}
+two_rounds = mode in {"guidance", "resume", "review-missing", "review-unknown", "replacement"}
 artifact_handoff = mode == "artifact-replacement"
 defense_review = (Path(__file__).resolve().parents[2] / "docs/roles/defense-review.md").read_text().strip()
 candidate_text = "Initial candidate\n" * (4096 if artifact_handoff else 1)
@@ -169,6 +169,8 @@ elif model == "fixture-reviewer":
     assert binding["author_task_id"] == author["task_id"]
     assert binding["author_issue_id"] == author["issue_id"]
     suffix = 2 if binding["scope"] == "Verify the revised guide" else 1
+    if mode == "guidance":
+        assert assignment.get("owner_repo_guidance") == (None if suffix == 1 else {"example": "Synthetic review note"})
     author_cwd = Path((root / "author-cwd").read_text())
     assert Path.cwd() == author_cwd
     assert binding["author_workspace"] == f"{author_cwd.parent.name}/{author_cwd.name}"
@@ -195,9 +197,9 @@ elif model == "fixture-reviewer":
             assert previous["kind"] == "review_finished" and previous["child_task_id"] == assignment["task_id"]
             assert previous["review"]["scope"] == "Guide example"
             assert previous["result"]["evidence"] == "Line one should include an example."
-        else:
+        elif mode != "guidance":
             assert reused
-    if not fallback:
+    if not fallback and (mode != "guidance" or suffix == 2):
         assert Path("repos/example/guide.txt").is_file()
         checkout = ["git", "-C", "repos/example"]
         sha = assignment["work"]["base_refs"]["example"]
@@ -237,12 +239,13 @@ elif not inputs:
     file = tool("tend_submit_artifact", {"path": str(guide)}, "file")
     if artifact_handoff:
         guide.write_text(workspace_text)
-    if mode == "drift":
-        assert Path(os.environ["CODEX_HOME"]) == root / "author-codex-old"
+    if mode in {"drift", "guidance"}:
+        if mode == "drift":
+            assert Path(os.environ["CODEX_HOME"]) == root / "author-codex-old"
         (root / "author-before-review").touch()
         gate("submit-review")
     args = {"candidate": f"artifact:{file['operation_id']}", "scope": "Guide example"}
-    if not fallback:
+    if not fallback and mode != "guidance":
         args["base_refs"] = {"example": (root / "base").read_text()}
     save("request-1", tool("tend_request_review", args, "review"))
     if not fallback:

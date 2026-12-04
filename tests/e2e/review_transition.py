@@ -20,7 +20,7 @@ FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/execution_continuity_a
 
 
 @contextmanager
-def hold_rereview(address):
+def hold_rereview(address, legacy_until=None):
     intercepted, release = Event(), Event()
 
     class Proxy(BaseHTTPRequestHandler):
@@ -30,10 +30,14 @@ def hold_rereview(address):
         def forward(self):
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             request = json.loads(raw) if self.command == "POST" else {}
+            if legacy_until is not None and not legacy_until.is_set() and "profile" in request:
+                request["profile"].pop("repo_guidance", None)
+                request.pop("repo_guidance_cursors", None)
+                raw = json.dumps(request)
             records = request.get("records", [])
             round_index = next((i for i, record in enumerate(records)
                                 if record.get("data", {}).get("action", {}).get("rereview")), None)
-            if round_index is not None and not intercepted.is_set():
+            if legacy_until is None and round_index is not None and not intercepted.is_set():
                 # Runner can batch the previous Reviewer's stop and this
                 # request. Commit the prefix, then replay the intact sync.
                 status, payload = self.exchange(json.dumps({**request, "records": records[:round_index]}))
@@ -148,7 +152,44 @@ def exercise(args, root):
         wait_for(lambda: local("runner", ids[0]), lambda rows: rows == [("queued",)])
         return ids
 
+    if args.scenario == "guidance":
+        env["TEND_AGENT_CONFIG_RELOAD_SECONDS"] = "1"
     with server(args.server, root, env, listen=address):
+        if args.scenario == "guidance":
+            upgraded = Event()
+            with hold_rereview(address, legacy_until=upgraded) as (proxy, _, _), runner(path, "runner", proxy, "guidance"):
+                cli("chat", "send", "main", "Dispatch from Chat.")
+                gate("author-before-review")
+                (root / "server.repo-guidance.json").write_text(json.dumps({
+                    "repositories": {"example": "Synthetic review note", "other": "Unrelated fixture"},
+                }))
+                [(version,)] = wait_for(lambda: sql("server", "SELECT id FROM repo_guidance_snapshots"), bool)
+                mark("submit-review")
+                gate("author-continued-1")
+                mark("allow-author-stop-1")
+                gate("review-running-1")
+                review = json.loads((root / "request-1").read_text())["action"]["task_id"]
+                assert sql("server", "SELECT repo_guidance_version FROM tasks WHERE id=?", review) == [(version,)]
+                mark("deliver-review-1")
+                gate("result-1")
+                mark("allow-review-stop-1")
+                gate("author-continued-2")
+                wait_for(lambda: sql("server", "SELECT status,current_assignment FROM tasks WHERE id=?", review),
+                         lambda rows: rows == [("awaiting_assignment", None)])
+                mark("allow-author-stop-2")
+                assert len(runs("runner", review)) == 1
+                upgraded.set()
+                gate("review-running-2")
+                mark("deliver-review-2")
+                gate("result-2")
+                mark("allow-review-stop-2")
+                wait_for(lambda: sql("server", "SELECT status FROM tasks WHERE id=?", review),
+                         lambda rows: rows == [("completed",)])
+                assert sql("server", "SELECT json_extract(contract,'$.repo_guidance_version') FROM runner_assignments "
+                                     "WHERE task_id=? ORDER BY rowid", review) == [(None,), (version,)]
+            print("PASS artifact-only review on a legacy profile and guided Git re-review after upgrade")
+            return
+
         if args.scenario.startswith("cancel"):
             with hold_rereview(address) as (proxy, intercepted, release), runner(path, "runner", proxy, "resume"):
                 author, reviewer, _, parent_issue = first_result()
@@ -300,7 +341,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for binary in ("server", "cli", "runner"):
         parser.add_argument(binary, type=lambda value: Path(value).resolve())
-    parser.add_argument("--scenario", choices=("cancel", "cancel-reopen", "replacement", "replacement-queued", "artifact-replacement"), required=True)
+    parser.add_argument("--scenario", choices=("guidance", "cancel", "cancel-reopen", "replacement", "replacement-queued", "artifact-replacement"), required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tend-review-transition-") as directory:
         root = Path(directory)

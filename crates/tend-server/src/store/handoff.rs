@@ -455,7 +455,7 @@ impl Store {
         if new_protocol < old_protocol
             || predecessor.cq_watches && !successor.cq_watches
             || predecessor.timer_waits && !successor.timer_waits
-            || (!successor.repo_guidance && super::repo_guidance::needed_for_replacement(&tx,old)?)
+            || (predecessor.repo_guidance && !successor.repo_guidance && super::repo_guidance::needed_for_replacement(&tx,old)?)
             || predecessor.host_id != successor.host_id
             || !workspace.is_some_and(|path| Path::new(path).is_absolute())
             || workspace != successor.workspace_root.as_deref()

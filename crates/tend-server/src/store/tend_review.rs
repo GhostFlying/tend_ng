@@ -163,7 +163,8 @@ pub(super) fn request_again(
     let prior = db
         .query_row(
             "SELECT a.runner_id, json_extract(a.contract, '$.placement.agent.id'),
-                json_extract(a.contract, '$.review.author_workspace') IS NOT NULL
+                json_extract(a.contract, '$.review.author_workspace') IS NOT NULL,
+                json_extract(a.contract, '$.repo_guidance_version') IS NOT NULL
          FROM tasks t JOIN runner_assignments a ON a.id = t.current_assignment
          WHERE t.id = ?1 AND t.status IN ('completed','failed') AND a.state = 'accepted'
            AND NOT EXISTS(SELECT 1 FROM task_controls c WHERE c.assignment_id = t.current_assignment
@@ -174,11 +175,13 @@ pub(super) fn request_again(
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             },
         )
         .optional()?;
-    let Some((previous_runner, owner, shared_workspace)) = prior.filter(|_| runner.shared_reviews)
+    let Some((previous_runner, owner, shared_workspace, has_guidance_pin)) =
+        prior.filter(|_| runner.shared_reviews)
     else {
         return not_run(
             db,
@@ -187,7 +190,10 @@ pub(super) fn request_again(
             "The original Review Task has not stopped or is not eligible to re-review.",
         );
     };
-    let reuse = previous_runner == runner.runner_id && shared_workspace;
+    let reuse = previous_runner == runner.runner_id
+        && shared_workspace
+        && ((runner.repo_guidance && has_guidance_pin)
+            || !super::repo_guidance::required(db, task, &work.repo_ids, false)?);
     if reuse {
         db.execute("UPDATE tasks SET status = 'waiting' WHERE id = ?1", [task])?;
     } else {
