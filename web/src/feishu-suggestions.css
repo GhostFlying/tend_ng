@@ -79,6 +79,9 @@
   position: fixed;
   inset: 68px auto auto var(--sidebar-width);
 }
+.app[data-feishu="true"] .fs-rail-notice .notifications a {
+  justify-content: start;
+}
 
 .fs-page {
   display: flex;
@@ -594,7 +597,8 @@
   .app[data-feishu="true"] .sidebar > nav {
     padding: 12px;
   }
-  .app[data-feishu="true"] .sidebar nav a,
+  .app[data-feishu="true"] .sidebar nav > a,
+  .app[data-feishu="true"] .sidebar .board-nav-row > a,
   .app[data-feishu="true"] .sidebar .resource-nav a {
     height: 40px;
     padding: 0;

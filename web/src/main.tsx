@@ -167,7 +167,11 @@ function App() {
   const feishu = path === "/feishu-suggestions";
   const maintenance = path === "/maintenance-suggestions";
   const feishuLink = (
-    <a href="/feishu-suggestions" aria-current={feishu ? "page" : undefined}>
+    <a
+      href="/feishu-suggestions"
+      aria-label="飞书建议"
+      aria-current={feishu ? "page" : undefined}
+    >
       <NavIcon name="feishu" />
       <span>飞书建议</span>
     </a>
@@ -296,6 +300,7 @@ function App() {
             )}
             <a
               href="/maintenance-suggestions"
+              aria-label="维护建议"
               aria-current={maintenance ? "page" : undefined}
             >
               <NavIcon name="maintenance" />
