@@ -20,10 +20,10 @@ def run(args, root, pass_fds, *, rereview=False):
     prepare(root, free_port())
     env, provider, groups = setup_provider(root, address)
     groups.write_text(json.dumps({**json.loads(groups.read_text()), "app_id": "cli_group",
-        "intake": {"bot_open_id": "ou_tend", "verification_token": "fixture-token"}}))
+        "intake": {"mode":"webhook", "bot_open_id": "ou_tend", "verification_token": "fixture-token"}}))
     channels = root / "channels.json"
     channels.write_text(json.dumps({"feishu":{"cli":str(root / "fixture-lark"), "profile":"fixture-user",
-        "app_id":"cli_group","owner_open_id":"ou_owner","chat_id":"oc_main"}}))
+        "app_id":"cli_group","owner_open_id":"ou_owner","chat_id":"oc_main","event_mode":"poll"}}))
     (root / "realtime-group-mode").touch()
     db = root / "server.sqlite"
     with sqlite3.connect(provider) as conn:

@@ -19,6 +19,7 @@ use std::{
 };
 
 mod diagnostics;
+pub(crate) mod event_consumer;
 use diagnostics::Stderr;
 
 pub(crate) const MODE: &str = "--internal-feishu-provider";
@@ -42,13 +43,7 @@ pub(super) fn supervisor_command(
     limit: Duration,
     grace: Duration,
 ) -> io::Result<Command> {
-    // On Linux, use the running image even if its installed path was replaced.
-    let current = if cfg!(target_os = "linux") {
-        PathBuf::from("/proc/self/exe")
-    } else {
-        env::current_exe()?
-    };
-    let mut command = Command::new(current);
+    let mut command = Command::new(running_image()?);
     command
         .args([
             MODE,
@@ -65,7 +60,16 @@ pub(super) fn supervisor_command(
     Ok(command)
 }
 
-fn cli_program(configured: &Path) -> io::Result<PathBuf> {
+fn running_image() -> io::Result<PathBuf> {
+    // Use the running image even if its installed path was replaced.
+    if cfg!(target_os = "linux") {
+        Ok(PathBuf::from("/proc/self/exe"))
+    } else {
+        env::current_exe()
+    }
+}
+
+pub(super) fn cli_program(configured: &Path) -> io::Result<PathBuf> {
     let path = if configured.components().count() == 1 && configured.is_relative() {
         let path = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
         env::split_paths(&path)

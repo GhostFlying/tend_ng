@@ -330,20 +330,51 @@ impl Reader {
         let Some(app) = id_field(&identity, "appId", "cli_") else {
             return GroupBot::default();
         };
-        let open_id = self
-            .group_bot_api("GET", "/open-apis/bot/v3/info", None, None, false)
-            .ok()
-            .and_then(|data| {
-                // The native endpoint returns a top-level bot object. The
-                // CLI unwraps it into data when it is the only payload key.
-                id_field(&data["bot"], "open_id", "ou_")
-                    .or_else(|| id_field(&data, "open_id", "ou_"))
-                    .map(str::to_owned)
-            });
         GroupBot {
             app_id: Some(app.to_owned()),
-            open_id,
+            open_id: self.group_bot_open_id().ok().flatten(),
         }
+    }
+
+    pub(super) fn group_bot_open_id(&self) -> Result<Option<String>> {
+        let data = self.group_bot_api("GET", "/open-apis/bot/v3/info", None, None, false)?;
+        // Older CLIs omit this field. A failed request is not evidence that
+        // the field is absent and must not activate the configured fallback.
+        let value = data["bot"].get("open_id").or_else(|| data.get("open_id"));
+        value
+            .filter(|id| !id.is_null())
+            .map(|id| {
+                id.as_str()
+                    .filter(|id| provider_id(id, "ou_"))
+                    .map(str::to_owned)
+                    .context("invalid Feishu Bot Info identity")
+            })
+            .transpose()
+    }
+
+    pub(super) fn group_message_original(
+        &self,
+        chat: &str,
+        id: &str,
+        sender: &str,
+    ) -> Result<Value> {
+        let data = self.group_bot_api(
+            "GET",
+            &format!("/open-apis/im/v1/messages/{id}"),
+            None,
+            None,
+            false,
+        )?;
+        let raw = data["items"].get(0).unwrap_or(&data);
+        ensure!(
+            raw["message_id"] == id
+                && raw["chat_id"] == chat
+                && raw["sender"]["id"] == sender
+                && raw["sender"]["sender_type"] == "user"
+                && raw["deleted"] != true,
+            "unexpected Feishu message original"
+        );
+        Ok(raw.clone())
     }
 
     pub(super) fn group_messages(

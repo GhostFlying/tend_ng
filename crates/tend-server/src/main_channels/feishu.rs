@@ -1,14 +1,15 @@
 //! A private bot conversation is a second view of main. Unlike an Issue group,
 //! only its bound human can supply Router input, and messages are never batched.
 use super::{Incoming, IncomingKind, Outgoing, Part, Provider};
-use crate::feishu::{page_rows, provider_process, request_key, visible_message_text};
+use crate::feishu::{event_hub, page_rows, provider_process, request_key, visible_message_text};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 mod media;
@@ -25,6 +26,16 @@ pub(super) struct Config {
     app_id: String,
     owner_open_id: String,
     chat_id: String,
+    #[serde(default)]
+    event_mode: EventMode,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EventMode {
+    #[default]
+    LongConnection,
+    Poll,
 }
 
 fn default_cli() -> PathBuf {
@@ -35,25 +46,42 @@ fn is_id(id: &str, prefix: &str) -> bool {
     id.len() > prefix.len() && id.starts_with(prefix) && protocol::valid_id(id)
 }
 
-pub(super) fn connect(config: Config) -> Result<Box<dyn Provider>> {
+pub(super) fn connect(
+    config: Config,
+    events: &mut event_hub::Hub,
+) -> Result<(Box<dyn Provider>, Arc<event_hub::Inbox>)> {
     ensure!(
         is_id(&config.app_id, "cli_")
             && is_id(&config.owner_open_id, "ou_")
             && is_id(&config.chat_id, "oc_"),
         "Feishu requires the bot app, owner open ID and P2P chat ID"
     );
-    Ok(Box::new(Feishu {
-        config,
-        verified: false,
-        next_poll: Instant::now(),
-    }))
+    let inbox = Arc::new(event_hub::Inbox::default());
+    if matches!(config.event_mode, EventMode::LongConnection) {
+        events.main(
+            &config.cli,
+            config.profile.as_deref(),
+            &config.app_id,
+            &config.chat_id,
+            &config.owner_open_id,
+            inbox.clone(),
+        );
+    }
+    Ok((
+        Box::new(Feishu {
+            config,
+            verified: false,
+            generation: None,
+        }),
+        inbox,
+    ))
 }
 
 #[derive(Clone)]
 struct Feishu {
     config: Config,
     verified: bool,
-    next_poll: Instant,
+    generation: Option<u64>,
 }
 
 impl Feishu {
@@ -144,34 +172,11 @@ impl Feishu {
             .map(str::to_owned);
         let ty = raw["msg_type"].as_str().unwrap_or_default();
         let text = visible_message_text(raw).unwrap_or_default();
-        if ty == "text"
-            && let Some(prompt) = crate::store::feishu_realtime::new_prompt(&text)
-        {
-            return Ok(IncomingKind::NewIssueGroup {
-                prompt: prompt.into(),
-            });
-        }
-        if ty == "text" && text.split_whitespace().next() == Some("/approve") {
-            let mut args = text.split_whitespace().skip(1);
-            let version = args
-                .next()
-                .and_then(|s| s.strip_prefix('v'))
-                .and_then(|n| n.parse::<u32>().ok())
-                .filter(|n| *n > 0);
-            if let (Some(provider_message_id), Some(version), None) = (parent, version, args.next())
-            {
-                return Ok(IncomingKind::Approve {
-                    provider_message_id,
-                    version,
-                });
-            }
-            return Ok(IncomingKind::Unsupported {
-                reason: "请引用待批准消息，按显示的版本回复 /approve vN。".into(),
-                quote_original: false,
-            });
+        if ty == "text" {
+            return Ok(Self::text_input(text, parent));
         }
         match ty {
-            "text" | "post" | "image" | "file" => {
+            "post" | "image" | "file" => {
                 let files = match self.incoming_files(raw, id) {
                     Ok(files) => files,
                     Err(err) if err.is::<super::DeliveryUnsupported>() => {
@@ -193,13 +198,58 @@ impl Feishu {
             }
             _ => (),
         }
-        Ok(IncomingKind::Unsupported {
-            reason: "飞书主会话支持文字、图片和文件。".into(),
-            quote_original: false,
-        })
+        Ok(Self::unsupported())
     }
 
-    fn scan(&self, cursor: &str, now_ms: i64) -> Result<Vec<Incoming>> {
+    fn unsupported() -> IncomingKind {
+        IncomingKind::Unsupported {
+            reason: "飞书主会话支持文字、图片和文件。".into(),
+            quote_original: false,
+        }
+    }
+
+    fn text_input(text: String, parent: Option<String>) -> IncomingKind {
+        if let Some(prompt) = crate::store::feishu_realtime::new_prompt(&text) {
+            return IncomingKind::NewIssueGroup {
+                prompt: prompt.into(),
+            };
+        }
+        if text.split_whitespace().next() == Some("/approve") {
+            let mut args = text.split_whitespace().skip(1);
+            let version = args
+                .next()
+                .and_then(|s| s.strip_prefix('v'))
+                .and_then(|n| n.parse::<u32>().ok())
+                .filter(|n| *n > 0);
+            if let (Some(provider_message_id), Some(version), None) = (parent, version, args.next())
+            {
+                return IncomingKind::Approve {
+                    provider_message_id,
+                    version,
+                };
+            }
+            return IncomingKind::Unsupported {
+                reason: "请引用待批准消息，按显示的版本回复 /approve vN。".into(),
+                quote_original: false,
+            };
+        }
+        if text.trim().is_empty() {
+            return Self::unsupported();
+        }
+        IncomingKind::Message {
+            text,
+            reply_to: parent,
+            individual_reaction: true,
+            files: Vec::new(),
+        }
+    }
+
+    fn scan(
+        &self,
+        cursor: &str,
+        now_ms: i64,
+        received: &dyn Fn(&str) -> Result<bool>,
+    ) -> Result<Vec<Incoming>> {
         let mut window = Window::from_cursor(cursor, now_ms)?;
         if window.end <= window.start {
             return Ok(Vec::new());
@@ -237,6 +287,9 @@ impl Feishu {
                 .as_str()
                 .filter(|id| is_id(id, "om_"))
                 .context("Feishu message missing ID")?;
+            if received(id)? {
+                continue;
+            }
             let kind = self.user_input(raw, id)?;
             if !matches!(kind, IncomingKind::Ignore) {
                 incoming.push(Incoming {
@@ -438,18 +491,63 @@ impl Provider for Feishu {
             self.config.app_id, self.config.chat_id, self.config.owner_open_id
         )
     }
-    fn receive(&mut self, cursor: Option<&str>) -> Result<Vec<Incoming>> {
-        if Instant::now() < self.next_poll {
-            return Ok(vec![]);
-        }
-        self.next_poll = Instant::now() + Duration::from_secs(5);
+    fn receive(
+        &mut self,
+        cursor: Option<&str>,
+        received: &dyn Fn(&str) -> Result<bool>,
+    ) -> Result<Vec<Incoming>> {
         self.verify()?;
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
         match cursor {
-            Some(cur) => self.scan(cur, now_ms),
+            Some(cur) => self.scan(cur, now_ms, received),
             None => Ok(vec![checkpoint(now_ms.to_string())]),
         }
     }
+    fn invalidate_intake_identity(&mut self) {
+        self.verified = false;
+        self.generation = None;
+    }
+
+    fn receive_live(&mut self, live: &event_hub::LiveMessage, id: &str) -> Result<Incoming> {
+        if self.generation != Some(live.generation.serial) {
+            self.verified = false;
+            self.config.cli = live.generation.program().into();
+            self.verify()?;
+            self.generation = Some(live.generation.serial);
+        }
+        let event = &live.event;
+        let plain = event["message_type"] == "text"
+            && event["mentions"].as_array().is_none_or(Vec::is_empty)
+            && !event["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("@_user_");
+        let kind = if plain {
+            let text = event["content"]
+                .as_str()
+                .context("Feishu event missing text")?;
+            let parent = event["reply_to"]
+                .as_str()
+                .filter(|id| is_id(id, "om_"))
+                .map(str::to_owned);
+            Self::text_input(text.into(), parent)
+        } else {
+            let data = self.json(
+                &["api", "GET", &format!("{HISTORY}/{id}"), "--as", "bot"],
+                None,
+            )?;
+            let raw = data["items"].get(0).unwrap_or(&data);
+            ensure!(raw["message_id"] == id, "missing Feishu message detail");
+            self.user_input(raw, id)?
+        };
+        Ok(Incoming {
+            event_id: id.into(),
+            message_id: id.into(),
+            cursor: String::new(),
+            kind,
+        })
+    }
+
     fn send(&mut self, out: &Outgoing) -> Result<Vec<String>> {
         self.verify()?;
         let (ty, content) = match &out.part {
@@ -525,9 +623,10 @@ mod tests {
                 app_id: "cli_app".into(),
                 owner_open_id: "ou_owner".into(),
                 chat_id: "oc_main".into(),
+                event_mode: EventMode::default(),
             },
             verified: true,
-            next_poll: Instant::now(),
+            generation: None,
         }
     }
     fn row(text: &str) -> Value {
