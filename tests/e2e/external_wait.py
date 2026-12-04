@@ -62,6 +62,7 @@ def main():
             ], env=env)
             successor = None
             try:
+                wait_for(lambda: cli("runner", "list"), bool)
                 cli("chat", "send", "main", "Dispatch from Chat.")
                 wait_for(lambda: (root / "wait-registration.json").exists(), bool)
                 work = json.loads((root / "delegation.json").read_text())["action"]

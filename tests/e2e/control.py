@@ -34,6 +34,7 @@ def main():
                 "--app-server", sys.executable, TESTS / "fixtures/control_app_server.py", root,
             ], env=env)
             try:
+                wait_for(lambda: cli("runner", "list"), bool)
                 cli("chat", "send", "main", "Dispatch from Chat.")
                 message = wait_for(lambda: cli("chat", "read", "main")["messages"][0],
                                    lambda message: message.get("issue_ids"))

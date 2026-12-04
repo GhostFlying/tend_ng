@@ -139,6 +139,7 @@ def test_tree(args):
         native = TESTS / "fixtures/token_usage_app_server.py"
         with runner_process([*command, "--app-server", sys.executable, native, root], env, root):
             with server(args.server, root, env, listen=address):
+                wait_for(lambda: cli("runner", "list"), bool)
                 cli("chat", "send", "main", "Dispatch from Chat.")
                 timeline = wait_for(lambda: cli("chat", "read", "main")["messages"],
                                     lambda rows: rows and rows[0]["router_state"] == "completed")
@@ -342,6 +343,7 @@ def test_stop(args):
         command = [args.runner, "--config", root / "runner.json", "--db", root / "runner.sqlite",
                    "--app-server", sys.executable, native, root, "stop"]
         with server(args.server, root, env, listen=address), runner_process(command, env, root):
+            wait_for(lambda: cli("runner", "list"), bool)
             cli("chat", "send", "main", "Dispatch from Chat.")
             timeline = wait_for(lambda: cli("chat", "read", "main")["messages"],
                                 lambda rows: rows and rows[0]["router_state"] == "completed")

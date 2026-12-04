@@ -128,6 +128,7 @@ def exercise(args, root):
                 process.wait(timeout=6)
 
     def first_result():
+        wait_for(lambda: cli("runner", "list"), bool)
         cli("chat", "send", "main", "Dispatch from Chat.")
         gate("author-continued-1")
         [ids] = wait_for(lambda: sql(
@@ -158,6 +159,7 @@ def exercise(args, root):
         if args.scenario == "guidance":
             upgraded = Event()
             with hold_rereview(address, legacy_until=upgraded) as (proxy, _, _), runner(path, "runner", proxy, "guidance"):
+                wait_for(lambda: cli("runner", "list"), bool)
                 cli("chat", "send", "main", "Dispatch from Chat.")
                 gate("author-before-review")
                 (root / "server.repo-guidance.json").write_text(json.dumps({
@@ -220,6 +222,7 @@ def exercise(args, root):
 
         if args.scenario == "artifact-replacement":
             with runner(path, "runner", address, args.scenario) as predecessor:
+                wait_for(lambda: cli("runner", "list"), bool)
                 cli("chat", "send", "main", "Dispatch from Chat.")
                 gate("author-continued-1")
                 request = json.loads((root / "request-1").read_text())
