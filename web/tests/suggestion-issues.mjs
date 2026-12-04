@@ -64,9 +64,13 @@ try {
       continue;
     }
     await page.goto(base + "/issues");
-    await nav
-      .getByRole("button", { name: "新建 Issue", exact: true })
-      .waitFor();
+    const create = { name: "新建 Issue", exact: true };
+    await page.locator(".header").getByRole("button", create).waitFor();
+    if (device === "desktop") {
+      await nav.getByRole("button", create).waitFor();
+    } else {
+      assert.equal(await nav.getByRole("button", create).count(), 0);
+    }
     assert.equal(await page.locator('nav a[href="/discussions"]').count(), 0);
     if (source === "feishu") {
       await page

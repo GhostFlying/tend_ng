@@ -249,7 +249,8 @@ try {
         ),
         true,
       );
-      const focusStyle = await more.evaluate((node) => {
+      const focusStyle = await more.evaluate(async (node) => {
+        await Promise.all(node.getAnimations().map(({ finished }) => finished));
         const style = globalThis.getComputedStyle(node);
         return {
           background: style.backgroundColor,

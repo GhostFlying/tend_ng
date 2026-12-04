@@ -268,23 +268,25 @@ function App() {
               <span>主对话</span>
             </a>
             {feishu && feishuLink}
-            <a
-              href="/issues"
-              aria-current={board || issue ? "page" : undefined}
-              aria-label="看板"
-            >
-              <NavIcon name="board" />
-              <span>看板</span>
-            </a>
-            <button
-              type="button"
-              className="create-issue-nav"
-              onClick={() => setCreatingIssue(true)}
-              aria-label="新建 Issue"
-            >
-              <NavIcon name="plus" />
-              <span>新建 Issue</span>
-            </button>
+            <div className="board-nav-row">
+              <a
+                href="/issues"
+                aria-current={board || issue ? "page" : undefined}
+                aria-label="看板"
+              >
+                <NavIcon name="board" />
+                <span>看板</span>
+              </a>
+              <button
+                type="button"
+                className="board-nav-create"
+                aria-label="新建 Issue"
+                title="新建 Issue"
+                onClick={() => setCreatingIssue(true)}
+              >
+                <NavIcon name="plus" />
+              </button>
+            </div>
 
             {!feishu && feishuLink}
             {feishu && (
@@ -358,7 +360,7 @@ function App() {
             {connected && board && (
               <button
                 type="button"
-                className="primary create-issue-entry"
+                className="create-issue-entry"
                 onClick={() => setCreatingIssue(true)}
               >
                 <NavIcon name="plus" /> 新建 Issue
@@ -470,7 +472,6 @@ function App() {
             board={board || !!issue}
             feishu={feishu}
             maintenance={maintenance}
-            onCreateIssue={() => setCreatingIssue(true)}
           />
         )}
       </div>

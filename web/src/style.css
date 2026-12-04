@@ -162,6 +162,30 @@ a {
   flex: none;
 }
 
+.board-nav-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 4px;
+  align-items: center;
+}
+
+.board-nav-create {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+}
+
+.board-nav-create:is(:hover, :focus-visible) {
+  background: var(--active);
+  color: var(--label);
+}
+
 .content {
   display: flex;
   flex-direction: column;
@@ -1062,6 +1086,12 @@ a {
   :root {
     --sidebar-width: 64px;
   }
+  .board-nav-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .board-nav-create {
+    display: none;
+  }
   .brand strong,
   .brand .connection,
   .sidebar nav a span {
@@ -1331,38 +1361,35 @@ a.agent-name-link:focus-visible {
   overflow-wrap: anywhere;
 }
 
-.create-issue-entry,
-.sidebar .create-issue-nav {
+.create-issue-entry {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  height: 32px;
+  margin-inline-start: auto;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--input);
+  color: var(--label);
+  font-size: 13px;
+  font-weight: 500;
   white-space: nowrap;
 }
 
 .create-issue-entry svg {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
 }
 
-.create-issue-entry {
-  margin-inline-start: auto;
-}
-
-.sidebar .create-issue-nav {
-  min-height: 34px;
-  padding: 0 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--input);
-  color: var(--label);
-  text-align: left;
+.create-issue-entry:hover {
+  background: var(--active);
 }
 
 .create-issue-dialog {
-  box-sizing: border-box;
   width: min(490px, calc(100% - 28px));
   max-height: calc(100dvh - 32px);
-  padding: 22px;
+  padding: 18px;
   border: 1px solid var(--border);
   border-radius: 16px;
   background: var(--input);
@@ -1371,7 +1398,7 @@ a.agent-name-link:focus-visible {
 }
 
 .create-issue-dialog::backdrop {
-  background: rgb(15 23 42 / 42%);
+  background: rgb(15 17 21 / 42%);
 }
 
 .create-issue-heading,
@@ -1384,58 +1411,94 @@ a.agent-name-link:focus-visible {
 
 .create-issue-heading h2 {
   margin: 0;
-  font-size: 1.25rem;
+  font-size: 15px;
+  font-weight: 600;
 }
 
-.create-issue-dialog p {
+.create-issue-surface {
+  margin-top: 12px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+}
+
+.create-issue-surface:focus-within {
+  border-color: var(--muted);
+}
+
+.create-issue-surface :is(input, textarea) {
+  display: block;
+  width: 100%;
+  border: 0;
+  outline: none;
+  background: transparent;
+}
+
+.create-issue-surface :is(input, textarea):focus-visible {
+  background: var(--sidebar);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+@media (forced-colors: active) {
+  .create-issue-surface :is(input, textarea):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
+.create-issue-surface :is(input, textarea)::placeholder {
   color: var(--muted);
 }
 
-.create-issue-dialog label {
-  display: block;
-  margin-bottom: 6px;
-  font-size: 13px;
+.create-issue-surface input {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: 13.5px;
+  font-weight: 500;
 }
 
-.create-issue-dialog :is(textarea, input) {
-  box-sizing: border-box;
-  width: 100%;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--bg);
-  color: inherit;
-  font: inherit;
-}
-
-.create-issue-dialog textarea {
+.create-issue-surface textarea {
+  min-height: 108px;
+  padding: 11px 14px;
+  font-size: 14px;
+  line-height: 1.55;
   resize: vertical;
 }
 
-.create-issue-dialog details {
-  margin-top: 12px;
-  color: var(--muted);
-  font-size: 13px;
-}
-
-.create-issue-dialog details[open] summary {
-  margin-bottom: 8px;
-}
-
-.create-issue-dialog summary {
-  cursor: pointer;
+.create-issue-dialog .error {
+  margin-top: 8px;
 }
 
 .create-issue-dialog footer {
   justify-content: end;
-  margin-top: 16px;
+  margin-top: 12px;
 }
 
-@media (min-width: 761px) and (max-width: 1000px) {
-  .sidebar .create-issue-nav {
-    justify-content: center;
-  }
-  .sidebar .create-issue-nav span {
+.create-issue-shortcut {
+  margin-inline-end: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.create-issue-cancel {
+  height: 32px;
+  padding: 0 4px;
+}
+
+.create-issue-submit {
+  height: 32px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+@media (max-width: 760px) {
+  .create-issue-shortcut {
     display: none;
   }
 }
