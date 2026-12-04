@@ -17,8 +17,12 @@ def exercise(root, server_bin, cli_bin, runner_bin):
     prepare(root, free_port())
     address = free_port()
     env = {**os.environ, "TEND_TOKEN": "timer-fixture", "TEND_URL": f"http://{address}",
-           "CODEX_HOME": str(root / "home")}
+           "CODEX_HOME": str(root / "home"), "TEND_AGENT_CONFIG_RELOAD_SECONDS": "1"}
     config = json.loads((root / "runner.json").read_text())
+    config["repos"].append({"id": "late", "path": "late"})
+    subprocess.run(["git", "clone", "--quiet", root / "source", root / "late"], check=True)
+    guidance = root / "server.repo-guidance.json"
+    guidance.write_text(json.dumps({"repositories": {"example": "First fixture note", "late": "Old late note"}}))
     config["workspace_root"] = str(root / "runner.runs")
     (root / "runner.json").write_text(json.dumps(config))
     successor = {**config, "runner_id": "next-runner", "standby": True}
@@ -107,6 +111,8 @@ def exercise(root, server_bin, cli_bin, runner_bin):
         waiting(2)
         assert [item["kind"] for item in turns()[1][3]] == ["issue_message"]
         assert timer_states() == [("active",)]
+        guidance.write_text(json.dumps({"repositories": {"example": "Second fixture note", "late": "New late note"}}))
+        wait_for(lambda: sql("server", "SELECT max(version) FROM repo_guidance_edits"), lambda rows: rows == [(2,)])
         probe = dispatch("Use the slot while the fixture TTP review waits.")
         wait_for(lambda: (root / "slot-started").exists(), bool)
         probe_task = cli("issue", "read", probe)["task_id"]

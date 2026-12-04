@@ -6,6 +6,7 @@ mod inspect;
 mod launch_versions;
 mod owner_input;
 mod reconcile;
+mod repo_guidance;
 mod retention;
 mod store;
 mod tools;
@@ -433,6 +434,11 @@ impl Server {
             .available_for_assignment
             .min(profile.slot_limit.saturating_sub(running));
         let mut request = RunnerSync {
+            repo_guidance_cursors: if scope.task_id().is_none() {
+                config.guidance().cursors(&config.repos)?
+            } else {
+                Default::default()
+            },
             protocol: RUNNER_PROTOCOL,
             repair_host_artifacts: true,
             drained: matches!(scope, SyncScope::Runner)

@@ -52,6 +52,7 @@ fn runner(id: &str, limit: u32, available: u32) -> RunnerProfile {
         timer_waits: true,
         dynamic_categories: false,
         terminal_usage: false,
+        repo_guidance: false,
     }
 }
 
@@ -115,6 +116,7 @@ fn beat(
     Ok(store
         .sync_runner(
             RunnerSync {
+                repo_guidance_cursors: Default::default(),
                 repair_host_artifacts: false,
                 protocol,
                 profile,
@@ -583,9 +585,11 @@ fn direct_root_keeps_recorded_intent_and_requires_a_compatible_named_profile() -
     )?;
     let assignment: TaskAssignment = serde_json::from_str(&contract)?;
     assert_eq!(assignment.placement.runner_id, "selected");
-    assert!(assignments_to_send(&store.db, "selected", true, 2, true, false, false)?.is_empty());
+    assert!(
+        assignments_to_send(&store.db, "selected", true, 2, true, false, false, false)?.is_empty()
+    );
     assert_eq!(
-        assignments_to_send(&store.db, "selected", true, 2, true, true, false)?.as_slice(),
+        assignments_to_send(&store.db, "selected", true, 2, true, true, false, false)?.as_slice(),
         std::slice::from_ref(&assignment),
     );
     assert_eq!(
@@ -819,5 +823,41 @@ fn pending_task_can_move_to_a_later_host_offering_the_same_version() -> Result<(
         placement(&store, &task.task_id)?.as_deref(),
         Some("another")
     );
+    Ok(())
+}
+
+#[test]
+fn legacy_runner_receives_only_tasks_it_can_guide() -> Result<()> {
+    let mut store = fixture(Path::new(":memory:"))?;
+    let mut profile = runner("one", 5, 5);
+    announce(&mut store, profile.clone(), 2)?;
+    let before = top_level(&mut store, "no-config", &work())?;
+    store.db.execute(
+        "INSERT INTO repo_guidance_edits VALUES (1,'unrelated','fixture')",
+        [],
+    )?;
+    let unrelated = top_level(&mut store, "unrelated", &work())?;
+    store.db.execute(
+        "INSERT INTO repo_guidance_edits VALUES (2,'repo','old fixture')",
+        [],
+    )?;
+    let waiting = top_level(&mut store, "guided", &work())?;
+    assert!(waiting.placement.is_none());
+    store
+        .db
+        .execute("INSERT INTO repo_guidance_edits VALUES (3,'repo',NULL)", [])?;
+    let removed = top_level(&mut store, "removed", &work())?;
+    for task in [before, unrelated, removed] {
+        assert!(task.placement.is_some());
+    }
+    profile.repo_guidance = true;
+    announce(&mut store, profile.clone(), 2)?;
+    store.schedule_assignments(&mut 0)?;
+    let assignments = beat(&mut store, profile, 2, vec![])?.assignments;
+    let guided = assignments
+        .iter()
+        .find(|a| a.task_id == waiting.task_id)
+        .unwrap();
+    assert_eq!(guided.repo_guidance_version, Some(2));
     Ok(())
 }

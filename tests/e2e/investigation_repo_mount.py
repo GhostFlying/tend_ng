@@ -98,7 +98,8 @@ def exercise(args, root):
     prepare(root)
     codex = root / "fixture-codex"
     codex.mkdir()
-    env = {**os.environ, "TEND_TOKEN": "investigation-repo-fixture", "CODEX_HOME": str(codex)}
+    env = {**os.environ, "TEND_TOKEN": "investigation-repo-fixture", "CODEX_HOME": str(codex),
+           "TEND_AGENT_CONFIG_RELOAD_SECONDS": "1"}
 
     def cli(*words):
         return json.loads(subprocess.check_output([args.cli, *words], env=env, timeout=5))
@@ -190,6 +191,12 @@ def exercise(args, root):
                 assert refused["state"] == "failed" and "AGENTS.md" in refused["result"]["error"]
                 assert guide.read_bytes() == before and b"Keep these notes." in before
                 assert (task_root / "repos/example/src/retry.py").is_file()
+                guidance = {"repositories": {"example": "Fixture mount note", "hook": "Unused hook note",
+                                              "offline": "Unused offline note", "missing": "Unused missing note",
+                                              "outside": "Other Runner note"}}
+                (root / "server.repo-guidance.json").write_text(json.dumps(guidance))
+                wait_for(lambda: sql("server", "SELECT max(version) FROM repo_guidance_edits"),
+                         lambda rows: rows == [(1,)])
                 _, foreign = dispatch("飞书群线索 [foreign-worktree]。")
                 state(foreign, "completed", closed=True)
                 refused = reclaim(foreign, "foreign-mount")
@@ -268,6 +275,7 @@ def exercise(args, root):
                 wait_for(lambda: cli("chat", "read", "main")["messages"],
                          lambda rows: any(row.get("reply_to") == original
                                           and "源码 src/retry.py 证实" in row["text"] for row in rows))
+                assert not sql("workspaces/.tend-host/fixture-host/repo-guidance", "SELECT 1 FROM edits WHERE repo='outside'")
                 repo = Path(initial["mount"]["path"])
                 original_guide = repo.parent.parent / "AGENTS.md"
                 prior = original_guide.read_text()

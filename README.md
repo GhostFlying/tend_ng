@@ -29,6 +29,14 @@ target/release/tend-server --db .local/server/tend.sqlite \
 
 To describe which components or capabilities each repository owns, place an optional JSON object beside the Server database. Replace the database extension with `repo-descriptions.json` (in this example, `.local/server/tend.repo-descriptions.json`). Key each description by the exact registered ID, for example `{"lynx": "Krypton and XElement are components of Lynx."}`. The Router's read-only directory looks up the file on demand, so an atomic file replacement takes effect on the next query. Only IDs reported by current Runner registrations appear. IDs without a description are still available. If descriptions cannot be read or an entry has an invalid type, the tool returns the registered IDs, any readable descriptions and a `description_warning`.
 
+To supply supplemental instructions to Issue Owners, place an optional JSON file beside the Server database, replacing its extension with `repo-guidance.json`. For the command above the path is `.local/server/tend.repo-guidance.json`. The required `repositories` object maps exact Runner registration IDs to plain-text instructions. JSON strings can contain Markdown and escaped newlines.
+
+```json
+{"repositories": {"example": "Example repository guidance."}}
+```
+
+Replace the file atomically. The Server reads it at startup and on the agent configuration refresh interval (`TEND_AGENT_CONFIG_RELOAD_SECONDS`, default 60). Remove an entry to clear it for future Tasks, or remove the file to clear all entries. A failed read or parse retains the last valid version. Each Task pins the effective version at admission. Its Owner receives only guidance for its assigned, mounted repositories and its own later successful mounts, including across resume and same-host replacement. Keep operational content in this deployment file. User authorization, repository `AGENTS.md`, skills and Router ownership descriptions keep their existing roles. [Server and Runner contract](docs/server-runner.md#task-的仓库补充指引)
+
 In a second shell, create `.local/runner/config.json`. Replace the example repository path with a local clone that has an `origin` remote.
 
 ```json

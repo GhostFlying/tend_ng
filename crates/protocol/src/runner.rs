@@ -92,6 +92,8 @@ pub struct RunnerProfile {
     pub dynamic_categories: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal_usage: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repo_guidance: bool,
 }
 
 impl RunnerProfile {
@@ -125,6 +127,8 @@ pub struct Placement {
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TaskAssignment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_guidance_version: Option<i64>,
     /// This Issue took over its existing Feishu group after an owner mention.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub feishu_group_source: bool,
@@ -163,6 +167,11 @@ pub struct InvestigationReceipt {
     pub message_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_attention_id: Option<String>,
+}
+
+pub fn can_mount_registered_repo(role: AgentRole, category: &str, top_level: bool) -> bool {
+    (top_level && matches!(role, AgentRole::Work | AgentRole::Coordinator))
+        || (role == AgentRole::Work && category == "investigation")
 }
 
 impl TaskAssignment {
@@ -258,6 +267,8 @@ impl RunCommentary {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RunnerSync {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repo_guidance_cursors: std::collections::BTreeMap<String, i64>,
     pub protocol: u32,
     /// The Runner can upload immutable files retained by its same-host predecessors.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -285,7 +296,21 @@ pub struct RunnerSync {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+pub struct RepoGuidanceEdit {
+    pub version: i64,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RepoGuidanceDelta {
+    pub through: i64,
+    pub repositories: std::collections::BTreeMap<String, Vec<RepoGuidanceEdit>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct RunnerSyncReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_guidance_delta: Option<RepoGuidanceDelta>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub run_commentary: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
