@@ -207,8 +207,12 @@ fn task_agent(
         && super::repo_guidance::required(
             db,
             &dispatch.task_id,
-            category,
-            dispatch.parent_issue_id.is_none(),
+            &dispatch.work.repo_ids,
+            protocol::can_mount_registered_repo(
+                category.role,
+                &category.id,
+                dispatch.parent_issue_id.is_none(),
+            ),
         )?
     {
         return Ok(None);
@@ -270,6 +274,19 @@ pub(super) fn assign_task(db: &Connection, task: &str) -> Result<()> {
     assign(db, dispatch)
 }
 
+fn apply_review_round(
+    db: &Connection,
+    dispatch: &mut IssueDispatch,
+) -> Result<Option<protocol::TendReview>> {
+    let review = super::tend_review::binding(db, &dispatch.task_id)?;
+    if let Some(review) = &review {
+        // A handoff may allocate the same Task after round one. Its new
+        // contract must describe the active round, not the original pins.
+        dispatch.work = super::tend_review::work_for_round(db, review)?;
+    }
+    Ok(review)
+}
+
 pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()> {
     if dispatch.status != "awaiting_assignment" {
         return Ok(());
@@ -297,12 +314,7 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
         |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?,
                   row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?)),
     )?;
-    let review = super::tend_review::binding(db, &dispatch.task_id)?;
-    if let Some(review) = &review {
-        // A handoff may allocate the same Task after round one. Its new
-        // contract must describe the active round, not the original pins.
-        dispatch.work = super::tend_review::work_for_round(db, review)?;
-    }
+    let review = apply_review_round(db, &mut dispatch)?;
     let bound_author = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM tend_reviews WHERE author_task_id = ?1)",
         [&dispatch.task_id],
@@ -696,7 +708,8 @@ impl Store {
         let query = format!("{DISPATCH_QUERY} WHERE t.id = ?1");
         let catalogue = categories::read(&self.db)?;
         for (_, id, pinned, named) in pending {
-            let Some(dispatch) = self.db.query_row(&query, [&id], read_dispatch).optional()? else {
+            let Some(mut dispatch) = self.db.query_row(&query, [&id], read_dispatch).optional()?
+            else {
                 continue;
             };
             let top_level = dispatch.parent_issue_id.is_none();
@@ -705,6 +718,9 @@ impl Store {
             else {
                 continue;
             };
+            if category.role == AgentRole::Review {
+                apply_review_round(&self.db, &mut dispatch)?;
+            }
             let mut eligible = false;
             for runner in &runners {
                 if runner.profile.supports_category(category, top_level)
