@@ -153,6 +153,13 @@ pub(super) fn spawn(
 ) -> Result<()> {
     let mut store = Store::open(db)?;
     store.configure_issue_groups(reader.is_some() && origin.is_some())?;
+    store.configure_review_profile(
+        reader
+            .as_ref()
+            .zip(app.as_deref())
+            .filter(|_| origin.is_some())
+            .map(|(r, app)| (r.owner_open_id.as_str(), app)),
+    )?;
     let (Some(reader), Some(origin)) = (reader, origin) else {
         return Ok(());
     };
@@ -900,7 +907,7 @@ fn sync_history(
             window.extend(
                 messages
                     .into_iter()
-                    .map(|message| (message.id.clone(), message)),
+                    .map(|message| (message.id.clone(), (message, true))),
             );
             let Some(next) = next else {
                 break;
@@ -918,25 +925,46 @@ fn sync_history(
             }
             for original in originals {
                 if original.created_at >= g.since && original.created_at < until {
-                    window.insert(original.id.clone(), original);
+                    window
+                        .entry(original.id.clone())
+                        .or_insert((original, false));
                 }
             }
         }
         let mut window: Vec<_> = window.into_values().collect();
-        window.sort_by(|a, b| {
+        window.sort_by(|(a, _), (b, _)| {
             a.created_ms
                 .cmp(&b.created_ms)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        for message in window {
-            store.ingest_group_history(
+        for (message, from_window) in window {
+            let owner = message.human && message.author_id == reader.owner_open_id;
+            let original_mention = if from_window
+                && g.review_url.is_some()
+                && owner
+                && message.mentions_tend
+                && message.parent.is_none()
+                && message.root.is_none()
+                && let Some(identity) = bot.get()
+                && let Some(app) = identity.app_id.as_deref()
+                && store.awaits_review_mention(
+                    chat,
+                    &reader.owner_open_id,
+                    app,
+                    message.created_ms,
+                )? {
+                reader.confirms_review_mention(chat, &message.id, message.created_ms, identity)?
+            } else {
+                false
+            };
+            store.ingest_group_observation(
                 g,
                 chat,
                 Incoming {
                     id: &message.id,
                     author_id: &message.author_id,
                     author_name: &message.author_name,
-                    owner: message.human && message.author_id == reader.owner_open_id,
+                    owner,
                     sender_kind: &message.sender_kind,
                     root: message.root.as_deref(),
                     human: message.human,
@@ -948,6 +976,7 @@ fn sync_history(
                     thread: message.thread.as_deref(),
                 },
                 Some(single_human),
+                original_mention,
             )?;
         }
         store.group_checkpoint(&g.id, until)?;

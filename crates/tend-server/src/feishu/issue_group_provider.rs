@@ -501,6 +501,27 @@ impl Reader {
         Ok((self.decode_group_messages(chat, native, bot)?, next))
     }
 
+    // Event envelopes and list rows can omit the parent. Verify the same
+    // provider original before its mention can grant durable room access.
+    pub(super) fn confirms_review_mention(
+        &self,
+        chat: &str,
+        id: &str,
+        sent_ms: i64,
+        bot: &GroupBot,
+    ) -> Result<bool> {
+        self.group_identity()?;
+        let data = self
+            .access()
+            .mget(&[id], CardContent::Raw)
+            .map_err(|_| anyhow!("review mention original lookup failed"))?;
+        Ok(data["items"]
+            .as_array()
+            .context("missing review mention originals")?
+            .iter()
+            .any(|raw| original_review_mention(raw, chat, id, sent_ms, &self.owner_open_id, bot)))
+    }
+
     pub(super) fn review_originals(
         &self,
         chat: &str,
@@ -1132,6 +1153,37 @@ pub(crate) fn page_rows<'a>(
         .filter(|v| !v.is_empty() && *v != previous)
         .context("invalid Feishu page token")?;
     Ok((rows, Some(next)))
+}
+
+fn original_review_mention(
+    raw: &Value,
+    chat: &str,
+    id: &str,
+    sent_ms: i64,
+    owner: &str,
+    bot: &GroupBot,
+) -> bool {
+    raw["chat_id"] == chat
+        && raw["message_id"] == id
+        && timestamp_ms(&raw["create_time"]) == Some(sent_ms)
+        && raw["sender"]["sender_type"] == "user"
+        && sender_open_id(raw) == Some(owner)
+        && raw["deleted"] != true
+        && raw["msg_type"] != "merge_forward"
+        && raw["msg_type"] != "system"
+        && bot.mentioned(raw)
+        && [
+            "parent_id",
+            "root_id",
+            "reply_to",
+            "quote_id",
+            "quoted_message_id",
+        ]
+        .iter()
+        .all(|field| raw[field].as_str().is_none_or(str::is_empty))
+        && raw["quoted_message_ids"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
 }
 
 fn parse_group_message(chat: &str, raw: &Value) -> Result<GroupMessage> {

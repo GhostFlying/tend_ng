@@ -306,7 +306,7 @@ jq -c '{type:"url_verification", token:.intake.verification_token, challenge:"te
 
 兼容性：推荐 webhook 使用上面列出的 v2 入口。解析器也接受 v2 信封内的 `card.action.trigger_v1`，以及没有 `schema`（或为 `null`）、有顶层 `action` 对象的旧式卡片回调。旧式回调核对顶层 `app_id` 和 `verification_token`（缺键时用 `token`）；菜单/卡片还校验操作者和事件/操作标识。旧式回调若用 `token` 充当验证凭据，不能同时用它当操作标识。
 
-普通工作群激活后由长连接或 webhook 即时收件，并通过周期历史扫描按原飞书消息 ID 补收与去重。已接入的评审群沿其独立轮询和话题路由收件。外部群只有部署者对原 Bot 的结构化 @ 实时事件才建立或接续 Issue，实时事件丢失时**没有周期补收**。Owner 可用 `tend_read_group_source` 按需读取该 Bot 可见的原群及话题历史作为参考，不会重放漏掉的回调，也不会把其他普通群消息变成任务输入。 [收件实现](../crates/tend-server/src/feishu/group_intake.rs) · [群历史对账](../crates/tend-server/src/feishu/issue_groups.rs)
+普通工作群激活后由长连接或 webhook 即时收件，并通过周期历史扫描按原飞书消息 ID 补收与去重。自动关联的评审群须由部署者在群内新发一条结构化 @ 当前专属 Bot 的消息开启收件。长连接、webhook 或纯轮询均支持这一动作，随后按原 MR 与话题归属收件。外部群只有部署者对原 Bot 的结构化 @ 实时事件才建立或接续 Issue，实时事件丢失时**没有周期补收**。Owner 可用 `tend_read_group_source` 按需读取该 Bot 可见的原群及话题历史作为参考，不会重放漏掉的回调，也不会把其他普通群消息变成任务输入。 [收件实现](../crates/tend-server/src/feishu/group_intake.rs) · [群历史对账](../crates/tend-server/src/feishu/issue_groups.rs)
 
 想集中查看又不被工作群打扰，可在飞书客户端创建消息标签规则，匹配群标题中的 `· Tend` 并开启「免打扰」。这不影响 Tend 收件，也不修改群设置。
 
@@ -401,6 +401,8 @@ Agent 修改文件时用同目录临时文件（保留服务所需权限），�
 ### Server 版本升级
 
 先留可恢复的 SQLite 备份及对应二进制、配置、交付副本。用旧服务的 `tend server upgrade-check <目标协议代>` 预检，目标协议 `N` 是正 `u32` 整数，兼容范围为 `max(1, N−1)` 到 `N`（含两端）。包括离线/退役前收尾在内的不兼容 Runner 会阻塞。目标版本的协议代见 `RUNNER_PROTOCOL`。确认 `allowed` 为真后，保持 Runner 已领取工作继续执行，切换单一 Server 服务到目标版本，让 Server 按程序自动迁移原库。重启后查 API、Runner 注册和积压。不要让旧 Server 打开新版本已迁移的库；版本回退须按快照的恢复范围决策。 [兼容窗口](server-runner.md#server-升级兼容窗口) · [协议常量](../crates/protocol/src/runner.rs)
+
+Server schema 115 为 MR 评审群持久保存本人、应用、群及激活原件。升级后由部署者在需要收件的群新发 @；Server 隔离升级前尚待投递的群输入，保留已产生的原件及执行回执。切换本人或专属应用时，旧身份的待投群输入也会隔离。同一配置重启后可接续已授权的批次。原权限与配置即可使用。
 
 Server schema 114 随常规启动自动迁移飞书进展记录。它保留升级前未确认的发送及原消息 ID，后续由 Server 在相关会话和话题历史中核实，不要求部署者改配置或应用权限。可对 Server 库执行 `sqlite3 -readonly /srv/tend/server.sqlite 'PRAGMA user_version;'` 核对 schema 版本，并用 `tend issue feishu-group <issue>` 核对原群绑定。
 

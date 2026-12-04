@@ -211,7 +211,7 @@ pub(crate) fn operate(
     if action != "create"
         && let Some(previous) = coordination::latest_task(db, issue)?
         && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM issue_inputs WHERE task_id=? AND run_id IS NULL AND wake_at IS NOT NULL)",
+            "SELECT EXISTS(SELECT 1 FROM issue_inputs WHERE task_id=? AND run_id IS NULL AND review_intake_blocked=0 AND wake_at IS NOT NULL)",
             [&previous], |row| row.get::<_,bool>(0),
         )?
         && let Some(task) = coordination::target_task(db,issue)?
@@ -588,18 +588,43 @@ impl Store {
         app: &str,
         owner: &str,
         bot: &str,
+        original_mention: bool,
         mut m: Incoming<'_>,
     ) -> Result<bool> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let review_profile = tx
+            .prepare_cached("SELECT 1 FROM review_group_profile WHERE owner=? AND app=?")?
+            .exists([owner, app])?;
+        if review_profile && original_mention {
+            review::observe_mention(&tx, chat, &m, "message_event")?;
+        }
         let binding = tx.query_row(
             "SELECT b.id,b.single_human,b.since_time,g.binding IS NOT NULL FROM issue_group_bindings b
              LEFT JOIN issue_group_origins g ON g.binding=b.id WHERE b.chat_id=? AND b.state='active' AND b.review_url IS NULL",
             [chat],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,i64>(2)?,r.get::<_,bool>(3)?)),
         ).optional()?;
         let Some((binding, single, since, external)) = binding else {
-            return Ok(false);
+            // A pending discovery already owns this chat. Membership can finish
+            // later and recover the activating original from provider history.
+            let review: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM issue_group_bindings WHERE chat_id=? AND review_url IS NOT NULL
+                 AND state!='stopped' ORDER BY state='active' DESC LIMIT 1",
+                    [chat],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(review) = review else {
+                return Ok(false);
+            };
+            if review_profile {
+                Self::ingest_group_in_tx(&tx, &review, true, chat, m)?;
+            }
+            tx.commit()?;
+            crate::feishu::wake_issue_groups();
+            return Ok(true);
         };
         if m.time < since
             || !super::group_source::profile_matches(&tx, &binding, Some(app), owner, Some(bot))?
@@ -684,16 +709,31 @@ impl Store {
         self.ingest_group_history(binding, chat, m, None)
     }
 
+    #[cfg(test)]
     pub fn ingest_group_history(
+        &mut self,
+        binding: &Binding,
+        chat: &str,
+        m: Incoming<'_>,
+        review_single: Option<bool>,
+    ) -> Result<()> {
+        self.ingest_group_observation(binding, chat, m, review_single, true)
+    }
+
+    pub fn ingest_group_observation(
         &mut self,
         binding: &Binding,
         chat: &str,
         mut m: Incoming<'_>,
         review_single: Option<bool>,
+        original_mention: bool,
     ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if binding.review_url.is_some() && original_mention {
+            review::observe_mention(&tx, chat, &m, "group_history")?;
+        }
         if let Some(review_single) = review_single {
             let single = if binding.review_url.is_some() {
                 review_single
@@ -730,6 +770,9 @@ impl Store {
         chat: &str,
         mut m: Incoming<'_>,
     ) -> Result<()> {
+        if review_binding && !review::admits(tx, chat, &m)? {
+            return Ok(());
+        }
         let echo_or_seen:bool=tx.query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM issue_group_bindings WHERE id=?1 AND state='active' AND chat_id=?2)
                  OR EXISTS(SELECT 1 FROM issue_group_seen_mentions m WHERE m.chat=?2 AND m.provider_id=?3)
@@ -741,6 +784,18 @@ impl Store {
                     JOIN issue_group_bindings b ON b.id=o.binding WHERE p.provider_id=?3 AND b.chat_id=?2)",
                 params![binding_id,chat,m.id],|r|r.get(0))?;
         if echo_or_seen {
+            if !review_binding
+                && tx
+                    .prepare_cached(
+                        "SELECT 1 FROM issue_group_inbox f
+                JOIN issue_group_bindings b ON b.id=f.binding
+                WHERE f.chat=? AND f.provider_id=? AND b.review_url IS NOT NULL",
+                    )?
+                    .exists([chat, m.id])?
+                && !review::admits(tx, chat, &m)?
+            {
+                return Ok(());
+            }
             // Use the first verified provider parent and the original stored
             // author, text and local identity. Do not run ordinary intake twice.
             let late_owner_quote = if m.human && m.owner && m.parent.is_some() {

@@ -1183,7 +1183,7 @@ pub(super) fn flush_pending(db: &Connection, task: &str) -> Result<Option<String
     let group = protocol::new_id();
     let changed = db.execute(
         "INSERT OR IGNORE INTO issue_input_flushes(input_id, flush_id)
-         SELECT id, ?2 FROM issue_inputs WHERE task_id = ?1 AND run_id IS NULL",
+         SELECT id, ?2 FROM issue_inputs WHERE task_id = ?1 AND run_id IS NULL AND review_intake_blocked=0",
         params![task, group],
     )?;
     Ok((changed > 0).then_some(group))
@@ -1260,7 +1260,7 @@ pub(super) fn enqueue_with_window(
         "INSERT INTO issue_inputs (id, task_id, payload, wake_at)
          VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN coalesce((
              SELECT min(wake_at) FROM issue_inputs
-             WHERE task_id = ?2 AND run_id IS NULL AND wake_at > ?5
+             WHERE task_id = ?2 AND run_id IS NULL AND review_intake_blocked=0 AND wake_at > ?5
          ), ?6) END)
          ON CONFLICT(id) DO NOTHING",
         params![
@@ -1428,7 +1428,7 @@ pub(super) fn needs_serialized_wake(
              WHERE a.runner_id=?1 AND (?2 IS NULL OR t.id=?2)
                AND a.state IN ('issued','accepted')
                AND t.status IN ('awaiting_receipt','accepted','waiting','running')
-               AND p.run_id IS NULL AND p.wake_at <= ?3
+               AND p.run_id IS NULL AND p.review_intake_blocked=0 AND p.wake_at <= ?3
                AND p.payload->>'kind' NOT IN ('codebase_review_comment','external_fact')
                AND EXISTS(SELECT 1 FROM codebase_comment_links WHERE issue_id=t.issue_id)
          )",
@@ -1483,7 +1483,7 @@ pub(super) fn pending_inputs_for(
            LEFT JOIN issue_input_order o ON o.input_id = i.id
            LEFT JOIN issue_input_flushes f ON f.input_id = i.id
            JOIN runner_assignments a ON a.id = t.current_assignment
-           WHERE i.run_id IS NULL AND a.runner_id = ?1 AND (?3 IS NULL OR t.id = ?3)
+           WHERE i.run_id IS NULL AND i.review_intake_blocked=0 AND a.runner_id = ?1 AND (?3 IS NULL OR t.id = ?3)
              AND t.status IN ('awaiting_receipt', 'accepted', 'waiting', 'running')
              AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id = t.issue_id)
              AND NOT EXISTS(SELECT 1 FROM retention_bindings b JOIN retention_operations o

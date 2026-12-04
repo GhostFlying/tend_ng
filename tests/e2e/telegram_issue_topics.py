@@ -526,6 +526,12 @@ def review_origin_stays_in_feishu(s, tg):
             db.executemany("INSERT INTO messages VALUES(?,?,'user','ou_reviewer','Ada',?,NULL,?)", [
                 ("om_a", stamp, "review A", "oc_review_a"),
                 ("om_b", stamp + 1, "review B", "oc_review_b")])
+            for room in ("a", "b"):
+                activation = f"om_start_{room}"
+                db.execute("INSERT INTO messages VALUES(?,?,'user','ou_owner','Owner','Start',NULL,?)",
+                           (activation, stamp-1, f"oc_review_{room}"))
+                db.execute("INSERT INTO message_meta VALUES(?,?)", (activation, json.dumps({
+                    "mentions": [{"id": "cli_group", "id_type": "app_id"}]})))
             db.executemany("INSERT INTO message_meta VALUES(?,?)", [
                 ("om_a", json.dumps({"thread_id": "omt_a"})),
                 ("om_b", json.dumps({"thread_id": "omt_b", "mentions": [
@@ -735,11 +741,11 @@ def rejected_private_notice_does_not_block(s, tg):
     print("PASS a rejected private notice is terminal across restart while rate limiting and ordinary text still retry")
 
 
-def review_message(s, provider_id, text):
+def review_message(s, provider_id, text, author="ou_reviewer"):
     created_ms = time.time_ns() // 1_000_000
     with sqlite3.connect(s.provider) as db:
-        db.execute("INSERT INTO messages VALUES(?,?,'user','ou_reviewer','Ada',?,NULL,'oc_review')",
-                   (provider_id, created_ms, text))
+        db.execute("INSERT INTO messages VALUES(?,?,'user',?,'Member',?,NULL,'oc_review')",
+                   (provider_id, created_ms, author, text))
         db.execute("INSERT INTO message_meta VALUES(?,?)", (provider_id, json.dumps({
             "thread_id": "omt_review_progress", "mentions": [{"id": "cli_group", "id_type": "app_id"}]})))
     return created_ms
@@ -877,7 +883,7 @@ def review_only_commentary(s, tg, *, mixed=False):
         s.cli("pr", "link", issue, mr, "review-progress-link")
         wait_for(lambda: s.cli("issue", "feishu-group", issue)["review_groups"],
                  lambda rows: len(rows) == 1 and rows[0]["state"] == "active", timeout=40)
-        review_message(s, "om_progress_source", "TG live")
+        review_message(s, "om_progress_source", "TG live", author="ou_owner")
         [(run,)] = wait_for(lambda: sql(s.db, """SELECT c.run_id FROM issue_run_commentary c
                 JOIN issue_inputs i ON i.run_id=c.run_id
                 JOIN issue_review_routes r ON r.source=i.payload->'message'->>'id'

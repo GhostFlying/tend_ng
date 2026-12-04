@@ -1377,6 +1377,15 @@ fn withdrawing_a_published_question_is_visible_and_late_feishu_reply_stays_feedb
 }
 
 fn review_binding(store: &mut Store, issue: &str, number: i64, chat: &str) -> Result<Binding> {
+    let binding = discovered_review(store, issue, number, chat)?;
+    // The routing tests below start in an already authorized room.
+    store.db.execute("UPDATE review_group_intake SET provider_id='om_activation',sent_ms=1,source='message_event'
+        WHERE chat=? AND provider_id IS NULL", [chat])?;
+    Ok(binding)
+}
+
+fn discovered_review(store: &mut Store, issue: &str, number: i64, chat: &str) -> Result<Binding> {
+    store.configure_review_profile(Some(("ou_owner", "cli_fixture")))?;
     let url = format!("https://code.byted.org/lynx/template-assembler/merge_requests/{number}");
     let mr = protocol::PullRef::parse(&url).unwrap();
     crate::store::pull::bind(&store.db, issue, &mr, None)?;
@@ -1396,6 +1405,135 @@ fn review_binding(store: &mut Store, issue: &str, number: i64, chat: &str) -> Re
     )?;
     store.activate_group(&binding.id, chat)?;
     Ok(binding)
+}
+
+#[test]
+fn review_intake_needs_a_fresh_owner_mention_and_preserves_the_original() -> Result<()> {
+    let (mut store, _) = setup()?;
+    let chat = "oc_review";
+    let binding = discovered_review(&mut store, "issue", 75618, chat)?;
+    store
+        .db
+        .execute("UPDATE review_group_intake SET observed_ms=42000", [])?;
+    store
+        .db
+        .execute("UPDATE issues SET state='closed' WHERE id='issue'", [])?;
+    let event = |store: &mut Store, msg| {
+        store.ingest_group_callback(chat, "cli_fixture", "ou_owner", "ou_bot", true, msg)
+    };
+    let mention = |id, owner, ms| Incoming {
+        immediate: true,
+        created_ms: ms,
+        ..input(id, owner, "Review", None)
+    };
+    store.ingest_group_history(
+        &binding,
+        chat,
+        Incoming {
+            human: false,
+            sender_kind: "app",
+            ..input("om_cq", false, "Commit Queue", None)
+        },
+        None,
+    )?;
+    event(&mut store, mention("om_old", true, 41999))?;
+    event(&mut store, mention("om_peer", false, 42001))?;
+    event(
+        &mut store,
+        Incoming {
+            parent: Some("om_quote"),
+            ..mention("om_reply", true, 42002)
+        },
+    )?;
+    store.ingest_group_history(
+        &binding,
+        chat,
+        input("om_text", true, "@Tend", None),
+        Some(true),
+    )?;
+    store.ingest_group_observation(
+        &binding,
+        chat,
+        mention("om_backfill", true, 42003),
+        None,
+        false,
+    )?;
+    assert_eq!(count(&store.db, "SELECT count(*) FROM issue_inputs")?, 0);
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
+        0
+    );
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issues WHERE id='issue' AND state='closed'"
+        )?,
+        1
+    );
+    for _ in 0..2 {
+        event(&mut store, mention("om_start", true, 42010))?;
+    }
+    for (id, ms) in [
+        ("om_late", 42005),
+        ("om_same_ms", 42010),
+        ("om_after", 42011),
+    ] {
+        store.ingest_group_message(
+            &binding,
+            chat,
+            Incoming {
+                created_ms: ms,
+                ..input(id, false, "ordinary", None)
+            },
+        )?;
+    }
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
+        2
+    );
+    assert_eq!(count(&store.db,"SELECT count(*) FROM issue_group_inbox f JOIN issue_inputs i ON i.id=f.local_id
+        WHERE (provider_id='om_start' AND i.wake_at IS NULL) OR (provider_id='om_after' AND i.wake_at IS NOT NULL)")?,2);
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM review_group_intake WHERE provider_id='om_start' AND source='message_event' AND sent_ms=42010"
+        )?,
+        1
+    );
+    store.configure_review_profile(Some(("ou_owner", "cli_other")))?;
+    store.ingest_group_message(
+        &binding,
+        chat,
+        Incoming {
+            created_ms: 42012,
+            ..input("om_new_app", false, "ordinary", None)
+        },
+    )?;
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
+        2
+    );
+    store.db.execute_batch(
+        "UPDATE issue_inputs SET wake_at=1;
+        UPDATE tasks SET status='completed' WHERE id='task'",
+    )?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM issue_inputs WHERE review_intake_blocked=1"
+        )?,
+        2
+    );
+    store.release_child_windows()?;
+    store.change_group("issue", "stop-work-group", "stop", None)?;
+    assert_eq!(
+        count(
+            &store.db,
+            "SELECT count(*) FROM tasks WHERE previous_task_id IS NOT NULL"
+        )?,
+        0
+    );
+    Ok(())
 }
 
 #[test]
@@ -2060,6 +2198,7 @@ fn membership_callback_invalidates_an_inflight_observation_and_the_history_windo
         "cli_fixture",
         "ou_owner",
         "ou_bot",
+        false,
         input("om_callback", true, "Another comment", None),
     )?;
     assert_eq!(
@@ -2077,6 +2216,7 @@ fn membership_callback_invalidates_an_inflight_observation_and_the_history_windo
         "cli_fixture",
         "ou_owner",
         "ou_bot",
+        false,
         input(
             "om_unexpected",
             false,
@@ -2117,6 +2257,7 @@ fn late_group_original_repairs_the_timeline_and_open_batch_in_both_observation_o
                 "cli_fixture",
                 "ou_owner",
                 "ou_bot",
+                false,
                 incoming
             )?);
             Ok(())

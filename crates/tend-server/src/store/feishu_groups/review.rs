@@ -5,6 +5,103 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+pub(crate) fn migrate_intake(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("review_intake.sql"))?;
+    // Startup installs connection-local board tracking after migration.
+    tx.execute_batch(
+        "CREATE TEMP TABLE board_dirty(id TEXT PRIMARY KEY, created INTEGER DEFAULT 0)",
+    )?;
+    withhold_review_inputs(tx)?;
+    tx.execute_batch("DROP TABLE temp.board_dirty")?;
+    Ok(())
+}
+
+fn withhold_review_inputs(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("withhold_review_inputs.sql"))?;
+    crate::store::board::refresh(tx)
+}
+
+impl Store {
+    pub(crate) fn awaits_review_mention(
+        &self,
+        chat: &str,
+        owner: &str,
+        app: &str,
+        sent_ms: i64,
+    ) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT 1 FROM review_group_intake WHERE chat=? AND owner=? AND app=?
+            AND provider_id IS NULL AND observed_ms<?",
+            )?
+            .exists(params![chat, owner, app, sent_ms])?)
+    }
+
+    pub(crate) fn configure_review_profile(&mut self, profile: Option<(&str, &str)>) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous = tx
+            .query_row("SELECT owner,app FROM review_group_profile", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?;
+        if previous
+            .as_ref()
+            .map(|(owner, app)| (owner.as_str(), app.as_str()))
+            == profile
+        {
+            return Ok(());
+        }
+        if let Some((owner, app)) = previous {
+            withhold_review_inputs(&tx)?;
+            tx.execute(
+                "DELETE FROM review_group_intake WHERE owner=? AND app=? AND provider_id IS NULL",
+                [owner, app],
+            )?;
+            tx.execute("DELETE FROM review_group_profile", [])?;
+        }
+        if let Some((owner, app)) = profile {
+            tx.execute(
+                "INSERT INTO review_group_profile VALUES(1,?,?)",
+                [owner, app],
+            )?;
+            tx.execute("INSERT OR IGNORE INTO review_group_intake(owner,app,chat)
+                SELECT ?1,?2,chat_id FROM issue_group_bindings WHERE review_url IS NOT NULL AND state!='stopped'", [owner, app])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+// Only call with the original structured mention bit, before adding urgency
+// for a single-human room, an Attention reply, or a previously queued batch.
+pub(super) fn observe_mention(
+    db: &Connection,
+    chat: &str,
+    m: &Incoming<'_>,
+    source: &str,
+) -> Result<()> {
+    if m.owner && m.human && m.immediate && m.parent.is_none() && m.root.is_none() {
+        db.execute("UPDATE review_group_intake AS g SET provider_id=?1,sent_ms=?2,source=?3
+            WHERE chat=?4 AND owner=?5 AND (owner,app) IN (SELECT owner,app FROM review_group_profile)
+            AND provider_id IS NULL AND ?2>observed_ms
+            AND NOT EXISTS(SELECT 1 FROM issue_group_inbox WHERE chat=?4 AND provider_id=?1)",
+            params![m.id,m.created_ms,source,chat,m.author_id])?;
+    }
+    Ok(())
+}
+
+pub(super) fn admits(db: &Connection, chat: &str, m: &Incoming<'_>) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT 1 FROM review_group_profile p JOIN review_group_intake g USING(owner,app)
+        WHERE g.chat=?1 AND (g.provider_id=?2 OR g.sent_ms<?3)",
+        )?
+        .exists(params![chat, m.id, m.created_ms])?)
+}
+
 pub(super) fn status(db: &Connection, issue: &str) -> Result<Value> {
     let mut stmt = db.prepare("SELECT w.url,b.chat_id,b.state,coalesce(b.last_error,w.error),b.id
         FROM review_group_watches w LEFT JOIN issue_group_bindings b

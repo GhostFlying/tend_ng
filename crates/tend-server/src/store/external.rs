@@ -573,7 +573,7 @@ pub(super) fn route_stopped_required(db: &Connection, task: &str) -> Result<()> 
 // Exact waits and already rerouted required facts stay in the original
 // Task's history. A new Task cannot fulfill another Task's wait or delivery.
 pub(super) const CAN_FOLLOW_TASK: &str =
-    "coalesce(issue_inputs.payload->>'kind', '') != 'timer_due' AND (coalesce(issue_inputs.payload->>'kind', '') != 'external_fact' OR (
+    "issue_inputs.review_intake_blocked=0 AND coalesce(issue_inputs.payload->>'kind', '') != 'timer_due' AND (coalesce(issue_inputs.payload->>'kind', '') != 'external_fact' OR (
     coalesce(issue_inputs.payload->>'mode', '') != 'wait' AND NOT EXISTS(
         SELECT 1 FROM external_deliveries d JOIN external_watches w ON w.id = d.watch_id
         JOIN external_route_deliveries rd ON rd.route_id = w.route_id AND rd.fact_id = d.fact_id

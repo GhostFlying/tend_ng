@@ -652,3 +652,52 @@ fn pr3_topic_upgrade_preserves_existing_room_and_channel_receipts() -> Result<()
     assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
     Ok(())
 }
+
+#[test]
+fn review_intake_upgrade_quarantines_old_queue_and_preserves_native_facts() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    let old = (114 - BASELINE) as usize;
+    migrate(&mut db, &MIGRATIONS[..old])?;
+    db.execute_batch("
+        INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Fixture');
+        INSERT INTO issues(id,source_seq,title,objective,state) VALUES('issue',1,'Review','Fixture','closed');
+        INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+            VALUES('prior','issue','implementation','completed','[]','[]');
+        INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities,previous_task_id)
+            VALUES('follow','issue','implementation','awaiting_assignment','[]','[]','prior');
+        INSERT INTO pulls(url,repository,number,provider) VALUES('mr','lynx/test',75618,'codebase');
+        INSERT INTO issue_group_bindings(id,issue_id,review_url,chat_id,state)
+            VALUES('b','issue','mr','oc_review','active');
+        INSERT INTO issue_messages(id,issue_id,kind,author,text)
+            VALUES('card','issue','user','CQ','Commit Queue'),('backlog','issue','user','reviewer','feedback');
+        INSERT INTO issue_group_inbox(chat,provider_id,binding,local_id,author_id,is_owner)
+            VALUES('oc_review','om_card','b','card','cli_cq',0),('oc_review','om_backlog','b','backlog','ou_peer',0);
+        INSERT INTO issue_group_unassigned VALUES('backlog','issue','feedback',0,1);
+        INSERT INTO issue_inputs(id,task_id,payload,wake_at) VALUES('card','follow','{}',1);
+        INSERT INTO issue_review_routes VALUES('native','card','native');
+    ")?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert!(
+        db.prepare("SELECT 1 FROM held_review_followups WHERE id='follow'")?
+            .exists([])?
+    );
+    assert!(
+        !db.prepare("SELECT 1 FROM issue_group_unassigned")?
+            .exists([])?
+    );
+    assert!(
+        !db.prepare("SELECT 1 FROM review_group_intake")?
+            .exists([])?
+    );
+    assert!(db.prepare("SELECT 1 FROM issue_inputs WHERE id='card' AND review_intake_blocked=1 AND run_id IS NULL")?.exists([])?);
+    assert!(db.prepare("SELECT 1 FROM issue_review_routes WHERE source='native' AND local_id IS NULL AND native_input='native'")?.exists([])?);
+    db.execute(
+        "INSERT INTO issue_inputs(id,task_id,payload) VALUES('native','follow','{}')",
+        [],
+    )?;
+    assert!(
+        !db.prepare("SELECT 1 FROM held_review_followups WHERE id='follow'")?
+            .exists([])?
+    );
+    Ok(())
+}

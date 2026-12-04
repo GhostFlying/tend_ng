@@ -194,7 +194,11 @@ fn remember_for_issue(
         let fact: protocol::CodebaseReviewComment = serde_json::from_str(&raw)?;
         let received = if let Some(origin) = &fact.feishu_source {
             db.query_row("SELECT EXISTS(SELECT 1 FROM issue_group_inbox f JOIN issue_group_bindings b ON b.id=f.binding
-                WHERE f.chat=?1 AND f.provider_id=?2 AND b.issue_id=?3 AND b.review_url=?4)",
+                WHERE f.chat=?1 AND f.provider_id=?2 AND b.issue_id=?3 AND b.review_url=?4
+                AND (EXISTS(SELECT 1 FROM issue_inputs i WHERE i.id=f.local_id AND (i.review_intake_blocked=0 OR i.run_id IS NOT NULL))
+                     OR EXISTS(SELECT 1 FROM issue_group_unassigned q WHERE q.local_id=f.local_id)
+                     OR EXISTS(SELECT 1 FROM issue_delivery_inputs d WHERE d.attention_source_message=f.local_id
+                         AND EXISTS(SELECT 1 FROM issue_inputs i WHERE i.id=d.input_id AND (i.review_intake_blocked=0 OR i.run_id IS NOT NULL)))))",
                 params![origin.chat_id,origin.message_id,issue,url],|r|r.get::<_,bool>(0))?
         } else {
             false
@@ -252,7 +256,7 @@ pub(super) fn queue_window(db: &Connection, issue: &str) -> Result<()> {
              UNION ALL SELECT due_at * 1000, NULL, task_id FROM external_batches
                WHERE task_id IN current_task AND due_at * 1000 > ?4
              UNION ALL SELECT wake_at, task_id, NULL FROM issue_inputs
-               WHERE task_id IN current_task AND run_id IS NULL AND wake_at > ?4
+               WHERE task_id IN current_task AND run_id IS NULL AND review_intake_blocked=0 AND wake_at > ?4
          )
          SELECT ?1, at, at, ordinary, github, ?3 FROM windows
          WHERE NOT EXISTS(SELECT 1 FROM codebase_comment_batches WHERE issue_id=?1 AND due_at>?4)

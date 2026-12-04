@@ -22,6 +22,7 @@ const MIGRATIONS: &[Migration] = &[
     super::repo_guidance::migrate,
     super::main_channels::migrate_feishu_references,
     super::feishu_realtime::migrate_progress_placement,
+    super::feishu_groups::review::migrate_intake,
 ];
 
 fn migrate_group_discussion(tx: &Transaction<'_>) -> Result<()> {

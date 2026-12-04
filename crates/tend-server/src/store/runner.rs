@@ -293,6 +293,7 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
     }
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks t JOIN issue_parks p ON p.issue_id = t.issue_id WHERE t.id = ?1)
+         OR EXISTS(SELECT 1 FROM held_review_followups WHERE id=?1)
          OR EXISTS(SELECT 1 FROM tasks t JOIN issues i ON i.id = t.issue_id
              JOIN workspace_reclaims w ON w.issue_id = coalesce(i.parent_issue_id, i.id) AND w.receipt IS NULL
              WHERE t.id = ?1)",
@@ -1304,6 +1305,7 @@ fn assignments_to_send(
          (state = 'issued' OR (?2 AND state = 'reserved' AND expires_at > unixepoch()))
          AND (?4 >= 2 OR (json_extract(contract, '$.placement.agent.category') != 'review'
                               AND coalesce(json_extract(contract, '$.agent_role'), '') != 'review'))
+         AND NOT EXISTS(SELECT 1 FROM held_review_followups h WHERE h.id=runner_assignments.task_id)
          AND (?8 OR json_extract(contract,'$.repo_guidance_version') IS NULL)
          AND (?7 OR json_extract(contract, '$.placement.agent.category') IN
                     ('issue-router', 'implementation', 'implementation-economy', 'investigation', 'review'))
@@ -1464,8 +1466,13 @@ mod tests {
 
     #[test]
     fn review_delivery_respects_v1_and_the_v2_capability() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE runner_assignments (runner_id TEXT, contract TEXT, state TEXT, expires_at INTEGER)")?;
+        let store = Store::test_fixture(Path::new(":memory:"))?;
+        let db = &store.db;
+        db.execute_batch(
+            "INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Fixture');
+            INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Fixture','Review');
+            INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0)",
+        )?;
         for (task, category, review) in [
             ("work", "implementation", serde_json::Value::Null),
             (
@@ -1486,13 +1493,19 @@ mod tests {
                 "work":{"title":"title", "objective":"objective"}, "review":review,
             });
             db.execute(
-                "INSERT INTO runner_assignments VALUES ('runner', ?1, 'issued', 0)",
-                [contract.to_string()],
+                "INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+                VALUES(?1,'issue',?2,'awaiting_receipt','[]','[]')",
+                [task, category],
+            )?;
+            db.execute(
+                "INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+                 VALUES (?1,?1,'runner',?2,'issued',0)",
+                params![task, contract.to_string()],
             )?;
         }
         let ids = |protocol, shared| -> Result<Vec<String>> {
             Ok(
-                assignments_to_send(&db, "runner", true, protocol, shared, false, false, false)?
+                assignments_to_send(db, "runner", true, protocol, shared, false, false, false)?
                     .into_iter()
                     .map(|task| task.task_id)
                     .collect(),

@@ -475,11 +475,39 @@ impl Gateway {
     ) -> Result<()> {
         let m = &message;
         let owner = sender == self.reader.owner_open_id;
+        let verify_activation = owner
+            && mentioned
+            && m.parent.is_none()
+            && m.root.is_none()
+            && store.awaits_review_mention(chat, sender, &self.app, m.created_ms)?;
+        let original_mention = if verify_activation {
+            // History can retry an unavailable original without trusting a
+            // partial event or blocking ordinary messages in the room.
+            super::issue_groups::wake_event_history();
+            let reader = self.reader.bounded(Duration::from_secs(3));
+            let mut identity = reader.group_bot();
+            if identity.app_id.as_ref() == Some(&self.app)
+                && identity
+                    .open_id
+                    .as_deref()
+                    .is_none_or(|actual| actual == bot)
+            {
+                identity.open_id.get_or_insert_with(|| bot.to_owned());
+                reader
+                    .confirms_review_mention(chat, &m.id, m.created_ms, &identity)
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if !store.ingest_group_callback(
             chat,
             &self.app,
             &self.reader.owner_open_id,
             bot,
+            original_mention,
             Incoming {
                 id: &m.id,
                 author_id: sender,
