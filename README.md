@@ -18,6 +18,8 @@ pnpm --dir web build
 
 ## Start
 
+See the [部署与配置指南](docs/deployment.md) for the complete deployment and configuration reference, including operator setup, service flags, platform permissions, verification commands, and rolling Runner upgrades.
+
 Use a local state directory for the Server database and Router working directory. Set the same private `TEND_TOKEN` in the Server, Runner, and CLI environments. Start with loopback, or bind the Server to an address on the trusted network.
 
 ```sh
@@ -143,9 +145,9 @@ Server 默认检查数据库旁的分类文件，例如 `server.sqlite` 对应 `
 
 ## Runner 常规升级（默认同机新旧代交接）
 
-先让 Server 使用支持共享接替预算和退役文件确认的版本（Runner 注册行含 `host_data_policy: 1`），再把目标 [main-build](https://github.com/GhostFlying/tend_ng/releases/tag/main-build) 归档解压到本机版本目录。保留归档的 `bin/` 和 `REVISION`，不要覆盖前驱正在使用的文件。用与前驱相同的 Linux 用户、PID 命名空间和服务环境运行以下入口（需要 Python 3.9+）。保持前驱运行。若由服务管理器启动，确保它不会在前驱正常退出后重启旧代。
+按[部署指南的 Runner 常规同机接替](docs/deployment.md#runner-常规同机接替)运行目标 [main-build](https://github.com/GhostFlying/tend_ng/releases/tag/main-build) 的助手。首次接替前，通过 `tend runner list` 确认前驱在线，Server 登记了 `execution_slot_limit` 和 `host_data_policy: 1`，前驱 `slot_limit > 0` 且 `successor` 为 `null`。已有接替须用原 journal 恢复。把归档解压到新版本目录，保留 `bin/` 和 `REVISION`，不要覆盖前驱正在使用的文件。保持前驱运行，用同一 Linux 用户、PID 命名空间和服务环境执行（需要 Python 3.9+）。
 
-若前驱用 systemd 管理，升级前用 `systemctl edit <旧 unit>` 加以下 drop-in，再执行 `systemctl daemon-reload`。用户级 unit 在两条命令中都加 `--user`。不要因此重启正在运行的前驱。旧 unit 的 `Restart=always` 会在 drain 正常退出后再次拉起旧代。旧用户 unit 退出后，升级脚本会核验其配置与库确属前驱，再移出自动启动并清理该 unit。系统级或自定义 supervisor 的启动规则由部署方维护。
+如果 systemd 会在前驱正常退出后重启它（如 `Restart=always` 或 `Restart=on-success`），用 `systemctl edit <旧 unit>` 加以下 drop-in，再执行 `systemctl daemon-reload`。用户级 unit 在两条命令中都加 `--user`。不要因此重启正在运行的前驱。升级助手仅会自动传递从前驱进程 cgroup 识别出的 `tend-*.service`。退役清理也只删除 `~/.config/systemd/user/` 下已启用或已停用、状态为 `inactive` 或 `failed`，且实际 unit 文件和 `tend-runner` 启动命令的 DB、配置都匹配前驱的用户 unit。系统级、共享或未识别的启动项由部署方维护。
 
 ```ini
 [Service]
@@ -153,41 +155,45 @@ Restart=on-failure
 ```
 
 ```sh
-export TEND_URL=http://127.0.0.1:8832
-# 在现有服务环境中加载 TEND_TOKEN、CODEX_HOME 和 launcher 所需的环境变量。
+# 使用前驱实际服务环境中的 TEND_URL、TEND_TOKEN 和 launcher 环境。
+# 只有前驱未设置 TEND_URL 时才沿用默认地址，不要把其他地址改成回环。
 /path/to/extracted-main-build/bin/tend-runner-upgrade \
   --config /path/to/current/runner.json --db /path/to/current/runner.sqlite
 ```
 
-如果前驱配置了 `inspect`，同一命令加上 `--inspect-listen <后继监听地址>` 和 `--inspect-url <Server 可达的后继 HTTP 地址>`，两者都不要占用前驱端点。脚本从前驱派生配置，保留 Host、repo、Agent、工作目录和启动参数，使用独立 ID 与 SQLite 库。以前未配 `workspace_root` 的 Runner 沿用前驱实际使用的数据库旁 `.runs` 目录。
+如果前驱配置了 `inspect`，同一命令加上 `--inspect-listen <后继监听地址>` 和 `--inspect-url <Server 可达的后继 HTTP 地址>`，两者都不要占用前驱端点。脚本从前驱派生配置，保留 Host、repo、Agent、工作目录和启动参数，使用独立 ID 与 SQLite 库。以前未配 `workspace_root` 的 Runner 按前驱进程原 `--db` 参数和原工作目录推导既有 `.runs`，不按解析软链接后的 DB 路径推导。
 
-脚本先核对前驱数据库的持久 Runner/Host 身份，再启动 standby、登记接替。两代重叠时共用前驱原有的 slot 预算，同 Host 其他 Runner 的额度不变。已启动的 Run 由前驱自然执行到停妥，未完成的 Task、待处理输入和 workspace 交给后继。确认前驱 drain 已入账、原进程已退出且后继在线后，脚本登记退役。没有待续任务时不人为派发验证任务。
+脚本先核对前驱数据库的持久 Runner/Host 身份，再启动 standby 后继并在它完成首次同步后登记接替。**前驱退役前由助手启动后继，不要手动或通过服务管理器另起同一后继。**两代共用前驱原有的 slot 预算，同 Host 其他 Runner 的额度不变。已启动的 Run 由前驱自然执行到停妥，未完成的 Task、待处理输入和 workspace 交给后继。确认前驱 drain 已入账、原进程已退出且后继在线后，脚本迁移原件并登记退役。没有待续任务时不人为派发验证任务。
 
-前驱库旁的 `<原库文件名>.upgrade/` 保存目标 REVISION、接替状态和 `runner.log`，后继配置和库以新 ID 命名并放在前驱库同一目录。失败或中断后，按提示排查并用同一归档和前驱路径重跑；不要删除这些文件或手改生成的配置。后继启动失败且尚未登记接替时，可以用新参数修正 inspection 端点。等待默认一小时，活跃 Run 尚未停妥时可用 `--timeout <秒>` 调整。命令不会停止任一 Runner，已登记的接替会继续生效。
+助手将 `<真实 DB 文件名>.upgrade/` 放在解析软链接后的**真实前驱 DB 同目录**。其中保存目标 REVISION、接替状态和 `runner.log`，后继配置和库也放在真实 DB 的父目录。失败或中断后，用同一归档、同一 Server 和原来解析出的规范前驱路径重跑，保留 journal 和生成的配置。尚未登记接替且后继已停时，才可修正 inspect 端点。等待默认一小时，可用 `--timeout <秒>` 调整。已登记的接替不会因超时撤销。
 
 成功回执给出后继配置、数据库、启动目录和记录启动参数的本机状态文件。后继配置和数据库是下一次常规升级的输入。主机重启或同一 Runner 故障恢复时，用该代的原二进制、原参数、同一 Runner ID 和数据库启动。原位重启只用于这种本机恢复。收到旧代最终同步确认后，入口把原件、历史读取索引迁入 Host 共享存储，登记退役，复查原件与回执，再回收该代配置、SQLite 和已迁移的私有文件。Server 保留原 Runner 身份和 Run 归属。已退役的 Runner 从 Web 常用目录移出，CLI 的 `tend runner list` 仍可查看全部代际，`tend runner retirement <id>` 可查看确认时间和原件状态。
 
 ### 从旧的每代私有目录迁入
 
-每个 Host 使用同一个 `workspace_root`，各代在 `.tend-host/<host_id>/artifacts/<file_id>` 保留不可变交付，在 `history/<origin_runner>.sqlite`（同一 Host 数据目录内）按原 thread 记录只读 launcher 和 Codex home。原生 rollout 仍在原 Codex home。共享仓库、workspace、Codex home、升级日志和独立备份均保留。版本目录可能同时供其他服务使用，独立管理。
+按[部署指南的旧代私有数据与退役文件](docs/deployment.md#旧代私有数据与退役文件)迁移。每个 Host 使用同一个 `workspace_root`，各代在 `.tend-host/<host_id>/artifacts/<file_id>` 保留不可变交付，在 `history/<origin_runner>.sqlite`（同一 Host 数据目录内）按原 thread 记录只读 launcher 和 Codex home。原生 rollout 仍在原 Codex home。共享仓库、workspace、Codex home、升级日志和独立备份均保留。版本目录可能同时供其他服务使用，独立管理。
 
 正在运行的旧格式前驱可直接走常规升级。需要原位保留同一 Runner ID、排队或等待中的 Task 时，在确认无运行中 Run 并停妥该实例后先执行 `adopt`，再用新二进制启动原实例。它也能在隔离的关停快照上演练。已经退役的旧格式实例使用 `prepare` 和 `cleanup`，其中 `--successor` 填当时登记的直接后继。两种入口均要给出**原服务**使用的默认 Codex home 和自定义 App Server 命令（如有）。使用升级辅助脚本的常规路径会从原进程保存这些设置。
+
+若旧服务用了 DB 路径别名，而命令的 `--db` 传的是规范化路径，须另给 `--layout-db` 保留原路径拼法。把原参数按旧进程的 cwd 转为绝对路径，但不要解析掉别名。下面分别用 `RUNNER_LAYOUT_DB` 和 `OLD_LAYOUT_DB` 传此值；未用别名或 `--db` 已保留原绝对路径拼法时可不设置。
 
 ```sh
 # 使用当前主机的原始配置。避免从运行中的 SQLite 直接复制单个 db 文件。
 storage=/path/to/main-build/bin/tend-runner-retire-files
 "$storage" adopt --db "$RUNNER_DB" --config "$RUNNER_CONFIG" --runner "$RUNNER_ID" \
+  --layout-db "${RUNNER_LAYOUT_DB:-$RUNNER_DB}" \
   --host "$TEND_HOST_ID" --workspace-root "$WORKSPACE_ROOT" --codex-home "$ORIGINAL_CODEX_HOME"
 
 # 对已退役的旧实例，在两个步骤中传入相同的参数和私有 receipt 路径。
 for action in prepare cleanup; do
   "$storage" "$action" --db "$OLD_DB" --config "$OLD_CONFIG" --runner "$OLD_ID" \
+    --layout-db "${OLD_LAYOUT_DB:-$OLD_DB}" \
     --host "$TEND_HOST_ID" --successor "$IMMEDIATE_SUCCESSOR_ID" --workspace-root "$WORKSPACE_ROOT" \
     --receipt "$UPGRADE_STATE/retirement.json" --codex-home "$ORIGINAL_CODEX_HOME" || break
 done
 ```
 
-自定义启动器在参数末尾加 `--app-server <program> <arg> ...`。已退出且确由前驱独占的用户 unit，可在该选项前加 `--unit <name>.service`。补传尚未完成时，运行中的后继会从已发布的共享目录继续补传，随后用相同路径重试。准备及清理都需要 Server 可达，单机 `adopt` 保留原库和旧副本。
+自定义启动器在参数末尾加 `--app-server <program> <arg> ...`。手工清理仅对满足上述文件位置、状态和启动命令条件的前驱专用用户 unit 传 `--unit <name>.service`，此选项放在 `--app-server` 前。补传尚未完成时，运行中的后继会从已发布的共享目录继续补传，随后用相同路径重试。准备及清理都需要原 Server 可达，单机 `adopt` 保留原库和旧副本。
 
 ## Optional personal chat channels
 
@@ -216,13 +222,13 @@ To give new Telegram Issues a dedicated forum topic, add the numeric, negative `
 
 `tend chat channels main` shows each channel's backlog and unconfirmed sends. When a provider has accepted a delivery but its receipt was lost, inspect the destination chat first. If the message exists, use `tend chat channels main <delivery-id> received <provider-message-id>` to restore its exact reply mapping. For a Telegram album, supply all `album_size` IDs in photo order in the same command. Use `tend chat channels main <delivery-id> retry` only if the message or all album members are absent. Other messages can be delivered while the original receipt is pending. [Channel contract and platform limits](docs/plans/main-chat-channels.md)
 
-To use this same Feishu bot in Issue groups, pass `--feishu-issue-groups-config /path/to/groups.json`. Its JSON takes `app_id`, `owner_open_id`, `cli` and optional `profile` from the Feishu entry above. This profile also needs the owner's user authorization for group history and threaded search. Before switching, add the new bot to existing bound groups and grant it permission to pin messages. The suggestions scanner keeps its own configuration. Deployments without this flag continue using their existing suggestions profile for groups. [Issue group cutover](docs/plans/issue-group-identity.md)
+Every Feishu Issue group bridge needs `--web-origin https://your-tend-host`, including when it falls back to the Feishu suggestions profile. For a dedicated bot, also pass `--feishu-issue-groups-config /path/to/groups.json`. Use the dedicated app's `app_id`, `owner_open_id`, `cli`, and optional `profile`. The profile needs the owner's user authorization for group history and threaded search. To switch an ordinary bound work group, first add the new bot to the group and grant it pin permissions. Callback-origin external groups remain bound to their original app, owner, and bot. The suggestions scanner has its own configuration. [Deployment and cutover](docs/deployment.md#飞书-issue-工作群)
 
-To enable event-driven Issue group intake, configure the Web origin and add an `intake` object to the dedicated Issue group profile. Set its `bot_open_id` to the open ID returned by the same app's `/open-apis/bot/v3/info` endpoint and its `verification_token` to the app's Feishu Verification Token. Keep this configuration file private. Configure Feishu to POST unencrypted v2 JSON events over HTTPS to `/api/v1/feishu/group-events` on the Server. The route answers Feishu's URL challenge. Subscribe to `im.message.receive_v1` and grant the bot access to ordinary group messages, sending, editing, and reactions. Subscribe to group user join/leave events to invalidate the single-human observation when membership changes. For on-demand group and thread history, grant the bot message read access and `im:message.group_msg`. Group settings determine which earlier messages it can see. [Feishu history permissions](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list)
+With the Web origin set, add `intake` to the dedicated Issue group profile to enable event-driven intake. Without an origin, the bridge stays disabled if `intake` is omitted, and the Server fails to start if `intake` is supplied. Set its `bot_open_id` to the open ID returned by the same app's `/open-apis/bot/v3/info` endpoint and its `verification_token` to the app's Feishu Verification Token. Keep this configuration file private. Configure Feishu to POST unencrypted v2 JSON events over HTTPS to `/api/v1/feishu/group-events` on the Server. The route answers Feishu's URL challenge. Subscribe to `im.message.receive_v1` and grant the bot access to ordinary group messages, sending, editing, and reactions. Subscribe to `im.chat.member.user.added_v1` and `im.chat.member.user.deleted_v1` to invalidate the single-human observation. For on-demand group and thread history, grant the bot message read access and `im:message.group_msg`. Group settings determine which earlier messages it can see. [Feishu history permissions](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list)
 
-For one-click new groups, register `application.bot.menu_v6` with the menu key `tend:new_issue` or `new_issue_group`, and subscribe to `card.action.trigger` at the same HTTPS endpoint. In bound Feishu DMs, the owner can send `/new` or `/new <prompt>`. Use the same app for DM and Issue groups if you want the creation button in the DM receipt. With separate apps the original DM still receives the link. Blank shortcuts create a private group and wait for the owner's first message there without launching an empty Agent turn. From CLI, `tend issue create "Discuss queue design" --feishu-group` atomically requests the Issue and private group. [Card callbacks](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/callback-overview)
+For one-click new groups, register `application.bot.menu_v6` with the menu key `tend:new_issue` or `new_issue_group`, and subscribe to `card.action.trigger` at the same HTTPS endpoint. In bound Feishu DMs, the owner can send `/new` or `/new <prompt>` and receive the link there even when the DM and group apps differ. Use the same app and owner for the creation button on the bound DM receipt. Requests from the menu or card buttons receive their link via the group app's bot. Blank shortcuts create a private group and wait for the owner's first message there without launching an empty Agent turn. From CLI, `tend issue create "Discuss queue design" --feishu-group` atomically requests the Issue and private group. [Card callbacks](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/callback-overview)
 
-In external groups not managed through a normal work-group binding, invitations and ordinary conversation are silent. A structured mention from the configured owner opens an interactive Issue and binds the originating group, or continues its existing work Issue. Tend replies in the originating topic. The Owner can page through messages visible to the dedicated bot with `tend_read_group_source` and mount registered repositories as needed. Existing external group names, avatars and pins are unchanged. [Group intake and migration](docs/plans/retire-standalone-discussions.md)
+In external groups not managed through a normal work-group binding, invitations and ordinary conversation are silent. A structured mention from the configured owner opens an interactive Issue and binds the originating group, or continues its existing work Issue. Tend replies in the originating topic. External admissions and follow-ups need live callbacks. The Owner can page through bot-visible history with `tend_read_group_source` for context and mount registered repositories as needed. Reading history does not replay missed callbacks. Existing external group names, avatars and pins are unchanged. [Group intake and migration](docs/plans/retire-standalone-discussions.md)
 
 ## Web sign-in over HTTPS
 
@@ -234,7 +240,7 @@ target/release/tend-server --db .local/server/tend.sqlite \
   --web-origin https://tend.example.com
 ```
 
-Terminate TLS with a reverse proxy that preserves the public `Host` header, or use `tend-tsnet --inbound-tls :443=127.0.0.1:8832` with the Web origin set to the node's certificate hostname. Forward to the Server over loopback from the same machine. Web session requests from non-loopback peers are rejected. The Server does not infer HTTPS from forwarded headers. Serve the Web and its API from the same origin. Do not log Authorization, Cookie, or Set-Cookie headers at the proxy.
+Terminate TLS with a reverse proxy that preserves the public `Host` header. For a tailnet with MagicDNS and HTTPS enabled, see the [complete tend-tsnet example](docs/deployment.md#https-web-与-tsnet) and set the Web origin to the node's certificate hostname. Forward to the Server over loopback from the same machine. Web session requests from non-loopback peers are rejected. The Server does not infer HTTPS from forwarded headers. Serve the Web and its API from the same origin. Do not log Authorization, Cookie, or Set-Cookie headers at the proxy.
 
 - Remember is off by default. The session Cookie is shared by new tabs on the same entry, and the Server expires it at 12 hours. Some browsers may restore session Cookies when they restore the previous browser session.
 - Newly issued remembered sessions expire after 30 days (`Max-Age=2592000`) and survive closing and reopening a browser with the same profile and cookies. Both lifetimes are absolute and are not extended by use. Existing sessions retain their stored expiry. A Server restart with the same token and database does not expire an otherwise valid session.
@@ -258,7 +264,8 @@ Open `/token-usage` from Resources on desktop or More on mobile. The page shows 
 ```sh
 tend token-usage overview
 tend token-usage overview --parent '#123'
-tend token-usage overview --before <next_before>
+# Set NEXT_BEFORE to next_before from the previous page before requesting the next page.
+tend token-usage overview --before "$NEXT_BEFORE"
 tend token-usage overview --range today --time-zone Asia/Shanghai
 tend issue token-usage '#123'
 ```
