@@ -105,6 +105,12 @@ def investigate(items, request):
     assignment = work_assignment(items)
     task, issue = assignment["task_id"], assignment["issue_id"]
     scenario = assignment["work"]["title"]
+    assert "Unused" not in json.dumps(items) and "Other Runner note" not in json.dumps(items)
+    if resumed and scenario == "source-needed":
+        assert assignment["owner_repo_guidance"] == {"example": "Fixture mount note"}
+        assert assignment["repo_guidance_version"] == 1
+    else:
+        assert "owner_repo_guidance" not in assignment and "Fixture mount note" not in json.dumps(items)
     records = root / f"{issue}.jsonl"
     assert assignment["work"]["repo_ids"] == [] and "parent_issue_id" not in assignment, assignment
     if scenario.startswith("coordinator"):
@@ -129,6 +135,7 @@ def investigate(items, request):
             if scenario == "coordinator-guide":
                 guide.write_text("# Existing coordinator instructions\n\nKeep these notes.\n")
             mounted = tool(mount, {"repo_id": "example"})
+            assert set(mounted) == {"path", "base", "repo_id"}
             assert Path(mounted["path"]) == cwd / "repos/example"
             assert "return 'dropped'" in (cwd / "repos/example/src/retry.py").read_text()
             if scenario == "coordinator-guide":
@@ -142,6 +149,7 @@ def investigate(items, request):
             assert json.loads((cwd / "mounts.json").read_text()) == []
         else:
             failed = tool(mount, {"repo_id": "hook"}, success=False)
+            assert set(failed) == {"code", "error"}
             assert failed["code"] == "unavailable" and "git worktree failed" in failed["error"], failed
             [pending] = json.loads((cwd / "mounts.json").read_text())
             assert pending["repo_id"] == "hook" and pending["preparing"]
@@ -171,7 +179,7 @@ def investigate(items, request):
         manifest = cwd / "mounts.json"
         outer_guide = cwd / "AGENTS.md"
         assert json.loads(manifest.read_text()) == []
-        assert tool(mount, {})["registered_repo_ids"] == ["example", "missing", "offline", "hook", "blocked", "crash"]
+        assert tool(mount, {}) == {"registered_repo_ids": ["example", "missing", "offline", "hook", "blocked", "crash"]}
         for arguments, code, message in (
             ({"repo_id": "unknown"}, "not_registered", "not registered"),
             ({"repo_id": "missing"}, "unavailable", "missing"),
@@ -179,6 +187,7 @@ def investigate(items, request):
             ({"repo_id": "example", "path": "/tmp"}, "invalid_request", "repo_id"),
         ):
             failure = tool(mount, arguments, success=False)
+            assert set(failure) == {"code", "error"}
             assert failure["code"] == code and message in failure["error"], failure
         assert not list((cwd / "repos").iterdir()) and json.loads(manifest.read_text()) == []
         prior_guide = outer_guide.read_text() + "Keep this workspace note.\n"
@@ -188,7 +197,10 @@ def investigate(items, request):
         evidence["mount"] = mounted
         repo = Path(mounted["path"])
         base = (root / "expected-base").read_text().strip()
-        assert mounted == {"repo_id": "example", "path": str(cwd / "repos/example"), "base": base}
+        assert mounted == {"repo_id": "example", "path": str(cwd / "repos/example"), "base": base,
+                           "owner_repo_guidance": "Fixture mount note", "repo_guidance_version": 1,
+                           "task_id": task, "guidance_scope": mounted["guidance_scope"]}
+        assert "authorization" in mounted["guidance_scope"]
         assert git(repo, "rev-parse", "HEAD") == base
         assert (repo / "AGENTS.md").read_text() == "Read src/retry.py to verify the retry rule.\n"
         source = repo / "src/retry.py"

@@ -519,7 +519,7 @@ fn fresh_topic_schema_has_no_room_or_provider_receipts() -> Result<()> {
 #[test]
 fn pr3_topic_upgrade_preserves_existing_room_and_channel_receipts() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
-    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    migrate(&mut db, &MIGRATIONS[..(110 - BASELINE) as usize])?;
     db.execute_batch(
         "
         INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','preserve this message');

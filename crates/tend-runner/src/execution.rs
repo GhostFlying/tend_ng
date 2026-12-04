@@ -788,6 +788,18 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             app.start_thread(&cwd, instructions, &tools, agent.model.as_deref())?
         };
         let mut input = serde_json::to_value(&run.assignment)?;
+        if let Some(version) = run.assignment.repo_guidance_version {
+            let guidance = config.guidance().for_turn(&run.assignment, &cwd, version)?;
+            if guidance.is_empty() {
+                input
+                    .as_object_mut()
+                    .expect("assignment")
+                    .remove("repo_guidance_version");
+            } else {
+                input["owner_repo_guidance"] = json!(guidance);
+                input["guidance_scope"] = json!(crate::repo_guidance::SCOPE);
+            }
+        }
         if let Some(property) = crate::retention::background(&runtime.root, &config.host_id, &cwd) {
             input["last_workspace_cache_cleanup"] = property;
         }
@@ -1236,6 +1248,7 @@ impl TurnHandler for Handler<'_> {
             self.run,
             call,
             &self.config.repos,
+            self.config.guidance(),
             self.workspace,
             &mut |cwd, args| {
                 workspace::supervised_git(self.workspace, cwd, args, Some(deadline), &mut poll)

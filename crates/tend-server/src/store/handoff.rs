@@ -657,6 +657,7 @@ mod budget_tests {
             timer_waits: false,
             dynamic_categories: false,
             terminal_usage: false,
+            repo_guidance: false,
         };
         store.db.execute(
             "INSERT INTO runners (id, host_id, profile, last_seen, protocol)

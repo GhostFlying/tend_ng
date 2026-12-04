@@ -415,15 +415,20 @@ pub fn catalogue(
 
 fn can_mount_repo(assignment: &protocol::TaskAssignment) -> bool {
     assignment.review.is_none()
-        && (assignment.owns_root()
-            || (assignment.role() == Some(AgentRole::Work)
-                && assignment.placement.agent.category == "investigation"))
+        && assignment.role().is_some_and(|role| {
+            protocol::can_mount_registered_repo(
+                role,
+                &assignment.placement.agent.category,
+                assignment.parent_issue_id.is_none(),
+            )
+        })
 }
 
 pub fn mount_repo(
     run: &LocalRun,
     call: ToolCall,
     repos: &[crate::config::Repo],
+    cache: &crate::repo_guidance::Cache,
     proof: &protocol::WorkspaceStamp,
     run_git: &mut crate::workspace::Git<'_>,
 ) -> ToolOutput {
@@ -461,10 +466,32 @@ pub fn mount_repo(
         );
     };
     match crate::workspace::mount_repo(run, proof, repo, run_git) {
-        Ok((path, base)) => ToolOutput {
-            success: true,
-            body: json!({"repo_id": id, "path": path, "base": base}),
-        },
+        Ok((path, base)) => {
+            let mut body = json!({"repo_id": id, "path": path, "base": base});
+            if let Some(version) = run.assignment.repo_guidance_version {
+                match cache.mounted(&run.assignment.task_id, &id, version) {
+                    Ok(Some(text)) => {
+                        body["owner_repo_guidance"] = json!(text);
+                        body["repo_guidance_version"] = json!(version);
+                        body["task_id"] = json!(run.assignment.task_id);
+                        body["guidance_scope"] = json!(crate::repo_guidance::SCOPE);
+                    }
+                    Ok(None) => (),
+                    Err(cause) => {
+                        return error(
+                            "guidance_unavailable",
+                            format!(
+                                "Repository is mounted. Retry to read its Task guidance: {cause:#}"
+                            ),
+                        );
+                    }
+                }
+            }
+            ToolOutput {
+                success: true,
+                body,
+            }
+        }
         Err(cause) => error(
             "unavailable",
             format!("Repository {id:?} could not be mounted in the current workspace: {cause:#}"),
@@ -984,6 +1011,7 @@ mod tests {
         parent_issue_id: Option<&str>,
     ) -> TaskAssignment {
         TaskAssignment {
+            repo_guidance_version: None,
             feishu_group_source: false,
             scheduled: None,
             placement: Placement {

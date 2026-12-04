@@ -69,7 +69,21 @@ def main():
     assignment = dispatch(items)
     app.turn = str(uuid.uuid4())
     app.reply(request, {"turn": {"id": app.turn, "status": "inProgress", "items": []}})
-    if assignment["work"]["title"] == "timer-slot":
+    probe = assignment["work"]["title"] == "timer-slot"
+    version = 2 if probe else 1
+    assert assignment["repo_guidance_version"] == version
+    expected = {"example": "Second fixture note" if probe else "First fixture note"}
+    mounted = Path("repos/late").is_dir()
+    late_note = "New late note" if probe else "Old late note"
+    if mounted:
+        expected["late"] = late_note
+    assert assignment["owner_repo_guidance"] == expected
+    assert ("First fixture note" if probe else "Second fixture note") not in json.dumps(items)
+    if probe or assignment["placement"]["runner_id"] == "next-runner":
+        receipt = app.call("tend_mount_repo", {"repo_id": "late"})
+        assert receipt["owner_repo_guidance"] == late_note and receipt["repo_guidance_version"] == version
+        assert app.call("tend_mount_repo", {"repo_id": "late"}) == receipt
+    if probe:
         args = {"event": "timer", "due_at": (app.root / "deadline").read_text(), "reason": "Unused check."}
         if (app.root / "slot-started").exists():
             [note] = context(items)["child_inputs"]

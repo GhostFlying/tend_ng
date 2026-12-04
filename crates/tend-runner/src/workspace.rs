@@ -247,6 +247,16 @@ pub fn mount_repo(
     Ok(result)
 }
 
+/// The manifest is shared by sibling Tasks. The caller also checks which
+/// repositories belong to the current Task before projecting guidance.
+pub fn mounted_repo_ids(path: &Path) -> Result<Vec<String>> {
+    Ok(read_mounts(path)?
+        .into_iter()
+        .filter(|mount| !mount.preparing && path.join(&mount.path).is_dir())
+        .map(|mount| mount.repo_id)
+        .collect())
+}
+
 fn read_workspace_file(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {

@@ -23,6 +23,8 @@ pub struct Config {
     inventory: OnceLock<RwLock<Arc<Inventory>>>,
     #[serde(skip)]
     versions: Option<LaunchVersions>,
+    #[serde(skip)]
+    guidance: Option<crate::repo_guidance::Cache>,
     pub inspect: Option<Inspection>,
     pub workspace_root: Option<PathBuf>,
     #[serde(default)]
@@ -92,8 +94,9 @@ impl Config {
             .clone()
             .unwrap_or_else(|| crate::default_workspace_root(db_path));
         ensure!(protocol::valid_id(&config.host_id), "invalid Host ID");
-        let versions =
-            LaunchVersions::open(&crate::host_data_root(&workspace, &config.host_id), default)?;
+        let host_root = crate::host_data_root(&workspace, &config.host_id);
+        let versions = LaunchVersions::open(&host_root, default)?;
+        config.guidance = Some(crate::repo_guidance::Cache::open(&host_root)?);
         if let Some(path) = predecessor {
             versions.import_predecessor(path, &config.host_id)?;
         }
@@ -106,6 +109,10 @@ impl Config {
         let profile = config.profile(0);
         ensure!(profile.valid(), "invalid Runner configuration");
         Ok(config)
+    }
+
+    pub fn guidance(&self) -> &crate::repo_guidance::Cache {
+        self.guidance.as_ref().expect("loaded Runner configuration")
     }
 
     pub fn versions(&self) -> &LaunchVersions {
@@ -162,6 +169,7 @@ impl Config {
             timer_waits: true,
             dynamic_categories: true,
             terminal_usage: true,
+            repo_guidance: true,
         }
     }
 

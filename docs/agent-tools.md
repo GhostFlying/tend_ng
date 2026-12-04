@@ -121,3 +121,7 @@ Server 前沿之后如果存在本地已送入但来源仍未核实的旧转达�
 主 Chat 的 `tend_manage_schedule` 接受已有 Issue 的 ID 或编号，核对当前直接部署者输入及其原生 turn。Owner 的同名工具由已领取的 Run 调用，目标由所属 Issue 决定，Server 对账时验证当前 Owner。Runner 本地受理后同步。Issue 动态以同一操作 ID 记录 Server 已生效或拒绝的原因，包括 Owner 已变更的情况。绑定候选的独立 Review Issue 只接受原有的复审轮次，不接受普通定时 Task。创建保留具名创建者及来源消息或 assignment 身份。排程管理支持 create、reschedule、pause、resume、pause_all、resume_all 和 run_now。create 使用 Issue 内稳定的 schedule_id、固定 objective、timezone、rule 和 notify。通知可选每次完成或仅异常，失败、取消、周期重叠进入通知流。主 Chat 通过 tend_read_issue 查看定义。
 
 Web 在全局定时页、Issue 详情与看板提供只读视图。看板显示启用项中最近的下次时间和暂停数量。详情按排程时区展示规则、创建者、状态、下次时间、最近结果和可翻页的执行历史。CLI 可使用 `tend schedule list`、`tend issue schedules <issue>` 和 `tend issue schedule-history <issue> <schedule-id> [before]` 查询。
+
+### 挂载时的仓库补充指引
+
+部署为登记 repo ID 配置补充指引后，`tend_mount_repo` 的成功回执在原有 `repo_id`、`path`、`base` 之外返回 `owner_repo_guidance`、`repo_guidance_version`、`task_id` 和 `guidance_scope`。重复挂载使用当前 Task 固定的版本。无匹配配置、列仓和 Git 失败沿用原回执。配置文件和同步方式见 [Server 与 Runner 契约](server-runner.md#task-的仓库补充指引)。

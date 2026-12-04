@@ -197,6 +197,11 @@ impl Store {
         reply: RunnerSyncReply,
         ordered: bool,
     ) -> Result<()> {
+        // Install immutable history before accepting an assignment that names
+        // it. A lost reply can safely replay either commit.
+        if let Some(delta) = reply.repo_guidance_delta {
+            config.guidance().install(delta)?;
+        }
         let category_snapshot = reply
             .agent_categories
             .as_ref()

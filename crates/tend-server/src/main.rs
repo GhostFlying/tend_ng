@@ -197,6 +197,10 @@ fn main() -> Result<()> {
         }
         eprintln!("Agent category configuration: using the last valid catalogue ({error:#})");
     }
+    let guidance_path = db.with_extension("repo-guidance.json");
+    if let Err(error) = store.refresh_repo_guidance(&guidance_path) {
+        eprintln!("Repo guidance refresh (retaining the last valid version): {error:#}");
+    }
     let reload = protocol::AgentConfigReload::from_env()?;
     store.enable_foreground_writes()?;
     let listener = std::net::TcpListener::bind(&listen)?;
@@ -228,7 +232,15 @@ fn main() -> Result<()> {
     let history = store::agent_metering::spawn_history(&db, router_home.clone())?;
     let token_usage_maintenance = token_usage_api::serve(&db, history)?;
     let maintenance_api = maintenance::serve(&db, feishu_owner)?;
-    thread::spawn(move || schedule(placement, category_path, optional_path, reload));
+    thread::spawn(move || {
+        schedule(
+            placement,
+            category_path,
+            optional_path,
+            guidance_path,
+            reload,
+        )
+    });
     pull_worker::spawn(
         Store::open(&db)?,
         protocol::PullProvider::GitHub,
@@ -473,12 +485,16 @@ fn schedule(
     mut store: Store,
     category_path: PathBuf,
     optional_path: bool,
+    guidance_path: PathBuf,
     mut reload: protocol::AgentConfigReload,
 ) {
     let mut after = 0;
     let mut category_error = None;
     loop {
         if reload.due(Instant::now()) {
+            if let Err(error) = store.refresh_repo_guidance(&guidance_path) {
+                eprintln!("Repo guidance refresh (retaining the last valid version): {error:#}");
+            }
             let error = store
                 .refresh_agent_categories(&category_path, optional_path)
                 .err()

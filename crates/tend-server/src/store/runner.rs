@@ -203,6 +203,21 @@ fn task_agent(
     {
         return Ok(None);
     }
+    if !profile.repo_guidance {
+        let mountable = protocol::can_mount_registered_repo(
+            category.role,
+            &category.id,
+            dispatch.parent_issue_id.is_none(),
+        );
+        let ids = if mountable {
+            &profile.repos
+        } else {
+            &dispatch.work.repo_ids
+        };
+        if super::repo_guidance::required(db, &dispatch.task_id, ids)? {
+            return Ok(None);
+        }
+    }
     // An accepted handoff or Owner follow-up retains the exact prior execution
     // identity, even for a Task created before the version table existed.
     let bound: Option<String> = db.query_row(
@@ -471,6 +486,15 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
             None
         };
         let assignment = TaskAssignment {
+            repo_guidance_version: if profile.repo_guidance {
+                db.query_row(
+                    "SELECT repo_guidance_version FROM tasks WHERE id=?",
+                    [&dispatch.task_id],
+                    |r| r.get(0),
+                )?
+            } else {
+                None
+            },
             feishu_group_source,
             scheduled,
             placement,
@@ -804,6 +828,7 @@ impl Store {
                     profile.shared_reviews,
                     profile.direct_issue_owners,
                     profile.dynamic_categories,
+                    profile.repo_guidance,
                 )?
             } else {
                 Vec::new()
@@ -811,6 +836,10 @@ impl Store {
             let controls =
                 super::control::pending(&snapshot, &profile.runner_id, task, &assignments)?;
             return Ok(Some(RunnerSyncReply {
+                repo_guidance_delta: super::repo_guidance::delta(
+                    &snapshot,
+                    &request.repo_guidance_cursors,
+                )?,
                 run_commentary: true,
                 confirmed_commentary: Vec::new(),
                 issue_schedules: true,
@@ -1081,6 +1110,7 @@ impl Store {
                 profile.shared_reviews,
                 profile.direct_issue_owners,
                 profile.dynamic_categories,
+                profile.repo_guidance,
             )?
         } else {
             Vec::new()
@@ -1164,6 +1194,7 @@ impl Store {
         } else {
             None
         };
+        let repo_guidance_delta = super::repo_guidance::delta(&tx, &request.repo_guidance_cursors)?;
         let execution_slot_limit = super::handoff::execution_slot_limit(&tx, profile)?;
         super::board::refresh(&tx)?;
         super::timing::commit(tx, timing)?;
@@ -1174,6 +1205,7 @@ impl Store {
             crate::feishu::wake_issue_groups();
         }
         Ok(Some(RunnerSyncReply {
+            repo_guidance_delta,
             run_commentary: true,
             confirmed_commentary,
             issue_schedules: true,
@@ -1254,12 +1286,14 @@ fn assignments_to_send(
     shared_reviews: bool,
     direct_issue_owners: bool,
     dynamic_categories: bool,
+    repo_guidance: bool,
 ) -> Result<Vec<TaskAssignment>> {
     let mut statement = db.prepare(
         "SELECT contract FROM runner_assignments WHERE runner_id = ?1 AND
          (state = 'issued' OR (?2 AND state = 'reserved' AND expires_at > unixepoch()))
          AND (?4 >= 2 OR (json_extract(contract, '$.placement.agent.category') != 'review'
                               AND coalesce(json_extract(contract, '$.agent_role'), '') != 'review'))
+         AND (?8 OR json_extract(contract,'$.repo_guidance_version') IS NULL)
          AND (?7 OR json_extract(contract, '$.placement.agent.category') IN
                     ('issue-router', 'implementation', 'implementation-economy', 'investigation', 'review'))
          AND (?5 OR json_extract(contract, '$.review.author_workspace') IS NULL)
@@ -1279,6 +1313,7 @@ fn assignments_to_send(
                 shared_reviews,
                 direct_issue_owners,
                 dynamic_categories,
+                repo_guidance,
             ],
             |row| row.get::<_, String>(0),
         )?
@@ -1320,6 +1355,7 @@ mod tests {
             None,
         )?;
         let request = |ids: &[&str]| RunnerSync {
+            repo_guidance_cursors: Default::default(),
             repair_host_artifacts: false,
             drain_active_slots: None,
             protocol: protocol::RUNNER_PROTOCOL,
@@ -1342,6 +1378,7 @@ mod tests {
                 timer_waits: false,
                 dynamic_categories: false,
                 terminal_usage: false,
+                repo_guidance: false,
             },
             drained: false,
             reclaim_receipts: vec![],
@@ -1444,7 +1481,7 @@ mod tests {
         }
         let ids = |protocol, shared| -> Result<Vec<String>> {
             Ok(
-                assignments_to_send(&db, "runner", true, protocol, shared, false, false)?
+                assignments_to_send(&db, "runner", true, protocol, shared, false, false, false)?
                     .into_iter()
                     .map(|task| task.task_id)
                     .collect(),

@@ -19,6 +19,7 @@ const MIGRATIONS: &[Migration] = &[
     retire_discussions,
     super::feishu_realtime::migrate,
     super::telegram_topics::migrate,
+    super::repo_guidance::migrate,
 ];
 
 fn migrate_group_discussion(tx: &Transaction<'_>) -> Result<()> {
