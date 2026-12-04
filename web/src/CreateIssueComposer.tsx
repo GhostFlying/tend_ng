@@ -1,6 +1,25 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import { createIssue, issueLink, operationId } from "./api";
 import { navigate, trackPageVisit } from "./navigation";
+
+function submitOnShortcut(
+  event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>,
+) {
+  if (
+    (event.metaKey || event.ctrlKey) &&
+    event.key === "Enter" &&
+    !event.nativeEvent.isComposing
+  ) {
+    event.preventDefault();
+    event.currentTarget.form?.requestSubmit();
+  }
+}
 
 export function CreateIssueComposer({
   open,
@@ -10,6 +29,7 @@ export function CreateIssueComposer({
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const opener = useRef<Element>(null);
   const promptInput = useRef<HTMLTextAreaElement>(null);
   const attempt = useRef<{ key: string; id: string }>(null);
   const [prompt, setPrompt] = useState("");
@@ -20,12 +40,36 @@ export function CreateIssueComposer({
   useEffect(() => {
     const element = dialog.current;
     if (open && element && !element.open) {
+      opener.current = element.ownerDocument.activeElement;
       element.showModal();
       promptInput.current?.focus();
-    } else if (!open && element?.open) {
-      element.close();
+    } else if (!open) {
+      if (element?.open) element.close();
+      opener.current = null;
     }
   }, [open]);
+
+  function dismiss() {
+    if (sending) return;
+    const element = dialog.current;
+    element?.close();
+    // The native dialog restores focus unless its opener is no longer visible.
+    if (element && opener.current?.getClientRects().length === 0) {
+      for (const selector of [
+        ".create-issue-entry",
+        ".board-nav-row a",
+        '.phone-nav a[href="/issues"]',
+      ]) {
+        const fallback =
+          element.ownerDocument.querySelector<HTMLElement>(selector);
+        if (fallback?.getClientRects().length) {
+          fallback.focus();
+          break;
+        }
+      }
+    }
+    onClose();
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -71,7 +115,7 @@ export function CreateIssueComposer({
       aria-labelledby="create-issue-title"
       onCancel={(event) => {
         event.preventDefault();
-        if (!sending) onClose();
+        dismiss();
       }}
     >
       <form onSubmit={(event) => void submit(event)}>
@@ -81,41 +125,51 @@ export function CreateIssueComposer({
             type="button"
             className="text-button"
             aria-label="关闭新建 Issue"
-            onClick={onClose}
+            onClick={dismiss}
             disabled={sending}
           >
             关闭
           </button>
         </header>
-        <p>从一个问题或想法开始，负责人会在新的 Issue 里回复。</p>
-        <label htmlFor="create-issue-prompt">第一条消息</label>
-        <textarea
-          id="create-issue-prompt"
-          ref={promptInput}
-          rows={5}
-          placeholder="想先聊什么，或者希望推进什么？"
-          value={prompt}
-          readOnly={sending}
-          onChange={(event) => setPrompt(event.target.value)}
-        />
-        <details>
-          <summary>自定义标题（可选）</summary>
-          <label htmlFor="create-issue-name">标题</label>
+        <div className="create-issue-surface">
           <input
             id="create-issue-name"
+            aria-label="标题（可选）"
+            placeholder="标题（可选，留空自动从消息提取）"
             value={title}
             readOnly={sending}
             onChange={(event) => setTitle(event.target.value)}
+            onKeyDown={submitOnShortcut}
           />
-        </details>
+          <textarea
+            id="create-issue-prompt"
+            ref={promptInput}
+            aria-label="第一条消息"
+            placeholder="直接描述问题、调研目标或希望推进的事项…"
+            rows={4}
+            value={prompt}
+            readOnly={sending}
+            onChange={(event) => setPrompt(event.target.value)}
+            onKeyDown={submitOnShortcut}
+          />
+        </div>
         {error && (
           <p className="error" role="alert">
             {error}
           </p>
         )}
         <footer>
+          <span className="create-issue-shortcut">⌘ / Ctrl + Enter 发送</span>
           <button
-            className="primary"
+            type="button"
+            className="text-button create-issue-cancel"
+            onClick={dismiss}
+            disabled={sending}
+          >
+            取消
+          </button>
+          <button
+            className="create-issue-submit"
             type="submit"
             disabled={!prompt.trim() || sending}
           >

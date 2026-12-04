@@ -108,13 +108,11 @@ export function PhoneNavigation({
   board,
   feishu,
   maintenance,
-  onCreateIssue,
 }: {
   resource: boolean;
   board: boolean;
   feishu: boolean;
   maintenance: boolean;
-  onCreateIssue: () => void;
 }) {
   return (
     <nav className="phone-nav" aria-label="手机导航">
@@ -137,15 +135,6 @@ export function PhoneNavigation({
         <NavIcon name="board" />
         Issues
       </a>
-      <button
-        type="button"
-        className="phone-item phone-create-issue"
-        aria-label="新建 Issue"
-        onClick={onCreateIssue}
-      >
-        <NavIcon name="plus" />
-        新建 Issue
-      </button>
       <a
         className="phone-item"
         href="/feishu-suggestions"
