@@ -788,7 +788,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             app.start_thread(&cwd, instructions, &tools, agent.model.as_deref())?
         };
         let mut input = serde_json::to_value(&run.assignment)?;
-        if let Some(version) = run.assignment.repo_guidance_version {
+        if let Some(version) = run.assignment.repo_guidance_version.as_deref() {
             let guidance = config.guidance().for_turn(&run.assignment, &cwd, version)?;
             if guidance.is_empty() {
                 input

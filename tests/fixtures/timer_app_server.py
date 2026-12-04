@@ -70,7 +70,8 @@ def main():
     app.turn = str(uuid.uuid4())
     app.reply(request, {"turn": {"id": app.turn, "status": "inProgress", "items": []}})
     probe = assignment["work"]["title"] == "timer-slot"
-    version = 2 if probe else 1
+    version = (app.root / ("updated-guidance-version" if probe else "original-guidance-version")).read_text()
+    assert "Abandoned fixture note" not in json.dumps(items)
     assert assignment["repo_guidance_version"] == version
     expected = {"example": "Second fixture note" if probe else "First fixture note"}
     mounted = Path("repos/late").is_dir()

@@ -1,7 +1,7 @@
 //! Deployment history shared by Runner generations on the same Host.
 //! Only a Task's selected text crosses into a native turn or tool receipt.
 use crate::{config::Repo, workspace};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result};
 use protocol::{RepoGuidanceDelta, TaskAssignment};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
@@ -18,8 +18,8 @@ impl Cache {
     pub fn open(root: &Path) -> Result<Self> {
         let cache = Self(root.join("repo-guidance.sqlite"));
         cache.connect()?.execute_batch("CREATE TABLE IF NOT EXISTS edits (
-            repo TEXT NOT NULL, version INTEGER NOT NULL, guidance TEXT, PRIMARY KEY(repo,version));
-            CREATE TABLE IF NOT EXISTS cursors (repo TEXT PRIMARY KEY, version INTEGER NOT NULL);
+            repo TEXT NOT NULL, version TEXT NOT NULL, guidance TEXT, PRIMARY KEY(repo,version));
+            CREATE TABLE IF NOT EXISTS cursors (repo TEXT PRIMARY KEY, version TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS task_mounts (task TEXT NOT NULL, repo TEXT NOT NULL, PRIMARY KEY(task,repo));")?;
         Ok(cache)
     }
@@ -30,7 +30,7 @@ impl Cache {
         Ok(db)
     }
 
-    pub fn cursors(&self, repos: &[Repo]) -> Result<BTreeMap<String, i64>> {
+    pub fn cursors(&self, repos: &[Repo]) -> Result<BTreeMap<String, Option<String>>> {
         if repos.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -39,10 +39,7 @@ impl Cache {
         repos
             .iter()
             .map(|repo| {
-                let version = cursor
-                    .query_row([&repo.id], |r| r.get(0))
-                    .optional()?
-                    .unwrap_or(0);
+                let version = cursor.query_row([&repo.id], |r| r.get(0)).optional()?;
                 Ok((repo.id.clone(), version))
             })
             .collect()
@@ -60,7 +57,7 @@ impl Cache {
             }
             tx.execute(
                 "INSERT INTO cursors VALUES (?,?)
-                        ON CONFLICT(repo) DO UPDATE SET version=max(version,excluded.version)",
+                        ON CONFLICT(repo) DO UPDATE SET version=excluded.version",
                 params![repo, delta.through],
             )?;
         }
@@ -68,7 +65,7 @@ impl Cache {
         Ok(())
     }
 
-    pub fn mounted(&self, task: &str, repo: &str, version: i64) -> Result<Option<String>> {
+    pub fn mounted(&self, task: &str, repo: &str, version: &str) -> Result<Option<String>> {
         let db = self.connect()?;
         let text = lookup(&db, repo, version)?;
         if text.is_some() {
@@ -84,7 +81,7 @@ impl Cache {
         &self,
         assignment: &TaskAssignment,
         cwd: &Path,
-        version: i64,
+        version: &str,
     ) -> Result<BTreeMap<String, String>> {
         let db = self.connect()?;
         let mut result = BTreeMap::new();
@@ -101,14 +98,12 @@ impl Cache {
     }
 }
 
-fn lookup(db: &Connection, repo: &str, version: i64) -> Result<Option<String>> {
-    let (covered,text): (bool, Option<String>) = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM cursors WHERE repo=?1 AND version>=?2),
-            (SELECT guidance FROM edits WHERE repo=?1 AND version<=?2 ORDER BY version DESC LIMIT 1)",
-        params![repo,version], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    ensure!(
-        covered,
-        "waiting for the registered repository's guidance to sync"
-    );
-    Ok(text)
+fn lookup(db: &Connection, repo: &str, version: &str) -> Result<Option<String>> {
+    db.query_row(
+        "SELECT guidance FROM edits WHERE repo=? AND version=?",
+        params![repo, version],
+        |r| r.get(0),
+    )
+    .optional()?
+    .context("waiting for the registered repository's guidance to sync")
 }

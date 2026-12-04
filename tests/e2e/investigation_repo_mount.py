@@ -195,8 +195,8 @@ def exercise(args, root):
                                               "offline": "Unused offline note", "missing": "Unused missing note",
                                               "outside": "Other Runner note"}}
                 (root / "server.repo-guidance.json").write_text(json.dumps(guidance))
-                wait_for(lambda: sql("server", "SELECT max(version) FROM repo_guidance_edits"),
-                         lambda rows: rows == [(1,)])
+                [(version,)] = wait_for(lambda: sql("server", "SELECT id FROM repo_guidance_snapshots WHERE seq=1"), bool)
+                (root / "guidance-version").write_text(version)
                 _, foreign = dispatch("飞书群线索 [foreign-worktree]。")
                 state(foreign, "completed", closed=True)
                 refused = reclaim(foreign, "foreign-mount")
