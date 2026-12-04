@@ -108,7 +108,7 @@ def investigate(items, request):
     assert "Unused" not in json.dumps(items) and "Other Runner note" not in json.dumps(items)
     if resumed and scenario == "source-needed":
         assert assignment["owner_repo_guidance"] == {"example": "Fixture mount note"}
-        assert assignment["repo_guidance_version"] == 1
+        assert assignment["repo_guidance_version"] == (root / "guidance-version").read_text()
     else:
         assert "owner_repo_guidance" not in assignment and "Fixture mount note" not in json.dumps(items)
     records = root / f"{issue}.jsonl"
@@ -198,7 +198,7 @@ def investigate(items, request):
         repo = Path(mounted["path"])
         base = (root / "expected-base").read_text().strip()
         assert mounted == {"repo_id": "example", "path": str(cwd / "repos/example"), "base": base,
-                           "owner_repo_guidance": "Fixture mount note", "repo_guidance_version": 1,
+                           "owner_repo_guidance": "Fixture mount note", "repo_guidance_version": (root / "guidance-version").read_text(),
                            "task_id": task, "guidance_scope": mounted["guidance_scope"]}
         assert "authorization" in mounted["guidance_scope"]
         assert git(repo, "rev-parse", "HEAD") == base

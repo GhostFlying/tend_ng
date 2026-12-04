@@ -108,13 +108,13 @@ Server 在 Task 受理时确定可用的具名配置版本；Runner 发布新配
 
 ### Task 的仓库补充指引
 
-Server 在创建执行 Task 的事务里固定指引版本。尚未开工的记录在创建 Task 时取值，已有 Task 保留当时的版本，包括升级前或尚无配置时的空版本。Server 按 repo ID 保存各次修改的正文和删除记录。仅凭当前配置文件无法恢复老 Task 尚未挂载仓库的原版正文。
+Server 在创建执行 Task 的事务里固定指引版本。尚未开工的记录在创建 Task 时取值，已有 Task 保留当时的版本，包括升级前或尚无配置时的空版本。每次配置实际变化时，Server 为完整的 repo ID 到正文映射生成新的快照 ID。仅凭当前配置文件无法恢复老 Task 尚未挂载仓库的原版正文。
 
 受信任的 Runner 通过常规同步上报各登记仓库的本地版本，Server 只补齐对应仓库的历史。Runner 先把返回的历史和同步位置写入同 Host 私有的 `.tend-host/<host_id>/repo-guidance.sqlite`，再持久领取 assignment。响应丢失可以重放。同机后继沿用同一 Host 目录。已领取的工作可离线读取已同步版本，刚登记的仓库在下一次同步取得历史。
 
-assignment 只携带版本号。准备好工作区后，Runner 从该版本为本 Task 已分配并挂载的仓库构造 `owner_repo_guidance` 映射。按需挂载成功的工具回执携带请求仓库的字符串正文、版本与 Task ID。Host 库记录实际领取过指引的 Task 和 repo ID，后续原生回合只投影本 Task 仍挂载的仓库，兄弟 Task 可以共用工作区。列仓和 Git 失败沿用原回执。指引作为回合输入与工具结果交付，线程复用键和工作区文件沿现有机制处理。
+assignment 只携带快照 ID。准备好工作区后，Runner 从该版本为本 Task 已分配并挂载的仓库构造 `owner_repo_guidance` 映射。按需挂载成功的工具回执携带请求仓库的字符串正文、版本与 Task ID。Host 库记录实际领取过指引的 Task 和 repo ID，后续原生回合只投影本 Task 仍挂载的仓库，兄弟 Task 可以共用工作区。列仓和 Git 失败沿用原回执。指引作为回合输入与工具结果交付，线程复用键和工作区文件沿现有机制处理。
 
-部署按可信单用户运行。旧 Runner 无法呈现指引；Server 匹配时检查 Task 固定版本中该 Runner 的相关仓库，按需挂载入口也计入可涉及范围。有匹配指引的 Task 等待支持该能力的 Runner，其他 Task 仍可按原协议执行。[配置文件与字段](../README.md#start)
+部署按可信单用户运行。旧 Runner 的心跳只能证明当前可用的仓库，本机修复 clone 后仍可在原回合挂载。因此快照有正文且 Task 开放按需挂载时，需要支持指引的 Runner。固定仓库的 Task 只检查已分配的 repo ID。空版本沿用原匹配规则。同机替换在开始 drain 前对需要转交的 Task 使用相同检查，检查失败时前驱继续负责工作。[配置文件与字段](../README.md#start)
 
 ## Repo 注册
 

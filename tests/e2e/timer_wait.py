@@ -1,5 +1,5 @@
 """A single-slot, offline TTP stand-in. Only the resumed Owner reads its status."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -22,7 +22,6 @@ def exercise(root, server_bin, cli_bin, runner_bin):
     config["repos"].append({"id": "late", "path": "late"})
     subprocess.run(["git", "clone", "--quiet", root / "source", root / "late"], check=True)
     guidance = root / "server.repo-guidance.json"
-    guidance.write_text(json.dumps({"repositories": {"example": "First fixture note", "late": "Old late note"}}))
     config["workspace_root"] = str(root / "runner.runs")
     (root / "runner.json").write_text(json.dumps(config))
     successor = {**config, "runner_id": "next-runner", "standby": True}
@@ -93,9 +92,27 @@ def exercise(root, server_bin, cli_bin, runner_bin):
                 item.pop("steer_run_id", None)
         return reply
 
+    # Restore a consistent Server snapshot while retaining the real Host cache.
+    def backup(source, destination):
+        with closing(sqlite3.connect(root / source)) as src, closing(sqlite3.connect(root / destination)) as dst:
+            src.backup(dst)
+
+    with serve():
+        backup("server.sqlite", "before-guidance.sqlite")
+    guidance.write_text(json.dumps({"repositories": {"example": "Abandoned fixture note"}}))
+    with serve(), runner("runner"):
+        [(abandoned,)] = wait_for(lambda: sql("server", "SELECT id FROM repo_guidance_snapshots WHERE seq=1"), bool)
+        cache = "runner.runs/.tend-host/demo-host/repo-guidance"
+        wait_for(lambda: sql(cache, "SELECT guidance FROM edits WHERE repo='example' AND version=?", abandoned)
+                 if (root / f"{cache}.sqlite").exists() else [], lambda rows: rows == [("Abandoned fixture note",)])
+    backup("before-guidance.sqlite", "server.sqlite")
+    guidance.write_text(json.dumps({"repositories": {"example": "First fixture note", "late": "Old late note"}}))
     with serve(), ExitStack() as runners:
         proxy, registrations = runners.enter_context(lose_first_response(
             address, registration_ack, rewrite_reply=queue_without_steer))
+        [(restored,)] = sql("server", "SELECT id FROM repo_guidance_snapshots WHERE seq=1")
+        assert restored != abandoned
+        (root / "original-guidance-version").write_text(restored)
         first = runners.enter_context(runner("runner", f"http://{proxy}"))
         issue = dispatch("Schedule a bounded check of the fixture TTP review.")
         wait_for(lambda: (root / "timer-receipt").exists(), bool)
@@ -112,7 +129,8 @@ def exercise(root, server_bin, cli_bin, runner_bin):
         assert [item["kind"] for item in turns()[1][3]] == ["issue_message"]
         assert timer_states() == [("active",)]
         guidance.write_text(json.dumps({"repositories": {"example": "Second fixture note", "late": "New late note"}}))
-        wait_for(lambda: sql("server", "SELECT max(version) FROM repo_guidance_edits"), lambda rows: rows == [(2,)])
+        [(updated,)] = wait_for(lambda: sql("server", "SELECT id FROM repo_guidance_snapshots WHERE seq=2"), bool)
+        (root / "updated-guidance-version").write_text(updated)
         probe = dispatch("Use the slot while the fixture TTP review waits.")
         wait_for(lambda: (root / "slot-started").exists(), bool)
         probe_task = cli("issue", "read", probe)["task_id"]

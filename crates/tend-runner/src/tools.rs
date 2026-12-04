@@ -468,7 +468,7 @@ pub fn mount_repo(
     match crate::workspace::mount_repo(run, proof, repo, run_git) {
         Ok((path, base)) => {
             let mut body = json!({"repo_id": id, "path": path, "base": base});
-            if let Some(version) = run.assignment.repo_guidance_version {
+            if let Some(version) = run.assignment.repo_guidance_version.as_deref() {
                 match cache.mounted(&run.assignment.task_id, &id, version) {
                     Ok(Some(text)) => {
                         body["owner_repo_guidance"] = json!(text);

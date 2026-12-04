@@ -203,20 +203,15 @@ fn task_agent(
     {
         return Ok(None);
     }
-    if !profile.repo_guidance {
-        let mountable = protocol::can_mount_registered_repo(
-            category.role,
-            &category.id,
+    if !profile.repo_guidance
+        && super::repo_guidance::required(
+            db,
+            &dispatch.task_id,
+            category,
             dispatch.parent_issue_id.is_none(),
-        );
-        let ids = if mountable {
-            &profile.repos
-        } else {
-            &dispatch.work.repo_ids
-        };
-        if super::repo_guidance::required(db, &dispatch.task_id, ids)? {
-            return Ok(None);
-        }
+        )?
+    {
+        return Ok(None);
     }
     // An accepted handoff or Owner follow-up retains the exact prior execution
     // identity, even for a Task created before the version table existed.

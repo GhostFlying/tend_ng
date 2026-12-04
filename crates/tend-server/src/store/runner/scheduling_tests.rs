@@ -827,29 +827,46 @@ fn pending_task_can_move_to_a_later_host_offering_the_same_version() -> Result<(
 }
 
 #[test]
-fn legacy_runner_receives_only_tasks_it_can_guide() -> Result<()> {
+fn legacy_runner_with_unusable_registrations_cannot_drop_guidance() -> Result<()> {
     let mut store = fixture(Path::new(":memory:"))?;
     let mut profile = runner("one", 5, 5);
+    profile.repos.clear(); // A registered clone is temporarily absent.
     announce(&mut store, profile.clone(), 2)?;
-    let before = top_level(&mut store, "no-config", &work())?;
+    assert!(
+        top_level(&mut store, "no-config", &work())?
+            .placement
+            .is_some()
+    );
     store.db.execute(
-        "INSERT INTO repo_guidance_edits VALUES (1,'unrelated','fixture')",
-        [],
-    )?;
-    let unrelated = top_level(&mut store, "unrelated", &work())?;
-    store.db.execute(
-        "INSERT INTO repo_guidance_edits VALUES (2,'repo','old fixture')",
-        [],
+        "INSERT INTO repo_guidance_snapshots(id,repositories) VALUES ('original',?1)",
+        [r#"{"absent":"fixture"}"#],
     )?;
     let waiting = top_level(&mut store, "guided", &work())?;
     assert!(waiting.placement.is_none());
-    store
-        .db
-        .execute("INSERT INTO repo_guidance_edits VALUES (3,'repo',NULL)", [])?;
-    let removed = top_level(&mut store, "removed", &work())?;
-    for task in [before, unrelated, removed] {
-        assert!(task.placement.is_some());
-    }
+    // A fixed-repo child with no matching entry remains compatible.
+    let leaf = categories::read(&store.db)?
+        .into_iter()
+        .find(|c| c.id == "implementation")
+        .unwrap();
+    assert!(!super::super::repo_guidance::required(
+        &store.db,
+        &waiting.task_id,
+        &leaf,
+        false
+    )?);
+    profile.repos.push("absent".into());
+    announce(&mut store, profile.clone(), 2)?;
+    store.schedule_assignments(&mut 0)?;
+    assert!(placement(&store, &waiting.task_id)?.is_none());
+    store.db.execute(
+        "INSERT INTO repo_guidance_snapshots(id,repositories) VALUES ('removed','{}')",
+        [],
+    )?;
+    assert!(
+        top_level(&mut store, "removed", &work())?
+            .placement
+            .is_some()
+    );
     profile.repo_guidance = true;
     announce(&mut store, profile.clone(), 2)?;
     store.schedule_assignments(&mut 0)?;
@@ -858,6 +875,59 @@ fn legacy_runner_receives_only_tasks_it_can_guide() -> Result<()> {
         .iter()
         .find(|a| a.task_id == waiting.task_id)
         .unwrap();
-    assert_eq!(guided.repo_guidance_version, Some(2));
+    assert_eq!(guided.repo_guidance_version.as_deref(), Some("original"));
+    Ok(())
+}
+
+#[test]
+fn replacement_checks_pinned_guidance_before_draining() -> Result<()> {
+    let mut store = fixture(Path::new(":memory:"))?;
+    let mut old = runner("predecessor", 3, 3);
+    old.workspace_root = Some("/shared-workspace".into());
+    old.repo_guidance = true;
+    let mut next = old.clone();
+    next.runner_id = "successor".into();
+    next.repo_guidance = false;
+    next.standby = true;
+    announce(&mut store, old.clone(), 2)?;
+    announce(&mut store, next.clone(), 2)?;
+    store.db.execute(
+        "INSERT INTO repo_guidance_snapshots(id,repositories) VALUES ('original',?1)",
+        [r#"{"repo":"fixture"}"#],
+    )?;
+    let task = top_level(&mut store, "waiting", &work())?.task_id;
+    let assignment = beat(&mut store, old.clone(), 2, vec![])?
+        .assignments
+        .remove(0);
+    beat(
+        &mut store,
+        old.clone(),
+        2,
+        vec![protocol::ClaimReceipt {
+            assignment_id: assignment.placement.assignment_id,
+            decision: ClaimDecision::Accepted,
+        }],
+    )?;
+    store
+        .db
+        .execute("UPDATE tasks SET status='waiting' WHERE id=?", [&task])?;
+    store.db.execute(
+        "INSERT INTO repo_guidance_snapshots(id,repositories) VALUES ('removed','{}')",
+        [],
+    )?;
+    assert!(
+        store
+            .replace_runner(&old.runner_id, &next.runner_id, None)?
+            .is_none()
+    );
+    assert!(super::super::handoff::drain_target(&store.db, &old.runner_id)?.is_none());
+    assert_eq!(placement(&store, &task)?.as_deref(), Some("predecessor"));
+    next.repo_guidance = true;
+    announce(&mut store, next.clone(), 2)?;
+    assert!(
+        store
+            .replace_runner(&old.runner_id, &next.runner_id, None)?
+            .is_some()
+    );
     Ok(())
 }

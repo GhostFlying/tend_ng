@@ -128,7 +128,7 @@ pub struct Placement {
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TaskAssignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo_guidance_version: Option<i64>,
+    pub repo_guidance_version: Option<String>,
     /// This Issue took over its existing Feishu group after an owner mention.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub feishu_group_source: bool,
@@ -268,7 +268,7 @@ impl RunCommentary {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RunnerSync {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub repo_guidance_cursors: std::collections::BTreeMap<String, i64>,
+    pub repo_guidance_cursors: std::collections::BTreeMap<String, Option<String>>,
     pub protocol: u32,
     /// The Runner can upload immutable files retained by its same-host predecessors.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -297,13 +297,13 @@ pub struct RunnerSync {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RepoGuidanceEdit {
-    pub version: i64,
+    pub version: String,
     pub text: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RepoGuidanceDelta {
-    pub through: i64,
+    pub through: String,
     pub repositories: std::collections::BTreeMap<String, Vec<RepoGuidanceEdit>>,
 }
 
