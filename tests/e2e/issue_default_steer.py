@@ -50,6 +50,7 @@ def exercise(args, mode):
                                          root, mode], env={**env, "TEND_URL": f"http://{proxy}"})
             runner = start_runner()
             try:
+                wait_for(lambda: cli("runner", "list"), bool)
                 cli("chat", "send", "main", "Dispatch from Chat.")
                 [issue] = wait_for(lambda: cli("chat", "read", "main")["messages"][0].get("issue_ids"), bool)
                 def view():
