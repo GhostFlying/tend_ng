@@ -404,6 +404,8 @@ Agent 修改文件时用同目录临时文件（保留服务所需权限），�
 
 Server schema 114 随常规启动自动迁移飞书进展记录。它保留升级前未确认的发送及原消息 ID，后续由 Server 在相关会话和话题历史中核实，不要求部署者改配置或应用权限。可对 Server 库执行 `sqlite3 -readonly /srv/tend/server.sqlite 'PRAGMA user_version;'` 核对 schema 版本，并用 `tend issue feishu-group <issue>` 核对原群绑定。
 
+Server schema 115 随启动迁移，为首次创建的专属群保存历史队列边界和分段发送的查证位置。已有绑定沿用原投递进度，升级前待确认的消息保留原发送格式。使用上面的只读命令核对版本和绑定。
+
 ### Runner 常规同机接替
 
 1. 先确认 Server 支持共享接替预算和退役确认，`tend runner list` 可见前驱在线、`execution_slot_limit` 和 `host_data_policy: 1`。首次接替要求前驱配置里的 `slot_limit` 大于 0，且注册记录里的 `successor` 为 `null`；已有接替则按原 journal 恢复。解出目标 main-build，保留完整 `bin/` 与 40 位提交 `REVISION`，不覆盖前驱二进制。必须在前驱所在 Linux 主机、相同服务用户和 PID 命名空间运行，保持前驱运行。

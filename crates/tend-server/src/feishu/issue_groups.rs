@@ -370,12 +370,14 @@ fn fast_cycle(
             .as_deref()
             .context("active Feishu group missing chat ID")?;
         let send = sync_outbox(store, reader, origin, &g, chat, artifacts);
-        let progress = if g.review_url.is_none() {
+        let allow_progress =
+            g.review_url.is_none() && store.pending_group_history(&g.id)?.is_none();
+        let progress = if allow_progress {
             sync_progress(store, reader, &g, chat).inspect(|delay| timeout = timeout.min(*delay))
         } else {
             Ok(RECONCILE)
         };
-        let settle = if g.review_url.is_none() {
+        let settle = if allow_progress {
             settle_progress(store, reader, &g)
         } else {
             Ok(())
@@ -669,7 +671,12 @@ fn send_outgoing(
     // Group replies still send if a lookup fails. In that case the provider
     // can route the reply, but its destination isn't safe to assume for edits.
     let target = if g.review_url.is_none() && !matches!(&out.body, OutgoingBody::ReportCopy(_)) {
-        reply_location(reader, chat, out.reply_id.as_deref(), out.target_thread)
+        reply_location(
+            reader,
+            chat,
+            out.reply_id.as_deref(),
+            out.target_thread.clone(),
+        )
     } else {
         None
     };
@@ -679,40 +686,31 @@ fn send_outgoing(
         return Ok(());
     }
     let in_thread = out.in_thread || target.as_ref().is_some_and(GroupPostLocation::in_thread);
-    let text = match out.body {
-        OutgoingBody::ReportCopy(report) => return store.group_report_copy(out.seq, report),
+    // A retry must use the bytes and UUID selected before its first POST,
+    // even when the current Web origin would change the rendering threshold.
+    if let Some((part, content)) = store.next_group_report_part(out.seq)? {
+        return send_part(store, reader, g, chat, &out, in_thread, part, &content);
+    }
+    let text = match &out.body {
+        OutgoingBody::PreparedSingle { post, content } => {
+            return send_single(store, reader, chat, &out, in_thread, *post, content);
+        }
+        OutgoingBody::ReportCopy(report) => return store.group_report_copy(out.seq, *report),
         OutgoingBody::Report(source) => {
-            let (part, content) = match store.next_group_report_part(out.seq)? {
-                Some(pending) => pending,
-                None => {
-                    let (summary, files, inline) = store.group_report(&source)?;
-                    let mut issue_link = format!("{origin}/issues/{}", g.number);
-                    if inline {
-                        issue_link.push_str(&format!("#message-{source}"));
-                    }
-                    let parts =
-                        report::render(&source, &summary, &issue_link, origin, artifacts, &files);
-                    store.prepare_group_report(out.seq, &parts)?;
-                    store
-                        .next_group_report_part(out.seq)?
-                        .context("missing prepared report")?
-                }
-            };
-            if !store.group_live(&g.id)? {
-                return Ok(());
+            let (summary, files, inline) = store.group_report(source)?;
+            let mut issue_link = format!("{origin}/issues/{}", g.number);
+            if inline {
+                issue_link.push_str(&format!("#message-{source}"));
             }
-            let receipt = reader.group_send_post(
-                chat,
-                out.reply_id.as_deref(),
-                in_thread,
-                &format!("{}-part-{part}", out.key),
-                &content,
-            )?;
-            store.group_report_receipt(out.seq, part, &receipt)?;
-            return Ok(());
+            let parts = report::render(source, &summary, &issue_link, origin, artifacts, &files);
+            return send_parts(store, reader, origin, g, chat, &out, in_thread, parts);
         }
         OutgoingBody::Message { author, text, link } => {
-            let full = post::full_message(&author, &text, &link);
+            if out.historical {
+                let parts = post::message_parts(author, text, link);
+                return send_parts(store, reader, origin, g, chat, &out, in_thread, parts);
+            }
+            let full = post::full_message(author, text, link);
             if let Some(mut progress) = store.group_final_progress(out.seq)? {
                 if let (Some(content), Some(target)) = (&full, &target) {
                     if progress.provider.is_none()
@@ -829,25 +827,32 @@ fn send_outgoing(
                     HISTORY_WAKE.notify();
                 }
             }
-            let content = full.unwrap_or_else(|| post::message(&author, &text, &link));
+            let content = match full {
+                Some(body) => body,
+                None if store.legacy_group_preview(out.seq)? => {
+                    post::legacy_message(author, text, link)
+                }
+                None => {
+                    let parts = post::message_parts(author, text, link);
+                    return send_parts(store, reader, origin, g, chat, &out, in_thread, parts);
+                }
+            };
             if !store.group_live(&g.id)? {
                 return Ok(());
             }
-            let receipt = reader.group_send_post(
-                chat,
-                out.reply_id.as_deref(),
-                in_thread,
-                &out.key,
-                &content,
-            )?;
-            store.group_outcome(out.seq, Some(&receipt))?;
-            return Ok(());
+            store.prepare_group_single(out.seq, &content)?;
+            return send_single(store, reader, chat, &out, in_thread, true, &content);
         }
         OutgoingBody::Text(text) => text,
     };
-    let receipt = if let Some(text) = text {
+    if let Some(text) = text {
         // Keep the existing wire format for ordinary messages and
         // in-flight legacy deliveries (which may already have been sent).
+        if out.historical || (text.len() > 15_000 && !store.legacy_group_preview(out.seq)?) {
+            let link = format!("{origin}/issues/{}", g.number);
+            let parts = post::message_parts("Issue", text, &link);
+            return send_parts(store, reader, origin, g, chat, &out, in_thread, parts);
+        }
         let text = if text.len() > 15_000 {
             format!(
                 "{}…\n{origin}/issues/{}",
@@ -855,16 +860,169 @@ fn send_outgoing(
                 g.number
             )
         } else {
-            text
+            text.clone()
         };
         if !store.group_live(&g.id)? {
             return Ok(());
         }
-        Some(reader.group_send(chat, out.reply_id.as_deref(), in_thread, &out.key, &text)?)
+        store.prepare_group_single(out.seq, &text)?;
+        return send_single(store, reader, chat, &out, in_thread, false, &text);
+    }
+    store.group_outcome(out.seq, None)
+}
+
+fn send_single(
+    store: &Store,
+    reader: &Reader,
+    chat: &str,
+    out: &Outgoing,
+    in_thread: bool,
+    post: bool,
+    content: &str,
+) -> Result<()> {
+    let id = if post {
+        reader.group_send_post(chat, out.reply_id.as_deref(), in_thread, &out.key, content)?
     } else {
-        None
+        reader.group_send(chat, out.reply_id.as_deref(), in_thread, &out.key, content)?
     };
-    store.group_outcome(out.seq, receipt.as_deref())?;
+    store.group_outcome(out.seq, Some(&id))
+}
+
+// Persist the complete rendered payload before any provider call. The UUID
+// and receipt are scoped to the original outbox row and segment.
+#[allow(clippy::too_many_arguments)]
+fn send_parts(
+    store: &Store,
+    reader: &Reader,
+    origin: &str,
+    g: &Binding,
+    chat: &str,
+    out: &Outgoing,
+    in_thread: bool,
+    mut parts: Vec<String>,
+) -> Result<()> {
+    // Live formal reports keep their pre-existing wire identity and receipts.
+    if out.reconcile_parts() {
+        let (anchor, author) = store.history_reference(out.seq)?;
+        let fragment = anchor.map_or_else(String::new, |id| format!("#message-{id}"));
+        let label = author.map_or_else(
+            || "查看原记录".to_owned(),
+            |name| format!("{name} · 查看原记录"),
+        );
+        let issue_link = format!("{origin}/issues/{}", g.number);
+        for (i, content) in parts.iter_mut().enumerate() {
+            let mut body: serde_json::Value = serde_json::from_str(content)?;
+            let rows = body["zh_cn"]["content"]
+                .as_array_mut()
+                .context("invalid group post")?;
+            // Replace the ordinary navigation link when present.
+            if rows.last().is_some_and(|row| {
+                row[0]["href"].as_str().is_some_and(|href| {
+                    href == issue_link || href.strip_prefix(&issue_link) == Some(&fragment)
+                })
+            }) {
+                rows.pop();
+            }
+            let url = format!("{issue_link}?delivery={}-{}{fragment}", out.key, i + 1);
+            rows.push(post::history_link(url, &label));
+            *content = body.to_string();
+        }
+    }
+    store.prepare_group_report(out.seq, &parts)?;
+    send_part(store, reader, g, chat, out, in_thread, 1, &parts[0])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_part(
+    store: &Store,
+    reader: &Reader,
+    g: &Binding,
+    chat: &str,
+    out: &Outgoing,
+    in_thread: bool,
+    part: i64,
+    content: &str,
+) -> Result<()> {
+    if out.reconcile_parts() {
+        let app = reader
+            .group_bot()
+            .app_id
+            .context("missing group bot identity")?;
+        let attempt = store.group_part_attempt(out.seq, part, &app)?;
+        let started = attempt.started;
+        if started <= now() - 3500 || attempt.sender != app {
+            // Only retries within the original provider UUID window can have
+            // written a message. Scan that fixed interval under its sender.
+            // A Web origin change after sending must not change the identity
+            // we search for. Read the marker from the frozen wire payload.
+            let body: serde_json::Value = serde_json::from_str(content)?;
+            let saved_marker = body["zh_cn"]["content"]
+                .as_array()
+                .and_then(|rows| rows.last())
+                .and_then(|row| row[0]["href"].as_str())
+                .context("missing saved group history link")?;
+            let lookup = reader.bounded(Duration::from_secs(4)).marker_history_page(
+                chat,
+                attempt.thread.as_deref(),
+                &attempt.sender,
+                "post",
+                saved_marker,
+                started,
+                started + 3600,
+                attempt.page.as_deref().unwrap_or(""),
+            )?;
+            match lookup {
+                EntryLookup::Found(id) => store.group_report_receipt(out.seq, part, &id)?,
+                EntryLookup::More(cursor) => store.group_part_scan(
+                    out.seq,
+                    part,
+                    attempt.thread.as_deref(),
+                    Some(&cursor.page),
+                )?,
+                EntryLookup::Restart => {
+                    store.group_part_scan(out.seq, part, attempt.thread.as_deref(), Some(""))?
+                }
+                EntryLookup::Absent => {
+                    ensure!(
+                        now() >= started + 3600,
+                        "waiting for original send window to close"
+                    );
+                    // A quoted send may land in its parent's topic even when
+                    // initially requested on the main timeline.
+                    let topic = if attempt.thread.is_none()
+                        && let Some(parent) = &out.reply_id
+                    {
+                        match store.group_reply_thread(&g.id, parent)? {
+                            Some(known) => Some(known),
+                            None => match reader.group_message_location(chat, parent)? {
+                                GroupPostLocation::Thread(id) => Some(id),
+                                GroupPostLocation::Chat => None,
+                            },
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(thread) = topic {
+                        store.group_part_scan(out.seq, part, Some(&thread), Some(""))?;
+                    } else {
+                        store.group_part_scan(out.seq, part, None, None)?;
+                    }
+                }
+            }
+            wake();
+            return Ok(());
+        }
+    }
+    if store.group_live(&g.id)? {
+        let id = reader.group_send_post(
+            chat,
+            out.reply_id.as_deref(),
+            in_thread,
+            &format!("{}-part-{part}", out.key),
+            content,
+        )?;
+        store.group_report_receipt(out.seq, part, &id)?;
+    }
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-use super::post::{fits, link, literal, post};
+use super::post::{fits, fits_with_history_link, link, literal, post};
 use crate::main_channels::markdown;
 use protocol::Artifact;
 use std::{fs::File, path::Path};
@@ -32,6 +32,16 @@ fn split_summary(summary: &str) -> Vec<&str> {
     chunks
 }
 
+pub(super) fn body_rows(summary: &str, formatted: Option<String>) -> Vec<serde_json::Value> {
+    match formatted {
+        Some(text) => markdown::split_normalized(&text)
+            .iter()
+            .map(|chunk| markdown::feishu_md_row(chunk))
+            .collect(),
+        None => split_summary(summary).into_iter().map(literal).collect(),
+    }
+}
+
 pub(super) fn render(
     id: &str,
     summary: &str,
@@ -46,18 +56,12 @@ pub(super) fn render(
             .as_deref()
             .map_or_else(|| literal(summary), markdown::feishu_md_row);
         let short = post("交付报告", &[body, link(issue_link)]);
-        if fits(&short) {
+        if fits_with_history_link(&short, issue_link) {
             return vec![short];
         }
     }
     let heading = format!("交付报告 · {id}");
-    let rows: Vec<_> = match formatted {
-        Some(text) => markdown::split_normalized(&text)
-            .iter()
-            .map(|chunk| markdown::feishu_md_row(chunk))
-            .collect(),
-        None => split_summary(summary).into_iter().map(literal).collect(),
-    };
+    let rows = body_rows(summary, formatted);
     let mut parts: Vec<_> = rows
         .iter()
         .enumerate()

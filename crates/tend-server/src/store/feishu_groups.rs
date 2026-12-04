@@ -11,6 +11,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex, Weak},
 };
 
+pub(super) mod history;
 pub(crate) mod report_copies;
 pub(crate) mod review;
 
@@ -199,6 +200,9 @@ pub(crate) fn operate(
                 }
                 db.execute("INSERT INTO issue_group_bindings(id,issue_id,chat_id,state,creation_key,synced_title) VALUES(?,?,?,'pending',?,?)",
                 params![id,issue,known_chat,key,synced_title])?;
+                if key.as_deref() == Some(&id) {
+                    history::stage(db, issue, &id)?;
+                }
                 Some(id)
             }
         }
@@ -298,6 +302,7 @@ pub(crate) struct Incoming<'a> {
 
 pub(crate) struct Outgoing {
     pub seq: i64,
+    pub historical: bool,
     pub key: String,
     pub reply_id: Option<String>,
     pub in_thread: bool,
@@ -305,7 +310,17 @@ pub(crate) struct Outgoing {
     pub body: OutgoingBody,
 }
 
+impl Outgoing {
+    pub(crate) fn reconcile_parts(&self) -> bool {
+        self.historical || !matches!(self.body, OutgoingBody::Report(_))
+    }
+}
+
 pub(crate) enum OutgoingBody {
+    PreparedSingle {
+        post: bool,
+        content: String,
+    },
     Text(Option<String>),
     Message {
         author: String,
@@ -521,6 +536,8 @@ impl Store {
         Ok(self.db.execute(
             "UPDATE issue_group_bindings SET chat_id=?2,state='active',last_error=NULL,
             synced_title=coalesce(?6,synced_title),
+            history_end=CASE WHEN history_end IS NOT NULL THEN
+                (SELECT max(seq) FROM issue_group_outbox WHERE binding=?1) END,
             single_human=(?3 AND membership_generation=?4),
             membership_observed_ms=?5 WHERE id=?1 AND state='pending'",
             params![id, chat, single, sample.0, sample.1, title],
@@ -955,18 +972,19 @@ impl Store {
     }
 
     pub fn group_outgoing(&self, binding: &Binding, origin: &str) -> Result<Option<Outgoing>> {
+        let first = self.pending_group_history(&binding.id)?;
         let next = self
             .db
             .query_row(
-                "SELECT o.seq,send_key,kind,source,reply_id,d.run_id FROM issue_group_outbox o
+                "SELECT o.seq,send_key,kind,source,reply_id,d.run_id,o.single_content FROM issue_group_outbox o
             LEFT JOIN issue_group_post_decisions d ON d.seq=o.seq
-            WHERE binding=? AND provider_id IS NULL AND skipped=0 AND NOT EXISTS(SELECT 1 FROM issue_group_notice_attempts n WHERE n.seq=o.seq AND n.first_attempt<=unixepoch()-3500) AND (retry_at IS NULL OR retry_at<=unixepoch())
+            WHERE binding=?1 AND (?2 IS NULL OR o.seq=?2) AND provider_id IS NULL AND skipped=0 AND NOT EXISTS(SELECT 1 FROM issue_group_notice_attempts n WHERE n.seq=o.seq AND n.first_attempt<=unixepoch()-3500) AND (retry_at IS NULL OR retry_at<=unixepoch())
             AND (d.seq IS NULL OR (SELECT observation->>'$.phase.state' FROM task_runs WHERE id=d.run_id)='stopped')
             AND (reply_thread IS NULL OR NOT EXISTS(SELECT 1 FROM issue_group_outbox earlier
                 WHERE earlier.binding=o.binding AND earlier.reply_thread=o.reply_thread AND earlier.provider_id IS NULL
                   AND earlier.skipped=0 AND earlier.seq<o.seq))
             ORDER BY retry_at IS NOT NULL,o.seq LIMIT 1",
-                [&binding.id],
+                params![binding.id, first],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -975,11 +993,12 @@ impl Store {
                         r.get::<_, String>(3)?,
                         r.get::<_, Option<String>>(4)?,
                         r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((seq, key, kind, source, reply_id, candidate_run)) = next else {
+        let Some((seq, key, kind, source, reply_id, candidate_run, single_content)) = next else {
             return Ok(None);
         };
         // reply_thread in the outbox also holds main-timeline root IDs for
@@ -1003,10 +1022,25 @@ impl Store {
                 return Ok(None);
             }
         }
+        if let Some(content) = single_content {
+            return Ok(Some(Outgoing {
+                historical: first.is_some(),
+                seq,
+                key,
+                reply_id,
+                in_thread,
+                target_thread,
+                body: OutgoingBody::PreparedSingle {
+                    post: kind == "message_post",
+                    content,
+                },
+            }));
+        }
         if let Some(run) = candidate_run
-            && let Some(report) = report_copies::classify(&self.db, seq, &run)?
+            && let Some(report) = report_copies::classify(&self.db, seq, &run, first.is_some())?
         {
             return Ok(Some(Outgoing {
+                historical: first.is_some(),
                 seq,
                 key,
                 reply_id,
@@ -1017,6 +1051,7 @@ impl Store {
         }
         if kind == "report_parts" {
             return Ok(Some(Outgoing {
+                historical: first.is_some(),
                 reply_id,
                 in_thread,
                 target_thread,
@@ -1027,7 +1062,7 @@ impl Store {
         }
         let link = format!("{origin}/issues/{}", binding.number);
         if matches!(kind.as_str(), "message" | "message_post") {
-            let message = self.db.query_row("SELECT author,CASE WHEN EXISTS(
+            let message = self.db.query_row("SELECT coalesce(dispatcher_name,author),CASE WHEN EXISTS(
                 SELECT 1 FROM attentions a WHERE a.withdrawal_operation_id=issue_messages.id)
                 THEN '已撤回待决定问题：' || text ELSE text END FROM issue_messages WHERE id=? AND NOT EXISTS(
                 SELECT 1 FROM issue_native_replies f WHERE f.message_id=issue_messages.id AND (f.explicit_message_id IS NOT NULL OR f.result_id IS NOT NULL))",
@@ -1049,6 +1084,7 @@ impl Store {
                 None => OutgoingBody::Text(None),
             };
             return Ok(Some(Outgoing {
+                historical: first.is_some(),
                 seq,
                 key,
                 body,
@@ -1091,7 +1127,13 @@ impl Store {
                     LEFT JOIN proposal_versions v ON v.attention_id=a.id AND v.version=o.proposal_version WHERE o.seq=?",
                     [seq],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
                 let link = conclusion.map_or(link.clone(), |id| format!("{link}#message-{id}"));
-                Some(if let Some(version) = version {
+                // A durable historical post can first reach the room after the
+                // question was answered. Keep its text valid across that race.
+                Some(if first.is_some() {
+                    let label =
+                        version.map_or_else(|| "待决定问题".to_owned(), |v| format!("方案 v{v}"));
+                    format!("历史记录 · {label}\n{question}\n{link}")
+                } else if let Some(version) = version {
                     format!(
                         "待你决定 · 方案 v{version}\n{question}\n同意此版本请引用本消息回复「同意」。\n{link}"
                     )
@@ -1121,6 +1163,7 @@ impl Store {
             _ => anyhow::bail!("unknown issue group delivery kind"),
         };
         Ok(Some(Outgoing {
+            historical: first.is_some(),
             reply_id,
             in_thread,
             target_thread,
@@ -1156,6 +1199,13 @@ impl Store {
             .query_map([source], super::artifacts::artifact)?
             .collect::<rusqlite::Result<_>>()?;
         Ok((summary, files, inline))
+    }
+    pub(crate) fn prepare_group_single(&self, seq: i64, content: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE issue_group_outbox SET single_content=?2 WHERE seq=?1",
+            params![seq, content],
+        )?;
+        Ok(())
     }
     pub fn prepare_group_report(&self, seq: i64, parts: &[String]) -> Result<()> {
         anyhow::ensure!(!parts.is_empty(), "report must contain at least one part");
@@ -1198,44 +1248,50 @@ impl Store {
              AND NOT EXISTS(SELECT 1 FROM issue_group_report_parts WHERE seq=?1 AND provider_id IS NULL)",
             params![seq, provider],
         )?;
+        repair_group_receipt(&tx, seq, provider)?;
         tx.commit()?;
         crate::feishu::wake_issue_groups();
         Ok(())
     }
     pub fn group_outcome(&self, seq: i64, provider: Option<&str>) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
-        tx.execute("UPDATE issue_group_outbox SET provider_id=?1,skipped=(?1 IS NULL) WHERE seq=?2 AND provider_id IS NULL",params![provider,seq])?;
+        tx.execute("UPDATE issue_group_outbox SET provider_id=?1,skipped=(?1 IS NULL),single_content=NULL WHERE seq=?2 AND provider_id IS NULL",params![provider,seq])?;
         // The group may already contain a reply when we recover a lost send
         // receipt. Reconcile it using the original pinned sender and question.
         if let Some(provider) = provider {
-            repair_outgoing_parent(&tx, seq, provider)?;
-            let replies = {
-                let mut stmt=tx.prepare_cached("SELECT b.issue_id,b.chat_id,m.id,m.text FROM issue_group_outbox o
-                   JOIN issue_group_bindings b ON b.id=o.binding JOIN issue_group_inbox i ON i.binding=b.id AND i.parent_id=?2
-                   JOIN issue_messages m ON m.id=i.local_id WHERE o.seq=?1 AND o.kind IN ('attention','proposal_revision')
-                   AND i.is_owner ORDER BY m.seq")?;
-                stmt.query_map(params![seq, provider], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for (issue, chat, id, text) in replies {
-                let quote = quoted_delivery(&tx, &issue, &chat, Some(provider))?;
-                if apply_quoted_answer(&tx, &issue, &id, &text, quote.as_ref())? {
-                    super::board::refresh(&tx)?;
-                    break;
-                }
-            }
+            repair_group_receipt(&tx, seq, provider)?;
         }
         tx.commit()?;
         crate::feishu::wake_issue_groups();
         Ok(())
     }
+}
+
+fn repair_group_receipt(db: &rusqlite::Transaction<'_>, seq: i64, provider: &str) -> Result<()> {
+    repair_outgoing_parent(db, seq, provider)?;
+    let replies = {
+        let mut stmt=db.prepare_cached("SELECT b.issue_id,b.chat_id,m.id,m.text FROM issue_group_outbox o
+                   JOIN issue_group_bindings b ON b.id=o.binding JOIN issue_group_inbox i ON i.binding=b.id AND i.parent_id=?2
+                   JOIN issue_messages m ON m.id=i.local_id WHERE o.seq=?1 AND o.kind IN ('attention','proposal_revision')
+                   AND i.is_owner ORDER BY m.seq")?;
+        stmt.query_map(params![seq, provider], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (issue, chat, id, text) in replies {
+        let quote = quoted_delivery(db, &issue, &chat, Some(provider))?;
+        if apply_quoted_answer(db, &issue, &id, &text, quote.as_ref())? {
+            super::board::refresh(db)?;
+            break;
+        }
+    }
+    Ok(())
 }
 
 // Provider IDs are scoped to their chat and the Issue which saw the
@@ -1271,7 +1327,8 @@ fn resolve_group_parent(db: &Connection, chat: &str, provider: &str) -> Result<(
              WHERE root.chat=f.chat AND root.provider_id=f.parent_id AND b.issue_id=dest.issue_id),
             (SELECT o.source FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
              JOIN issue_messages m ON m.id=o.source
-             WHERE b.chat_id=f.chat AND o.provider_id=f.parent_id AND b.issue_id=dest.issue_id
+             WHERE b.chat_id=f.chat AND (o.provider_id=f.parent_id OR o.seq IN (
+                 SELECT seq FROM issue_group_report_parts WHERE provider_id=f.parent_id)) AND b.issue_id=dest.issue_id
                AND o.kind IN ('message','message_post') LIMIT 1))
          FROM issue_group_inbox f JOIN issue_group_bindings dest ON dest.id=f.binding
          WHERE f.chat=? AND f.provider_id=? AND f.parent_id IS NOT NULL",
@@ -1406,7 +1463,7 @@ pub(super) fn project_report_quote(db: &Connection, message: &mut IssueMessage) 
          FROM issue_group_inbox f JOIN issue_group_report_parts p ON p.provider_id=f.parent_id
          JOIN issue_group_outbox o ON o.seq=p.seq
          JOIN issue_group_bindings b ON b.id=o.binding AND b.chat_id=f.chat
-         WHERE f.local_id=?1 AND b.issue_id=?2",
+         WHERE f.local_id=?1 AND b.issue_id=?2 AND o.kind='report_parts'",
         )?
         .query_row(params![message.id, message.issue_id], |row| {
             Ok(FeishuReportQuote {
@@ -1427,7 +1484,11 @@ fn quoted_delivery(
 ) -> Result<Option<QuotedDelivery>> {
     db.query_row(
             "SELECT CASE o.kind WHEN 'report_parts' THEN 'report' WHEN 'message_post' THEN 'message' ELSE o.kind END,
-                    o.source, o.proposal_version, a.id, origin.chat_id
+                    o.source, o.proposal_version,
+                    CASE WHEN o.seq<=b.history_end AND (a.answer_input_id IS NOT NULL OR
+                        a.withdrawal_operation_id IS NOT NULL OR o.proposal_version<(
+                        SELECT max(version) FROM proposal_versions WHERE attention_id=a.id))
+                    THEN NULL ELSE a.id END, origin.chat_id
              FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
              LEFT JOIN attentions a ON a.id=CASE WHEN o.kind='attention' THEN o.source
                WHEN o.kind='proposal_revision' THEN (SELECT attention_id FROM proposal_versions WHERE operation_id=o.source) END

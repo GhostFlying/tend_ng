@@ -116,6 +116,14 @@ pub(super) fn create_entry(
              WHERE b.issue_id=?1 AND b.creation_key IS NOT NULL ORDER BY b.rowid LIMIT 1",
             params![receipt.issue_id, app, owner, channel, blank],
         )?;
+        if blank {
+            // The empty menu entry has no user assignment to mirror. Its first
+            // real message arrives in the room and already has a provider ID.
+            tx.execute("UPDATE issue_group_outbox SET skipped=1 WHERE kind='message_post'
+                AND binding=(SELECT creation_key FROM issue_group_entries WHERE issue_id=?1)
+                AND source=(SELECT c.id FROM direct_issue_admissions d JOIN chat_messages c ON c.seq=d.source_seq
+                    WHERE d.issue_id=?1)", [&receipt.issue_id])?;
+        }
     }
     Ok(result)
 }

@@ -97,6 +97,20 @@ def exercise(args, root, fds):
             assert summary in sql(provider, "SELECT text FROM messages WHERE chat='oc_group' AND id=?", second)[0][0]
             assert sql(ledger, "SELECT count(*) FROM issue_reports") == [(1,)]
 
+            cli("issue", "feishu-group", "#1", "stop", "finish-manual-binding")
+            dedicated = cli("issue", "feishu-group", "#1", "create", "start-dedicated")["binding_id"]
+            wait_for(lambda: sql(ledger, """SELECT provider_id FROM issue_group_outbox
+                WHERE binding=? AND source=? AND provider_id IS NOT NULL""", dedicated, quote_id), bool, timeout=45)
+            [(history_report,)] = wait_for(lambda: sql(ledger, """SELECT provider_id FROM issue_group_outbox
+                WHERE binding=? AND source=? AND provider_id IS NOT NULL""", dedicated, report), bool, timeout=45)
+            assert history_report != quote_receipt
+            assert sql(ledger, """SELECT p.skipped,d.source FROM issue_group_outbox p
+                JOIN issue_group_post_decisions c ON c.seq=p.seq JOIN issue_group_outbox d ON d.seq=c.report_seq
+                WHERE p.binding=? AND p.source=?""", dedicated, copied) == [(1, report)]
+            assert sql(provider, """SELECT count(*) FROM messages m JOIN posts p ON p.id=m.id
+                WHERE m.chat='oc_group2' AND instr(m.text,?)>0 AND instr(p.content,?)>0 AND m.parent IS NULL""",
+                       summary, "#message-" + quote_id) == [(1,)]
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
