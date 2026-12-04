@@ -217,8 +217,8 @@ def exercise(args, root):
                     stored = root / "server.artifacts" / file
                     stored.unlink()
                     wait_for(lambda: stored.is_file() and stored.read_bytes() == original.read_bytes(), bool)
-                    assert sql("server", "SELECT runner_id, available FROM artifacts WHERE id = ?", file) == [
-                        (settings["runner_id"], 1)]
+                    wait_for(lambda: sql("server", "SELECT runner_id, available FROM artifacts WHERE id = ?", file),
+                             lambda rows: rows == [(settings["runner_id"], 1)])
                     assert sql("server", "SELECT count(*) FROM issue_inputs WHERE id = ?", file) == [(1,)]
                 [(source_task,)] = sql("server", "SELECT task_id FROM artifacts WHERE id = ?", file)
                 stored.unlink()
