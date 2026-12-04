@@ -61,7 +61,15 @@ pub(super) fn load(
             Ok(cli)
         }
     };
-    let cli = resolve_cli(config.cli)?;
+    let cli = if config.cli.is_absolute() || config.cli.components().count() > 1 {
+        let qualified = path
+            .parent()
+            .context("invalid Feishu config path")?
+            .join(config.cli);
+        qualified.canonicalize().unwrap_or(qualified)
+    } else {
+        config.cli
+    };
     let reader = Reader {
         deadline: None,
         owner_open_id: config.owner_open_id,
@@ -69,10 +77,11 @@ pub(super) fn load(
         profile: config.profile,
         gate: Default::default(),
     };
-    let gateway = config
-        .intake
-        .map(|cfg| super::group_intake::Gateway::new(cfg, reader.clone(), &config.app_id))
-        .transpose()?;
+    let gateway = super::group_intake::Gateway::new(
+        config.intake.unwrap_or_default(),
+        reader.clone(),
+        &config.app_id,
+    )?;
     Ok((
         reader,
         config.app_id,
@@ -112,6 +121,21 @@ impl Wake {
             .unwrap();
         *observed = *generation;
     }
+}
+
+pub(super) fn wake_event_history() {
+    // Different event keys can report the same source transition. Coalesce
+    // the event lane without delaying ordinary outbox and membership wakes.
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(200)) {
+        *last = Some(Instant::now());
+        wake_history();
+    }
+}
+
+pub(super) fn wake_history() {
+    HISTORY_WAKE.notify();
 }
 
 // Issue milestones also drive Telegram's dedicated topic titles.

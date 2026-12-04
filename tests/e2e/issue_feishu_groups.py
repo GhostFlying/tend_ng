@@ -74,6 +74,7 @@ def setup_provider(root, address):
     lark = root / "fixture-lark"
     lark.write_text(f"#!{sys.executable}\n" + (TESTS / "fixtures/issue_feishu_group_cli.py").read_text())
     lark.chmod(0o700)
+    (root / "feishu_event_stream.py").write_bytes((TESTS / "fixtures/feishu_event_stream.py").read_bytes())
     config = root / "feishu.json"
     config.write_text(json.dumps({"owner_open_id": "ou_owner", "profile": "fixture-user", "cli": "./fixture-lark"}))
     return env, provider, config

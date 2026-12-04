@@ -301,13 +301,13 @@ def main():
                     assert dm_v2["message_id"] == first_dm["message_id"]
                     channels.tg.approve(tg_v2, 1)
                     eventually(lambda: channels.telegram_text("该版本已不能批准"))
-                    channels.feishu_input("om_old_version", {"text": "/approve v1"}, parent=first_dm["message_id"])
+                    channels.feishu_input("om_old_version", {"text": "/approve v1"}, parent=first_dm["message_id"], listed=False)
                     eventually(lambda: channels.feishu_text("该版本已不能批准"))
                     assert sql("server", "SELECT count(*) FROM proposal_decisions") == [(0,)]
                     if args.channels == "telegram":
                         channels.tg.approve(tg_v2, 2)
                     else:
-                        channels.feishu_input("om_decision", {"text": "/approve v2"}, parent=dm_v2["message_id"])
+                        channels.feishu_input("om_decision", {"text": "/approve v2"}, parent=dm_v2["message_id"], listed=False)
                     stored = eventually(lambda: proposal()["status"].get("decision"))
                     edited, fields = eventually(lambda: channels.telegram_text("你批准了 v2"))
                     decided = eventually(lambda: channels.feishu_text("你批准了 v2"))

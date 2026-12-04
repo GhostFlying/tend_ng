@@ -13,6 +13,32 @@ use std::{
     path::Path,
 };
 
+pub(super) fn migrate_feishu_references(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE main_channel_feishu_references(
+        binding TEXT NOT NULL REFERENCES main_channel_bindings(id),
+        event TEXT NOT NULL,
+        target TEXT NOT NULL,
+        first_seen_ms INTEGER NOT NULL,
+        outbound_through INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY(binding,event)
+    )",
+    )?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+enum DeferredReference {
+    Quote {
+        text: String,
+        attachments: Vec<String>,
+    },
+    Approval {
+        version: u32,
+    },
+}
+
 pub(super) fn origins_on_page(
     db: &Connection,
     chat: &str,
@@ -43,6 +69,11 @@ impl Store {
             "UPDATE main_channel_bindings SET enabled=0 WHERE enabled AND id NOT IN (SELECT value FROM json_each(?1))",
             [serde_json::to_string(&enabled_ids)?],
         )?;
+        tx.execute(
+            "DELETE FROM main_channel_feishu_references WHERE binding IN
+            (SELECT id FROM main_channel_bindings WHERE NOT enabled)",
+            [],
+        )?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis();
@@ -71,11 +102,162 @@ impl Store {
         )?)
     }
 
+    pub(crate) fn main_channel_enabled(&self, binding: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT 1 FROM main_channel_bindings WHERE id=? AND enabled")?
+            .exists([binding])?)
+    }
+
+    pub(crate) fn channel_event_seen(&self, binding: &str, event: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT 1 FROM main_channel_received WHERE binding=?1 AND event=?2")?
+            .exists(params![binding, event])?)
+    }
+
+    pub(crate) fn feishu_input_known(&self, binding: &str, id: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT 1 FROM main_channel_received WHERE binding=?1 AND event=?2
+            UNION ALL SELECT 1 FROM main_channel_feishu_references WHERE binding=?1 AND event=?2",
+            )?
+            .exists(params![binding, id])?)
+    }
+
+    pub(crate) fn defer_feishu_reference(
+        &mut self,
+        binding: &str,
+        input: &Incoming,
+        attachments: &[String],
+    ) -> Result<bool> {
+        let (target, deferred) = match &input.kind {
+            IncomingKind::Message {
+                text,
+                reply_to: Some(target),
+                ..
+            } => (
+                target,
+                DeferredReference::Quote {
+                    text: text.clone(),
+                    attachments: attachments.to_vec(),
+                },
+            ),
+            IncomingKind::Approve {
+                provider_message_id,
+                version,
+            } => (
+                provider_message_id,
+                DeferredReference::Approval { version: *version },
+            ),
+            _ => return Ok(false),
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if mapped(&tx, binding, target)?.is_some() {
+            return Ok(false);
+        }
+        // Only an in-flight or unreconciled send can already have a provider
+        // message ID without a Tend mapping. Future sends cannot be this parent.
+        tx.execute("INSERT OR IGNORE INTO main_channel_feishu_references
+            SELECT ?1,?2,?3,CAST(unixepoch('subsec')*1000 AS INTEGER),
+                coalesce((SELECT max(p.seq) FROM main_channel_parts p
+                    JOIN main_channel_events e ON e.seq=p.event
+                    WHERE p.binding=?1 AND p.state IN ('sending','unknown') AND e.message IS NOT NULL
+                        AND json_type(p.body,'$.content.Edit') IS NULL),0),?4",
+            params![binding,input.event_id,target,serde_json::to_string(&deferred)?])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn resolve_feishu_references(&mut self, binding: &str) -> Result<bool> {
+        // A resolved parent can unlock its child in the same bounded
+        // batch. Never use a snapshot that could finalize children before
+        // the parent has reached an actual acceptance or rejection.
+        for _ in 0..8 {
+            let next = self.db.prepare_cached("SELECT q.event,q.target,q.body
+                FROM main_channel_feishu_references q JOIN main_channel_bindings b ON b.id=q.binding
+                WHERE q.binding=?1 AND (
+                    EXISTS(SELECT 1 FROM main_channel_map m WHERE m.binding=q.binding AND m.provider_id=q.target)
+                    OR (CAST(b.cursor AS INTEGER)>q.first_seen_ms AND NOT EXISTS(
+                        SELECT 1 FROM main_channel_feishu_references parent
+                        WHERE parent.binding=q.binding AND parent.event=q.target
+                    ) AND NOT EXISTS(
+                        SELECT 1 FROM main_channel_parts p JOIN main_channel_events e ON e.seq=p.event
+                        WHERE p.binding=q.binding AND p.seq<=q.outbound_through AND e.message IS NOT NULL
+                            AND p.state IN ('sending','unknown','ready')
+                            AND json_type(p.body,'$.content.Edit') IS NULL)))
+                ORDER BY q.first_seen_ms,q.event LIMIT 1")?
+                .query_row([binding], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                }).optional()?;
+            let Some((id, target, body)) = next else {
+                break;
+            };
+            let (kind, attachments) = match serde_json::from_str(&body)? {
+                DeferredReference::Quote { text, attachments } => (
+                    IncomingKind::Message {
+                        text,
+                        reply_to: Some(target),
+                        individual_reaction: true,
+                        files: Vec::new(),
+                    },
+                    attachments,
+                ),
+                DeferredReference::Approval { version } => (
+                    IncomingKind::Approve {
+                        provider_message_id: target,
+                        version,
+                    },
+                    Vec::new(),
+                ),
+            };
+            self.accept_live_channel_event(
+                binding,
+                &Incoming {
+                    event_id: id.clone(),
+                    message_id: id,
+                    cursor: String::new(),
+                    kind,
+                },
+                attachments,
+            )?;
+            crate::main_channels::wake();
+        }
+        Ok(self
+            .db
+            .prepare_cached("SELECT 1 FROM main_channel_feishu_references WHERE binding=? LIMIT 1")?
+            .exists([binding])?)
+    }
+
+    pub(crate) fn accept_live_channel_event(
+        &mut self,
+        binding: &str,
+        input: &Incoming,
+        attachments: Vec<String>,
+    ) -> Result<String> {
+        // Live events have no history page/window position. Accepting them
+        // must never skip unread history or rewind an in-progress page.
+        self.accept_channel_event_inner(binding, input, attachments, false)
+    }
+
     pub fn accept_channel_event(
         &mut self,
         binding: &str,
         input: &Incoming,
         attachments: Vec<String>,
+    ) -> Result<String> {
+        self.accept_channel_event_inner(binding, input, attachments, true)
+    }
+
+    fn accept_channel_event_inner(
+        &mut self,
+        binding: &str,
+        input: &Incoming,
+        attachments: Vec<String>,
+        advance_cursor: bool,
     ) -> Result<String> {
         let tx = self
             .db
@@ -230,10 +412,18 @@ impl Store {
             }
             feedback
         };
-        tx.execute(
-            "UPDATE main_channel_bindings SET cursor=?2 WHERE id=?1",
-            params![binding, input.cursor],
-        )?;
+        if advance_cursor {
+            tx.execute(
+                "UPDATE main_channel_bindings SET cursor=?2 WHERE id=?1",
+                params![binding, input.cursor],
+            )?;
+        }
+        if !advance_cursor {
+            tx.execute(
+                "DELETE FROM main_channel_feishu_references WHERE binding=?1 AND event=?2",
+                params![binding, input.event_id],
+            )?;
+        }
         tx.commit()?;
         if matches!(
             input.kind,
@@ -1081,6 +1271,172 @@ mod tests {
             store.main_channel_status()?["unconfirmed"],
             serde_json::json!([])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn feishu_deferred_children_wait_for_parents_past_their_own_history_floor() -> Result<()> {
+        let root = super::super::feishu_usage::tests::TempDir::new()?;
+        let mut store = Store::test_fixture(&root.0.join("channels.sqlite"))?;
+        let binding = "feishu:cli_fixture:oc_fixture:ou_owner";
+        store.configure_main_channels(&[("feishu", binding.into())])?;
+        let message = |id: &str, parent: Option<&str>, cursor: &str| Incoming {
+            event_id: id.into(),
+            message_id: id.into(),
+            cursor: cursor.into(),
+            kind: IncomingKind::Message {
+                text: id.into(),
+                reply_to: parent.map(str::to_owned),
+                individual_reaction: true,
+                files: Vec::new(),
+            },
+        };
+        let (leaf, parent, root) = ("om_0_leaf", "om_1_parent", "om_2_root");
+        assert!(store.defer_feishu_reference(binding, &message(leaf, Some(parent), ""), &[])?);
+        assert!(store.defer_feishu_reference(binding, &message(parent, Some(root), ""), &[])?);
+        store.db.execute("UPDATE main_channel_feishu_references SET first_seen_ms=CASE event WHEN ?1 THEN 100 ELSE 300 END", [leaf])?;
+        store.db.execute(
+            "UPDATE main_channel_bindings SET cursor='200' WHERE id=?1",
+            [binding],
+        )?;
+        assert!(store.resolve_feishu_references(binding)?);
+        assert!(!store.channel_event_seen(binding, leaf)?);
+        assert!(!store.channel_event_seen(binding, parent)?);
+        store.accept_channel_event(binding, &message(root, None, "400"), vec![])?;
+        assert!(!store.resolve_feishu_references(binding)?);
+        for (child, target) in [(leaf, parent), (parent, root)] {
+            let id = mapped(&store.db, binding, child)?.unwrap().0;
+            let referenced = store.db.query_row(
+                "SELECT reply_to FROM chat_messages WHERE id=?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )?;
+            assert_eq!(referenced, mapped(&store.db, binding, target)?.unwrap().0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn feishu_quote_waits_for_history_and_original_outbound_receipt_across_restart() -> Result<()> {
+        let root = super::super::feishu_usage::tests::TempDir::new()?;
+        let path = root.0.join("channels.sqlite");
+        let mut store = Store::test_fixture(&path)?;
+        let binding = "feishu:cli_fixture:oc_fixture:ou_owner";
+        store.configure_main_channels(&[("feishu", binding.into())])?;
+        store.accept_from_client(
+            "main",
+            &SendMessage {
+                operation_id: "tend-parent".into(),
+                text: "A sent message".into(),
+                reply_to: None,
+                attachment_ids: vec![],
+            },
+            Some("web"),
+        )?;
+        let (seq, _) = store
+            .next_channel_part(binding, &path, None, true, Some(3500))?
+            .unwrap();
+        let live = |id: &str, target: &str| Incoming {
+            event_id: id.into(),
+            message_id: id.into(),
+            cursor: String::new(),
+            kind: IncomingKind::Message {
+                text: "Original reply".into(),
+                reply_to: Some(target.into()),
+                individual_reaction: true,
+                files: vec![],
+            },
+        };
+        let quote = live("om_reply", "om_delivered");
+        assert!(store.defer_feishu_reference(binding, &quote, &[])?);
+        let approval = Incoming {
+            event_id: "om_approval".into(),
+            message_id: "om_approval".into(),
+            cursor: String::new(),
+            kind: IncomingKind::Approve {
+                provider_message_id: "om_delivered".into(),
+                version: 1,
+            },
+        };
+        assert!(store.defer_feishu_reference(binding, &approval, &[])?);
+        let advance = Incoming {
+            event_id: "history-cursor".into(),
+            message_id: String::new(),
+            kind: IncomingKind::Ignore,
+            cursor: "3999999999999".into(),
+        };
+        store.accept_channel_event(binding, &advance, vec![])?;
+        store.fail_channel_part(seq, true)?;
+        drop(store);
+        let mut store = Store::open(&path)?;
+        assert!(store.resolve_feishu_references(binding)?);
+        assert!(!store.channel_event_seen(binding, &quote.event_id)?);
+        assert!(!store.channel_event_seen(binding, &approval.event_id)?);
+        assert!(store.resolve_channel_delivery(
+            seq,
+            ResolveDelivery::Received {
+                provider_id: "om_delivered".into()
+            }
+        )?);
+        assert!(!store.resolve_feishu_references(binding)?);
+        let (child, _) = mapped(&store.db, binding, "om_reply")?.unwrap();
+        let (parent, _) = mapped(&store.db, binding, "om_delivered")?.unwrap();
+        assert_eq!(
+            store.db.query_row(
+                "SELECT reply_to FROM chat_messages WHERE id=?1",
+                [child],
+                |r| r.get::<_, String>(0)
+            )?,
+            parent
+        );
+        assert!(store.channel_event_seen(binding, "om_approval")?);
+        let foreign = live("om_foreign_reply", "om_foreign");
+        assert!(store.defer_feishu_reference(binding, &foreign, &[])?);
+        assert!(!store.resolve_feishu_references(binding)?);
+        assert!(store.channel_event_seen(binding, "om_foreign_reply")?);
+        assert!(mapped(&store.db, binding, "om_foreign_reply")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn live_receipts_do_not_move_history_and_deduplicate_a_later_scan() -> Result<()> {
+        let root = super::super::feishu_usage::tests::TempDir::new()?;
+        let mut store = Store::test_fixture(&root.0.join("channels.sqlite"))?;
+        let binding = "feishu:cli_fixture:oc_fixture:ou_owner";
+        store.configure_main_channels(&[("feishu", binding.into())])?;
+        let cursor = store.channel_cursor(binding)?;
+        let mut event = Incoming {
+            event_id: "om_live".into(),
+            message_id: "om_live".into(),
+            cursor: String::new(),
+            kind: IncomingKind::Message {
+                text: "live input".into(),
+                reply_to: None,
+                files: vec![],
+                individual_reaction: true,
+            },
+        };
+        assert!(!store.channel_event_seen(binding, "om_live")?);
+        assert!(
+            store
+                .accept_live_channel_event(binding, &event, vec![])?
+                .is_empty()
+        );
+        assert_eq!(store.channel_cursor(binding)?, cursor);
+        assert!(store.channel_event_seen(binding, "om_live")?);
+        let seen = mapped(&store.db, binding, "om_live")?.unwrap();
+
+        event.cursor = "next-window".into();
+        assert!(
+            store
+                .accept_channel_event(binding, &event, vec![])?
+                .is_empty()
+        );
+        assert_eq!(
+            store.channel_cursor(binding)?.as_deref(),
+            Some("next-window")
+        );
+        assert_eq!(mapped(&store.db, binding, "om_live")?.unwrap(), seen);
         Ok(())
     }
 

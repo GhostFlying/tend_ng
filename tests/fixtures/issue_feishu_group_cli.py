@@ -9,6 +9,8 @@ import sqlite3
 import sys
 import time
 
+from feishu_event_stream import consume
+
 root = Path(__file__).resolve().parent
 args = sys.argv[1:]
 profile = args[-1]
@@ -17,6 +19,12 @@ app = "cli_newgroup" if profile == "fixture-groups" else "cli_group"
 args = args[:-2]
 owner = "ou_newowner" if profile == "fixture-groups" else "ou_owner"
 chats = {"oc_group", "oc_group2", "oc_group3"}
+
+if args[:2] == ["event", "consume"]:
+    consume(root, args, profile)
+if (root / "lark-offline").exists():
+    sys.exit("fixture Feishu is offline")
+
 
 
 def emit(value):
@@ -34,7 +42,13 @@ def arg(flag):
 if args == ["whoami"]:
     emit({"brand": "feishu", "identity": "user", "available": True, "onBehalfOf": {"openId": owner}})
 if args == ["whoami", "--as", "bot"]:
-    emit({"brand": "feishu", "identity": "bot", "available": True, "appId": app})
+    quick = root / "quick-card-sent"
+    if quick.exists() and time.time() - quick.stat().st_mtime < 0.6:
+        (root / "quick-card-identity-retried").touch()
+        sys.exit(1)
+    effective = root / "lark-effective-app"
+    emit({"brand": "feishu", "identity": "bot", "available": True,
+          "appId": effective.read_text().strip() if effective.exists() else app})
 if args[:3] == ["im", "images", "create"]:
     method, path, flags = "POST", "/open-apis/im/v1/images", args[3:]
 else:
@@ -65,6 +79,17 @@ realtime = (root / "realtime-group-mode").exists()
 if realtime:
     chats.update({"oc_main", "oc_multi", "oc_rebind"})
     chats.update(f"oc_group{row[0] + 1}" for row in db.execute("SELECT rowid FROM creations"))
+
+
+def dm_raw(row):
+    item = {"message_id":row["id"],"chat_id":row["chat"],"create_time":str(row["created"]),
+            "parent_id":row["parent"],"msg_type":"text",
+            "sender":{"sender_type":row["author_type"],"id_type":"open_id","id":row["author"]},
+            "body":{"content":json.dumps({"text":row["text"]})}}
+    extra = db.execute("SELECT fields FROM message_meta WHERE id=?", (row["id"],)).fetchone()
+    if extra:
+        item.update(json.loads(extra[0]))
+    return item
 
 
 def render_post(content):
@@ -133,7 +158,8 @@ elif path.rsplit("/", 1)[0] == "/open-apis/im/v1/chats" and path.rsplit("/", 1)[
     chat = path.rsplit("/", 1)[1]
     if realtime and chat == "oc_main":
         assert identity == "bot"
-        emit({"identity": identity, "ok": True, "data": {"chat_mode":"p2p"}})
+        mode = "group" if (root / "lark-p2p-is-group").exists() else "p2p"
+        emit({"identity": identity, "ok": True, "data": {"chat_mode":mode}})
     assert identity == "user"
     data = {"chat_mode": "group", "chat_type": "private"}
     if realtime:
@@ -153,7 +179,16 @@ elif path.rsplit("/", 1)[0] == "/open-apis/im/v1/chats" and path.rsplit("/", 1)[
             time.sleep(0.03)
 elif path == "/open-apis/bot/v3/info":
     assert identity == "bot" and method == "GET"
-    data = {"open_id": "ou_tend"}  # lark-cli unwraps the native bot object.
+    hold = root / "hold-live-bot-info"
+    if hold.exists():
+        with (root / "live-bot-info-in-flight").open("a") as started:
+            print(os.getpid(), file=started)
+        deadline = time.monotonic() + 2
+        while hold.exists() and time.monotonic() < deadline:
+            time.sleep(0.025)
+    if (root / "bot-info-offline").exists():
+        sys.exit(1)
+    data = {} if (root / "bot-info-missing").exists() else {"open_id": "ou_tend"}
 elif path == "/open-apis/im/v1/chat_p2p/batch_query" and realtime:
     assert identity == "user" and method == "POST"
     assert body == {"chatter_ids":["ou_tend"]} and params == {"chatter_id_type":"open_id"}
@@ -352,12 +387,23 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
                 ])
         sys.exit(4)
     data = {"message_id": mid}
+elif realtime and method == "GET" and identity == "bot" and "/resources/" in path:
+    Path(flags[flags.index("--output") + 1]).write_bytes((root / path.rsplit("/", 1)[-1]).read_bytes())
+    data = {}
 elif realtime and method == "GET" and identity == "bot" and path.startswith("/open-apis/im/v1/messages/om_"):
     mid = path.split("/")[-1]
-    [chat] = db.execute("SELECT chat FROM messages WHERE id=?", (mid,)).fetchone()
+    if (root / f"lark-detail-offline-{mid}").exists():
+        sys.exit(1)
+    row = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+    if row is None:
+        sys.exit(1)
     thread = "omt_" + mid if db.execute("SELECT 1 FROM messages WHERE parent=?", (mid,)).fetchone() else None
-    data = {"items":[{"message_id":mid,"chat_id":chat,"thread_id":thread}]}
+    item = {"message_id":mid,"chat_id":row["chat"],"thread_id":thread}
+    item.update(dm_raw(row))
+    data = {"items":[item]}
 elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bot":
+    if (root / "hold-dm-history").exists() and params.get("container_id") == "oc_main" and "start_time" in params:
+        sys.exit(1)
     with (root / "bot-history-requests").open("a") as log:
         log.write(json.dumps(params) + "\n")
     container = params["container_id"]
@@ -393,10 +439,7 @@ elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bo
         rows = db.execute("SELECT * FROM messages WHERE chat=? AND author_type='user' AND created>=? AND created<? ORDER BY created",
                           (container, int(params["start_time"]) * 1000, int(params["end_time"]) * 1000))
         emit({"identity":identity,"ok":True,"data":{"has_more":False,"items":[
-            {"message_id":r["id"],"chat_id":r["chat"],"create_time":str(r["created"]),"msg_type":"text",
-             "sender":{"sender_type":"user","id_type":"open_id","id":r["author"]},
-             "body":{"content":json.dumps({"text":r["text"]})}}
-            for r in rows]}})
+            dm_raw(r) for r in rows]}})
     assert "start_time" not in params and "end_time" not in params
     if container == "omt_denied":
         sys.exit(1)

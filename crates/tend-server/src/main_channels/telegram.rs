@@ -744,7 +744,11 @@ impl Provider for Telegram {
         false
     }
 
-    fn receive(&mut self, cursor: Option<&str>) -> Result<Vec<Incoming>> {
+    fn receive(
+        &mut self,
+        cursor: Option<&str>,
+        _received: &dyn Fn(&str) -> Result<bool>,
+    ) -> Result<Vec<Incoming>> {
         self.poll_updates(cursor)
     }
 

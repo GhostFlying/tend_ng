@@ -48,6 +48,16 @@ fn main() -> Result<()> {
     let mut args = env::args_os().skip(1).peekable();
     if args
         .peek()
+        .is_some_and(|arg| arg == feishu::provider_process::event_consumer::MODE)
+    {
+        args.next();
+        std::process::exit(
+            feishu::provider_process::event_consumer::supervise(args)
+                .context("supervise Feishu event consumer")?,
+        );
+    }
+    if args
+        .peek()
         .is_some_and(|arg| arg == feishu::provider_process::MODE)
     {
         args.next();
@@ -207,8 +217,13 @@ fn main() -> Result<()> {
     sessions.prepare(&store)?;
     let placement = Store::open(&db)?;
     let artifact_root = db.with_extension("artifacts");
-    let start_main_channels =
-        main_channels::prepare(&db, main_channels_config.as_deref(), web_origin.as_deref())?;
+    let mut feishu_events = feishu::event_hub::Hub::default();
+    let start_main_channels = main_channels::prepare(
+        &db,
+        main_channels_config.as_deref(),
+        web_origin.as_deref(),
+        &mut feishu_events,
+    )?;
     let transfers = artifacts::serve(&db)?;
     let inspections = inspect::serve(Store::open(&db)?, auth.clone());
     let retention = store::retention::Policy::from_env()?;
@@ -226,6 +241,7 @@ fn main() -> Result<()> {
         feishu_groups_config.as_deref(),
         &db,
         web_origin.as_deref(),
+        &mut feishu_events,
     )?;
     let synchronization =
         runner_api::serve(&db, codebase_cli.clone(), retention, group_gateway.clone())?;
@@ -317,6 +333,7 @@ fn main() -> Result<()> {
     }
     eprintln!("Tend Server listening on {}", listener.local_addr()?);
     start_main_channels()?;
+    let _feishu_consumers = feishu_events.start()?;
     http::serve(listener, move |request, connection| {
         if let Some(endpoint) = runner_api::Endpoint::parse(request.url()) {
             if web_session::bearer(&request, &auth) == Some(true) {
@@ -369,7 +386,7 @@ impl Foreground {
     fn process(&self, store: &mut Store, mut request: Request) -> Result<()> {
         use routes::Endpoint::*;
         if request.method() == &Method::Post && request.url() == "/api/v1/feishu/group-events" {
-            let Some(gateway) = &self.group_gateway else {
+            let Some(gateway) = self.group_gateway.as_ref().filter(|g| g.webhook()) else {
                 request.reject(404, "Feishu group callbacks disabled");
                 return Ok(());
             };

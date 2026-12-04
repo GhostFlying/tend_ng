@@ -287,7 +287,10 @@ items = request["params"]["input"]
 assignment = work_assignment(items)
 inputs = work_context(items)["child_inputs"] if len(items) > 1 else []
 messages = [i for i in inputs if i["kind"] == "issue_message"]
-direct_group = (root / "verify-group-source").exists()
+direct_group = (root / "verify-group-source").exists() and (
+    not (root / "long-group-attention").exists()
+    or "Read group history and mount the fixture repository" in assignment["work"]["objective"]
+)
 if direct_group and not (root / "owner-read-original").exists():
     until = time.monotonic() + 20
     while not (page := call("tend_read_group_source", {"source":"history"}, allow_unavailable=True)):
@@ -328,7 +331,9 @@ if direct_group and not (root / "owner-read-original").exists():
     (root / "owner-read-original").touch()
 terminal = {}
 native_items = []
-if (root / "telegram-issue-mode").exists():
+if (root / "telegram-issue-mode").exists() or (
+    (root / "long-group-attention").exists() and assignment["work"]["objective"] == "TG attention live connection"
+):
     terminal = telegram_fixture(assignment, inputs, messages)
     native_items = terminal.get("items", [])
 elif (root / "realtime-group-mode").exists():

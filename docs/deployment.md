@@ -48,17 +48,17 @@ pnpm --dir web build
 | `--router-model <model>` | 不覆盖 | Router 的模型覆盖。省略使用原生配置。 |
 | `--router-effort <effort>` | 不覆盖 | Router 的推理力度覆盖。省略使用原生配置。 |
 | `--web-dir <dist-dir>` | 不服务 Web 静态包 | 构建产物根，启动时先检查 `index.html` 是文件，再固定解析符号链接后的真实目录。只改发布软链接不会切换在线 Web 根，需重启 Server。 |
-| `--web-origin <https-origin>` | 仅允许本机 HTTP 登录 | 公共 Web origin，用于渠道链接，也是所有飞书 Issue 群桥接的前提。填规范化的 `https://tend.example.com`，不带默认端口、尾斜杠、路径、查询或片段。 |
+| `--web-origin <https-origin>` | 仅允许本机 HTTP 登录 | 浏览器使用的 Web origin，用于渠道链接，也是所有飞书 Issue 群桥接的前提。填规范化的 `https://tend.example.com`，不带默认端口、尾斜杠、路径、查询或片段。 |
 | `--agent-categories <json-file>` | DB 旁按约定找，可不存在 | Server 部署分类目录。显式指定时文件应存在。 |
 | `--main-channels-config <json-file>` | 关闭 | 主 Chat 私聊渠道。 |
 | `--feishu-suggestions-config <json-file>` | 关闭 | 飞书本人消息扫描及可选隔离研判。 |
-| `--feishu-issue-groups-config <json-file>` | 不启用专属群配置 | 选择飞书 Issue 群专用应用。未指定时可用建议 profile 作为旧群桥接身份，仍需 `--web-origin`。专用配置里的 `intake` 才启用事件回调。 |
+| `--feishu-issue-groups-config <json-file>` | 不启用专属群配置 | 选择飞书 Issue 群专用应用。未指定时可用建议 profile 作为旧群桥接身份，仍需 `--web-origin`。专用配置默认启用长连接。 |
 | `--github-cli <program>` | `gh` | GitHub PR、审阅与 CI 事实读取。 |
 | `--codebase-cli <program>` | `bytedcli` | Lynx Codebase MR、评论与检查事实读取。 |
 | `--cq-cli <program>` | `cq` | 已登记的 CQ build/节点读取，不是群配置中的同名字段。 |
 | `--help` | — | 打印用法。 |
 
-`tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]` 是单独的离线飞书用量对账入口，不启动服务，要求数据库已迁移至当前 schema。省略 `--apply` 以只读模式审计，`--help` 或 `-h` 打印用法。它不是在线的 `tend token-usage backfill/rebuild`。程序还有私有 `--internal-feishu-provider` 子进程协议，部署不直接调用。 [离线对账实现](../crates/tend-server/src/store/feishu_usage/reconcile.rs) · [常规在线回填](../README.md#historical-maintenance) · [CLI 监督实现](../crates/tend-server/src/feishu/provider_process.rs)
+`tend-server reconcile-feishu-usage --db <migrated-sqlite-file> [--apply]` 是单独的离线飞书用量对账入口，不启动服务，要求数据库已迁移至当前 schema。省略 `--apply` 以只读模式审计，`--help` 或 `-h` 打印用法。它不是在线的 `tend token-usage backfill/rebuild`。程序还有私有 `--internal-feishu-provider` 与 `--internal-feishu-event-consumer` 子进程协议，部署不直接调用。Server 退出后，后者回收订阅消费者的进程组，不停止 CLI 独立的共享事件总线。 [离线对账实现](../crates/tend-server/src/store/feishu_usage/reconcile.rs) · [常规在线回填](../README.md#historical-maintenance) · [CLI 监督实现](../crates/tend-server/src/feishu/provider_process.rs)
 
 ### 路径解析与 JSON 校验
 
@@ -70,7 +70,7 @@ Server 启动参数中的相对路径从 **Server 进程工作目录** 解析，
 | Router JSON、Runner JSON | 首次加载会解析 JSON 文件本身的符号链接。相对 `app_servers.*.program` 带目录时，以及相对 `app_servers.*.codex_home`，都基于 JSON 目标文件的父目录；裸程序名按服务的 `PATH` 查找。Runner 的相对 `repos[].path`、`workspace_root` 也基于这个目录。launcher 的 `args` 是原样传给子进程的字符串数组，里面的路径不重写。Runner 命令行 `--app-server` 不走 JSON 路径重写，优先使用绝对程序路径并同样按原样传参。 |
 | Router 重载、Runner inventory 热加载 | Router 在 `SIGHUP` 时重新解析原 `--router-config` 路径及其目标目录。Runner 热加载读取原 `--config` 参数指向的文件，但相对 `agents` 所用 launcher 路径仍基于**进程启动时**固定的目标目录。把配置软链接指向另一目录不改变这个基准，要换基准需启动新 Runner 进程。 |
 | 主 Chat 渠道 JSON | 文件从 Server cwd 打开，不把内部路径改相对于配置文件。`telegram.token_file` 在启动时从 Server cwd 读取；带目录的 `feishu.cli` 在调用时从 Server cwd 解析，目标须存在。裸 `feishu.cli` 用服务 `PATH`。 |
-| 飞书 Issue 群与建议 JSON | 启动时解析 JSON 本身的符号链接。带目录的 `cli`、群配置的 `cq_cli`、研判的 `agent.program`，以及研判的 `home`、`cwd` 在启动时解析，须已存在。相对路径基于各自 JSON 目标文件的父目录；裸程序名按 `PATH` 查找。 |
+| 飞书 Issue 群与建议 JSON | 启动时解析 JSON 本身的符号链接。带目录的路径相对于各自 JSON 目标文件的父目录。建议配置的 `cli`、群配置的 `cq_cli` 和研判的本机路径须已存在。专用群的 `cli` 可晚于 Server 安装，存在后按实际可执行文件归并订阅。裸程序名按 `PATH` 查找。 |
 
 Router 和 Runner 的 JSON 文件本身须在相应的加载或重载阶段可解析且可读。`--router-cwd` 必须在 Server 启动时可解析。共用 launcher 解析只拼接带目录的相对 `program`，不会在 JSON 解码时验证它存在，选中的程序仍须在实际启动子进程时可执行。 [Server 启动](../crates/tend-server/src/main.rs) · [Runner 解析与热加载](../crates/tend-runner/src/config.rs) · [飞书 CLI 解析](../crates/tend-server/src/feishu/provider_process.rs)
 
@@ -110,7 +110,7 @@ Router 根必填 `router` 和 `app_servers` 对象，`router.app_server` 是必�
 
 ## HTTPS Web 与 tsnet
 
-远程浏览器走同源 HTTPS。部署者设置专用域名和可信证书，Agent 配置同机 TLS 入口保留来访 `Host`，上游指向回环 HTTP（如 `127.0.0.1:8832`），Server 传入与浏览器完全一致的 `--web-origin`。Server 不靠转发头推断 HTTPS，Web 会话从非回环 peer 到达或 Host 不符都会被拒绝。代理不要记录 `Authorization`、`Cookie` 或 `Set-Cookie`。若仅用 tailnet 入口，飞书云端通常无法到达它，应另外安排飞书实际可达的 HTTPS 入口，按配置的公共域名验证，不把 Runner 端口暴露出去。
+远程浏览器走同源 HTTPS。部署者设置专用域名和可信证书，Agent 配置同机 TLS 入口保留来访 `Host`，上游指向回环 HTTP（如 `127.0.0.1:8832`），Server 传入与浏览器完全一致的 `--web-origin`。Server 不靠转发头推断 HTTPS，Web 会话从非回环 peer 到达或 Host 不符都会被拒绝。代理不要记录 `Authorization`、`Cookie` 或 `Set-Cookie`。私有 tailnet 可用于默认的飞书长连接部署，origin 只需用户浏览器能到达。只有显式使用飞书 webhook 时，才另设飞书云端可达的公共 HTTPS 入口，不暴露 Runner 端口。
 
 不配 `--web-origin` 时，只允许 `localhost`、`127.0.0.1`、`[::1]` 的本机 HTTP 入口，用非持久 Cookie。配置后仅认指定入口。Server 校验浏览器登录提交的共享 token 后签发 HttpOnly 会话，浏览器不持久存储共享 token。HTTPS 默认会话 12 小时，主动勾选记住时固定 30 天。同库同 token 重启不主动注销，轮换 token 会使旧会话失效，需同时更新 CLI 和 Runner。浏览器 Main Chat 的文件上传（`PUT`）可用同源会话 Cookie，写请求须带匹配入口的 `Origin` 和 `X-Tend-Web: 1`，代理和浏览器都不需要为上传附加部署 token。CLI、Runner 同步与交付原件上传、Server 对 Runner 的 inspect 继续用 Bearer。 [Web 会话契约](web-session.md) · [上传路由](../crates/tend-server/src/routes.rs)
 
@@ -212,7 +212,7 @@ Router 根必填 `router` 和 `app_servers` 对象，`router.app_server` 是必�
 ```
 
 - Telegram 必填路径字符串 `token_file` 和 `i64` 整数 `user_id`、`chat_id`，两者必须等于同一个正整数。可空 `forum_chat_id` 如设置，须是负数 `i64` 超级群 ID。`api_base` 是 URL 字符串，默认 `https://api.telegram.org`，须含主机，不得含用户名、密码、查询或片段；可以有路径前缀。仅回环 IP 或 `localhost` 允许 HTTP，其他主机须用 HTTPS。`proxy_url` 可为空，显式值是以主机名或 IPv4 为主机的 HTTP CONNECT 代理 origin，路径只能是 `/`，不能带查询或片段。非回环 API 也可按 HTTP 客户端的代理环境配置。相对 token 路径从 Server cwd 读取，不从 JSON 所在目录读取。
-- 飞书必填字符串 `app_id`、`owner_open_id`、`chat_id`。`cli` 是路径字符串，默认 `lark-cli`；`profile` 是可空字符串，未设时用 CLI 当前 profile。私聊 `chat_id` 是该 app 与本人之间的 `oc_…`，不是本人 `ou_…`。私聊通过 Bot 身份轮询历史、收发消息、处理附件和表情，不要求单独订阅事件。ID 和权限取得方式见下一节。
+- 飞书必填字符串 `app_id`、`owner_open_id`、`chat_id`。`cli` 是路径字符串，默认 `lark-cli`；`profile` 是可空字符串，未设时用 CLI 当前 profile。私聊 `chat_id` 是该 app 与本人之间的 `oc_…`，不是本人 `ou_…`。`event_mode` 可省略，默认 `"long_connection"`，用 Bot 身份接收 `im.message.receive_v1`。订阅已就绪且 CLI 报告 WebSocket 在线时约每 30 秒扫描历史。初连、重连或收到丢事件信号时立即对账，并在历史可见后补扫。未确认在线、断线或设为 `"poll"` 时约每 2 秒轮询，不需订阅事件即可用轮询。ID、权限及控制台设置见下一节。
 
 Telegram 部署实操：
 
@@ -227,7 +227,7 @@ Telegram 部署实操：
 
 ### 配置及身份
 
-给 Server 同时传 `--web-origin https://tend.example.com` 和 `--feishu-issue-groups-config /srv/tend/server/groups.json`。也可不传专用配置，走飞书建议 profile 提供的旧群桥接，此时同样要求 HTTPS origin。飞书 Issue 群桥接只有同时具备读取身份和 origin 才会启动。
+给 Server 同时传 `--web-origin https://tend.example.com` 和 `--feishu-issue-groups-config /srv/tend/server/groups.json`。专用群配置在没有 `--web-origin` 时拒绝启动，因为群导航要生成用户能打开的链接。长连接的 origin 不需对飞书云端开放，可用 Tailscale HTTPS（含 `tend-tsnet`）或用户浏览器可访问的本机 HTTPS origin。省略专用配置时，有 origin 的部署可继续用飞书建议的用户 OAuth profile 轮询旧群，不会启动 Bot 事件消费者。
 
 ```json
 {
@@ -235,15 +235,17 @@ Telegram 部署实操：
   "profile": "tend",
   "app_id": "cli_example",
   "owner_open_id": "ou_example_owner",
-  "cq_cli": "/opt/tools/dev-lynx",
-  "intake": {
-    "bot_open_id": "ou_example_bot",
-    "verification_token": "replace-with-this-apps-verification-token"
-  }
+  "cq_cli": "/opt/tools/dev-lynx"
 }
 ```
 
-`app_id`、`owner_open_id` 是必填字符串。路径字符串 `cli` 默认 `lark-cli`，可空路径 `cq_cli` 未设时用 `dev-lynx`，`profile` 是可空字符串。只需普通群的历史对账和出站时，可省略 `intake` 或设为 `null`，但仍要传 `--web-origin`。无 origin 时，没有 `intake` 的 Server 可以正常启动，但群桥接关闭；如果配置了 `intake`，无 origin 会使启动失败。`intake` 启用实时回调，内部必填 `bot_open_id` 和非空白的 `verification_token` 字符串。旧键 `discussion` 是兼容别名，新文件只写 `intake`。Verification Token 是飞书应用事件配置中的凭据，不是 App Secret 或 Tend token，文件仅留在服务端。 [配置结构](../crates/tend-server/src/feishu/issue_groups.rs) · [事件解析](../crates/tend-server/src/feishu/group_intake.rs)
+`app_id`、`owner_open_id` 是必填字符串。路径字符串 `cli` 默认 `lark-cli`，可空路径 `cq_cli` 未设时用 `dev-lynx`，`profile` 是可空字符串。省略 `intake` 或设为 `null` 都默认长连接。旧键 `discussion` 是兼容别名，新文件只写 `intake`。
+
+- `intake.mode: "long_connection"` 默认。不需要且不接受 `verification_token`。`bot_open_id` 可省略，自动使用已验证 profile 的 Bot 信息，有瞬时错误时重试。只有已核对 app 且 Bot 信息成功返回、但缺失 open ID 时，才退回显式填写的 `ou_…`。Bot 信息提供不同的 ID 时不会接纳对应入口。
+- `intake.mode: "poll"` 只运行约 30 秒历史对账及原有出站，无长连接或 webhook 群入口。
+- `intake.mode: "webhook"` 保留旧入口，必填 `bot_open_id` 和非空白的 `verification_token`，要求飞书云端可达的公共 HTTPS。旧配置只有这两个字段、没有 `mode` 时仍按 webhook 运行。Verification Token 不是 App Secret 或 Tend token。
+
+同一 Server 中，私聊和工作群在使用相同解析后 CLI、profile 和 app ID 时共用消息订阅。生产建议每个 app 只运行一份长连接消费实例。飞书长连接会竞争投递，多个进程或主机不能作为各收一份的广播。共享 app 的非生产副本应同时将私聊的 `event_mode` 和专用群的 `intake.mode` 设为 `"poll"`。
 
 Agent 用 Server 的服务用户配置 CLI profile。若使用现有自建应用，可用 `lark-cli profile add --name tend --app-id "$FEISHU_APP_ID" --brand feishu --app-secret-stdin < "$FEISHU_APP_SECRET_FILE"`，以私有文件传 App Secret。部署者完成该 profile 的 `lark-cli --profile tend auth login` 设备 OAuth 授权，选齐下表需要的用户 scopes；也可用 `--scope "<以空格分隔的完整 scope 集>"`。用 `auth status` 检查实际授予的 scope 和续期状态。长期运行要允许 CLI 持续刷新（平台 `offline_access`），不能把一次登录成功当作续期已可用。Bot 启用权限不等于用户已经授权，用户 OAuth 也不授予 Bot 群管理员权限。 [官方 lark-cli](https://github.com/larksuite/cli)
 
@@ -256,7 +258,7 @@ lark-cli --profile tend api POST /open-apis/im/v1/chat_p2p/batch_query --as user
   --params '{"chatter_id_type":"open_id"}' --data '{"chatter_ids":["ou_example_bot"]}'
 ```
 
-`whoami` 要显示 Feishu、可用的 `user`、目标应用及 `onBehalfOf.openId`，后者填 `owner_open_id`。Bot 信息的 `data.open_id` 或 `data.bot.open_id` 填 `intake.bot_open_id`，若输出缺该字段，先确认是同应用并检查 CLI 版本（官方 v1.0.94 起保留该字段）。与 Bot 已有私聊时，最后一条只读查询（HTTP POST）返回的 `data.p2p_chats[].chat_id` 可用于主 Chat 私聊配置。不要填其他应用的 open ID 或将 `app_id` 当作 `bot_open_id`。 [CLI Bot 输出修复](https://github.com/larksuite/cli/pull/2601)
+`whoami` 要显示 Feishu、可用的 `user`、目标应用及 `onBehalfOf.openId`，后者填 `owner_open_id`。自动识别结构化 @Bot 使用 Bot 信息的 `data.open_id` 或 `data.bot.open_id`。建议 `lark-cli >= 1.0.94`，旧版本可能省掉该字段，无法升级时可显式填同应用的 `intake.bot_open_id`。与 Bot 已有私聊时，最后一条只读查询（HTTP POST）返回的 `data.p2p_chats[].chat_id` 可用于主 Chat 私聊配置。不要填其他应用的 open ID 或将 `app_id` 当作 `bot_open_id`。 [CLI Bot 输出修复](https://github.com/larksuite/cli/pull/2601)
 
 ### 权限按调用身份配置
 
@@ -280,22 +282,33 @@ lark-cli --profile tend api POST /open-apis/im/v1/chat_p2p/batch_query --as user
 
 ### 实时事件、回调与一键群入口
 
-1. Agent 先启动带 `intake` 的 Server，确认从飞书可达的 **HTTPS** 地址，例如 `https://tend.example.com/api/v1/feishu/group-events`（`--web-origin` 后拼此路径）。部署者在开放平台选「将事件发送至开发者服务器」，事件订阅和卡片回调均填此地址。Tend 接受未加密 v2 JSON（`schema: "2.0"`），不解密 Encrypt Key 包装。平台验证 URL 时 POST `type: "url_verification"`、`token` 和 `challenge`，Tend 校验 Verification Token 后返回 HTTP 200 和相同的 `{"challenge":"…"}`。普通投递检查 `header.token` 和 `header.app_id`。校验路径不使用 Tend Bearer，也不应被代理改写成 Web 登录。
-2. 在事件订阅开启 `im.message.receive_v1` 及群普通消息权限。再订阅 `im.chat.member.user.added_v1`、`im.chat.member.user.deleted_v1`，只有这两种成员事件会撤销 Server 对单人群的旧判断。`im.chat.member.user.withdrawn_v1`（撤销邀请）等未处理的事件通过 token 和 app 校验后会返回 200，但不会使成员观察失效。开启一键群入口时，订阅 `application.bot.menu_v6`，在机器人菜单配置事件 key `tend:new_issue`（也识别 `new_issue_group`），并在同一地址订阅 `card.action.trigger`。 [卡片回调设置](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/callback-overview)
-3. 部署者提交并发布应用版本，完成租户要求的权限审批，核对生效的是同一 app 和有目标用户/群覆盖的版本。只在控制台保存草稿不算上线。Agent 查看订阅 URL 的平台验证结果。必要时用以下 challenge 测试转发和 token，预期输出 `{"challenge":"tend-check"}`。此请求不会建群或写入 Issue。
+1. Agent 先启动使用长连接配置的 Server，让它通过 `lark-cli event consume` 建立在线 WebSocket。Tend Server 不读取或存储 App Secret，只有 CLI profile 管理应用凭据。
+2. 部署者在飞书开放平台的事件与回调中选择「使用长连接接收事件」，启用 `im.message.receive_v1`。仅接主 Chat 私聊时到此即可。接入群时还需群普通消息权限和 `im.chat.member.user.added_v1`、`im.chat.member.user.deleted_v1`，后两种事件使 Server 的单人群观察失效。设置一键建群时，订阅 `application.bot.menu_v6`，在机器人菜单配置事件 key `tend:new_issue`（也识别 `new_issue_group`），并选「使用长连接接收回调」订阅 `card.action.trigger`。 [卡片回调设置](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/callback-overview)
+3. 部署者提交并发布应用版本，完成租户要求的审批。只在控制台保存草稿不算上线。Agent 在 Server 服务用户下检查 CLI 订阅、私聊绑定及已有群状态。核对当前应用的消息订阅及所启用的成员、菜单和卡片键。CLI 显示本地消费者在线不代表上游连接正常或控制台订阅已发布，仍需从飞书发送实际私聊消息核对收件。
 
    ```sh
-   jq -c '{type:"url_verification", token:.intake.verification_token, challenge:"tend-check"}' \
-     /srv/tend/server/groups.json |
-     curl -fsS -H 'Content-Type: application/json' --data-binary @- \
-       https://tend.example.com/api/v1/feishu/group-events
+   lark-cli --profile tend event status --current --json
+   tend chat channels main
+   tend issue feishu-group '#123'
    ```
 
+   未指定 profile 的部署可去掉 `--profile tend`。
 4. 本人可在绑定私聊用 `/new` 或 `/new <prompt>`，也可用工作群应用的机器人菜单或卡片按钮。**从已绑定的私聊发命令，回执回该私聊**，即使私聊和群由不同应用承接。同 app、同本人身份且回调已启用时，绑定私聊的建群回执带「+ 新建会话群」按钮。**菜单或卡片点击发起的建群**由群应用 Bot 私信该应用下的部署者，回执不会转给另一应用的主 Chat 私聊。空会话先建私有群，由部署者在原群的首条非空消息定目标并启动 Task；普通待安排 Issue 不因群消息开工。
 
-兼容性：推荐订阅上面列出的 v2 入口。解析器也接受 v2 信封内的 `card.action.trigger_v1`，以及没有 `schema`（或为 `null`）、有顶层 `action` 对象的旧式卡片回调。旧式回调核对顶层 `app_id` 和 `verification_token`（缺键时用 `token`）；菜单/卡片还校验操作者和事件/操作标识。旧式回调若用 `token` 充当验证凭据，不能同时用它当操作标识。
+若显式使用 webhook，部署者改选「将事件发送至开发者服务器」，将事件订阅和卡片回调均指向飞书可达的 `https://tend.example.com/api/v1/feishu/group-events`。Tend 接收未加密 v2 JSON（不解密 Encrypt Key 包装），以 `header.token` 及 `header.app_id` 校验普通事件。URL 验证用 `type: "url_verification"`、`token` 和 `challenge`，不需要 Tend Bearer，不经 Web 登录。以下只读验证预期返回 `{"challenge":"tend-check"}`。长连接和轮询下，此路由返回 404。同一 app 的事件订阅仍配置成 webhook 时，私聊用 `event_mode: "poll"` 保留约 2 秒的历史轮询。
 
-普通工作群激活后即时收件，并通过周期历史扫描按原飞书消息 ID 补收与去重；已接入的适用评审群沿其独立轮询和话题路由收件。外部群不同：只有部署者对原 Bot 的结构化 @ 回调才建立或接续 Issue，回调丢失时**没有周期补收**。Owner 可用 `tend_read_group_source` 按需读取该 Bot 可见的原群及话题历史作为参考，不会重放漏掉的回调，也不会把其他普通群消息变成任务输入。 [收件实现](../crates/tend-server/src/feishu/group_intake.rs) · [群历史对账](../crates/tend-server/src/feishu/issue_groups.rs)
+```sh
+jq -c '{type:"url_verification", token:.intake.verification_token, challenge:"tend-check"}' \
+  /srv/tend/server/groups.json |
+  curl -fsS -H 'Content-Type: application/json' --data-binary @- \
+    https://tend.example.com/api/v1/feishu/group-events
+```
+
+兼容性：推荐 webhook 使用上面列出的 v2 入口。解析器也接受 v2 信封内的 `card.action.trigger_v1`，以及没有 `schema`（或为 `null`）、有顶层 `action` 对象的旧式卡片回调。旧式回调核对顶层 `app_id` 和 `verification_token`（缺键时用 `token`）；菜单/卡片还校验操作者和事件/操作标识。旧式回调若用 `token` 充当验证凭据，不能同时用它当操作标识。
+
+普通工作群激活后由长连接或 webhook 即时收件，并通过周期历史扫描按原飞书消息 ID 补收与去重。已接入的评审群沿其独立轮询和话题路由收件。外部群只有部署者对原 Bot 的结构化 @ 实时事件才建立或接续 Issue，实时事件丢失时**没有周期补收**。Owner 可用 `tend_read_group_source` 按需读取该 Bot 可见的原群及话题历史作为参考，不会重放漏掉的回调，也不会把其他普通群消息变成任务输入。 [收件实现](../crates/tend-server/src/feishu/group_intake.rs) · [群历史对账](../crates/tend-server/src/feishu/issue_groups.rs)
+
+想集中查看又不被工作群打扰，可在飞书客户端创建消息标签规则，匹配群标题中的 `· Tend` 并开启「免打扰」。这不影响 Tend 收件，也不修改群设置。
 
 ### 既有群就地接替与只读验收
 

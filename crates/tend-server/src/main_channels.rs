@@ -1,10 +1,11 @@
+use crate::feishu::event_hub;
 use crate::store::feishu_realtime::EntryLookup;
 use crate::store::telegram_topics::{NewSession, Reaction, RoomInput};
 use anyhow::Result;
 use std::{
     path::PathBuf,
     sync::{Condvar, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod feishu;
@@ -134,7 +135,15 @@ pub(crate) struct Outgoing {
 pub(crate) trait Provider: Send {
     // Include bot identity + user/chat id, never the token.
     fn binding_id(&self) -> String;
-    fn receive(&mut self, cursor: Option<&str>) -> Result<Vec<Incoming>>;
+    fn receive(
+        &mut self,
+        cursor: Option<&str>,
+        received: &dyn Fn(&str) -> Result<bool>,
+    ) -> Result<Vec<Incoming>>;
+    fn receive_live(&mut self, _event: &event_hub::LiveMessage, _id: &str) -> Result<Incoming> {
+        anyhow::bail!("this channel does not support Feishu live events")
+    }
+    fn invalidate_intake_identity(&mut self) {}
     fn resolve_incoming(
         &mut self,
         _event: &mut Incoming,
@@ -245,15 +254,19 @@ pub(crate) fn prepare(
     path: &std::path::Path,
     config: Option<&std::path::Path>,
     origin: Option<&str>,
+    events: &mut event_hub::Hub,
 ) -> Result<impl FnOnce() -> Result<()> + use<>> {
     let mut providers = Vec::new();
+    let mut feishu_inbox = None;
     if let Some(config) = config {
         let cfg: Config = serde_json::from_reader(std::fs::File::open(config)?)?;
         if let Some(config) = cfg.telegram {
             providers.push(("telegram", telegram::connect(config)?));
         }
         if let Some(config) = cfg.feishu {
-            providers.push(("feishu", feishu::connect(config)?));
+            let (provider, inbox) = feishu::connect(config, events)?;
+            providers.push(("feishu", provider));
+            feishu_inbox = Some(inbox);
         }
     }
     let mut store = crate::Store::open(path)?;
@@ -278,15 +291,30 @@ pub(crate) fn prepare(
             let mut reader = provider.reaction_client();
             let inbound_path = path.clone();
             let inbound_binding = binding.clone();
+            let live = if platform == "feishu" {
+                feishu_inbox.take()
+            } else {
+                None
+            };
             std::thread::Builder::new()
                 .name(format!("{platform}-inbound"))
                 .spawn(move || {
-                    loop {
-                        match receive(&mut inbox, &inbound_binding, &inbound_path, reader.as_mut())
-                        {
-                            Ok(()) if platform == "telegram" => (),
-                            Ok(()) => std::thread::sleep(Duration::from_secs(2)),
-                            Err(error) => {
+                    if let Some(live) = live {
+                        feishu_inbound(
+                            &mut inbox,
+                            &inbound_binding,
+                            &inbound_path,
+                            reader.as_mut(),
+                            &live,
+                        );
+                    } else {
+                        loop {
+                            if let Err(error) = receive(
+                                &mut inbox,
+                                &inbound_binding,
+                                &inbound_path,
+                                reader.as_mut(),
+                            ) {
                                 eprintln!("main Chat {platform} inbound: {error}");
                                 std::thread::sleep(Duration::from_secs(5));
                             }
@@ -431,6 +459,92 @@ fn spawn_reactions(
     Ok(())
 }
 
+fn feishu_inbound(
+    store: &mut crate::Store,
+    binding: &str,
+    path: &std::path::Path,
+    provider: &mut dyn Provider,
+    inbox: &event_hub::Inbox,
+) {
+    let mut observed = 0;
+    let mut generation = None;
+    let mut scan_at = Instant::now();
+    let mut recover_at = None::<Instant>;
+    let mut recover_through = None::<Instant>;
+    let mut gaps = 0;
+    loop {
+        let mut state = inbox.take();
+        let reconnect = state.generation != generation;
+        if reconnect {
+            generation = state.generation;
+            provider.invalidate_intake_identity();
+        }
+        let mut needs_visibility_scan = (reconnect && generation.is_some()) || state.gap != gaps;
+        gaps = state.gap;
+        for live in state.messages.drain(..) {
+            let Some(id) = live.event["message_id"]
+                .as_str()
+                .filter(|id| crate::feishu::provider_id(id, "om_"))
+            else {
+                continue;
+            };
+            let result = (|| -> Result<()> {
+                if !store.feishu_input_known(binding, id)? {
+                    let event = provider.receive_live(&live, id)?;
+                    if !matches!(event.kind, IncomingKind::Ignore) {
+                        accept(store, binding, path, provider, event, true)?;
+                    }
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                eprintln!("main Chat Feishu live input failed; will reconcile history");
+                // The list endpoint excludes the current and previous whole
+                // seconds. A scan now alone cannot recover that original.
+                needs_visibility_scan = true;
+            }
+        }
+        if needs_visibility_scan {
+            let due = Instant::now() + Duration::from_secs(3);
+            recover_at = Some(recover_at.map_or(due, |earlier| earlier.min(due)));
+            recover_through = Some(due);
+        }
+        let due = recover_at.is_some_and(|at| Instant::now() >= at);
+        if state.revision != observed || Instant::now() >= scan_at || due {
+            observed = state.revision;
+            if due {
+                recover_at = recover_through.filter(|at| *at > Instant::now());
+            }
+            let catching_up = receive(store, binding, path, provider).and_then(|()| {
+                // Complete paged windows without an extra 30s per page.
+                Ok(store
+                    .channel_cursor(binding)?
+                    .is_some_and(|cursor| cursor.starts_with('{')))
+            });
+            let delay = match catching_up {
+                Ok(true) => Duration::ZERO,
+                Ok(false) if state.healthy => Duration::from_secs(30),
+                Ok(false) => Duration::from_secs(2),
+                Err(error) => {
+                    eprintln!("main Chat Feishu inbound: {error}");
+                    Duration::from_secs(2)
+                }
+            };
+            scan_at = Instant::now() + delay;
+        }
+        match store.resolve_feishu_references(binding) {
+            Ok(true) => scan_at = scan_at.min(Instant::now() + Duration::from_secs(2)),
+            Ok(false) => (),
+            Err(_) => {
+                eprintln!("main Chat Feishu: could not reconcile a pending quote");
+                scan_at = scan_at.min(Instant::now() + Duration::from_secs(2));
+            }
+        }
+        let wake_at = recover_at.map_or(scan_at, |due| due.min(scan_at));
+        inbox.wait(&state, wake_at.saturating_duration_since(Instant::now()));
+    }
+}
+
 fn receive(
     store: &mut crate::Store,
     binding: &str,
@@ -438,36 +552,63 @@ fn receive(
     provider: &mut dyn Provider,
 ) -> Result<()> {
     let cursor = store.channel_cursor(binding)?;
-    for mut event in provider.receive(cursor.as_deref())? {
-        provider.resolve_incoming(&mut event, store, binding)?;
-        if let IncomingKind::Message { files, .. } = &event.kind
-            && files
-                .iter()
-                .any(|file| !crate::chat_uploads::valid_name(&file.name))
-        {
-            event.kind = IncomingKind::Unsupported {
-                reason: "附件名含有路径、控制字符或过长，请重命名并重发。".to_owned(),
-                quote_original: false,
-            };
+    let events = provider.receive(cursor.as_deref(), &|id| {
+        if binding.starts_with("feishu:") {
+            store.feishu_input_known(binding, id)
+        } else {
+            store.channel_event_seen(binding, id)
         }
-        let mut files = Vec::new();
-        let incoming = match &event.kind {
-            IncomingKind::Message { files, .. } => files.as_slice(),
-            _ => &[],
-        };
-        {
-            for (i, file) in incoming.iter().enumerate() {
-                let id = operation_key(binding, &event.event_id, &i.to_string());
-                files.push(crate::chat_uploads::stage(path, &id, &file.name, &file.bytes)?.id);
-            }
-        }
-        let feedback = store.accept_channel_event(binding, &event, files)?;
-        if matches!(event.kind, IncomingKind::TelegramRoom(_)) {
-            wake_room_intake();
-        }
-        wake();
-        provider.accepted(&event, &feedback);
+    })?;
+    for event in events {
+        accept(store, binding, path, provider, event, false)?;
     }
+    Ok(())
+}
+
+fn accept(
+    store: &mut crate::Store,
+    binding: &str,
+    path: &std::path::Path,
+    provider: &mut dyn Provider,
+    mut event: Incoming,
+    live: bool,
+) -> Result<()> {
+    provider.resolve_incoming(&mut event, store, binding)?;
+    if let IncomingKind::Message { files, .. } = &event.kind
+        && files
+            .iter()
+            .any(|file| !crate::chat_uploads::valid_name(&file.name))
+    {
+        event.kind = IncomingKind::Unsupported {
+            reason: "附件名含有路径、控制字符或过长，请重命名并重发。".to_owned(),
+            quote_original: false,
+        };
+    }
+    let mut files = Vec::new();
+    let incoming = match &event.kind {
+        IncomingKind::Message { files, .. } => files.as_slice(),
+        _ => &[],
+    };
+    {
+        for (i, file) in incoming.iter().enumerate() {
+            let id = operation_key(binding, &event.event_id, &i.to_string());
+            files.push(crate::chat_uploads::stage(path, &id, &file.name, &file.bytes)?.id);
+        }
+    }
+    if binding.starts_with("feishu:") && store.defer_feishu_reference(binding, &event, &files)? {
+        wake_outbound();
+        return Ok(());
+    }
+    let feedback = if live {
+        store.accept_live_channel_event(binding, &event, files)?
+    } else {
+        store.accept_channel_event(binding, &event, files)?
+    };
+    if matches!(event.kind, IncomingKind::TelegramRoom(_)) {
+        wake_room_intake();
+    }
+    wake();
+    provider.accepted(&event, &feedback);
     Ok(())
 }
 

@@ -4,6 +4,8 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+
+from feishu_event_stream import consume
 import time
 
 args = sys.argv[1:]
@@ -13,6 +15,14 @@ owner = "ou_owner"
 app = "cli_fixture"
 messages = data_dir / "lark-messages"
 files = data_dir / "lark-files"
+
+
+profile = None
+if len(args) > 2 and args[-2] == "--profile":
+    profile = args[-1]
+    args = args[:-2]
+if args[:2] == ["event", "consume"]:
+    consume(data_dir, args, profile)
 
 
 def flag(name, default=None):
@@ -94,6 +104,8 @@ if args[0] == "api":
         items = [row for row in items if start <= int(row["create_time"]) < end]
         items.sort(key=lambda row: (int(row["create_time"]), row["message_id"]))
         response({"has_more": False, "items": items})
+    if method == "GET" and path.startswith("/open-apis/im/v1/messages/om_"):
+        response({"items": [json.loads((messages / path.rsplit("/", 1)[-1]).read_text())]})
     if method == "PUT":
         target = messages / path.rsplit("/", 1)[-1]
         previous = json.loads(target.read_text())

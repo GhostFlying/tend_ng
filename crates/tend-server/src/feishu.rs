@@ -7,6 +7,7 @@ pub(crate) mod evidence;
 mod issue_group_provider;
 pub(crate) use issue_group_provider::{EntryNotDispatched, page_rows, request_key};
 mod board_reads;
+pub(crate) mod event_hub;
 pub(crate) mod group_intake;
 pub(crate) use issue_groups::wake as wake_issue_groups;
 
@@ -107,6 +108,7 @@ pub fn serve(
     groups_config: Option<&Path>,
     db: &Path,
     web_origin: Option<&str>,
+    events: &mut event_hub::Hub,
 ) -> Result<(
     SyncSender<(Request, api::Endpoint)>,
     Option<group_intake::Gateway>,
@@ -119,13 +121,16 @@ pub fn serve(
         (config.as_ref().map(|c| c.reader(&gate)), None, None, None)
     };
     ensure!(
-        gateway.is_none() || web_origin.is_some(),
-        "Feishu group intake requires a Web origin"
+        groups_config.is_none() || web_origin.is_some(),
+        "Feishu Issue groups config requires --web-origin for navigation links"
     );
-    if gateway.is_some()
+    if let Some(gateway) = &gateway
         && let (Some(app), Some(reader)) = (&group_app, &group_reader)
     {
         let _ = ENTRY_CALLBACK_PROFILE.set((app.clone(), reader.owner_open_id.clone()));
+        if !gateway.webhook() {
+            events.groups(reader, app, gateway.clone(), db)?;
+        }
     }
     issue_groups::spawn(db, group_reader, group_app, cq_cli, web_origin)?;
     let (owner, assessor) = if let Some(config) = &mut config {
@@ -214,7 +219,7 @@ impl ScanError {
 
 type ScanResult<T> = std::result::Result<T, ScanError>;
 
-fn provider_id(value: &str, prefix: &str) -> bool {
+pub(crate) fn provider_id(value: &str, prefix: &str) -> bool {
     value.starts_with(prefix) && value.len() > prefix.len() && protocol::valid_id(value)
 }
 

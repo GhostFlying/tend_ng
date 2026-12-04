@@ -16,6 +16,7 @@ from chat import server, wait_for
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 sys.path.insert(0, str(FIXTURES))
 from main_channel_telegram import telegram
+from feishu_event_stream import publish
 
 
 class Channels:
@@ -29,6 +30,7 @@ class Channels:
         mock = root / "lark-cli"
         shutil.copyfile(FIXTURES / "main_channel_lark.py", mock)
         mock.chmod(0o700)
+        shutil.copyfile(FIXTURES / "feishu_event_stream.py", root / "feishu_event_stream.py")
         token = root / "tg-token"
         token.write_text("123:fixture")
         token.chmod(0o600)
@@ -38,13 +40,19 @@ class Channels:
                        "owner_open_id": "ou_owner"},
         }))
 
-    def feishu_input(self, mid, content, kind="text", parent=None):
+    def feishu_input(self, mid, content, kind="text", parent=None, *, listed=True):
         row = {"message_id": mid, "chat_id": "oc_fixture", "create_time": str(int(time.time() * 1000)),
                "sender": {"id": "ou_owner", "id_type": "open_id", "sender_type": "user"},
                "msg_type": kind, "body": {"content": json.dumps(content)}, "parent_id": parent}
-        staging = self.root / "pending-input.json"
-        staging.write_text(json.dumps(row))
-        staging.replace(self.lark / mid)
+        if listed:
+            staging = self.root / "pending-input.json"
+            staging.write_text(json.dumps(row))
+            staging.replace(self.lark / mid)
+        publish(self.root, "im.message.receive_v1", {
+            "chat_id": "oc_fixture", "chat_type": "p2p", "sender_id": "ou_owner",
+            "sender_type": "user", "message_id": mid, "message_type": kind,
+            "create_time": row["create_time"], "reply_to": parent, "content": content.get("text", ""),
+        })
 
     def feishu_sent(self):
         messages = [json.loads(p.read_text()) for p in self.lark.glob("om_*") if not p.suffix]

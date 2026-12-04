@@ -110,7 +110,9 @@ jobs:
       - name: Check dedicated Issue group identity and navigation handover
         run: python3 -B tests/e2e/issue_feishu_groups.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check real-time Feishu Issue groups and one-click creation
-        run: python3 -B tests/e2e/feishu_realtime_groups.py target/release/tend-server target/release/tend target/release/tend-runner
+        run: |
+          python3 -B tests/e2e/feishu_realtime_groups.py target/release/tend-server target/release/tend target/release/tend-runner
+          python3 -B tests/e2e/feishu_long_connection.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check Telegram Issue topic parity and dedicated room milestones
         run: |
           python3 -B tests/e2e/telegram_issue_topics.py target/release/tend-server target/release/tend target/release/tend-runner

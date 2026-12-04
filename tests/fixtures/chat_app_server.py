@@ -406,7 +406,7 @@ for line in sys.stdin:
                 images = [entry["path"] for entry in params["input"] if entry["type"] == "localImage"]
                 assert all(Path(file["path"]).stat().st_size == file["bytes"] for file in attached)
                 assert images == [file["path"] for file in attached if file["name"].endswith((".png", ".jpg"))], images
-                case = {"answer": "Read the attached originals."}
+                case = {"answer": "Read the attached originals.", "independent_attachments": True}
             elif text.startswith("Storage measurement "):
                 case = {"answer": "Accepted."}
             elif text.startswith(CROSS_CHAT_LOOKUP):
@@ -461,7 +461,7 @@ for line in sys.stdin:
                 assert "cannot admit or change work" in denied["error"]
             # Independent discussions may produce the same synthetic summary
             # text. A text match does not make the second delivery a replay.
-            if starts > 1 and text != repo_ownership.DIRECTORY:
+            if starts > 1 and text != repo_ownership.DIRECTORY and not case.get("independent_attachments"):
                 replay = json.loads(context.splitlines()[-1])
                 assert replay["kind"] == "replay" and replay["attempt_number"] == 2, replay
                 assert replay["source_message_id"]
