@@ -3,6 +3,509 @@ use crate::store::{Store, coordination};
 use protocol::{IssueInput, IssueInputCause, SendMessage};
 use std::path::Path;
 
+fn reply_clock(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("SELECT unixepoch()+120", [], |row| row.get(0))?)
+}
+
+fn lifecycle_burst(db: &Connection, issue: &str, count: i64, clock: i64) -> Result<()> {
+    for offset in 1..=count {
+        let id = format!("{issue}-event-{offset}");
+        let at = clock + offset;
+        if offset != count - 1 && (offset % 3 == 0 || offset == count) {
+            db.execute(
+                "INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+                 VALUES(?1,?2||'-task','runner','{\"placement\":{\"agent\":{\"id\":\"Rowan\"}}}','accepted',0)",
+                params![id, issue],
+            )?;
+            db.execute(
+                "INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at,assignment_id)
+                 VALUES(?1,?2,'takeover','Rowan','',?3,?1)",
+                params![id, issue, at],
+            )?;
+        } else {
+            let fact = if offset == count - 1 {
+                json!({
+                    "type": "external", "url": "https://github.com/example/tend/pull/52",
+                    "state": "failure", "event": "ci", "check": "Web checks", "fact": &id
+                })
+            } else if offset % 3 == 1 {
+                json!({"type": "handoff", "from_runner": "runner-old", "to_runner": "runner-next"})
+            } else {
+                json!({"type": "watch", "mode": "wait", "event": "ci", "state": "failure"})
+            };
+            db.execute(
+                "INSERT INTO activity_intake VALUES ('activity',?1,?2,'fixture',?3,0,?4)",
+                params![id, issue, at * 1000, serde_json::to_string(&fact)?],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn timeline_fixture(count: i64) -> Result<Store> {
+    let store = fixture()?;
+    let db = &store.db;
+    let clock = reply_clock(db)?;
+    db.execute(
+        "UPDATE issues SET title='核对 Runner 交接后的 CI 等待' WHERE id='root'",
+        [],
+    )?;
+    db.execute(
+        "UPDATE chat_messages SET text='核对交接后的等待与测试，保留最后一次交付结论。' WHERE id='chat-note'",
+        [],
+    )?;
+    for index in 1..=6 {
+        let text = [
+            "如果 CI 还在跑，继续等原条件，不用再提一次。",
+            "也请确认 Runner 换代没有创建第二个任务。",
+            "请确认等待条件和最后一次执行结果。",
+        ][(index as usize - 1) % 3];
+        db.execute(
+            "INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at)
+             VALUES(?1,'root','user','user',?2,?3)",
+            params![format!("old-{index}"), text, clock - index],
+        )?;
+    }
+    db.execute(
+        "INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at)
+         VALUES('recent-reply','child','agent','Rowan',
+           '已核对 **原等待条件**：交接后沿用原任务，不重复触发执行。\n\n最后一次验证通过，接下来等 PR #52 的 CI 更新。',?1)",
+        [clock],
+    )?;
+    lifecycle_burst(db, "root", count, clock)?;
+    Ok(store)
+}
+
+fn keys(page: &protocol::IssueMessagePage) -> Vec<i64> {
+    page.delivery_entries
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|row| row.activity_seq.unwrap_or(row.seq))
+        .collect()
+}
+
+fn read_backwards(
+    store: &Store,
+    page: &protocol::IssueMessagePage,
+    mut before: Option<i64>,
+) -> Result<Vec<i64>> {
+    let mut batches = Vec::new();
+    while let Some(cursor) = before {
+        let next = store
+            .activity_page("root", cursor, page.activity_version, None)?
+            .unwrap();
+        assert!(next.activity_gap.is_none());
+        let rows = keys(&next);
+        assert!(!rows.is_empty());
+        batches.push(rows);
+        before = next.next_before;
+    }
+    Ok(batches.into_iter().rev().flatten().collect())
+}
+
+#[test]
+fn first_screen_coalesces_a_recent_reply_and_up_to_150_intermediate_events() -> Result<()> {
+    for count in [70, 200] {
+        let store = timeline_fixture(count)?;
+        let page = store.activity_dialogue_page("root")?.unwrap();
+        assert!(page.activity_gap.is_none());
+        assert_eq!(keys(&page).len(), count as usize + 4);
+        assert!(
+            page.messages
+                .iter()
+                .any(|m| m.id == "recent-reply" && m.issue_id == "child")
+        );
+        let mut actual = read_backwards(&store, &page, page.next_before)?;
+        actual.extend(keys(&page));
+        let normal = store.activity_page("root", i64::MAX, None, None)?.unwrap();
+        assert_eq!(keys(&normal).len(), 50);
+        assert!(!normal.messages.iter().any(|m| m.id == "recent-reply"));
+        let mut expected = read_backwards(&store, &normal, normal.next_before)?;
+        expected.extend(keys(&normal));
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn first_screen_gap_and_older_cursors_reassemble_the_same_snapshot() -> Result<()> {
+    let store = timeline_fixture(223)?;
+    let page = store.activity_dialogue_page("root")?.unwrap();
+    let gap = page.activity_gap.as_ref().unwrap();
+    let initial = keys(&page);
+    assert_eq!(gap.older_count, 4);
+    assert_eq!(initial.len(), 54);
+    assert!(page.messages.iter().any(|m| m.id == "recent-reply"));
+    let normal = store.activity_page("root", i64::MAX, None, None)?.unwrap();
+    assert_eq!(gap.before, normal.next_before.unwrap());
+    assert_eq!(initial[gap.older_count..], keys(&normal));
+
+    let mut expected = read_backwards(&store, &normal, normal.next_before)?;
+    expected.extend(keys(&normal));
+    // A later insert belongs to the delta, not to either history cursor.
+    lifecycle_burst(&store.db, "child", 1, reply_clock(&store.db)?)?;
+    let delta = store
+        .activity_page("root", i64::MAX, None, page.activity_version)?
+        .unwrap();
+    assert!(delta.activity_gap.is_none());
+    assert_eq!(keys(&delta).len(), 2);
+    assert_eq!(delta.messages[0].id, "child-event-1");
+
+    let mut before = Some(gap.before);
+    let mut missing = Vec::new();
+    let mut sizes = Vec::new();
+    let floor = page.delivery_entries.as_ref().unwrap()[gap.older_count - 1]
+        .position_cursor
+        .unwrap();
+    let snapshot = page.activity_version.unwrap();
+    let target = store
+        .activity_anchor_cursor("root", "root-event-3", Some(snapshot))?
+        .unwrap();
+    store.db.execute(
+        "INSERT INTO activity_positions(issue,entry,pinned,at_ms)
+         SELECT l.issue_id,l.entry_seq,0,unixepoch()*1000+10000000
+         FROM issue_delivery_messages l WHERE l.message_id='root-event-3'",
+        [],
+    )?;
+    assert_ne!(
+        store.activity_anchor_cursor("root", "root-event-3", None)?,
+        Some(target)
+    );
+    assert_eq!(
+        store.activity_anchor_cursor("root", "root-event-3", Some(snapshot))?,
+        Some(target)
+    );
+    let targeted = store
+        .activity_page("root", target, Some(snapshot), None)?
+        .unwrap();
+    assert_eq!(targeted.messages.last().unwrap().id, "root-event-3");
+    while let Some(cursor) = before {
+        let p = store
+            .activity_gap_page("root", cursor, floor, snapshot)?
+            .unwrap();
+        let rows = keys(&p);
+        assert!(rows.iter().all(|entry| !initial.contains(entry)));
+        sizes.push(rows.len());
+        missing.push(rows);
+        before = p.next_before;
+    }
+    assert_eq!(sizes, [50, 50, 50, 23]);
+    let mut actual = read_backwards(&store, &page, page.next_before)?;
+    actual.extend(&initial[..gap.older_count]);
+    actual.extend(missing.into_iter().rev().flatten());
+    actual.extend(&initial[gap.older_count..]);
+    assert_eq!(actual, expected);
+    assert_eq!(
+        actual
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        actual.len()
+    );
+    Ok(())
+}
+
+fn seed_proposal(db: &Connection, issue: &str) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    for sql in [
+        "INSERT INTO issues(id,source_seq,title,objective)
+         VALUES(?1,1,'核对提案更新时间线','验证等待审批卡片和原批准记录。')",
+        "INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+         VALUES(?1||'-task',?1,'implementation','accepted','[]','[]')",
+        "INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+         VALUES(?1||'-assign',?1||'-task','runner','{}','accepted',0)",
+        "UPDATE tasks SET current_assignment=?1||'-assign' WHERE id=?1||'-task'",
+        "INSERT INTO task_runs VALUES(?1||'-run',?1||'-assign',?1||'-task',
+            json_object('phase',json_object('state','started'),'turn_id',?1||'-turn',
+              'thread_id',?1||'-thread','event_id',?1||'-start','run_id',?1||'-run',
+              'assignment_id',?1||'-assign','task_id',?1||'-task'))",
+        "INSERT INTO runner_operations VALUES (?1||'-ask','runner','{}'),
+            (?1||'-file-1','runner','{}'),(?1||'-file-2','runner','{}'),
+            (?1||'-report-1','runner',json_object('run_id',?1||'-run')),
+            (?1||'-report-2','runner',json_object('run_id',?1||'-run'))",
+        "INSERT INTO artifacts(id,issue_id,task_id,runner_id,name,bytes,available)
+         VALUES(?1||'-file-1',?1,?1||'-task','runner','first.md',12,1),
+               (?1||'-file-2',?1,?1||'-task','runner','revised.md',12,1)",
+        "INSERT INTO issue_reports VALUES (?1||'-report-1',?1,''),(?1||'-report-2',?1,'')",
+        "INSERT INTO report_artifacts VALUES (?1||'-report-1',?1||'-file-1'),(?1||'-report-2',?1||'-file-2')",
+        "INSERT INTO chat_messages(id,chat_id,text) VALUES (?1||'-question','main','请审阅第一版')",
+        "INSERT INTO attentions(id,issue_id,task_id,source_seq,request,question_seq)
+         SELECT ?1||'-ask',?1,?1||'-task',1,json_object('question','请审阅第一版'),seq
+         FROM chat_messages WHERE id=?1||'-question'",
+        "INSERT INTO router_inputs(chat_id,message_seq,attention_id,outcome) VALUES('main',1,?1||'-ask','completed')",
+        "INSERT INTO proposal_versions(attention_id,version,operation_id,report_id,artifact_id,question,title,highlights,action)
+         VALUES (?1||'-ask',1,?1||'-ask',?1||'-report-1',?1||'-file-1','请审阅第一版','第一版','[\"原方案\"]','批准方案')",
+    ] {
+        tx.execute(sql, [issue])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn approve_fixture(db: &Connection, attent: &str, version: u32) -> Result<()> {
+    assert!(matches!(
+        super::super::proposals::record_approval(
+            db,
+            "main",
+            attent,
+            &protocol::ApproveProposal {
+                version,
+                from_issue: false
+            },
+        )?,
+        super::super::proposals::Approval::Recorded(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn proposal_revision_republishes_the_anchored_prompt_and_settlement_excludes_it() -> Result<()> {
+    let store = fixture()?;
+    let db = &store.db;
+    seed_proposal(db, "proposal")?;
+    lifecycle_burst(db, "proposal", 223, reply_clock(db)?)?;
+    let anchored = store.activity_dialogue_page("proposal")?.unwrap();
+    assert!(anchored.activity_gap.is_some());
+    let prompt = anchored
+        .delivery_entries
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|e| e.prompt.is_some())
+        .unwrap();
+    assert_eq!(prompt.prompt.as_ref().unwrap().proposal_version, Some(1));
+    let id = prompt.activity_seq.unwrap_or(prompt.seq);
+    db.execute_batch(
+        "INSERT INTO runner_operations VALUES('proposal-revise','runner','{}');
+         INSERT INTO proposal_versions(attention_id,version,operation_id,report_id,artifact_id,question,title,highlights,action)
+         VALUES ('proposal-ask',2,'proposal-revise','proposal-report-2','proposal-file-2','请审阅更新后的版本','修订版','[\"新方案\"]','批准方案');",
+    )?;
+    let delta = store
+        .activity_page("proposal", i64::MAX, None, anchored.activity_version)?
+        .unwrap();
+    let revised = delta
+        .delivery_entries
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|e| e.activity_seq.unwrap_or(e.seq) == id)
+        .unwrap();
+    assert_eq!(revised.sort_ms, prompt.sort_ms);
+    assert_eq!(revised.prompt.as_ref().unwrap().proposal_version, Some(2));
+    assert_eq!(
+        revised.prompt.as_ref().unwrap().question,
+        "请审阅更新后的版本"
+    );
+    assert!(
+        store
+            .activity_page("proposal", i64::MAX, None, None)?
+            .unwrap()
+            .delivery_entries
+            .unwrap()
+            .iter()
+            .all(|e| e.activity_seq.unwrap_or(e.seq) != id)
+    );
+    approve_fixture(db, "proposal-ask", 2)?;
+    let settled = store
+        .activity_page("proposal", i64::MAX, None, delta.activity_version)?
+        .unwrap();
+    assert!(
+        settled
+            .delivery_entries
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|e| e.activity_seq.unwrap_or(e.seq) == id && e.prompt.is_none())
+    );
+    assert!(!db.prepare(
+        "SELECT 1 FROM activity_snapshot_blocks WHERE issue='proposal' AND entry=?1 AND dialogue",
+    )?.exists([id])?);
+    assert!(
+        store
+            .activity_dialogue_page("proposal")?
+            .unwrap()
+            .activity_gap
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn first_screen_without_dialogue_uses_the_normal_page_and_sparse_lookup() -> Result<()> {
+    let store = fixture()?;
+    let clock = reply_clock(&store.db)?;
+    lifecycle_burst(&store.db, "root", 210, clock)?;
+    lifecycle_burst(&store.db, "other", 220, clock)?;
+    store.db.execute(
+        "INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at)
+        VALUES ('other-reply','other','agent','Other','Unrelated reply',?1)",
+        [clock],
+    )?;
+    let page = store.activity_dialogue_page("root")?.unwrap();
+    let normal = store.activity_page("root", i64::MAX, None, None)?.unwrap();
+    assert_eq!(keys(&page), keys(&normal));
+    assert_eq!(page.next_before, normal.next_before);
+    assert!(page.activity_gap.is_none());
+    let query = super::super::activity::dialogue_query();
+    let details = store
+        .db
+        .prepare(&format!("EXPLAIN QUERY PLAN {query}"))?
+        .query_map(
+            params!["root", normal.next_before, 1, page.activity_version],
+            |r| r.get::<_, String>(3),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert!(
+        details.iter().any(|line| line
+            .contains("SEARCH activity_snapshot_blocks USING INDEX activity_snapshot_dialogue")),
+        "{details:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn first_screen_keeps_published_questions_then_uses_the_original_answer() -> Result<()> {
+    let store = fixture()?;
+    let db = &store.db;
+    let clock = reply_clock(db)?;
+    db.execute_batch(
+        "INSERT INTO runner_operations VALUES('ask','runner','{}');
+         INSERT INTO chat_messages(id,chat_id,text) VALUES('question','main','Which option?');
+         INSERT INTO attentions(id,issue_id,task_id,source_seq,request,question_seq)
+         SELECT 'ask','root','root-task',1,json_object('question','Which option?'),seq
+         FROM chat_messages WHERE id='question';",
+    )?;
+    lifecycle_burst(db, "root", 90, clock)?;
+    let pending = store.activity_dialogue_page("root")?.unwrap();
+    assert!(
+        pending
+            .delivery_entries
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|entry| entry
+                .prompt
+                .as_ref()
+                .is_some_and(
+                    |prompt| prompt.question_id == "question" && prompt.question == "Which option?"
+                ))
+    );
+    super::super::attention::answer_task(
+        db,
+        "ask",
+        "root",
+        "root-task",
+        "answer",
+        "Please use option B.",
+        None,
+    )?;
+    let answered = store.activity_dialogue_page("root")?.unwrap();
+    let entries = answered.delivery_entries.unwrap();
+    assert!(entries.iter().all(|entry| entry.prompt.is_none()));
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry
+                .event
+                .as_ref()
+                .is_some_and(|e| e.kind == "attention_answered"
+                    && e.fact["answer"] == "Please use option B."))
+    );
+    Ok(())
+}
+
+#[test]
+fn first_screen_does_not_count_a_native_reply_already_represented_by_a_comment() -> Result<()> {
+    let store = timeline_fixture(70)?;
+    let db = &store.db;
+    let anchor: i64 = db.query_row(
+        "SELECT created_at FROM issue_messages WHERE id='recent-reply'",
+        [],
+        |row| row.get(0),
+    )?;
+    db.execute_batch(
+        "INSERT INTO task_runs VALUES('native-run','orig','root-task','{\"phase\":{\"state\":\"started\"}}');",
+    )?;
+    db.execute(
+        "INSERT INTO issue_messages(id,issue_id,kind,author,text,run_id,created_at)
+         VALUES ('explicit','root','agent','Rowan','Original answer','native-run',?1),
+                ('native','root','agent','Rowan','Native copy','native-run',?1+71)",
+        [anchor],
+    )?;
+    db.execute_batch(
+        "INSERT INTO issue_native_replies(run_id,message_id,user_message_ids)
+           VALUES('native-run','native','[\"old-1\"]');
+         UPDATE issue_native_replies SET explicit_message_id='explicit' WHERE run_id='native-run';",
+    )?;
+    let page = store.activity_dialogue_page("root")?.unwrap();
+    assert!(page.messages.iter().all(|message| message.id != "native"));
+    let original = page
+        .messages
+        .iter()
+        .find(|message| message.id == "explicit")
+        .unwrap();
+    assert_eq!(
+        original.native_reply.as_ref().unwrap().primary,
+        protocol::IssueReplyPrimary::Message
+    );
+    Ok(())
+}
+
+#[test]
+fn export_redacted_issue_timeline_preview() -> Result<()> {
+    let Some(path) = std::env::var_os("TEND_TIMELINE_PREVIEW_DB") else {
+        return Ok(());
+    };
+    let store = timeline_fixture(68)?;
+    let db = &store.db;
+    let clock = reply_clock(db)?;
+    db.execute(
+        "INSERT INTO task_runs(id,assignment_id,task_id,observation)
+         VALUES('run-preview','orig','root-task',json_object('phase',json_object('state','started'),
+                'event_id','start-preview','run_id','run-preview','assignment_id','orig','task_id','root-task',
+                'started_ms',?1,'thread_id','thread-preview','turn_id','turn-preview'))",
+        [(clock + 69) * 1000],
+    )?;
+    super::super::issue_chat::record_run(db, "run-preview")?;
+    db.execute(
+        "UPDATE issue_messages SET author='Rowan' WHERE id='run-preview'",
+        [],
+    )?;
+    db.execute(
+        "UPDATE issues SET title='跨多代 Runner 延续原等待' WHERE id='child'",
+        [],
+    )?;
+    db.execute(
+        "INSERT INTO issues(id,source_seq,title,objective)
+         VALUES('gap',1,'核对大量事件后的历史缺口','核对读中间动态及读取更早的消息。')",
+        [],
+    )?;
+    db.execute(
+        "INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+         VALUES('gap-task','gap','implementation','accepted','[]','[]')",
+        [],
+    )?;
+    for i in 0..=5 {
+        db.execute(
+            "INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at)
+             VALUES('gap-reply-'||?1,'gap','agent','Rowan','读历史时保留原始讨论。',?2)",
+            params![i, clock - i],
+        )?;
+    }
+    lifecycle_burst(db, "gap", 223, clock)?;
+    seed_proposal(db, "proposal")?;
+    lifecycle_burst(db, "proposal", 223, clock)?;
+    seed_proposal(db, "blocked")?;
+    approve_fixture(db, "blocked-ask", 1)?;
+    db.execute(
+        "UPDATE tasks SET status='failed' WHERE id='blocked-task'",
+        [],
+    )?;
+    db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])?;
+    Ok(())
+}
+
 fn fixture() -> Result<Store> {
     let store = Store::test_fixture(Path::new(":memory:"))?;
     store.db.execute_batch(

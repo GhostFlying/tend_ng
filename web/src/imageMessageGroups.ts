@@ -55,6 +55,7 @@ export function imageMessageSource(message: Message) {
 export function groupImageMessages(
   messages: readonly Message[],
   byId: ReadonlyMap<string, Message>,
+  gaps?: ReadonlyMap<string, unknown>,
 ): ImageMessageGrouping {
   const groups: ImageMessageGroup[] = [];
   const groupedIds = new Set<string>();
@@ -69,6 +70,7 @@ export function groupImageMessages(
   }
 
   for (const message of messages) {
+    if (gaps?.has(message.id)) flush();
     if (isImageOnlyDelivery(message)) {
       const key = imageMessageSource(message);
       if (!current || current.key !== key) {

@@ -189,6 +189,12 @@ jobs:
           python3 -B tests/e2e/issue_stop_races.py target/release/tend-server target/release/tend-runner
           python3 -B tests/e2e/control.py target/release/tend-server target/release/tend target/release/tend-runner --backlog
           python3 -B tests/e2e/external_wait.py target/release/tend-server target/release/tend target/release/tend-runner --backlog
+      - name: Check Issue timeline folding and snapshot paging over HTTP
+        run: |
+          fixture_dir=$(mktemp -d)
+          trap 'rm -rf "$fixture_dir"' EXIT
+          TEND_TIMELINE_PREVIEW_DB="$fixture_dir/timeline.sqlite" cargo test --release --locked -p tend-server export_redacted_issue_timeline_preview
+          python3 -B tests/e2e/issue_timeline_http.py target/release/tend-server "$fixture_dir/timeline.sqlite"
       - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main'
         with:

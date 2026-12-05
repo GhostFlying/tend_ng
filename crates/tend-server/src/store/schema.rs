@@ -35,6 +35,7 @@ const MIGRATIONS: &[Migration] = &[
                 task_id TEXT NOT NULL REFERENCES tasks(id), receipt TEXT NOT NULL, PRIMARY KEY(attempt,call_id));")?;
         Ok(())
     },
+    super::activity::migrate_dialogue,
 ];
 
 fn migrate_group_discussion(tx: &Transaction<'_>) -> Result<()> {

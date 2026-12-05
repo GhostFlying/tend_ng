@@ -414,6 +414,8 @@ Server schema 114 随常规启动自动迁移飞书进展记录。它保留升�
 
 Server schema 115 随启动迁移，为首次创建的专属群保存历史队列边界和分段发送的查证位置。已有绑定沿用原投递进度，升级前待确认的消息保留原发送格式。使用上面的只读命令核对版本和绑定。
 
+Server schema 117 随启动事务自动为 Issue 动态创建并补齐当前可见位置的稀疏索引。大库首次启动可能需要更多时间。不改原动态、Runner 协议、平台权限或部署配置。用 `sqlite3 -readonly /srv/tend/server.sqlite 'PRAGMA user_version;'` 核对返回 `117`。旧 Server 不应直接打开已升级的库，回退沿用上述快照约定。
+
 ### Runner 常规同机接替
 
 1. 先确认 Server 支持共享接替预算和退役确认，`tend runner list` 可见前驱在线、`execution_slot_limit` 和 `host_data_policy: 1`。首次接替要求前驱配置里的 `slot_limit` 大于 0，且注册记录里的 `successor` 为 `null`；已有接替则按原 journal 恢复。解出目标 main-build，保留完整 `bin/` 与 40 位提交 `REVISION`，不覆盖前驱二进制。必须在前驱所在 Linux 主机、相同服务用户和 PID 命名空间运行，保持前驱运行。

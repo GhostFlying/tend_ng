@@ -60,7 +60,10 @@ export function ProposalApproval({
     (inIssue ? "" : issueLink(status.issue_id)) +
     `#message-approval-${decision?.id}`;
   return (
-    <div className="proposal-approval">
+    <div
+      className="proposal-approval"
+      id={inIssue ? `issue-proposal-${attention}` : undefined}
+    >
       <div className="proposal-action-line">
         <div>
           {decision ? (

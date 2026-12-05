@@ -1,5 +1,6 @@
 import { issueLink, type IssueDeliveryEntry } from "./api";
-import { DeliveryReceipts } from "./IssueDelivery";
+import { DeliveryReceipts, TimelinePrompt } from "./IssueDelivery";
+import { Markdown } from "./Markdown";
 import "./issue-delivery.css";
 
 const names: Record<string, string> = {
@@ -141,19 +142,7 @@ function label(value: unknown) {
   return typeof value === "string" ? (states[value] ?? value) : "";
 }
 
-export function IssueActivityRow({
-  delivery,
-  issue,
-  id,
-  embedded,
-}: {
-  delivery: IssueDeliveryEntry;
-  issue: string;
-  id: string;
-  embedded?: boolean;
-}) {
-  const event = delivery.event!;
-  const f = event.fact;
+export function issueActivityHeading(f: Record<string, unknown>) {
   const type = String(f.type);
   let heading = names[type] ?? "Issue 更新";
   if (type === "task" && f.previous_task) heading = "重试 Task";
@@ -171,7 +160,44 @@ export function IssueActivityRow({
   }
   if (type === "steer_result")
     heading = `送入当前回合 · ${f.state === "unknown" ? "送达未确认" : label(f.state)}`;
-  if (type === "watch") heading = f.mode === "wait" ? "登记等待" : "登记订阅";
+  if (type === "watch") {
+    const registration = f.mode === "wait" ? "登记等待" : "登记订阅";
+    heading = `${registration}${f.event === "ci" ? " · CI" : f.event === "cq" ? " · CQ" : ""}`;
+  }
+  if (type === "group_state") {
+    heading = `群关联 · ${f.state === "active" ? "已绑定" : label(f.state)}`;
+  }
+  if (type === "assignment_result") {
+    heading = `分配结果 · ${label(f.state)}`;
+  }
+  if (type === "admission") {
+    if (f.action === "park" || f.action === "backlog") heading = "Issue 已停放";
+    if (f.action === "start" || f.action === "resume") heading = "Issue 已开工";
+  }
+  if (type === "handoff" && typeof f.to_runner === "string")
+    heading = `Runner 交接至 ${f.to_runner}`;
+  return heading;
+}
+
+export function IssueActivityRow({
+  delivery,
+  issue,
+  id,
+  embedded,
+  aliases,
+  substantive = false,
+}: {
+  delivery: IssueDeliveryEntry;
+  issue: string;
+  id: string;
+  embedded?: boolean;
+  aliases?: string[];
+  substantive?: boolean;
+}) {
+  const event = delivery.event!;
+  const f = event.fact;
+  const type = String(f.type);
+  const heading = issueActivityHeading(f);
   const url =
     typeof f.url === "string" && /^https?:\/\//.test(f.url) ? f.url : undefined;
   const obj = url ? /\/(pull|merge_requests)\/(\d+)/.exec(url) : null;
@@ -190,6 +216,8 @@ export function IssueActivityRow({
     .filter(Boolean)
     .join(" · ");
   const base = issueLink(source.id, source.number);
+  const body =
+    type === "report" ? f.summary : type === "review" ? f.conclusion : f.answer;
   const ownership = source.id === issue ? "本 Issue" : "子 Issue";
   const Container = embedded ? "div" : "li";
   return (
@@ -198,12 +226,28 @@ export function IssueActivityRow({
       className="activity-row"
       data-activity={type}
     >
-      {!embedded && delivery.activity_seq != null && (
-        <span id={`message-delivery-${delivery.seq}`} />
-      )}
+      {aliases
+        ?.filter((alias) => alias !== id)
+        .map((alias) => (
+          <span key={alias} id={`message-${alias}`} hidden />
+        ))}
+      {delivery.prompt ? (
+        <TimelinePrompt
+          prompt={delivery.prompt}
+          source={source}
+          issue={issue}
+        />
+      ) : substantive ? (
+        <div className="issue-activity-substantive">
+          <strong>{heading}</strong>
+          <Markdown text={typeof body === "string" ? body : ""} />
+        </div>
+      ) : null}
       <details>
         <summary>
-          <span className="activity-heading">{heading}</span>
+          <span className="activity-heading">
+            {substantive ? "原始记录" : heading}
+          </span>
           {context && <span className="activity-context">{context}</span>}
           <span className="activity-meta">
             {ownership} #{source.number} ·{" "}
@@ -269,37 +313,4 @@ export function IssueActivityRow({
       <DeliveryReceipts delivery={delivery} issue={issue} />
     </Container>
   );
-}
-
-// Only adjacent routine records of one Issue and one calendar day share a
-// disclosure. Failures, requests, receipts and decisions keep their own rows.
-export function routineActivity(entry?: IssueDeliveryEntry) {
-  const event = entry?.event;
-  if (!event || event.kind !== "activity") return undefined;
-  const f = event.fact;
-  if (
-    ![
-      "created",
-      "task",
-      "assignment",
-      "assignment_result",
-      "run_stop",
-      "task_phase",
-      "branch",
-      "observation",
-    ].includes(String(f.type)) ||
-    f.previous_task ||
-    f.outcome === "failed" ||
-    f.outcome === "cancelled" ||
-    ["rejected", "revoked"].includes(String(f.state))
-  )
-    return undefined;
-  const day =
-    entry.recorded_ms == null
-      ? "时间未记录"
-      : new Date(entry.recorded_ms).toLocaleDateString();
-  return {
-    key: `${event.source_issue.id}:${day}`,
-    label: `#${event.source_issue.number} · ${day}`,
-  };
 }
