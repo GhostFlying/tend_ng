@@ -1,6 +1,9 @@
 """An Issue Owner that replies once to a batch of ordinary group messages."""
 import json
+import os
+import subprocess
 import select
+import existing_issue_case
 from work_turn_input import assignment as work_assignment, context as work_context, context_text
 from pathlib import Path
 import sys
@@ -262,6 +265,44 @@ def report_fixture(case):
     report("after")
 
 
+def read_existing_issue_fixture(target):
+    assert "TEND_TOKEN" not in os.environ
+    old = subprocess.run([target["cli"], "issue", "read", target["ref"]], text=True, capture_output=True)
+    assert old.returncode and "set TEND_TOKEN before calling Tend" in old.stderr, old
+    deadline = time.monotonic() + 12
+    while not (detail := call("tend_read_issue", {"issue_id":target["ref"]}, allow_unavailable=True)):
+        assert time.monotonic() < deadline, "Server did not acknowledge the calling assignment"
+        time.sleep(.15)
+    assert detail["issue_id"] == target["id"] and detail["title"] == existing_issue_case.SOURCE, detail
+
+    discussion = {"issue_id":target["id"], "section":"discussion", "limit":1}
+    page = call("tend_read_issue", discussion)
+    seen = page["messages"][:]
+    while page["next_before"] is not None:
+        assert len(seen) < 30
+        page = call("tend_read_issue", {**discussion, "before":page["next_before"]})
+        seen.extend(page["messages"])
+    assert len(seen) == len({row["id"] for row in seen})
+    assert any(row["text"] == existing_issue_case.DISCUSSION for row in seen), seen
+
+    reports = {"issue_id":target["ref"], "section":"reports", "limit":1}
+    latest = call("tend_read_issue", reports)
+    earlier = call("tend_read_issue", {**reports, "before":latest["next_before"]})
+    [a], [b] = latest["reports"], earlier["reports"]
+    assert {a["text"], b["text"]} == set(existing_issue_case.ORIGINALS)
+    assert earlier["next_before"] is None and a["report_id"] != b["report_id"]
+    assert any(file["name"] == "evidence.txt" and file["available"]
+               for report in (a, b) for file in report["artifacts"])
+    assert not call("tend_read_issue", {"issue_id":target["id"],"section":"rename"},
+                    allow_unavailable=True)
+    assert not call("tend_rename_issue", {"issue_id":target["id"],"title":"Wrong target"},
+                    allow_unavailable=True)
+    call("tend_rename_issue", {"title":"Reader renamed only itself"})
+    (root / "runner-read-evidence.json").write_text(json.dumps({"issue_id":detail["issue_id"],
+                                                              "reports":[a["report_id"], b["report_id"]]}))
+    wait_file("finish-cross-issue-read")
+
+
 respond(read(), {})
 assert read()["method"] == "initialized"
 start = read()
@@ -336,7 +377,22 @@ if direct_group and not (root / "owner-read-original").exists():
     (root / "owner-read-original").touch()
 terminal = {}
 native_items = []
-if (root / "telegram-issue-mode").exists() or (
+if assignment["work"]["objective"] == existing_issue_case.SOURCE:
+    if not messages:
+        evidence = Path("evidence.txt")
+        evidence.write_text("Original evidence, retained by the source Issue.\n")
+        artifact = call("tend_submit_artifact", {"path":str(evidence)})["operation_id"]
+        call("tend_report_result", {"summary":existing_issue_case.ORIGINALS[0], "artifact_ids":[artifact]})
+        call("tend_report_result", {"summary":existing_issue_case.ORIGINALS[1]})
+    else:
+        terminal, native_items = native_reply("Source discussion recorded")
+elif assignment["work"]["objective"] == existing_issue_case.READER:
+    assert start["method"] == "thread/start"
+    assert "tend_read_issue" in {tool["name"] for tool in start["params"]["dynamicTools"]}
+    target = json.loads((root / "runner-read-target.json").read_text())
+    assert assignment["issue_id"] != target["id"]
+    read_existing_issue_fixture(target)
+elif (root / "telegram-issue-mode").exists() or (
     (root / "long-group-attention").exists() and assignment["work"]["objective"] == "TG attention live connection"
 ):
     terminal = telegram_fixture(assignment, inputs, messages)

@@ -215,6 +215,37 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::apply_telegram_topic(tx, issue, operation, action)
+    }
+
+    pub fn create_dedicated_telegram_topic(
+        &mut self,
+        issue: &str,
+        operation: &str,
+    ) -> Result<Value> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut current = status(&tx, issue)?;
+        if current["dedicated"] == false {
+            current["error"] =
+                json!("The Issue already has an external Telegram binding, not a dedicated topic");
+            return Ok(current);
+        }
+        let result = Self::apply_telegram_topic(tx, issue, operation, "create")?;
+        if let Some(error) = result.get("error") {
+            current["error"] = error.clone();
+            return Ok(current);
+        }
+        Ok(result)
+    }
+
+    fn apply_telegram_topic(
+        tx: Transaction<'_>,
+        issue: &str,
+        operation: &str,
+        action: &str,
+    ) -> Result<Value> {
         if let Some((old, verb)) = tx
             .query_row(
                 "SELECT issue_id,action FROM telegram_topic_operations WHERE id=?",

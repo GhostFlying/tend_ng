@@ -1,0 +1,136 @@
+"""Regression for existing-Issue Telegram management and Runner cross-Issue reads."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+import json
+
+from telegram_issue_topics import Scenario, args_for_test, fixture_process_lifetime, sql, telegram, wait_for
+
+import existing_issue_case as fixture
+
+
+def router_topic(s, tg):
+    marker = s.root / "existing-topic-expected"
+
+    def tool_result(line, expected):
+        def read_receipt():
+            return sql(s.root / "app.sqlite", "SELECT receipt FROM dispatch_receipts WHERE input=?", line)
+
+        prior = read_receipt() if (s.root / "app.sqlite").exists() else []
+        marker.write_text(expected)
+        sent = s.cli("chat", "send", "main", line)
+        receipt = wait_for(read_receipt, lambda rows: bool(rows) and rows != prior)
+        result = json.loads(receipt[0][0])
+        wait_for(lambda: s.cli("chat", "read", "main")["messages"],
+                 lambda rows: any(row.get("reply_to") == sent["message_id"]
+                                  and row["text"] == (result.get("topic_url") or result.get("error") or result["state"])
+                                  for row in rows))
+        return result
+
+    def counts():
+        return tuple(sql(s.db, f"SELECT count(*) FROM {table}")[0][0] for table in ("issues", "tasks"))
+
+    with s.start():
+        # Record existing history under the CLI's direct origin, not the
+        # Router's original Chat. The explicit reference is the target.
+        original = s.cli("issue", "create", "Existing Issue with its own history", "--backlog")
+        number, issue = original["short_number"], original["issue_id"]
+        history = s.cli("issue", "messages", issue)["messages"]
+        assert history and any(m["text"] == original["title"] for m in history), history
+        before = counts()
+        missing = tool_result(f"给 #{number} 单独开 TG 话题", "unavailable")
+        assert missing["issue_id"] == issue and missing["state"] == "unbound"
+        assert missing["creation_enabled"] is False and "forum_chat_id" in missing["error"]
+        assert counts() == before and not tg.topics
+
+    channels = json.loads(s.channels.read_text())
+    channels["telegram"]["forum_chat_id"] = tg.forum
+    s.channels.write_text(json.dumps(channels))
+    release = Event()
+    tg.topic_create_gate = release
+    with s.start():
+        try:
+            pending = tool_result(f"给 {issue} 单独开 TG 话题", "in-flight")
+            assert pending["issue_id"] == issue and pending["topic_url"] is None
+            assert pending["state"] in {"pending", "uncertain"}, pending
+            assert sql(s.db, "SELECT count(*) FROM telegram_topic_operations WHERE issue_id=?", issue) == [(1,)]
+        finally:
+            release.set()
+        active = s.topic(f"#{number}")
+        assert active["dedicated"] is True and active["topic_url"].startswith("https://t.me/c/")
+        # Navigation and title can finish syncing independently of confirmation.
+        def binding(row):
+            return tuple(row[k] for k in ("issue_id", "state", "dedicated", "message_thread_id", "topic_url"))
+
+        assert binding(tool_result(f"查 #{number} 的 TG 话题", "active")) == binding(active)
+        # A separate user message and another reference still use the same topic.
+        assert binding(tool_result(f"给 #{number} 单独开 TG 话题", "active")) == binding(active)
+        assert binding(s.cli("issue", "telegram-topic", f"#{number}", "create")) == binding(active)
+        assert len([c for c in tg.topic_calls if c[0] == "createForumTopic"]) == 1
+        assert counts() == before
+        assert s.cli("issue", "messages", issue)["messages"] == history
+        assert not sql(s.db, "SELECT id FROM tasks WHERE issue_id=?", issue)
+    print("PASS Router attaches one Telegram topic to an existing Issue by number or ID, "
+          "including unavailable and pending states, with history and Issue/Task counts unchanged")
+
+
+def runner_reads(s):
+    ready = s.root / "runner-read-evidence.json"
+    release = s.root / "finish-cross-issue-read"
+    with s.start(), s.runner():
+        wait_for(lambda: sql(s.db, "SELECT id FROM runners WHERE id='demo-runner'"), bool)
+        s.cli("chat", "send", "main", fixture.SOURCE)
+        number, source = s.number(fixture.SOURCE)
+        ref = f"#{number}"
+        published = wait_for(lambda: s.cli("issue", "read", ref).get("reports", []),
+                             lambda rows: len(rows) == 2)
+        assert all(report["text"] == fixture.RELAY for report in published)
+        assert not sql(s.db, "SELECT issue_id FROM telegram_issue_topics WHERE issue_id=?", source)
+        s.cli("issue", "message", ref, fixture.DISCUSSION)
+        wait_for(lambda: s.cli("issue", "messages", ref)["messages"],
+                 lambda rows: any(r["text"] == "Final for Source discussion recorded\n\nThe complete fixture answer."
+                                  for r in rows))
+        before = s.cli("issue", "messages", ref)["messages"]
+        (s.root / "runner-read-target.json").write_text(json.dumps({"ref":ref, "id":source, "cli":str(s.args.cli)}))
+        reader = s.cli("issue", "create", fixture.READER, "--category", "implementation")["issue_id"]
+        try:
+            observed = wait_for(lambda: json.loads(ready.read_text()) if ready.exists() else None, bool)
+            assert observed["issue_id"] == source
+            assert set(observed["reports"]) == {r["report_id"] for r in published}
+            wait_for(lambda: s.cli("issue", "read", reader), lambda row: row["title"] == "Reader renamed only itself")
+            assert s.cli("issue", "read", ref)["title"] == fixture.SOURCE
+            assert s.cli("issue", "messages", ref)["messages"] == before
+            [(assignment,)] = sql(s.db, "SELECT current_assignment FROM tasks WHERE issue_id=?", reader)
+
+            def rejected(runner, method, authenticated, status):
+                query = urlencode({"issue_id":ref,"section":"reports"})
+                url = f"http://{s.address}/api/v1/runners/{runner}/issue-read/{assignment}?{query}"
+                headers = {"Authorization":"Bearer " + s.env["TEND_TOKEN"]} if authenticated else {}
+                try:
+                    with urlopen(Request(url, headers=headers, method=method), timeout=5) as response:
+                        raise AssertionError(f"unexpected {response.status}")
+                except HTTPError as error:
+                    assert error.code == status, error.read()
+
+            rejected("demo-runner", "GET", False, 401)
+            rejected("demo-runner", "POST", True, 405)
+            rejected("other-runner", "GET", True, 409)
+        finally:
+            release.touch()
+    print("PASS real Runner dynamic call reads another Issue's detail, paged discussion and authored reports "
+          "without exposing TEND_TOKEN or gaining target writes")
+
+
+def main():
+    args = args_for_test(__doc__)
+    with TemporaryDirectory(prefix="tend-existing-topic-") as tmp, telegram() as tg, fixture_process_lifetime() as fds:
+        router_topic(Scenario(args, Path(tmp), tg, fds, forum=False), tg)
+    with TemporaryDirectory(prefix="tend-runner-read-") as tmp, telegram() as tg, fixture_process_lifetime() as fds:
+        runner_reads(Scenario(args, Path(tmp), tg, fds))
+
+
+if __name__ == "__main__":
+    main()

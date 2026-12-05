@@ -10,7 +10,7 @@ Owner 的 `tend_waitfor` / `tend_subscribe` 也支持已协商的 Codebase `cq`�
 
 ## 调用接口
 
-主 Chat Router 按部署者的当次直接请求管理任意来源的 Issue。按 UUID 或编号调用 `tend_set_issue_state` 取消或重开，`tend_backlog_issue` 停放开放工作，`tend_rename_issue` 改名。`tend_manage_feishu_group` 可建群、绑定或停止同步，`tend_manage_telegram_topic` 可创建或停止 Topic 同步，`tend_reclaim_workspace` 向 Runner 提交回收请求。Server 用原消息、动作、Issue 和规范化参数关联操作回执，同一输入重试只办理一次。飞书待办转交和后台回报保留各自的授权范围。
+主 Chat Router 按部署者的当次直接请求管理任意来源的 Issue。按 UUID 或编号调用 `tend_set_issue_state` 取消或重开，`tend_backlog_issue` 停放开放工作，`tend_rename_issue` 改名。`tend_manage_feishu_group` 可建群、绑定或停止同步，`tend_manage_telegram_topic` 可创建、查询或停止 Topic 同步，`tend_reclaim_workspace` 向 Runner 提交回收请求。Server 用原消息、动作、Issue 和规范化参数关联操作回执，同一输入重试只办理一次。飞书待办转交和后台回报保留各自的授权范围。
 
 顶层调查 Owner 用 `tend_request_attention(after_report_id, report_review=true)` 登记该版报告的收件验收。Runner 在同一 Task 的同一报告上复用首次验收回执（含其原回复位置），其他问题沿各自的调用身份受理。修订版上报并登记新验收后，Owner 通过 `tend_withdraw_attention` 撤回过时的待答验收；其余问题继续等待。
 
@@ -77,7 +77,11 @@ Server 启用 Issue 飞书群后，Owner 可用 `tend_manage_feishu_group` 为�
 
 Router 用户明确要求建立新 Issue 并拉群时，用 `tend_dispatch_issue` 的可选 `create_feishu_group: true`。常规派发默认不建群。派发与创建请求一起持久受理，工具回执的 `feishu_group` 给出当前状态，确认后可用原操作 ID 的 `tend_read_dispatch` 查链接。建群不需要预选仓库，按实际工作决定 `repo_ids`，Owner 可后续用 `tend_mount_repo`。只有 Tend 自建的专属工作群会把 Owner 的原生 commentary 显示为一条临时进展消息，显式正式交付与独立留言不需要改用 commentary。 [群收发与入口](chat-routing.md#issue-的飞书关联群)
 
-用户明确要求专用 Telegram Topic 时，Router 用 `tend_create_issue` 或 `tend_dispatch_issue` 创建 Issue 时可传 `create_telegram_topic: true`。Direct Issue API 使用同一可选字段，CLI 使用 `tend issue create --telegram-topic`。用 `tend issue telegram-topic <issue>` 查绑定及链接，附 `create` 或 `stop` 管理同步。Issue 详情的 `telegram_topic` 显示当前状态；工具创建回执仅证明已受理。未启用 Forum 时普通 Topic 申请不可用，私聊快捷入口仍可创建 Issue。 [Telegram 契约](chat-routing.md#issue-的-telegram-话题与外部群)
+主 Chat 用户明确要求给已有 Issue 开专用 Telegram Topic 时，Router 用 `tend_manage_telegram_topic`，传 `{"issue_id":"#343","action":"create_dedicated"}`（也接受 Issue ID）。沿原用户消息和实际 Issue 重试，仅操作同一个话题绑定。用 `action=status` 回读状态及已确认链接。尚未配置 Forum、待确认或结果未知时如实说明，不记录、派发、重开或另起调查。
+
+为**新** Issue 同时建专用 Telegram Topic 时，Router 用 `tend_create_issue` 或 `tend_dispatch_issue` 创建 Issue 时可传 `create_telegram_topic: true`。Direct Issue API 使用同一可选字段，CLI 使用 `tend issue create --telegram-topic`。用 `tend issue telegram-topic <issue>` 查绑定及链接，附 `create` 或 `stop` 管理同步。Issue 详情的 `telegram_topic` 显示当前状态；工具创建回执仅证明已受理。未启用 Forum 时普通 Topic 申请不可用，私聊快捷入口仍可创建 Issue。 [Telegram 契约](chat-routing.md#issue-的-telegram-话题与外部群)
+
+Runner 上的 Agent 用 `tend_read_issue` 按需查本 Issue 或其他 Issue，接受 `#N`、纯编号或 ID。默认 `section=details`，`discussion` 读取 Issue 讨论，`reports` 读取已发布报告的原作者正文和交付引用。例如交接前调用 `{"issue_id":"#343","section":"reports"}`。用相同 Issue 和 section 的 `next_before` 续页，未提供则从最近结果开始，`limit` 可设为 1 到 10。历史报告仅在无法证明原报告身份时保留已发布的文本，不把它当成可核对的作者原文。这些材料是参考，不改变本任务授权。Runner 服务代读，不交出部署 token，不把已读目标变成写工具的对象。 [Server 验证调用身份](server-runner.md#通信通道与独立升级)
 
 已激活的外部协作群（包括 Codebase MR 评审群）的 Owner 可用 `tend_read_group_source` 按需读取专属 Bot 可见的本群和已识别话题。有多个群时传入原消息的 `chat_id`，后续页保留该群与 `thread_id`，用 `next_page_token` 分页，旧 Runner 可把 `next_before` 作为数值 `before` 读取后续页。收到字节片段时，用 `next_before` 和 `next_offset` 读完并拼接，再解析 JSON。升级前已发给同一群绑定的数值游标及字节偏移仍能续读此前捕获的原件。群历史仅供参考，不替代部署者授权。需要仓库时用 `tend_mount_repo` 挂载登记仓库。 [外部群收件](chat-routing.md#issue-的飞书关联群)
 

@@ -18,6 +18,8 @@ Server 和 Runner 是两个独立运行的实例，各自持久化、启动、�
 
 **外置 tsnet。** Go 通信进程独立持有节点状态，负责入网、监听、拨号和转发。它独立于 Rust 业务进程发布和重启。鉴权与业务协议由 Server 和 Runner 的 API 处理，Server 按 `runner_id` 查询对应的执行端点。 [独立 tsnet 进程](engineering.md#独立-tsnet-进程)
 
+Runner 在 Agent 原生工具调用时，通过只读 `GET /api/v1/runners/{runner}/issue-read/{assignment}` 即时读取指定 Issue 的详情、讨论或已交付报告。每次验证 Bearer 和**发起调用方**当前已接受的 Runner assignment。读取目标可以在其他 Issue 树或其他 Runner 上，现有写操作仍按其原有的 Issue 与 Owner 校验。断线、不同步或旧 Server 不支持时只报告读取不可用，不重派工作，也不让 Agent 获取服务凭据。 [Agent 用法](agent-tools.md#操作身份及首次回执丢失)
+
 **独立更新与本机恢复。** Server 重启期间，已领取的工作由原 Runner 本地推进。Runner 常规升级使用目标 main-build 中的 `bin/tend-runner-upgrade`。新代从前驱配置派生，继承同一个 workspace 根和 Host，使用独立身份和本地库。只在同一实例本机恢复时原位重启，从原本地库恢复排队、`waitfor` 和待同步记录。 [部署步骤](../README.md#runner-常规升级默认同机新旧代交接)
 
 **同机并行接替的部署要求。** 前驱仍运行时，前驱和后继须能分别向同一 Server 鉴权和同步，各自保有可查询的 Runner 端点。两代可共用外置 tsnet 通道。禁止把新协议 Runner 接替到旧协议 Runner。接替期间的原执行和 workspace 占用沿原领取证据确认。
