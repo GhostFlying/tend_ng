@@ -137,6 +137,7 @@ pub(super) fn observe(db: &Connection, url: &str, sample: i64, state: &str) -> R
             head_sha: None,
             check: None,
             run_id: None,
+            run_attempt: None,
             cq_node: None,
         };
         db.execute(

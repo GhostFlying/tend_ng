@@ -135,7 +135,7 @@ Agent 的等待入口为 `waitfor`。`subscribe` 和 `waitfor` 共用按来源�
 - **`subscribe`** 把命中的事实经所属 Runner 送到订阅者的输入队列。当前执行可以继续，事件按 Optional / Required 和合并唤醒约定处理。
 - **`waitfor`** 一次提交具体条件和暂停意图。条件通过校验且尚未满足时，Runner 本地持久保存等待条件、已完成的进展和接下来要做的事，工具返回本地回执。Runner 确认本次执行停妥后归还 slot，已分配的工作目录继续由原 Task 独占。同一目录的其他 Task 等原占用释放。Task 保持等待状态，相关事实随后同步。 [Workspace 分配](server-runner.md#workspace-分配)
 
-Runner 本地已有从 Server 同步的符合本次条件的证据时，`waitfor` 可以返回该证据，当前执行继续。缺少对象或判定条件的调用返回校验错误。
+GitHub 可重跑的 head 汇总和未固定 run 的具名检查在登记后重新采集。重跑的 workflow 按 run ID 和 attempt 精确匹配。等待中的 PR 冲突随原 Task 输入投递，保留 pull 来源和实际 head。Runner 本地已有从 Server 同步的精确轮次或其他固定条件的匹配证据时，`waitfor` 可以返回该证据，当前执行继续。缺少对象或判定条件的调用返回校验错误。
 
 ## 命中事件与续跑
 

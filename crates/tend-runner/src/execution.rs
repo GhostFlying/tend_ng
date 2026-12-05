@@ -605,6 +605,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         store.server_feature("review_group_replies")?,
         store.server_feature("independent_group_posts")?,
         store.server_feature("inline_investigations")?,
+        store.server_feature("github_attempts")?,
         store.server_feature("cq_watches")?,
         store.server_feature("timer_waits")?,
     );

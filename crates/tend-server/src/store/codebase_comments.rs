@@ -1577,6 +1577,7 @@ mod tests {
                     head_sha: None,
                     check: None,
                     run_id: None,
+                    run_attempt: None,
                 },
                 WatchMode::Required,
             )?;

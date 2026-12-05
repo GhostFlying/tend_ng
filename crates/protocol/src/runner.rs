@@ -85,6 +85,8 @@ pub struct RunnerProfile {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct_issue_owners: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub github_attempts: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cq_watches: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timer_waits: bool,
@@ -344,6 +346,8 @@ pub struct RunnerSyncReply {
     pub independent_group_posts: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inline_investigations: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub github_attempts: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cq_watches: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -11,7 +11,7 @@ use std::{
 const QUERY: &str = "query($owner:String!, $repo:String!, $number:Int!) {
   repository(owner:$owner, name:$repo) {
     pullRequest(number:$number) {
-      title state isDraft headRefOid headRefName headRepository { nameWithOwner }
+      title state isDraft mergeable headRefOid headRefName headRepository { nameWithOwner }
       commits(last:1) { nodes { commit { oid statusCheckRollup {
         state contexts(first:100) { nodes {
           ... on CheckRun { databaseId name status conclusion }
@@ -31,10 +31,17 @@ const CHECKS_AT_COMMIT: &str = "query($owner:String!, $repo:String!, $sha:GitObj
   } } }
 }";
 
+#[derive(Default)]
+pub struct WatchScope {
+    pub frontier: i64,
+    pub heads: Vec<String>,
+    pub attempts: Vec<(String, String, u32)>,
+}
+
 pub fn observe(
     program: &OsString,
     pull: &GitHubPull,
-    watched: &[String],
+    watched: &WatchScope,
 ) -> Result<(PullFacts, Vec<ExternalFact>), &'static str> {
     let (owner, repo) = pull.repository.split_once('/').ok_or("invalid_reference")?;
     let output = request(
@@ -91,9 +98,14 @@ pub fn observe(
         .as_str()
         .map(str::to_ascii_lowercase);
     let check_repository = head_repository.as_deref().unwrap_or(&pull.repository);
-    for sha in watched.iter().filter(|sha| **sha != head_sha) {
+    for sha in watched.heads.iter().filter(|sha| **sha != head_sha) {
         if let Ok(facts) = candidate_checks(program, check_repository, pull, sha) {
             check_facts.extend(facts);
+        }
+    }
+    for (sha, run, attempt) in &watched.attempts {
+        if let Some(fact) = workflow_attempt(program, pull, sha, run, *attempt) {
+            check_facts.push(fact);
         }
     }
     Ok((
@@ -105,10 +117,74 @@ pub fn observe(
             ci: ci.map(str::to_owned),
             head_branch: pr["headRefName"].as_str().map(str::to_owned),
             head_repository,
+            mergeable: match pr["mergeable"].as_str() {
+                Some("CONFLICTING") => Some(false),
+                Some("MERGEABLE") => Some(true),
+                _ => None,
+            },
             merge_commit_sha: None,
         },
         check_facts,
     ))
+}
+
+fn workflow_attempt(
+    program: &OsString,
+    pull: &GitHubPull,
+    sha: &str,
+    run: &str,
+    attempt: u32,
+) -> Option<ExternalFact> {
+    let endpoint = format!(
+        "repos/{}/actions/runs/{run}/attempts/{attempt}",
+        pull.repository
+    );
+    let result = read_json(program, &["api", "--hostname", "github.com", &endpoint]);
+    let state = match result {
+        Ok(value) => {
+            if value["id"].as_u64()?.to_string() != run
+                || value["run_attempt"].as_u64()? != u64::from(attempt)
+                || value["head_sha"] != sha
+            {
+                return None;
+            }
+            let repo_url = format!("https://api.github.com/repos/{}", pull.repository);
+            let associated = value["pull_requests"].as_array()?.iter().any(|pr| {
+                pr["number"].as_i64() == Some(pull.number)
+                    && pr["base"]["repo"]["url"]
+                        .as_str()
+                        .is_some_and(|url| repo_url.eq_ignore_ascii_case(url))
+            });
+            if !associated {
+                return None;
+            }
+            match value["status"].as_str()? {
+                "completed" => match value["conclusion"].as_str()? {
+                    "success" => "success",
+                    "cancelled" => "cancelled",
+                    "skipped" | "neutral" => "skipped",
+                    "failure" | "timed_out" | "action_required" | "startup_failure" | "stale" => {
+                        "failure"
+                    }
+                    _ => return None,
+                },
+                "queued" | "in_progress" | "pending" | "requested" | "waiting" => "pending",
+                _ => return None,
+            }
+        }
+        Err("not_accessible") => "unavailable",
+        Err(_) => return None,
+    };
+    Some(ExternalFact {
+        url: pull.url(),
+        event: ExternalKind::Ci,
+        state: state.into(),
+        head_sha: Some(sha.into()),
+        check: None,
+        run_id: Some(run.into()),
+        run_attempt: Some(attempt),
+        cq_node: None,
+    })
 }
 
 fn ci_summary(rollup: &Value) -> Option<&'static str> {
@@ -158,6 +234,7 @@ fn candidate_checks(
             head_sha: Some(sha.to_owned()),
             check: None,
             run_id: None,
+            run_attempt: None,
             cq_node: None,
         });
     }
@@ -197,6 +274,7 @@ fn checks(pull: &GitHubPull, head: &str, nodes: &Value) -> Vec<ExternalFact> {
                 head_sha: Some(head.to_owned()),
                 check: Some(check.to_owned()),
                 run_id,
+                run_attempt: None,
                 cq_node: None,
             })
         })
@@ -248,6 +326,16 @@ pub fn find(program: &OsString, branch: &WorkBranch) -> Result<Option<GitHubPull
 }
 
 fn request(program: &OsString, args: &[&str]) -> Result<Value, &'static str> {
+    read_json(program, args).map_err(|e| {
+        if e == "not_found" {
+            "not_accessible"
+        } else {
+            e
+        }
+    })
+}
+
+fn read_json(program: &OsString, args: &[&str]) -> Result<Value, &'static str> {
     let mut child = Command::new(program)
         .args(args)
         .env("GH_PROMPT_DISABLED", "1")
@@ -308,7 +396,10 @@ fn request(program: &OsString, args: &[&str]) -> Result<Value, &'static str> {
             .as_str()
             .and_then(|value| value.parse::<i64>().ok())
             .or_else(|| output["status"].as_i64());
-        if matches!(code, Some(401 | 403 | 404))
+        if code == Some(404) {
+            return Err("not_found");
+        }
+        if matches!(code, Some(401 | 403))
             || output["message"] == "Resource not accessible by integration"
             || output["message"] == "Resource not accessible by personal access token"
         {

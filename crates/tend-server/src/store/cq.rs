@@ -183,6 +183,7 @@ mod tests {
             head_sha: None,
             check: None,
             run_id: Some("11".into()),
+            run_attempt: None,
         };
         external::register(&store.db, "wait", "a", "one", &condition, WatchMode::Wait)?;
         external::register(
@@ -207,6 +208,7 @@ mod tests {
             head_sha: None,
             check: Some("lint".into()),
             run_id: condition.run_id.clone(),
+            run_attempt: None,
             cq_node: Some(CqNode {
                 workflow: "build".into(),
                 workflow_run_id: 1,
@@ -239,6 +241,7 @@ mod tests {
         );
         let terminal = ExternalFact {
             state: "failure".into(),
+            run_attempt: None,
             cq_node: None,
             check: None,
             ..failure.clone()
@@ -264,6 +267,7 @@ mod tests {
             Round {
                 terminal: Some(ExternalFact {
                     state: "success".into(),
+                    run_attempt: None,
                     cq_node: None,
                     check: None,
                     ..failure.clone()
@@ -297,6 +301,7 @@ mod tests {
             head_sha: None,
             check: None,
             run_id: condition.run_id,
+            run_attempt: None,
             cq_node: None,
         };
         store.finish_cq(

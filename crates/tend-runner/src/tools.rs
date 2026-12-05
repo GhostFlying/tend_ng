@@ -38,6 +38,7 @@ pub fn catalogue(
     review_group_replies: bool,
     independent_group_posts: bool,
     inline_investigations: bool,
+    github_attempts: bool,
     cq_watches: bool,
     timer_waits: bool,
 ) -> (&'static str, Vec<Value>) {
@@ -79,6 +80,10 @@ pub fn catalogue(
         "state":{"type":"string"}, "head_sha":{"type":"string"}, "check":{"type":"string"},
         "run_id":{"type":"string"}
     });
+    if github_attempts {
+        condition_schema["run_attempt"] = json!({"type":"integer","minimum":1,
+            "description":"For a GitHub Actions rerun, supply the target attempt number, workflow run ID in run_id, and full head_sha. Omit check. A wait takes any terminal conclusion."});
+    }
     if cq_watches {
         condition_schema["event"]["enum"] = json!(["pull", "ci", "cq"]);
         condition_schema["run_id"]["description"] = json!(
@@ -87,9 +92,9 @@ pub fn catalogue(
     }
     let mut waitfor = json!({
         "type":"function", "name":"tend_waitfor",
-        "description":"Persist an external condition and end this turn. New facts resume this Task. Set state to terminal for any terminal CI conclusion.",
+        "description":"Persist a condition and end this turn. GitHub CI defaults to any terminal conclusion.",
         "inputSchema":{"type":"object","properties":condition_schema,
-                       "required":["url","event","state"],"additionalProperties":false}
+                       "required":["url","event"],"additionalProperties":false}
     });
     if timer_waits && assignment.uses_owner_input() {
         let schema = &mut waitfor["inputSchema"];
@@ -103,7 +108,7 @@ pub fn catalogue(
         schema["properties"]["reason"] = json!({"type":"string",
             "description":"For timer only: what to check once on wake (1–2048 UTF-8 bytes)."});
         waitfor["description"] = json!(
-            "Persist a condition, then end this turn. For a one-time timer provide only event=timer, due_at and reason. For pull/ci/cq provide url and state; terminal matches any terminal CI conclusion."
+            "Persist a condition, then end this turn. For a one-time timer provide only event=timer, due_at and reason. For GitHub CI supply the PR URL. State defaults to terminal. For pull/cq supply url and state."
         );
     }
     let mut subscribe_properties = condition_schema;
@@ -709,8 +714,17 @@ pub fn action(
                 call.arguments.get("due_at").is_none() && call.arguments.get("reason").is_none(),
                 "due_at and reason are only valid for a timer wait"
             );
-            let mut condition: protocol::ExternalCondition =
-                serde_json::from_value(call.arguments.clone())?;
+            let mut args = call.arguments.clone();
+            if call.tool == "tend_waitfor" && args["event"] == "ci" && args.get("state").is_none() {
+                args["state"] = json!("terminal");
+            }
+            let mut condition: protocol::ExternalCondition = serde_json::from_value(args)?;
+            ensure!(
+                call.tool != "tend_waitfor"
+                    || condition.run_attempt.is_none()
+                    || condition.state == "terminal",
+                "A workflow attempt wait takes any terminal conclusion. Subscribe for a specific result."
+            );
             ensure!(
                 condition.normalize_owner(),
                 "Use a GitHub PR/CI condition or a Codebase CQ build ID with state terminal"
@@ -1061,6 +1075,7 @@ mod tests {
     ) -> (&'static str, Vec<Value>) {
         catalogue(
             &assignment(category, role, parent_issue_id),
+            false,
             false,
             false,
             false,

@@ -242,6 +242,7 @@ impl Scope {
             head_sha: None,
             check: None,
             run_id: Some(self.build.clone()),
+            run_attempt: None,
             cq_node: None,
         }
     }
