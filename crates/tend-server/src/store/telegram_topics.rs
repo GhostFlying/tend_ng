@@ -215,6 +215,56 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::apply_telegram_topic(tx, issue, operation, action)
+    }
+
+    pub fn router_telegram_topic(
+        &mut self,
+        attempt: &str,
+        call: &codex_app::ToolCall,
+        issue: &str,
+        create: bool,
+    ) -> Result<Option<Value>> {
+        let tx = self.db.transaction_with_behavior(if create {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        })?;
+        let Some(source) = super::work::direct_main_request(&tx, attempt, call)? else {
+            return Ok(None);
+        };
+        if !tx
+            .prepare_cached("SELECT 1 FROM issues WHERE id=?")?
+            .exists([issue])?
+        {
+            return Ok(Some(json!({"error":"Issue not found"})));
+        }
+        let mut current = status(&tx, issue)?;
+        if !create {
+            return Ok(Some(current));
+        }
+        if current["dedicated"] == false {
+            current["error"] =
+                json!("The Issue already has an external Telegram binding, not a dedicated topic");
+            return Ok(Some(current));
+        }
+        // Unlike a native call ID, the original user-message ID survives
+        // Router recovery. Number and UUID resolve to the same target key.
+        let result =
+            Self::apply_telegram_topic(tx, issue, &format!("router:{source}:{issue}"), "create")?;
+        if let Some(error) = result.get("error") {
+            current["error"] = error.clone();
+            return Ok(Some(current));
+        }
+        Ok(Some(result))
+    }
+
+    fn apply_telegram_topic(
+        tx: Transaction<'_>,
+        issue: &str,
+        operation: &str,
+        action: &str,
+    ) -> Result<Value> {
         if let Some((old, verb)) = tx
             .query_row(
                 "SELECT issue_id,action FROM telegram_topic_operations WHERE id=?",

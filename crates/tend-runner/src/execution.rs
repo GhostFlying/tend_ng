@@ -1303,6 +1303,11 @@ impl TurnHandler for Handler<'_> {
     }
 
     fn tool(&mut self, call: ToolCall) -> Result<ToolOutput> {
+        if call.tool == tools::READ_ISSUE && call.namespace.is_none() {
+            return Ok(self
+                .server
+                .read_issue(&self.run.assignment.placement, call.arguments));
+        }
         if call.tool == "tend_read_group_source" && call.namespace.is_none() {
             let placement = &self.run.assignment.placement;
             let source = call.arguments["source"].as_str().unwrap_or_default();

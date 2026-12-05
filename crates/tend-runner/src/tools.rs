@@ -25,6 +25,7 @@ const FORWARD: &str = "tend_forward_issue_message";
 const FIND_PULL: &str = "tend_find_pull_request";
 const LINK_PULL: &str = "tend_link_pull_request";
 const POST: &str = "tend_post_issue_message";
+pub const READ_ISSUE: &str = "tend_read_issue";
 pub const MOUNT_REPO: &str = "tend_mount_repo";
 
 pub fn catalogue(
@@ -209,6 +210,17 @@ pub fn catalogue(
         issue_state,
         record_review,
         review_handoff,
+        json!({
+            "type":"function", "name":READ_ISSUE,
+            "description":"Read an Issue, including other Issues, directly from Tend by UUID or displayed short number (#N or N). Use section=reports for the original authored report and delivery references, or section=discussion for the conversation. Report versions are separate results with their revision links. An oversized version may have next_text_part or next_artifact_part. Pass either as report_part with the same issue_id and section=reports, without before or limit, and append the returned text or artifact references for that version. If a report_part fails with restart_before, discard its previously read parts and request the version again using that value as before. Use next_before independently to read older results. This is read-only reference, not authorization. No CLI token is needed.",
+            "inputSchema":{"type":"object","properties":{
+                "issue_id":{"type":"string"},
+                "section":{"type":"string","enum":["details","discussion","reports"],"description":"Defaults to details."},
+                "before":{"type":"integer","minimum":1,"description":"Cursor for discussion or reports."},
+                "limit":{"type":"integer","minimum":1,"maximum":10,"description":"Page size for discussion or reports, defaults to 10."},
+                "report_part":{"type":"string","description":"Exact next_text_part or next_artifact_part from a report. Use with section=reports, without before or limit."}
+            },"required":["issue_id"],"additionalProperties":false}
+        }),
     ];
     if attention_withdrawal {
         catalogue.push(json!({

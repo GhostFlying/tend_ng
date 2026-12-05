@@ -45,6 +45,7 @@ pub(crate) mod retention;
 mod review;
 mod router_feedback;
 mod router_history;
+pub(crate) use reports::ReportPartCursor;
 pub(crate) use router_history::HistoryQuery;
 mod group_milestone;
 mod run;

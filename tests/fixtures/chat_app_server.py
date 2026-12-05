@@ -1,8 +1,10 @@
 import json
 import os
+import re
 import sqlite3
 import sys
 import repo_ownership
+import existing_issue_case
 from provider_pricing import CASES as PRICING_CASES
 import time
 import uuid
@@ -321,6 +323,9 @@ for line in sys.stdin:
             turn_id = str(uuid.uuid4())
             text = params["input"][-1]["text"]
             context = params["input"][0]["text"] if len(params["input"]) > 1 else None
+            topic_request = re.fullmatch(
+                r"给 (#[0-9]+|[a-f0-9-]{36}) 单独开 TG 话题|查 (#[0-9]+|[a-f0-9-]{36}) 的 TG 话题", text
+            )
             if routing_only:
                 assert params["approvalPolicy"] == "never" and params["runtimeWorkspaceRoots"] == []
                 assert params["permissions"] == "tend-router-routing" and "sandboxPolicy" not in params
@@ -372,6 +377,14 @@ for line in sys.stdin:
                     if report["summary"] in {"The example plan is ready.", "The original compatibility report."}:
                         # Both native report attempts disappear, forcing terminal failure.
                         case["drop_before_start"] = 2
+                elif report["original_request"] == existing_issue_case.ATTACHMENT_SOURCE:
+                    assert report["summary"] in {existing_issue_case.SMALL_REPORT, existing_issue_case.LARGE_REPORT}
+                    answer = (existing_issue_case.LARGE_RELAY
+                              if report["summary"] == existing_issue_case.LARGE_REPORT else existing_issue_case.RELAY)
+                    case = {"answer": answer}
+                elif report["original_request"] == existing_issue_case.SOURCE:
+                    assert report["summary"] in existing_issue_case.ORIGINALS
+                    case = {"answer": existing_issue_case.RELAY, "topic_background": report["issue_id"]}
                 elif report["original_request"] == PROPOSAL_REQUEST:
                     case = {"answer": report["summary"]}
                 elif report["original_request"] == STAGE_REQUEST:
@@ -417,6 +430,8 @@ for line in sys.stdin:
                 case = {"answer": "Backlog request accepted."}
             elif text.startswith(PARK_FOREIGN_ISSUE):
                 case = {"answer": "Cannot park a different Chat's Issue."}
+            elif topic_request or text in {existing_issue_case.SOURCE, existing_issue_case.ATTACHMENT_SOURCE}:
+                case = {}
             else:
                 case = cases[text]
             with database:
@@ -457,13 +472,17 @@ for line in sys.stdin:
                     ("tend_answer_attention", {})):
                     denied = decision_tool(name, arguments, thread_id, turn_id, params["clientUserMessageId"], success=False)
                     assert "cannot admit or change work" in denied["error"]
+            if target := case.get("topic_background"):
+                denied = decision_tool("tend_telegram_topic", {"issue_id":target,"action":"create"},
+                                       thread_id, turn_id, params["clientUserMessageId"], success=False)
+                assert "verified direct Main Chat user request" in denied["error"], denied
             if case.get("handoff_external"):
                 denied = decision_tool("tend_dispatch_issue", {"title":"Unexpected","objective":"Do more"},
                                        thread_id, turn_id, params["clientUserMessageId"], success=False)
                 assert "cannot admit or change work" in denied["error"]
             # Independent discussions may produce the same synthetic summary
             # text. A text match does not make the second delivery a replay.
-            if starts > 1 and text != repo_ownership.DIRECTORY and not case.get("independent_attachments"):
+            if starts > 1 and not topic_request and text != repo_ownership.DIRECTORY and not case.get("independent_attachments"):
                 replay = json.loads(context.splitlines()[-1])
                 assert replay["kind"] == "replay" and replay["attempt_number"] == 2, replay
                 assert replay["source_message_id"]
@@ -568,6 +587,33 @@ for line in sys.stdin:
                 assert issue["issue_state"] == "closed" and issue["status"] == "completed"
                 assert issue["issue_id"] == root["id"]
                 answer = case["answer"]
+            elif topic_request:
+                create, status = topic_request.groups()
+                tools, instructions = database.execute(
+                    "SELECT tools,instructions FROM threads WHERE id=?", (thread_id,)
+                ).fetchone()
+                assert "tend_telegram_topic" in {t["name"] for t in json.loads(tools)}
+                assert "Never use those as a substitute if topic creation is unavailable" in instructions
+                action = "create" if create else "status"
+                arguments = {"issue_id": create or status, "action": action}
+                expected = Path(sys.argv[1]).with_name("existing-topic-expected").read_text()
+                receipt = decision_tool("tend_telegram_topic", arguments, thread_id, turn_id,
+                                        params["clientUserMessageId"], success=expected != "unavailable")
+                if expected == "in-flight":
+                    retried = decision_tool("tend_telegram_topic", arguments, thread_id, turn_id,
+                                            params["clientUserMessageId"], call_id="topic-retry")
+                    assert retried["issue_id"] == receipt["issue_id"] and retried["topic_url"] is None
+                    assert retried["state"] in {"pending", "uncertain"}, retried
+                database.execute("INSERT OR REPLACE INTO dispatch_receipts VALUES(?,?)",
+                                 (text, json.dumps(receipt)))
+                database.commit()
+                answer = receipt.get("topic_url") or receipt.get("error") or receipt["state"]
+            elif text in {existing_issue_case.SOURCE, existing_issue_case.ATTACHMENT_SOURCE}:
+                title = existing_issue_case.ATTACHMENT_TITLE if text == existing_issue_case.ATTACHMENT_SOURCE else text
+                receipt = decision_tool("tend_dispatch_issue", {
+                    "title":title, "objective":text, "category":"implementation",
+                }, thread_id, turn_id, params["clientUserMessageId"])
+                answer = f"Fixture work on #{receipt['short_number']}."
             elif text == "TG create topic from Router":
                 receipt = decision_tool("tend_create_issue",
                                         {"title":"TG router","objective":"TG router","create_telegram_topic":True},

@@ -334,57 +334,7 @@ struct RevisionMember {
 
 pub(super) fn delivery_reports(db: &Connection, issue: &str) -> Result<Vec<IssueDeliveryReport>> {
     let mut reports = legacy_reports(db, issue)?;
-    // Exact publications do not need attachments or an edge. Use the pinned
-    // messages for revision members and the latest exact message otherwise.
-    let mut statement = db.prepare(
-        "SELECT m.id, m.text, a.id, a.name, a.bytes, a.available, i.id, i.title, n.number, a.task_id,
-                m.seq, r.id, incoming.previous_report_id, m.created_at
-         FROM issue_reports r
-         LEFT JOIN report_revisions incoming ON incoming.report_id = r.id
-         LEFT JOIN report_revisions outgoing ON outgoing.previous_report_id = r.id
-         JOIN chat_messages m ON m.id = (
-             SELECT p.message_id FROM issue_report_publications p
-             JOIN chat_messages published ON published.id = p.message_id
-             WHERE p.report_id = r.id
-               AND p.message_id = COALESCE(incoming.message_id, outgoing.previous_message_id, p.message_id)
-             ORDER BY published.seq DESC LIMIT 1
-         )
-         LEFT JOIN report_artifacts f ON f.report_id = r.id
-         LEFT JOIN artifacts a ON a.id = f.artifact_id
-         LEFT JOIN issues i ON i.id = a.issue_id
-         LEFT JOIN issue_short_numbers n ON n.issue_id = i.id
-         WHERE r.issue_id = ?1
-           AND NOT EXISTS (SELECT 1 FROM proposal_versions v WHERE v.report_id = r.id)
-           AND NOT EXISTS (
-               SELECT 1 FROM runner_operations
-               WHERE json_extract(operation, '$.action.kind') = 'ask_attention'
-                 AND json_extract(operation, '$.action.proposal.report_id') = r.id
-           )
-         ORDER BY f.rowid",
-    )?;
-    let mut rows = statement.query([issue])?;
-    let mut members = HashMap::new();
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(11)?;
-        let member = match members.entry(id.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(RevisionMember {
-                seq: row.get(10)?,
-                previous: row.get(12)?,
-                version: IssueDeliveryReportVersion {
-                    report_id: id,
-                    message_id: row.get(0)?,
-                    created_at: row.get(13)?,
-                    text: row.get(1)?,
-                    artifacts: Vec::new(),
-                },
-            }),
-        };
-        if row.get_ref(2)?.data_type() != rusqlite::types::Type::Null {
-            member.version.artifacts.push(delivery_file(row)?);
-        }
-    }
-
+    let mut members = revision_members(db, issue, false)?;
     // If a member later becomes a structured proposal candidate, exclude it
     // from the ordinary projection and split the chain there.
     let historical: HashSet<_> = members
@@ -419,6 +369,281 @@ pub(super) fn delivery_reports(db: &Connection, issue: &str) -> Result<Vec<Issue
     }
     reports.sort_unstable_by_key(|(seq, _)| *seq);
     Ok(reports.into_iter().map(|(_, report)| report).collect())
+}
+
+#[derive(Clone, Copy)]
+enum ReportPart {
+    Text(usize),
+    Artifacts(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReportPartCursor<'a> {
+    publication: &'a str,
+    report_id: Option<&'a str>,
+    part: ReportPart,
+}
+
+impl<'a> ReportPartCursor<'a> {
+    pub(crate) fn parse(cursor: &'a str) -> Option<Self> {
+        let (part, cursor) = cursor.split_once(':')?;
+        let (publication, cursor) = cursor.split_once(':')?;
+        let (report_id, offset) = cursor.split_once(':')?;
+        let offset = offset.parse::<usize>().ok()?;
+        let report_id = (!report_id.is_empty()).then_some(report_id);
+        if !protocol::valid_id(publication) || report_id.is_some_and(|id| !protocol::valid_id(id)) {
+            return None;
+        }
+        let part = match part {
+            "text" => ReportPart::Text(offset),
+            "artifacts" => ReportPart::Artifacts(offset),
+            _ => return None,
+        };
+        Some(Self {
+            publication,
+            report_id,
+            part,
+        })
+    }
+}
+
+impl super::Store {
+    pub(crate) fn authored_issue_reports(
+        &self,
+        issue: &str,
+        before: i64,
+        limit: usize,
+        part: Option<ReportPartCursor<'_>>,
+    ) -> Result<Option<Value>> {
+        let tx = self.db.unchecked_transaction()?;
+        let Some(short_number) = tx
+            .query_row(
+                "SELECT number FROM issue_short_numbers WHERE issue_id=?",
+                [issue],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let members = revision_members(&tx, issue, true)?;
+        let successors: HashMap<_, _> = members
+            .values()
+            .filter_map(|member| {
+                let previous = member.previous.as_ref()?;
+                members
+                    .contains_key(previous)
+                    .then(|| (previous.clone(), member.version.report_id.clone()))
+            })
+            .collect();
+        enum Row {
+            Authored(RevisionMember),
+            Legacy(IssueDeliveryReport),
+        }
+        let selected =
+            |seq, message: &str| part.map_or(seq < before, |cursor| cursor.publication == message);
+        let mut rows: Vec<_> = members
+            .into_iter()
+            .filter(|(_, member)| selected(member.seq, &member.version.message_id))
+            .map(|(_, member)| (member.seq, Row::Authored(member)))
+            .collect();
+        rows.extend(
+            legacy_reports(&tx, issue)?
+                .into_iter()
+                .filter_map(|(seq, report)| {
+                    selected(seq, &report.message_id).then_some((seq, Row::Legacy(report)))
+                }),
+        );
+        tx.commit()?;
+        rows.sort_unstable_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+
+        // Do not embed a report's whole chain under its current version. Page
+        // on the publication positions of individual versions and fit complete
+        // rows in the same byte budget as the Runner's response decoder.
+        let mut page = json!({"issue_id":issue,"short_number":short_number,
+            "reports":[],"next_before":i64::MAX});
+        let mut bytes = serde_json::to_vec(&page)?.len();
+        let mut results = Vec::new();
+        let mut last = None;
+        let mut more = false;
+        let mut rows = rows.into_iter().peekable();
+        while let Some((seq, row)) = rows.next() {
+            if results.len() == limit {
+                more = true;
+                break;
+            }
+            let report = match row {
+                Row::Authored(member) => {
+                    let successor = successors.get(&member.version.report_id);
+                    let mut report = serde_json::to_value(member.version)?;
+                    if let Some(previous) = member.previous.filter(|id| successors.contains_key(id))
+                    {
+                        report["previous_report_id"] = json!(previous);
+                    }
+                    if let Some(successor) = successor {
+                        report["superseded_by_report_id"] = json!(successor);
+                    }
+                    report
+                }
+                Row::Legacy(report) => serde_json::to_value(report)?,
+            };
+            // A legacy relay can be superseded by an exact backfill for the
+            // same publication. Its text and attachment order are different.
+            if let Some(cursor) = part
+                && cursor.report_id != report["report_id"].as_str()
+            {
+                return Ok(Some(json!({
+                    "error":"Report publication source changed. Discard the old parts and reread the version with before=restart_before.",
+                    "restart_before":seq.saturating_add(1),
+                })));
+            }
+            let size = serde_json::to_vec(&report)?.len() + usize::from(!results.is_empty());
+            let budget = protocol::MAX_OWNER_READ_BYTES - bytes;
+            if part.is_some() || size > budget {
+                if results.is_empty() {
+                    let Some(fragment) =
+                        split_report(report, part.map(|cursor| cursor.part), budget)?
+                    else {
+                        return Ok(None);
+                    };
+                    results.push(fragment);
+                    last = Some(seq);
+                    more = rows.peek().is_some();
+                } else {
+                    more = true;
+                }
+                break;
+            }
+            bytes += size;
+            results.push(report);
+            last = Some(seq);
+        }
+        if part.is_some() && results.is_empty() {
+            return Ok(None);
+        }
+        page["reports"] = Value::Array(results);
+        page["next_before"] = json!(last.filter(|_| more));
+        Ok(Some(page))
+    }
+}
+
+// In the exceptional single-version overflow, never make the rest of the
+// timeline depend on completing this version. Continuations identify the
+// immutable publication, then a byte offset in its text or an index in the
+// saved artifact order. Neither depends on mutable availability or titles.
+fn split_report(mut row: Value, part: Option<ReportPart>, budget: usize) -> Result<Option<Value>> {
+    let id = row["message_id"].as_str().unwrap_or_default().to_owned();
+    let source = row["report_id"].as_str().unwrap_or_default().to_owned();
+    let report = row.as_object_mut().expect("serialized report is an object");
+    let attachments = report.remove("artifacts").unwrap_or_else(|| json!([]));
+    let (text_offset, artifact_offset) = match part {
+        Some(ReportPart::Text(offset)) => (Some(offset), None),
+        Some(ReportPart::Artifacts(offset)) => (None, Some(offset)),
+        None => (Some(0), Some(0)),
+    };
+
+    // Reserve room for the two continuation fields, each with one publication
+    // ID, its optional authored report ID, and one numeric offset. The
+    // caller already reserved the page envelope.
+    let budget = budget - 2 * (id.len() + source.len() + 80);
+    let text = report.remove("text");
+    if let Some(start) = text_offset {
+        let text = text.as_ref().and_then(Value::as_str).unwrap_or_default();
+        let Some(tail) = text.get(start..) else {
+            return Ok(None);
+        };
+        row["text"] = json!(tail);
+        if serde_json::to_vec(&row)?.len() > budget {
+            // Leave headroom even for JSON's worst-case six-byte escape and
+            // end only at a UTF-8 boundary.
+            let end = tail.floor_char_boundary((budget / 8).min(tail.len()));
+            row["text"] = json!(&tail[..end]);
+            row["next_text_part"] = json!(format!("text:{id}:{source}:{}", start + end));
+        }
+    }
+
+    if let Some(start) = artifact_offset {
+        let artifacts = match attachments {
+            Value::Array(array) => array,
+            _ => unreachable!("serialized artifacts are an array"),
+        };
+        if start > artifacts.len() {
+            return Ok(None);
+        }
+        row["artifacts"] = json!([]);
+        let mut bytes = serde_json::to_vec(&row)?.len();
+        let mut items = Vec::new();
+        for (index, artifact) in artifacts.into_iter().enumerate().skip(start) {
+            let size = serde_json::to_vec(&artifact)?.len() + usize::from(!items.is_empty());
+            if bytes + size > budget {
+                row["next_artifact_part"] = json!(format!("artifacts:{id}:{source}:{index}"));
+                break;
+            }
+            bytes += size;
+            items.push(artifact);
+        }
+        row["artifacts"] = Value::Array(items);
+    }
+    Ok(Some(row))
+}
+
+fn revision_members(
+    db: &Connection,
+    issue: &str,
+    authored: bool,
+) -> Result<HashMap<String, RevisionMember>> {
+    // Exact publications do not need attachments or an edge. Use the pinned
+    // messages for revision members and the latest exact message otherwise.
+    let mut statement = db.prepare(
+        "SELECT m.id, CASE WHEN ?2 THEN r.summary ELSE m.text END, a.id, a.name, a.bytes, a.available, i.id, i.title, n.number, a.task_id,
+                m.seq, r.id, incoming.previous_report_id, m.created_at
+         FROM issue_reports r
+         LEFT JOIN report_revisions incoming ON incoming.report_id = r.id
+         LEFT JOIN report_revisions outgoing ON outgoing.previous_report_id = r.id
+         JOIN chat_messages m ON m.id = (
+             SELECT p.message_id FROM issue_report_publications p
+             JOIN chat_messages published ON published.id = p.message_id
+             WHERE p.report_id = r.id
+               AND p.message_id = COALESCE(incoming.message_id, outgoing.previous_message_id, p.message_id)
+             ORDER BY published.seq DESC LIMIT 1
+         )
+         LEFT JOIN report_artifacts f ON f.report_id = r.id
+         LEFT JOIN artifacts a ON a.id = f.artifact_id
+         LEFT JOIN issues i ON i.id = a.issue_id
+         LEFT JOIN issue_short_numbers n ON n.issue_id = i.id
+         WHERE r.issue_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM proposal_versions v WHERE v.report_id = r.id)
+           AND NOT EXISTS (
+               SELECT 1 FROM runner_operations
+               WHERE json_extract(operation, '$.action.kind') = 'ask_attention'
+                 AND json_extract(operation, '$.action.proposal.report_id') = r.id
+           )
+         ORDER BY f.rowid",
+    )?;
+    let mut rows = statement.query(params![issue, authored])?;
+    let mut members = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(11)?;
+        let member = match members.entry(id.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(RevisionMember {
+                seq: row.get(10)?,
+                previous: row.get(12)?,
+                version: IssueDeliveryReportVersion {
+                    report_id: id,
+                    message_id: row.get(0)?,
+                    created_at: row.get(13)?,
+                    text: row.get(1)?,
+                    artifacts: Vec::new(),
+                },
+            }),
+        };
+        if row.get_ref(2)?.data_type() != rusqlite::types::Type::Null {
+            member.version.artifacts.push(delivery_file(row)?);
+        }
+    }
+
+    Ok(members)
 }
 
 pub fn chat_artifacts(
@@ -462,6 +687,37 @@ mod tests {
     use crate::store::Store;
     use codex_app::Answer;
     use std::path::Path;
+
+    #[test]
+    fn report_text_parts_reassemble_multibyte_and_escaped_content() -> Result<()> {
+        let original = "\0雪".repeat(150_000);
+        let publication = json!({"message_id":"published","report_id":"report",
+            "text":original,"artifacts":[]});
+        let mut part = None;
+        let mut seen = String::new();
+        loop {
+            let result = split_report(publication.clone(), part, protocol::MAX_OWNER_READ_BYTES)?
+                .expect("part exists");
+            assert!(serde_json::to_vec(&result)?.len() <= protocol::MAX_OWNER_READ_BYTES);
+            seen.push_str(result["text"].as_str().unwrap());
+            let Some(cursor) = result["next_text_part"].as_str() else {
+                break;
+            };
+            let Some(ReportPartCursor {
+                publication: "published",
+                report_id: Some("report"),
+                part: ReportPart::Text(next),
+            }) = ReportPartCursor::parse(cursor)
+            else {
+                panic!("expected a valid text continuation");
+            };
+            assert_eq!(next, seen.len());
+            assert!(next < original.len() && original.is_char_boundary(next));
+            part = Some(ReportPart::Text(next));
+        }
+        assert_eq!(seen, original);
+        Ok(())
+    }
 
     #[test]
     fn direct_report_waits_for_its_original_without_blocking_chat() -> Result<()> {
