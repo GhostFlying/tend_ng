@@ -306,6 +306,10 @@ def exercise(fixture):
         f.reconcile(task)  # Runner exited and original ledger alone supplies replay.
         assert f.history(child)["changes"] == new_history
         assert f.title(child) == sample.CHILD_USER
+        f.settled_router(f.send(sample.RENAME_REQUEST))
+        change = f.read("router-rename.json")
+        assert change["actor"] == {"kind": "user"} and change["new_title"] == "发布说明定稿"
+        assert f.history(backlog)["changes"][0] == change
 
 
 def exercise_budget(f, *, full):

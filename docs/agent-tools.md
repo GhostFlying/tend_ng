@@ -10,6 +10,8 @@ Owner 的 `tend_waitfor` / `tend_subscribe` 也支持已协商的 Codebase `cq`�
 
 ## 调用接口
 
+主 Chat Router 按部署者的当次直接请求管理任意来源的 Issue。按 UUID 或编号调用 `tend_set_issue_state` 取消或重开，`tend_backlog_issue` 停放开放工作，`tend_rename_issue` 改名。`tend_manage_feishu_group` 可建群、绑定或停止同步，`tend_manage_telegram_topic` 可创建或停止 Topic 同步，`tend_reclaim_workspace` 向 Runner 提交回收请求。Server 用原消息、动作、Issue 和规范化参数关联操作回执，同一输入重试只办理一次。飞书待办转交和后台回报保留各自的授权范围。
+
 顶层调查 Owner 用 `tend_request_attention(after_report_id, report_review=true)` 登记该版报告的收件验收。Runner 在同一 Task 的同一报告上复用首次验收回执（含其原回复位置），其他问题沿各自的调用身份受理。修订版上报并登记新验收后，Owner 通过 `tend_withdraw_attention` 撤回过时的待答验收；其余问题继续等待。
 
 - **调用和身份。** 注入工具声明可执行的业务动作与参数。运行 Agent 的实例根据原生调用和持久化的执行关联确认角色及责任归属，Server 应用时校验实际来源及目标。用户 CLI 提供帮助和结构化输出。
@@ -83,7 +85,7 @@ Router 用户明确要求建立新 Issue 并拉群时，用 `tend_dispatch_issue
 
 `tend_propose_approval` 由支持该能力的 Server 开启。顶层 Issue Owner 可以引用具体的正式报告操作和 Markdown 原件登记待批准版本。修订以原 Attention ID 和下一个版本提交，不登记第二个等待义务。回执仍是 Runner 本地受理。 [结构化方案批准](plans/inline-proposal-approval.md#implemented-contract)
 
-`tend_rename_issue` 只接受新标题。原生回调关联到正在执行的已领取 Run 后，Runner 将当前 Issue 和原操作一起持久受理。已保存的同原生调用返回原回执，其他角色不能传入目标或操作者。回执不是 Server 已改名的证明。 [Issue 标题契约](task-lifecycle.md#issue-标题与改名历史)
+Owner 的 `tend_rename_issue` 只接受新标题。原生回调关联到正在执行的已领取 Run 后，Runner 将当前 Issue 和原操作一起持久受理。同一原生调用返回原回执，Server 对账后生效。 [Issue 标题契约](task-lifecycle.md#issue-标题与改名历史)
 
 ## Session 接续
 

@@ -40,6 +40,15 @@ pub(super) fn park_late_child(db: &Connection, issue: &str, task: &str) -> Resul
     Ok(())
 }
 
+fn saved_requirements(
+    requirements: &protocol::ModelRequirements,
+) -> serde_json::Result<Option<String>> {
+    requirements
+        .requested()
+        .then(|| serde_json::to_string(requirements))
+        .transpose()
+}
+
 fn original(
     db: &Connection,
     actor: &str,
@@ -98,19 +107,48 @@ fn state(db: &Connection, issue: &str, chat: Option<&str>) -> Result<Option<Stri
 }
 
 impl Store {
+    pub(crate) fn legacy_router_admission(
+        &self,
+        attempt: &str,
+        issue: &str,
+        action: &str,
+        requirements: &protocol::ModelRequirements,
+    ) -> Result<Option<String>> {
+        // Older Routers keyed receipts by "<attempt>:<call>". The range selects that
+        // prefix using the (actor, id) index for each earlier attempt of this input.
+        Ok(self
+            .db
+            .query_row(
+                "SELECT op.id FROM router_attempts current
+             JOIN router_attempts a ON a.seq=current.seq AND a.number<current.number
+             JOIN issue_admission_operations op ON op.actor='router'
+                AND op.id >= (a.id || ':') AND op.id < (a.id || ';')
+             WHERE current.id=?1 AND op.issue_id=?2 AND op.action=?3 AND op.requirements IS ?4
+             ORDER BY a.number, op.rowid LIMIT 1",
+                params![attempt, issue, action, saved_requirements(requirements)?],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn return_to_backlog(
         &mut self,
         issue: &str,
-        chat: Option<&str>,
+        router_chat: Option<&str>,
         operation: &str,
     ) -> Result<ResultState<Value>> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(state) = state(&tx, issue, chat)? else {
+        let scope = router_chat.filter(|chat| *chat != "main");
+        let Some(state) = state(&tx, issue, scope)? else {
             return Ok(ResultState::Missing);
         };
-        let actor = if chat.is_some() { "router" } else { "user" };
+        let actor = if router_chat.is_some() {
+            "router"
+        } else {
+            "user"
+        };
         if let Some(result) = original(&tx, actor, operation, issue, "backlog", None)? {
             return Ok(result);
         }
@@ -172,21 +210,23 @@ impl Store {
     pub fn start_issue(
         &mut self,
         issue: &str,
-        chat: Option<&str>,
+        router_chat: Option<&str>,
         operation: Option<&str>,
         requirements: &protocol::ModelRequirements,
     ) -> Result<ResultState<Value>> {
-        let requested = requirements
-            .requested()
-            .then(|| serde_json::to_string(requirements))
-            .transpose()?;
+        let requested = saved_requirements(requirements)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(state) = state(&tx, issue, chat)? else {
+        let scope = router_chat.filter(|chat| *chat != "main");
+        let Some(state) = state(&tx, issue, scope)? else {
             return Ok(ResultState::Missing);
         };
-        let actor = if chat.is_some() { "router" } else { "user" };
+        let actor = if router_chat.is_some() {
+            "router"
+        } else {
+            "user"
+        };
         if let Some(operation) = operation
             && let Some(result) =
                 original(&tx, actor, operation, issue, "start", requested.as_deref())?
@@ -250,7 +290,7 @@ impl Store {
                 work::read_dispatch,
             )?))
         } else {
-            let Some(detail) = work::start_first_recorded(&tx, issue, chat, requirements)? else {
+            let Some(detail) = work::start_first_recorded(&tx, issue, scope, requirements)? else {
                 return Ok(ResultState::Conflict);
             };
             detail

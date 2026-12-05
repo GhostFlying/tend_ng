@@ -201,6 +201,7 @@ def exercise(args, root):
             assert (owner["pid"], owner["thread"], owner["turn"]) == (
                 delegated["pid"], delegated["thread"], delegated["turn"])
             assert [item["id"] for item in delegated["candidates"]["candidates"]] == ["hot-first"]
+            assert (delegated["candidates"]["host_id"], delegated["candidates"]["runner_id"]) == ("hot-host", "hot")
             assert delegated["child"]["admission"]["agent"] == delegated["candidates"]["candidates"][0]
             assert [a["id"] for a in delegated["ark_candidates"]["candidates"]] == ["ark"]
             ark_child = read("work-ark-child")
@@ -227,6 +228,10 @@ def exercise(args, root):
                 **edited, "enabled": True}
             top = read("route-hot-top")
             assert [item["agent"]["id"] for item in top["candidates"]["candidates"]] == ["hot-second"]
+            [router_candidate] = top["candidates"]["candidates"]
+            [http_candidate] = cli("agent", "candidates", "hot-work")["candidates"]
+            for candidate in (router_candidate, http_candidate):
+                assert (candidate["host_id"], candidate["runner_id"]) == ("hot-host", "hot")
             top_run = read("work-hot-top")["assignment"]
             assert top_run["placement"]["agent"]["revision"] == top["candidates"]["candidates"][0]["agent"]["revision"]
             assert top_run["placement"]["agent"]["model"] == "fixture-second"

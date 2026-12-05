@@ -400,6 +400,10 @@ impl Store {
             .transpose()
     }
 
+    pub fn main_user_request(&self, attempt: &str, call: &ToolCall) -> Result<Option<String>> {
+        verified_main_user_request(&self.db, attempt, call)
+    }
+
     pub fn router_chat(&self, attempt: &str, call: &ToolCall) -> Result<Option<String>> {
         Ok(self
             .db
@@ -422,6 +426,24 @@ impl Store {
             .map(|id| receipt(&self.db, &id?))
             .collect()
     }
+}
+
+pub(super) fn verified_main_user_request(
+    db: &Connection,
+    attempt: &str,
+    call: &ToolCall,
+) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT m.id FROM router_attempts a JOIN router_inputs i ON i.seq=a.seq
+         JOIN chat_messages m ON m.seq=i.message_seq WHERE a.id=? AND a.thread_id=? AND a.turn_id=?
+         AND i.outcome IS NULL AND i.is_request AND i.chat_id='main' AND m.chat_id='main'
+         AND NOT EXISTS(SELECT 1 FROM legacy_chat_handoffs WHERE message_id=m.id)
+         AND NOT EXISTS(SELECT 1 FROM feishu_todo_deliveries WHERE message_id=m.id)",
+            params![attempt, call.thread_id, call.turn_id],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 pub(super) fn start_first_recorded(

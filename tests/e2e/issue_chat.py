@@ -108,6 +108,7 @@ def main():
             with (root / "runner.stderr").open("w") as stderr:
                 runner = subprocess.Popen(runner_command, env=env, stderr=stderr)
                 try:
+                    wait_for(lambda: cli("runner", "list"), bool)
                     original = cli("chat", "send", "main", REQUEST)["message_id"]
                     messages = wait_for(lambda: cli("chat", "read", "main")["messages"],
                                         lambda rows: any(m.get("reply_to") == original and m.get("issue_ids")

@@ -8,6 +8,7 @@ import uuid
 
 RENAME = "tend_rename_issue"
 RECORD = "为稍后准备发布说明留下记录。"
+RENAME_REQUEST = "把刚才记录的发布说明 Issue 改名为「发布说明定稿」。"
 ROOT = "协调一份示例仓库的使用说明。"
 ROOT_ORIGINAL = "整理示例仓库说明"
 ROOT_RENAMED = "协调安装说明并核对首次运行"
@@ -75,7 +76,7 @@ def call(name, arguments, *, call_id=None, success=True, on_steer=None):
 
 
 def serve_router():
-    assert RENAME not in tools
+    assert set(tools[RENAME]["inputSchema"]["required"]) == {"issue_id", "title"}
     if text == RECORD:
         original = "稍后撰写发布说明"
         receipt = call("tend_record_issue", {"title": original, "objective": RECORD})
@@ -84,12 +85,18 @@ def serve_router():
         replay = call("tend_read_dispatch", {"operation_id": receipt["operation_id"]})
         assert replay["title"] == original, replay
         save("recorded-replayed.json", replay)
+    elif text == RENAME_REQUEST:
+        issue = json.loads((root / "recorded.json").read_text())
+        args = {"issue_id": f"#{issue['short_number']}", "title": "发布说明定稿"}
+        change = call(RENAME, args)
+        assert call(RENAME, {**args, "issue_id": issue["issue_id"]}) == change
+        save("router-rename.json", change)
     elif text == ROOT:
         receipt = call("tend_dispatch_issue", {
             "title": ROOT_ORIGINAL, "objective": ROOT, "repo_ids": ["example"],
         })
         save("root-dispatch.json", receipt)
-        call(RENAME, {"title": "Router cannot rename"}, success=False)
+        call(RENAME, {"title": "Missing Issue target"}, success=False)
         wait("read-root-receipt")
         replay = call("tend_read_dispatch", {"operation_id": receipt["operation_id"]})
         assert replay["title"] == ROOT_ORIGINAL, replay

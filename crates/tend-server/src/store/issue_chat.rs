@@ -753,8 +753,10 @@ impl Store {
              JOIN chat_messages user ON user.seq = input.message_seq
              JOIN issues i ON i.id = ?4 JOIN chat_messages origin ON origin.seq = i.source_seq
              WHERE r.id = ?1 AND r.thread_id = ?2 AND r.turn_id = ?3 AND input.outcome IS NULL
-               AND input.is_request AND origin.chat_id = input.chat_id
-               AND NOT EXISTS(SELECT 1 FROM legacy_chat_handoffs h WHERE h.message_id=user.id)",
+               AND input.is_request AND user.chat_id = input.chat_id
+               AND (input.chat_id = 'main' OR origin.chat_id = input.chat_id)
+               AND NOT EXISTS(SELECT 1 FROM legacy_chat_handoffs h WHERE h.message_id=user.id)
+               AND NOT EXISTS(SELECT 1 FROM feishu_todo_deliveries d WHERE d.message_id=user.id)",
             params![attempt, call.thread_id, call.turn_id, issue],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;

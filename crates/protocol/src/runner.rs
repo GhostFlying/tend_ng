@@ -138,6 +138,8 @@ impl AgentQuery {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AgentCandidate {
     pub runner_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_id: String,
     pub available: bool,
     pub agent: AgentProfile,
 }

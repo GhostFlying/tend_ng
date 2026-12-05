@@ -14,6 +14,7 @@ use std::{
 
 pub(crate) const MAX_ATTEMPTS: i64 = 2;
 mod config_view;
+mod issue_controls;
 pub mod launcher;
 mod session;
 use session::{MainSession, RouterApp};
@@ -51,7 +52,7 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     include_str!("../../../docs/roles/defense-review.md"),
     " ",
     "When observation is needed, let one responsible Agent observe and share the exact SHA and result along the ownership chain. Do not duplicate checks or hold this turn open for an existing child event. ",
-    "For a new Issue, write a recognizable title naming the actual work and expected result. Avoid generic titles like Investigate an issue or Handle the request. Existing Issue titles are not yours to edit. ",
+    "For a new Issue, write a recognizable title naming the actual work and expected result. Avoid generic titles like Investigate an issue or Handle the request. Use tend_rename_issue when the user asks to rename an existing Issue. ",
     "Preserve the user's original goal, named targets, explicit limits, and stopping point in the dispatch objective. Add only the context needed to carry out that work. ",
     "Do not add operational restrictions the user did not specify. State an implicit stopping point as the requested outcome, not as new prohibitions on out-of-scope actions. ",
     "Leave repository-specific steps needed to preserve dependencies (such as rebase, stack, or dependency updates) to the Work Agent's judgment and execution within scope. ",
@@ -85,7 +86,7 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     "using its operation_id and report its actual status. Do not repeat a committed direct dispatch. ",
     "Create a dispatch only for a distinct goal that still needs one. ",
     "Use tend_relay_issue_message to deliver the current user message to a related existing Issue when its Owner needs to act. ",
-    "Use tend_list_issues to locate recent related work in this Chat and tend_read_issue to check current work facts before answering a follow-up. ",
+    "Use tend_list_issues to locate related work and tend_read_issue to check current work facts before answering a follow-up. ",
     "If the remaining work is unclear, explain what Tend has already saved or ask a focused question. ",
     "A Tend Issue report is a background fact, not a fresh user request or authorization to implement. Reply to the original topic, ",
     "summarize the actual result, and mention any supplied delivery files. Tend attaches those files to your final answer. ",
@@ -150,7 +151,7 @@ fn relay_tool() -> Value {
     json!({
         "type": "function",
         "name": "tend_relay_issue_message",
-        "description": "Queue the current user message, with its original text and source identity, for the Owner of an existing Issue from this Chat. Supply the Issue UUID or displayed short number (#N or N).",
+        "description": "Queue the current user message, with its original text and source identity, for the Owner of an existing Issue. Supply the Issue UUID or displayed short number (#N or N).",
         "inputSchema": {
             "type": "object",
             "properties": {"issue_id": {"type": "string"}},
@@ -317,13 +318,13 @@ fn router_tools(chat: &str) -> Vec<Value> {
         ),
         json!({
             "type": "function", "name": "tend_start_issue",
-            "description": "Start a recorded or parked Issue from this Chat using its saved scope. Supply the Issue UUID or displayed short number (#N or N).",
+            "description": "Start a recorded or parked Issue using its saved scope. Supply the Issue UUID or displayed short number (#N or N).",
             "inputSchema": {"type":"object","properties":{"issue_id":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":"string"}},
                            "required":["issue_id"],"additionalProperties":false}
         }),
         json!({
             "type": "function", "name": "tend_backlog_issue",
-            "description": "Return a started open Issue in this Chat to backlog, stopping work on its subtree without cancelling the Issue or deleting history. Supply the Issue UUID or displayed short number (#N or N).",
+            "description": "Return a started open Issue to backlog, stopping work on its subtree without cancelling the Issue or deleting history. Supply the Issue UUID or displayed short number (#N or N).",
             "inputSchema": {"type":"object","properties":{"issue_id":{"type":"string"}},
                            "required":["issue_id"],"additionalProperties":false}
         }),
@@ -343,12 +344,12 @@ fn router_tools(chat: &str) -> Vec<Value> {
         }),
         json!({
             "type":"function", "name":"tend_list_issues",
-            "description":"List the latest Issue and PR statuses, including each Issue short number, for this Chat.",
-            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+            "description":"List Issue and PR statuses with short numbers. Main Chat sees all Issue origins. Pass next_before as before to read the next page.",
+            "inputSchema":{"type":"object","properties":{"before":{"type":"string"}},"additionalProperties":false}
         }),
         json!({
             "type":"function", "name":"tend_read_issue",
-            "description":"Read an Issue from this Chat, including its latest Task, actual execution, and published delivery files. Supply the Issue UUID or displayed short number (#N or N).",
+            "description":"Read an Issue, including its latest Task, actual execution, delivery files, linked channels and schedules. Supply the Issue UUID or displayed short number (#N or N).",
             "inputSchema":{"type":"object","properties":{"issue_id":{"type":"string"}},
                            "required":["issue_id"],"additionalProperties":false}
         }),
@@ -361,7 +362,7 @@ fn router_tools(chat: &str) -> Vec<Value> {
         }),
         json!({
             "type":"function", "name":"tend_agent_candidates",
-            "description":"With a category ID from this input's decision context, read eligible Owner configurations for the requirements. With no arguments, inspect live top-level categories only for deployment changes, availability, or a named configuration; do not use it to replace this input's selection snapshot.",
+            "description":"With a category ID from this input's decision context, read eligible Owner configurations with stable host_id and generation-specific runner_id. With no arguments, inspect live top-level categories only for deployment changes, availability, or a named configuration; do not use it to replace this input's selection snapshot.",
             "inputSchema":{"type":"object","properties":{
                 "category":{"type":"string","description":"A category ID from this input's category decision context; supply it only to check availability or a named configuration."},
                 "agent_id":{"type":"string"},
@@ -373,6 +374,7 @@ fn router_tools(chat: &str) -> Vec<Value> {
         }),
     ];
     if chat == "main" {
+        tools.extend(issue_controls::tools());
         tools.push(json!({
             "type":"function","name":"tend_correct_dispatch_capabilities",
             "description":"Correct only the capability list of an unsent original Main Chat dispatch. Read the Issue and preserve its objective and every explicit user requirement. Supply the observed Task and exact previous list.",
@@ -971,12 +973,28 @@ impl TurnHandler for DispatchHandler<'_> {
                     body,
                 })
             }
+            "tend_set_issue_state"
+            | "tend_rename_issue"
+            | "tend_manage_feishu_group"
+            | "tend_manage_telegram_topic"
+            | "tend_reclaim_workspace" => issue_controls::manage(self.store, self.attempt_id, call),
             "tend_list_issues" | "tend_read_issue" | "tend_start_issue" | "tend_backlog_issue" => {
                 let Some(chat) = self.store.router_chat(self.attempt_id, &call)? else {
                     return Ok(tool_error("Cannot verify the current Chat"));
                 };
+                let scope = (chat != "main").then_some(chat.as_str());
                 if call.tool == "tend_list_issues" {
-                    let page = self.store.issue_board(Some(&chat), None, false)?;
+                    let before = if let Some(value) = call.arguments.get("before") {
+                        let Some(cursor) =
+                            value.as_str().and_then(protocol::IssueBoardCursor::decode)
+                        else {
+                            return Ok(tool_error("Invalid Issue board cursor"));
+                        };
+                        Some(cursor)
+                    } else {
+                        None
+                    };
+                    let page = self.store.issue_board(scope, before.as_ref(), false)?;
                     return Ok(ToolOutput {
                         success: true,
                         body: serde_json::to_value(page)?,
@@ -984,26 +1002,49 @@ impl TurnHandler for DispatchHandler<'_> {
                 }
                 let reference = call.arguments["issue_id"].as_str().unwrap_or_default();
                 let Some(id) = self.store.resolve_issue(reference)? else {
-                    return Ok(tool_error(if call.tool == "tend_start_issue" {
-                        "No startable recorded Issue with that ID belongs to this Chat"
-                    } else {
-                        "That Issue is not in this Chat"
-                    }));
+                    return Ok(tool_error("Issue not found"));
                 };
                 if matches!(
                     call.tool.as_str(),
                     "tend_start_issue" | "tend_backlog_issue"
                 ) {
-                    let operation = format!("{}:{}", self.attempt_id, call.call_id);
-                    let result = if call.tool == "tend_start_issue" {
-                        let Ok(requirements) = serde_json::from_value::<protocol::ModelRequirements>(
+                    let start = call.tool == "tend_start_issue";
+                    let requirements = if start {
+                        match serde_json::from_value::<protocol::ModelRequirements>(
                             call.arguments.clone(),
-                        ) else {
-                            return Ok(tool_error("Invalid model or reasoning_effort requirement"));
-                        };
-                        if !requirements.valid() {
-                            return Ok(tool_error("Invalid model or reasoning_effort requirement"));
+                        ) {
+                            Ok(requirements) if requirements.valid() => requirements,
+                            _ => {
+                                return Ok(tool_error(
+                                    "Invalid model or reasoning_effort requirement",
+                                ));
+                            }
                         }
+                    } else {
+                        Default::default()
+                    };
+                    let operation = if chat == "main" {
+                        let Some(source) = self.store.main_user_request(self.attempt_id, &call)?
+                        else {
+                            return Ok(tool_error(
+                                "Issue admission requires a direct user request in Main Chat",
+                            ));
+                        };
+                        let action = if start { "start" } else { "backlog" };
+                        self.store
+                            .legacy_router_admission(self.attempt_id, &id, action, &requirements)?
+                            .unwrap_or_else(|| {
+                                issue_controls::operation_id(
+                                    &source,
+                                    &call.tool,
+                                    &id,
+                                    json!(requirements),
+                                )
+                            })
+                    } else {
+                        format!("{}:{}", self.attempt_id, call.call_id)
+                    };
+                    let result = if start {
                         match self.store.start_issue(
                             &id,
                             Some(&chat),
@@ -1022,23 +1063,24 @@ impl TurnHandler for DispatchHandler<'_> {
                             success: true,
                             body,
                         },
-                        ResultState::Missing => tool_error("That Issue is not in this Chat"),
+                        ResultState::Missing => tool_error("Issue not found"),
                         ResultState::Conflict => tool_error(
                             "Issue admission conflicts with its current state or pending stops",
                         ),
                     });
                 }
                 match self.store.issue(&id)? {
-                    Some(issue) if issue.chat_id() == chat => {
+                    Some(issue) if scope.is_none_or(|origin| issue.chat_id() == origin) => {
                         let mut body = serde_json::to_value(issue)?;
-                        self.store.include_issue_group(&id, &mut body)?;
+                        body["feishu_group"] = self.store.issue_group_view(&id)?;
+                        self.store.include_telegram_topic(&id, &mut body)?;
                         body["schedules"] = json!(self.store.schedules(Some(&id))?);
                         Ok(ToolOutput {
                             success: true,
                             body,
                         })
                     }
-                    _ => Ok(tool_error("That Issue is not in this Chat")),
+                    _ => Ok(tool_error("Issue not found")),
                 }
             }
             "tend_correct_dispatch_capabilities" => {
