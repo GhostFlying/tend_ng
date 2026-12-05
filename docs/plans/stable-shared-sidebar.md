@@ -47,6 +47,12 @@ mobile. Do not change APIs, storage, routing or deployment behavior.
   dismissal and focus return, and navigation to an Issue from the popover.
   Keep requests on local fixtures and save built-app screenshots and absolute
   coordinates outside the repo for delivery.
+- Verify that each fully rendered route exposes exactly one visible notification
+  control at every tested width, with only the shared phone control visible on
+  phones. Verify that loading an older page appends to the open popover without
+  removing the newest activity. In isolated builds, restore duplicate mobile
+  controls and replace rather than append activities to make sure each
+  assertion detects the corresponding regression.
 - Run Web typecheck, lint, format check, unit tests and build. Serve the built
   app, run the Chromium comparison, inspect screenshots, and stop at a pull
   request with passing PR checks. Do not merge or deploy.

@@ -133,10 +133,21 @@ try {
       page.locator(
         `${mobile ? ".phone-nav" : ".sidebar nav"} a[href="${href}"]`,
       );
+    async function expectOneNotificationTrigger(route) {
+      const visibleTriggers = page
+        .getByRole("button", { name: "通知", exact: true })
+        .filter({ visible: true });
+      assert.equal(
+        await visibleTriggers.count(),
+        1,
+        `${route} shows exactly one notification control at ${width}`,
+      );
+    }
     async function openMain() {
       await page.locator(".app.connected .lane.chat").waitFor();
       await page.waitForURL(base + "/");
       await online.waitFor({ state: "attached" });
+      await expectOneNotificationTrigger("Chat");
     }
     async function openFeishu() {
       await page.waitForURL(base + "/feishu-suggestions");
@@ -147,6 +158,7 @@ try {
         await page.locator(".fs-detail").waitFor();
       }
       await online.waitFor({ state: "attached" });
+      await expectOneNotificationTrigger("Feishu");
     }
     async function capture(label, withScreenshot = true) {
       const snapshot = await page.evaluate(() => {
@@ -444,6 +456,14 @@ try {
       await next.click();
       const older = panel.getByRole("link", { name: "#328 准备验收" });
       await older.waitFor();
+      assert.deepEqual(
+        await panel
+          .locator(".activity > a")
+          .filter({ visible: true })
+          .allTextContents(),
+        ["#329 校验签名", "#328 准备验收"],
+        `loading older notifications keeps the newest activity first at ${width}`,
+      );
       await panel.getByText("执行完成", { exact: true }).waitFor();
       await next.waitFor({ state: "hidden" });
       await capture("feishu-notifications");
@@ -552,6 +572,11 @@ try {
         feishu.notifications.phone,
         true,
         "phone notification remains",
+      );
+      assert.equal(
+        feishu.notifications.intro,
+        false,
+        "desktop notification stays hidden on phones",
       );
       await expectNotificationPopover(
         page.locator('.phone-nav button[aria-label="通知"]'),
