@@ -37,6 +37,16 @@ mobile. Do not change APIs, storage, routing or deployment behavior.
 - Check the notification entry is visible on both routes at each breakpoint,
   open its popover, verify the activity link, and keep the scan menu and
   list/detail flow usable.
+- At 1440px and 900px, start with a fresh browser context on each route. In
+  the Chat-first run, hold the built Feishu stylesheet request and measure the
+  rail both before the stylesheet arrives and after the Feishu content renders.
+  Keep both route changes in the same document and compare the sidebar, brand,
+  connection indicator, and navigation coordinates. Resize a live tab across
+  the collapse breakpoint and back to cover the existing responsive behavior.
+- Exercise the Feishu notification content with paginated activities, keyboard
+  dismissal and focus return, and navigation to an Issue from the popover.
+  Keep requests on local fixtures and save built-app screenshots and absolute
+  coordinates outside the repo for delivery.
 - Run Web typecheck, lint, format check, unit tests and build. Serve the built
   app, run the Chromium comparison, inspect screenshots, and stop at a pull
   request with passing PR checks. Do not merge or deploy.
