@@ -3,8 +3,9 @@ use crate::{
     store::{Store, run::LocalRun},
 };
 use anyhow::{Result, ensure};
+use codex_app::ToolOutput;
 use protocol::{IssueInputCause, OwnerHistorySnapshot, OwnerMessageHistory, owner_history_path};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     fs::{self, DirBuilder, OpenOptions},
@@ -151,32 +152,9 @@ impl Server {
         query: &[(&str, &str)],
         timeout: Duration,
     ) -> Option<T> {
-        fn decode<T: DeserializeOwned>(response: ureq::Response) -> Result<T> {
-            // A normal original fits the user request limit plus JSON metadata.
-            // Limit the independent read as well as the inline prompt.
-            const READ_LIMIT: u64 = protocol::MAX_OWNER_READ_BYTES as u64;
-            let mut bytes = Vec::new();
-            response
-                .into_reader()
-                .take(READ_LIMIT + 1)
-                .read_to_end(&mut bytes)?;
-            ensure!(
-                bytes.len() as u64 <= READ_LIMIT,
-                "Owner input read exceeds response limit"
-            );
-            Ok(serde_json::from_slice(&bytes)?)
-        }
-
-        let mut request = self
-            .http
-            .get(&format!("{}{path}", self.base))
-            .timeout(timeout)
-            .set("Authorization", &self.auth);
-        for (key, value) in query {
-            request = request.query(key, value);
-        }
+        let request = self.read_request(path, query, timeout);
         match request.call() {
-            Ok(response) => match decode(response) {
+            Ok(response) => match decode_read(response) {
                 Ok(value) => Some(value),
                 Err(error) => {
                     eprintln!("Cannot decode delivered Owner history: {error:#}");
@@ -192,6 +170,101 @@ impl Server {
             }
         }
     }
+
+    pub(crate) fn read_issue(&self, placement: &protocol::Placement, args: Value) -> ToolOutput {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Read {
+            issue_id: String,
+            section: Option<String>,
+            before: Option<i64>,
+            limit: Option<usize>,
+        }
+        let fail = |message: &str| ToolOutput {
+            success: false,
+            body: json!({"error":message}),
+        };
+        let Ok(args) = serde_json::from_value::<Read>(args) else {
+            return fail("Supply the Issue UUID or #number and a supported read section");
+        };
+        let mut query = vec![("issue_id", args.issue_id.as_str())];
+        if let Some(section) = args.section.as_deref() {
+            query.push(("section", section));
+        }
+        let before = args.before.map(|n| n.to_string());
+        if let Some(before) = before.as_deref() {
+            query.push(("before", before));
+        }
+        let limit = args.limit.map(|n| n.to_string());
+        if let Some(limit) = limit.as_deref() {
+            query.push(("limit", limit));
+        }
+        let path = format!(
+            "/api/v1/runners/{}/issue-read/{}",
+            placement.runner_id, placement.assignment_id
+        );
+        match self
+            .read_request(&path, &query, Duration::from_secs(5))
+            .call()
+        {
+            Ok(response) => match decode_read(response) {
+                Ok(body) => ToolOutput {
+                    success: true,
+                    body,
+                },
+                Err(error) => {
+                    eprintln!("Cannot decode Runner Issue read: {error:#}");
+                    fail(
+                        "Could not read this Issue response. For discussion or reports, retry with a smaller limit.",
+                    )
+                }
+            },
+            Err(ureq::Error::Status(status, response)) => {
+                let body = decode_read::<Value>(response).ok();
+                fail(
+                    body.as_ref()
+                        .and_then(|b| b["error"].as_str())
+                        .unwrap_or_else(|| {
+                            if status == 404 {
+                                "Issue read unavailable on this Server"
+                            } else {
+                                "Server could not complete the read-only Issue request"
+                            }
+                        }),
+                )
+            }
+            Err(error) => {
+                eprintln!("Cannot reach Server for Runner Issue read: {error:#}");
+                fail("Issue read unavailable while the Runner cannot reach Tend Server")
+            }
+        }
+    }
+
+    fn read_request(&self, path: &str, query: &[(&str, &str)], timeout: Duration) -> ureq::Request {
+        let mut request = self
+            .http
+            .get(&format!("{}{path}", self.base))
+            .timeout(timeout)
+            .set("Authorization", &self.auth);
+        for (key, value) in query {
+            request = request.query(key, value);
+        }
+        request
+    }
+}
+
+fn decode_read<T: DeserializeOwned>(response: ureq::Response) -> Result<T> {
+    const READ_LIMIT: u64 = protocol::MAX_OWNER_READ_BYTES as u64;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(READ_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= READ_LIMIT,
+        "Runner read exceeds response limit"
+    );
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[derive(Clone)]

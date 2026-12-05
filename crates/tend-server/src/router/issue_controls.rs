@@ -36,8 +36,8 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "tend_manage_telegram_topic",
-            "Create or stop Telegram topic sync for an Issue.",
-            json!({"issue_id":issue,"action":{"type":"string","enum":["create","stop"]}}),
+            "Create or check a dedicated Telegram topic for an existing Issue without starting work, or manage sync. Use create_dedicated for a dedicated topic only, status to read the confirmed topic_url, create to create or resume sync, and stop to stop sync.",
+            json!({"issue_id":issue,"action":{"type":"string","enum":["create_dedicated","status","create","stop"]}}),
             &["issue_id", "action"],
         ),
         tool(
@@ -123,11 +123,25 @@ pub(super) fn manage(store: &mut Store, attempt: &str, call: ToolCall) -> Result
             (id, body)
         }
         "tend_manage_telegram_topic" => {
-            let Some(action @ ("create" | "stop")) = args["action"].as_str() else {
-                return Ok(tool_error("Provide create or stop for the Telegram topic"));
+            let Some(action @ ("create_dedicated" | "status" | "create" | "stop")) =
+                args["action"].as_str()
+            else {
+                return Ok(tool_error(
+                    "Provide create_dedicated, status, create or stop for the Telegram topic",
+                ));
             };
+            if action == "status" {
+                return Ok(match store.issue_telegram_topic(&issue)? {
+                    Some(body) => ToolOutput { success: true, body },
+                    None => tool_error("Issue not found"),
+                });
+            }
             let id = operation(json!(action));
-            let body = store.change_telegram_topic(&issue, &id, action)?;
+            let body = if action == "create_dedicated" {
+                store.create_dedicated_telegram_topic(&issue, &id)?
+            } else {
+                store.change_telegram_topic(&issue, &id, action)?
+            };
             (id, body)
         }
         "tend_reclaim_workspace" => {

@@ -99,7 +99,29 @@ impl Store {
 }
 
 fn scope(db: &Connection, runner: &str, assignment: &str) -> Result<Option<(String, String)>> {
-    let addressed: Option<(String, String, String)> = db
+    let Some((issue, task, contract)) = current_assignment(db, runner, assignment)? else {
+        return Ok(None);
+    };
+    let contract: TaskAssignment = serde_json::from_str(&contract)?;
+    Ok(contract.uses_owner_input().then_some((issue, task)))
+}
+
+impl Store {
+    pub(crate) fn has_current_read_assignment(
+        &self,
+        runner: &str,
+        assignment: &str,
+    ) -> Result<bool> {
+        Ok(current_assignment(&self.db, runner, assignment)?.is_some())
+    }
+}
+
+fn current_assignment(
+    db: &Connection,
+    runner: &str,
+    assignment: &str,
+) -> Result<Option<(String, String, String)>> {
+    Ok(db
         .query_row(
             "SELECT t.issue_id, t.id, a.contract FROM runner_assignments a
          JOIN tasks t ON t.id=a.task_id AND t.current_assignment=a.id
@@ -110,10 +132,5 @@ fn scope(db: &Connection, runner: &str, assignment: &str) -> Result<Option<(Stri
             params![assignment, runner],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional()?;
-    let Some((issue, task, contract)) = addressed else {
-        return Ok(None);
-    };
-    let contract: TaskAssignment = serde_json::from_str(&contract)?;
-    Ok(contract.uses_owner_input().then_some((issue, task)))
+        .optional()?)
 }

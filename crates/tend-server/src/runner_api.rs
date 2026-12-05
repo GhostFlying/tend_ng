@@ -24,6 +24,7 @@ pub struct Endpoint {
     task: Option<String>,
     retention: bool,
     owner_history: Option<(String, Option<String>)>,
+    issue_read: Option<String>,
     group_source: Option<(String, String, i64, usize)>,
 }
 
@@ -36,6 +37,7 @@ impl Endpoint {
                 task: None,
                 retention: false,
                 owner_history: None,
+                issue_read: None,
                 group_source: None,
             });
         }
@@ -48,6 +50,7 @@ impl Endpoint {
                 task: None,
                 retention: true,
                 owner_history: None,
+                issue_read: None,
                 group_source: None,
             });
         }
@@ -69,6 +72,7 @@ impl Endpoint {
                     task: None,
                     retention: false,
                     owner_history: None,
+                    issue_read: None,
                     group_source: Some((assignment.to_owned(), source.to_owned(), before, offset)),
                 });
         }
@@ -82,9 +86,20 @@ impl Endpoint {
                     task: None,
                     retention: false,
                     owner_history: Some((assignment.to_owned(), input.map(str::to_owned))),
+                    issue_read: None,
                     group_source: None,
                 },
             );
+        }
+        if let Some((runner, assignment)) = path.split_once("/issue-read/") {
+            return (valid_id(runner) && valid_id(assignment)).then(|| Self {
+                runner: runner.to_owned(),
+                task: None,
+                retention: false,
+                owner_history: None,
+                issue_read: Some(assignment.to_owned()),
+                group_source: None,
+            });
         }
         let (runner, task) = path.split_once("/reconcile/")?;
         (valid_id(runner) && valid_id(task)).then(|| Self {
@@ -92,6 +107,7 @@ impl Endpoint {
             task: Some(task.to_owned()),
             retention: false,
             owner_history: None,
+            issue_read: None,
             group_source: None,
         })
     }
@@ -150,6 +166,9 @@ fn handle(
     group_gateway: Option<&crate::feishu::group_intake::Gateway>,
 ) -> Result<(u16, Value)> {
     let runner_id = &endpoint.runner;
+    if let Some(assignment) = &endpoint.issue_read {
+        return read_issue(store, request, runner_id, assignment);
+    }
     if let Some((assignment, source, before, offset)) = &endpoint.group_source {
         if request.method() != &Method::Get {
             return Ok(api_error(405, "method not allowed"));
@@ -285,4 +304,75 @@ fn handle(
             ),
         },
     )
+}
+
+fn read_issue(
+    store: &Store,
+    request: &Request,
+    runner: &str,
+    assignment: &str,
+) -> Result<(u16, Value)> {
+    if request.method() != &Method::Get {
+        return Ok(api_error(405, "method not allowed"));
+    }
+    if !store.has_current_read_assignment(runner, assignment)? {
+        return Ok(api_error(
+            409,
+            "Runner assignment is not current and accepted; retry after sync acknowledges the assignment",
+        ));
+    }
+    let mut reference = None;
+    let mut section = None;
+    let mut before = None;
+    let mut limit = None;
+    for (key, value) in url::form_urlencoded::parse(request.query().as_bytes()) {
+        match key.as_ref() {
+            "issue_id" if reference.is_none() => reference = Some(value),
+            "section" if section.is_none() => section = Some(value),
+            "before" if before.is_none() => before = Some(value),
+            "limit" if limit.is_none() => limit = Some(value),
+            _ => return Ok(api_error(400, "invalid Issue read parameters")),
+        }
+    }
+    let Some(reference) = reference else {
+        return Ok(api_error(400, "provide an Issue ID or number"));
+    };
+    let Some(issue) = store.resolve_issue(reference.trim())? else {
+        return Ok(api_error(404, "Issue not found"));
+    };
+    let section = section.as_deref().unwrap_or("details");
+    let Some(before) = before.as_deref().map_or(Some(i64::MAX), |n| {
+        n.parse::<i64>()
+            .ok()
+            .filter(|n| *n > 0 && section != "details")
+    }) else {
+        return Ok(api_error(400, "invalid Issue read cursor"));
+    };
+    let Some(limit) = limit.as_deref().map_or(Some(10), |n| {
+        n.parse::<usize>()
+            .ok()
+            .filter(|n| (1..=10).contains(n) && section != "details")
+    }) else {
+        return Ok(api_error(400, "invalid Issue read page size"));
+    };
+    let result = match section {
+        "details" => store
+            .issue(&issue)?
+            .map(|detail| {
+                let mut value = serde_json::to_value(detail)?;
+                store.include_telegram_topic(&issue, &mut value)?;
+                Ok::<_, anyhow::Error>(value)
+            })
+            .transpose()?,
+        "discussion" => store
+            .read_issue_messages(&issue, before, limit)?
+            .map(serde_json::to_value)
+            .transpose()?,
+        "reports" => store.authored_issue_reports(&issue, before, limit)?,
+        _ => return Ok(api_error(400, "invalid Issue read section")),
+    };
+    Ok(match result {
+        Some(body) => (200, body),
+        None => api_error(404, "Issue not found"),
+    })
 }

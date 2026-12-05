@@ -392,11 +392,61 @@ struct RevisionMember {
 }
 
 pub(super) fn delivery_reports(db: &Connection, issue: &str) -> Result<Vec<IssueDeliveryReport>> {
+    Ok(delivery_report_rows(db, issue, false)?
+        .into_iter()
+        .map(|(_, report)| report)
+        .collect())
+}
+
+impl super::Store {
+    pub(crate) fn authored_issue_reports(
+        &self,
+        issue: &str,
+        before: i64,
+        limit: usize,
+    ) -> Result<Option<Value>> {
+        let tx = self.db.unchecked_transaction()?;
+        let Some(short_number) = tx
+            .query_row(
+                "SELECT number FROM issue_short_numbers WHERE issue_id=?",
+                [issue],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut rows: Vec<_> = delivery_report_rows(&tx, issue, true)?
+            .into_iter()
+            .rev()
+            .filter(|(seq, _)| *seq < before)
+            .take(limit + 1)
+            .collect();
+        let next_before = if rows.len() > limit {
+            rows.pop();
+            rows.last().map(|(seq, _)| *seq)
+        } else {
+            None
+        };
+        let reports: Vec<_> = rows.into_iter().map(|(_, report)| report).collect();
+        tx.commit()?;
+        Ok(Some(
+            json!({"issue_id":issue,"short_number":short_number,"reports":reports,
+            "next_before":next_before}),
+        ))
+    }
+}
+
+fn delivery_report_rows(
+    db: &Connection,
+    issue: &str,
+    authored: bool,
+) -> Result<Vec<(i64, IssueDeliveryReport)>> {
     let mut reports = legacy_reports(db, issue)?;
     // Exact publications do not need attachments or an edge. Use the pinned
     // messages for revision members and the latest exact message otherwise.
     let mut statement = db.prepare(
-        "SELECT m.id, m.text, a.id, a.name, a.bytes, a.available, i.id, i.title, n.number, a.task_id,
+        "SELECT m.id, CASE WHEN ?2 THEN r.summary ELSE m.text END, a.id, a.name, a.bytes, a.available, i.id, i.title, n.number, a.task_id,
                 m.seq, r.id, incoming.previous_report_id, m.created_at
          FROM issue_reports r
          LEFT JOIN report_revisions incoming ON incoming.report_id = r.id
@@ -421,7 +471,7 @@ pub(super) fn delivery_reports(db: &Connection, issue: &str) -> Result<Vec<Issue
            )
          ORDER BY f.rowid",
     )?;
-    let mut rows = statement.query([issue])?;
+    let mut rows = statement.query(params![issue, authored])?;
     let mut members = HashMap::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(11)?;
@@ -477,7 +527,7 @@ pub(super) fn delivery_reports(db: &Connection, issue: &str) -> Result<Vec<Issue
         ));
     }
     reports.sort_unstable_by_key(|(seq, _)| *seq);
-    Ok(reports.into_iter().map(|(_, report)| report).collect())
+    Ok(reports)
 }
 
 pub fn chat_artifacts(
