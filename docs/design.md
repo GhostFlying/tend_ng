@@ -127,6 +127,8 @@ Telegram 可用专属 Forum Topic 或本人明确呼叫的外部群作为 Issue 
 
 一期围绕 Tend 的工作识别 PR。Issue 登记了关联 PR，Server 即将该 PR 纳入观察范围，为看板提供状态。`subscribe` 和 `waitfor` 也可以登记明确的 PR 或 CI 对象。Server 针对这些已关联或已登记的对象采集事实，保存来源、对象、版本与证据。
 
+GitHub CI 的普通暂停默认等任一终态。重跑同一提交时，Owner 登记完整 head SHA、Actions workflow run ID 和目标 run attempt；Server 按该轮身份读取，包含登记前已经完成的该轮结果。有名检查的 run ID 仍指 check run。明确订阅成功继续只匹配成功。按 SHA 或检查名等待当前状态时，以登记后的平台观测为准。开放 PR 的 mergeable 为 CONFLICTING 时，Server 单独保存该 head 的 PR 冲突事实并投递给等待该候选 CI 的原 Task。unknown、缺失检查或过期候选不产生冲突结论。Owner 根据原授权决定下一步。
+
 一期的 GitHub 采集由 Server 使用服务用户自己的只读权限。已关联或明确登记的对象进入观测范围，私有仓库须能从 Server 读取。Runner 分别持有本机 Git 访问权限。访问失败时保留 PR 链接、最后一次读到的事实和当前观测状态。依赖该对象的等待在确认权限缺失后，将原因送回原等待 Agent，供它决定后续。
 
 Codebase MR 关联和分支补查由 Server 通过本机部署的 `bytedcli` 只读查询。

@@ -25,6 +25,14 @@ if sys.argv[1:7] == ["api", "--hostname", "github.com", "--method", "GET", "repo
     print(json.dumps([candidate, {**candidate, "number": 74}] if mode == "ambiguous" else [candidate]))
     sys.exit(0)
 
+if sys.argv[1:] == ["api", "--hostname", "github.com", "repos/example/guide/actions/runs/51/attempts/2"]:
+    mode = (root / "wait-mode").read_text()
+    print(json.dumps({"id": 51, "run_attempt": 1 if mode == "stale" else 2, "head_sha": "a" * 40,
+                      "status": "queued" if mode == "pending" else "completed",
+                      "conclusion": None if mode == "pending" else "failure",
+                      "pull_requests": [{"number": 82, "base": {"repo": {"url": "https://api.github.com/repos/Example/Guide"}}}]}))
+    sys.exit(0)
+
 assert sys.argv[1:5] == ["api", "graphql", "--hostname", "github.com"], sys.argv
 args = dict(value.split("=", 1) for value in sys.argv[6::2])
 assert args["owner"] == "example" and args["repo"] == "guide"

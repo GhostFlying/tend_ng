@@ -60,6 +60,7 @@ pub(super) fn detail_facts(response: &Value, pull: &PullRef) -> Query<PullFacts>
             .to_owned(),
         head_branch: nonempty(&mr["SourceBranchName"]).map(str::to_owned),
         head_repository: source_repository(mr, &response["repository"]).map(str::to_owned),
+        mergeable: None,
         merge_commit_sha: nonempty(&mr["MergeCommitId"])
             .filter(|_| state == "merged")
             .map(str::to_owned),

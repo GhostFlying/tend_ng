@@ -533,6 +533,7 @@ impl Store {
             condition,
             mode: protocol::WatchMode::Wait,
         } = &action
+            && !condition.mutable_ci_wait()
             && (condition.head_sha.is_some()
                 || condition.event == protocol::ExternalKind::Pull && condition.state == "merged")
         {
@@ -893,6 +894,9 @@ impl Store {
                     "Reopen the closed or cancelled Issue before scheduling a check"
                 );
                 Some(("timer_waits", &run.assignment.issue_id))
+            }
+            WorkAction::WatchExternal { condition, .. } if condition.run_attempt.is_some() => {
+                Some(("github_attempts", &run.assignment.issue_id))
             }
             WorkAction::WatchExternal { condition, .. }
                 if condition.event == protocol::ExternalKind::Cq =>
@@ -1724,6 +1728,7 @@ mod delivery_tests {
                 false,
                 false,
                 enabled,
+                false,
                 false,
                 false,
                 false,

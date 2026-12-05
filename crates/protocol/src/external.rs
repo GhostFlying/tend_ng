@@ -27,6 +27,8 @@ pub struct ExternalCondition {
     pub check: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +56,8 @@ pub struct ExternalFact {
     pub head_sha: Option<String>,
     pub check: Option<String>,
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cq_node: Option<CqNode>,
 }
@@ -143,7 +147,8 @@ impl ExternalCondition {
         match self.event {
             ExternalKind::Cq => false,
             ExternalKind::Pull => {
-                matches!(self.state.as_str(), "open" | "merged" | "closed")
+                self.run_attempt.is_none()
+                    && matches!(self.state.as_str(), "open" | "merged" | "closed")
                     && self.check.is_none()
                     && self.run_id.is_none()
             }
@@ -155,10 +160,21 @@ impl ExternalCondition {
                     .check
                     .as_ref()
                     .is_none_or(|check| !check.trim().is_empty())
-                    && self
-                        .run_id
-                        .as_ref()
-                        .is_none_or(|id| self.check.is_some() && !id.trim().is_empty())
+                    && match self.run_attempt {
+                        Some(attempt) => {
+                            attempt > 0
+                                && self.head_sha.is_some()
+                                && self.check.is_none()
+                                && self.run_id.as_ref().is_some_and(|id| {
+                                    id.parse::<u64>()
+                                        .is_ok_and(|n| n > 0 && n.to_string() == *id)
+                                })
+                        }
+                        None => self
+                            .run_id
+                            .as_ref()
+                            .is_none_or(|id| self.check.is_some() && !id.trim().is_empty()),
+                    }
             }
         }
     }
@@ -171,7 +187,8 @@ impl ExternalCondition {
             return false;
         };
         self.url = pull.url();
-        pull.provider == crate::PullProvider::Codebase
+        self.run_attempt.is_none()
+            && pull.provider == crate::PullProvider::Codebase
             && self.state == "terminal"
             && self.check.is_none()
             && self.head_sha.is_none()
@@ -181,6 +198,11 @@ impl ExternalCondition {
             })
     }
 
+    /// An unqualified commit rollup or named check can be replaced by a rerun.
+    pub fn mutable_ci_wait(&self) -> bool {
+        self.event == ExternalKind::Ci && self.run_id.is_none()
+    }
+
     pub fn matches(&self, fact: &ExternalFact) -> bool {
         self.url == fact.url
             && self.event == fact.event
@@ -188,6 +210,7 @@ impl ExternalCondition {
                 .head_sha
                 .as_ref()
                 .is_none_or(|sha| fact.head_sha.as_ref() == Some(sha))
+            && self.run_attempt == fact.run_attempt
             && self.check == fact.check
             && self
                 .run_id

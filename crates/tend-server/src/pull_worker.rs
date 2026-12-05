@@ -14,10 +14,11 @@ pub fn spawn(mut store: Store, provider: PullProvider, program: OsString) {
                 let Some(pull) = store.due_pull(provider)? else {
                     return Ok(false);
                 };
-                let mut sample = None;
+                let sample;
                 let observation = match pull.github() {
                     Some(github_pull) => {
-                        let watched = store.watched_ci_heads(&github_pull)?;
+                        let watched = store.github_watch_scope(&github_pull)?;
+                        sample = Some(watched.frontier);
                         github::observe(&program, &github_pull, &watched)
                     }
                     None => {

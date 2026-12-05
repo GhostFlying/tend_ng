@@ -34,6 +34,8 @@ def main():
         (root / "delegate-now").touch()
         if backlog:
             (root / "backlog-fixture").touch()
+        if "--attempt" in sys.argv[4:]:
+            (root / "attempt-fixture").touch()
         env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": "wait-fixture", "TEND_URL": f"http://{addr}"}
         server_env = {**env, "GH_TOKEN": "fixture-read-token", "TEND_GITHUB_FIXTURE_DIR": str(root)}
 

@@ -453,6 +453,7 @@ impl Store {
             .as_deref()
             .or(predecessor_workspace_root);
         if new_protocol < old_protocol
+            || predecessor.github_attempts && !successor.github_attempts
             || predecessor.cq_watches && !successor.cq_watches
             || predecessor.timer_waits && !successor.timer_waits
             || (predecessor.repo_guidance && !successor.repo_guidance && super::repo_guidance::needed_for_replacement(&tx,old)?)
@@ -654,6 +655,7 @@ mod budget_tests {
             handoff_slots: true,
             codebase_review_comments: false,
             direct_issue_owners: false,
+            github_attempts: false,
             cq_watches: false,
             timer_waits: false,
             dynamic_categories: false,

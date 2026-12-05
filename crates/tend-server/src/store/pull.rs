@@ -192,7 +192,8 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(sample) = sample
+        if pull.provider == PullProvider::Codebase
+            && let Some(sample) = sample
             && tx.execute(
                 "UPDATE pulls SET due_at=unixepoch() WHERE url=?1
                 AND EXISTS(SELECT 1 FROM mr_latest_state WHERE url=?1 AND changed_sample>?2)",
@@ -227,24 +228,53 @@ impl Store {
             Err(error) => (Err(*error), &[][..]),
         };
         if let Some(github_pull) = pull.github() {
-            super::external::observe(&tx, &github_pull, facts, checks)?;
+            let frontier = sample.unwrap_or(i64::MAX);
+            super::external::observe(&tx, &github_pull, facts, checks, frontier)?;
+            // A wait registered during this read needs its own fresh observation.
+            tx.execute(
+                "UPDATE pulls SET due_at=unixepoch() WHERE url=?1 AND EXISTS(
+                SELECT 1 FROM external_watches WHERE url=?1 AND state='active' AND rowid>?2)",
+                params![pull.url(), frontier],
+            )?;
         }
         tx.commit()?;
         Ok(())
     }
 
-    pub fn watched_ci_heads(&self, pull: &GitHubPull) -> Result<Vec<String>> {
-        let mut statement = self.db.prepare(
-            "SELECT DISTINCT json_extract(condition, '$.head_sha') AS head
-             FROM (
-                 SELECT condition FROM external_watches WHERE url = ?1 AND state = 'active'
-                 UNION ALL SELECT condition FROM external_routes WHERE url = ?1
-             )
-             WHERE json_extract(condition, '$.event') = 'ci' AND head IS NOT NULL",
+    pub fn github_watch_scope(&self, pull: &GitHubPull) -> Result<crate::github::WatchScope> {
+        let url = pull.url();
+        let frontier = self.db.query_row(
+            "SELECT coalesce(max(rowid),0) FROM external_watches",
+            [],
+            |r| r.get(0),
         )?;
-        Ok(statement
-            .query_map([pull.url()], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+        let mut statement = self.db.prepare(
+            "SELECT DISTINCT condition->>'head_sha', condition->>'run_id', condition->>'run_attempt'
+             FROM (
+                 SELECT condition, mode FROM external_watches WHERE url=?1 AND state='active' AND rowid<=?2
+                 UNION ALL SELECT condition, mode FROM external_routes WHERE url=?1
+             ) WHERE condition->>'event'='ci' AND condition->>'head_sha' IS NOT NULL
+               AND (mode='wait' OR condition->>'run_attempt' IS NULL OR NOT EXISTS (
+                 SELECT 1 FROM external_latest l JOIN external_facts f ON f.id=l.fact_id
+                 WHERE l.url=?1 AND l.stream=printf('workflow:%s:%s:%d',condition->>'head_sha',
+                         condition->>'run_id',condition->>'run_attempt')
+                   AND f.error IS NULL AND f.fact->>'state' IN ('success','failure','cancelled','skipped')
+               ))",
+        )?;
+        let mut scope = crate::github::WatchScope {
+            frontier,
+            ..Default::default()
+        };
+        let mut rows = statement.query(params![url, frontier])?;
+        while let Some(row) = rows.next()? {
+            let sha: String = row.get(0)?;
+            if let Some(attempt) = row.get(2)? {
+                scope.attempts.push((sha, row.get(1)?, attempt));
+            } else if !scope.heads.contains(&sha) {
+                scope.heads.push(sha);
+            }
+        }
+        Ok(scope)
     }
 }
 

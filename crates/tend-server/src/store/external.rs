@@ -62,7 +62,13 @@ pub fn register(
         ))
     })? {
         let (fact_id, data, error) = saved?;
-        let fact = serde_json::from_str(&data)?;
+        let fact: ExternalFact = serde_json::from_str(&data)?;
+        // Mutable CI state and PR conflicts must be observed for this registration.
+        if mode == WatchMode::Wait
+            && (condition.mutable_ci_wait() || fact.state == "conflicting" || error.is_some())
+        {
+            continue;
+        }
         if matches(&watch, &fact, error.as_deref(), false) {
             queue(db, &watch, &fact_id)?;
             if mode == WatchMode::Wait {
@@ -92,6 +98,18 @@ pub fn clear_waits(db: &Connection, task: &str) -> Result<()> {
 fn matches(watch: &Watch, fact: &ExternalFact, error: Option<&str>, pinned_only: bool) -> bool {
     if error.is_some() {
         watch.mode == WatchMode::Wait
+            && (fact.run_attempt.is_none()
+                || watch.condition.run_attempt == fact.run_attempt
+                    && watch.condition.run_id == fact.run_id
+                    && watch.condition.head_sha == fact.head_sha)
+    } else if fact.event == ExternalKind::Pull && fact.state == "conflicting" {
+        watch.mode == WatchMode::Wait
+            && watch.condition.event == ExternalKind::Ci
+            && watch
+                .condition
+                .head_sha
+                .as_ref()
+                .is_none_or(|sha| Some(sha) == fact.head_sha.as_ref())
     } else {
         (!pinned_only || watch.condition.head_sha.is_some()) && watch.condition.matches(fact)
     }
@@ -159,6 +177,7 @@ pub fn observe(
     pull: &GitHubPull,
     facts: Result<&PullFacts, &'static str>,
     checks: &[ExternalFact],
+    watch_frontier: i64,
 ) -> Result<()> {
     let url = pull.url();
     let summary = match facts {
@@ -171,6 +190,7 @@ pub fn observe(
                     url,
                     event: ExternalKind::Pull,
                     state: "unavailable".to_owned(),
+                    run_attempt: None,
                     cq_node: None,
                     head_sha: None,
                     check: None,
@@ -178,6 +198,7 @@ pub fn observe(
                 },
                 Some(error),
                 false,
+                watch_frontier,
             );
         }
         Err(_) => return Ok(()),
@@ -190,17 +211,27 @@ pub fn observe(
         url,
         event: ExternalKind::Pull,
         state: summary.state.clone(),
+        run_attempt: None,
         cq_node: None,
         head_sha: Some(summary.head_sha.clone()),
         check: None,
         run_id: None,
     };
-    save_fact(db, "pull", &fact, None, false)?;
+    save_fact(db, "pull", &fact, None, false, watch_frontier)?;
+    if summary.state == "open" && summary.mergeable == Some(false) {
+        fact.state = "conflicting".into();
+        save_fact(db, "mergeability", &fact, None, false, watch_frontier)?;
+    } else {
+        db.execute(
+            "DELETE FROM external_latest WHERE url=?1 AND stream='mergeability'",
+            [&fact.url],
+        )?;
+    }
     let current_ci_stream = format!("ci:{}", summary.head_sha);
     if let Some(ci) = &summary.ci {
         fact.event = ExternalKind::Ci;
         fact.state.clone_from(ci);
-        save_fact(db, &current_ci_stream, &fact, None, false)?;
+        save_fact(db, &current_ci_stream, &fact, None, false, watch_frontier)?;
     } else {
         db.execute(
             "DELETE FROM external_latest WHERE url = ?1 AND stream = ?2",
@@ -208,16 +239,21 @@ pub fn observe(
         )?;
     }
     for check in checks {
-        let stream = match (&check.head_sha, &check.check) {
-            (Some(sha), None) => format!("ci:{sha}"),
+        let stream = match (&check.head_sha, &check.check, check.run_attempt) {
+            (Some(sha), None, Some(attempt)) => format!(
+                "workflow:{sha}:{}:{attempt}",
+                check.run_id.as_deref().unwrap_or_default()
+            ),
+            (Some(sha), None, None) => format!("ci:{sha}"),
             _ => serde_json::to_string(&(&check.head_sha, &check.check, &check.run_id))?,
         };
         save_fact(
             db,
             &stream,
             check,
-            None,
+            (check.state == "unavailable").then_some("not_accessible"),
             check.head_sha.as_deref() != Some(&summary.head_sha),
+            watch_frontier,
         )?;
     }
     Ok(())
@@ -229,27 +265,38 @@ fn save_fact(
     fact: &ExternalFact,
     error: Option<&str>,
     pinned_only: bool,
+    watch_frontier: i64,
 ) -> Result<()> {
     let data = serde_json::to_string(fact)?;
-    let previous = db.query_row(
-        "SELECT f.fact, f.error FROM external_latest l JOIN external_facts f ON f.id = l.fact_id WHERE l.url = ?1 AND l.stream = ?2",
-        params![fact.url, stream], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-    ).optional()?;
-    if previous.is_some_and(|(value, reason)| value == data && reason.as_deref() == error) {
-        return Ok(());
-    }
-    let id = protocol::new_id();
-    db.execute(
-        "INSERT INTO external_facts (id, url, fact, error) VALUES (?1, ?2, ?3, ?4)",
-        params![id, fact.url, data, error],
+    let previous: Option<String> = db
+        .query_row(
+            "SELECT f.id FROM external_latest l JOIN external_facts f ON f.id=l.fact_id
+         WHERE l.url=?1 AND l.stream=?2 AND f.fact=?3 AND f.error IS ?4",
+            params![fact.url, stream, data, error],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let changed = previous.is_none();
+    let id = if let Some(id) = previous {
+        id
+    } else {
+        let id = protocol::new_id();
+        db.execute(
+            "INSERT INTO external_facts (id, url, fact, error) VALUES (?1, ?2, ?3, ?4)",
+            params![id, fact.url, data, error],
+        )?;
+        db.execute(
+            "INSERT INTO external_latest(url, stream, fact_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT(url, stream) DO UPDATE SET fact_id = excluded.fact_id",
+            params![fact.url, stream, id],
+        )?;
+        id
+    };
+    let mut statement = db.prepare(
+        "SELECT id, task_id, condition, mode FROM external_watches
+        WHERE url=?1 AND state='active' AND (mode!='wait' OR rowid<=?2) AND (?3 OR mode='wait')",
     )?;
-    db.execute(
-        "INSERT INTO external_latest(url, stream, fact_id) VALUES (?1, ?2, ?3)
-         ON CONFLICT(url, stream) DO UPDATE SET fact_id = excluded.fact_id",
-        params![fact.url, stream, id],
-    )?;
-    let mut statement = db.prepare("SELECT id, task_id, condition, mode FROM external_watches WHERE url = ?1 AND state = 'active'")?;
-    let rows = statement.query_map([&fact.url], |row| {
+    let rows = statement.query_map(params![fact.url, watch_frontier, changed], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -269,7 +316,7 @@ fn save_fact(
             queue(db, &watch, &id)?;
         }
     }
-    if error.is_none() {
+    if changed && error.is_none() {
         super::external_routing::observe(db, &id, fact, pinned_only)?;
     }
     Ok(())
@@ -282,6 +329,9 @@ fn watch_mode(mode: &str) -> WatchMode {
         _ => WatchMode::Wait,
     }
 }
+
+#[cfg(test)]
+mod github_tests;
 
 #[cfg(test)]
 mod ordering_tests {
@@ -310,6 +360,7 @@ mod ordering_tests {
             head_sha: None,
             check: None,
             run_id: None,
+            run_attempt: None,
         };
         register(
             db,
@@ -327,6 +378,7 @@ mod ordering_tests {
                     url: url.into(),
                     event: ExternalKind::Pull,
                     state: "open".into(),
+                    run_attempt: None,
                     cq_node: None,
                     head_sha: Some(head.repeat(40)),
                     check: None,
@@ -334,6 +386,7 @@ mod ordering_tests {
                 },
                 None,
                 false,
+                i64::MAX,
             )
         };
         let enqueue = |id: &str, cause| {
@@ -477,11 +530,21 @@ pub(super) fn release_task_deliveries(
                         .unwrap_or_default(),
                     fact.url
                 )
-            } else {
-                error.as_ref().map_or_else(
-                    || format!("GitHub observed {} on {}", fact.state, fact.url),
-                    |error| format!("GitHub observation unavailable for {} ({error})", fact.url),
+            } else if let Some(error) = &error {
+                format!("GitHub observation unavailable for {} ({error})", fact.url)
+            } else if fact.state == "conflicting" {
+                format!(
+                    "GitHub confirmed a merge conflict on {} at {}",
+                    fact.url,
+                    fact.head_sha.as_deref().unwrap_or_default()
                 )
+            } else if let (Some(run), Some(attempt)) = (&fact.run_id, fact.run_attempt) {
+                format!(
+                    "GitHub Actions run {run} attempt {attempt} on {} is {}",
+                    fact.url, fact.state
+                )
+            } else {
+                format!("GitHub observed {} on {}", fact.state, fact.url)
             };
             coordination::enqueue_released_external(
                 db,

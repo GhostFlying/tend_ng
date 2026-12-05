@@ -349,7 +349,10 @@ elif role == "child":
         url = "https://github.com/example/guide/pull/82"
         condition = {"url": url, "event": "ci", "check": "build-linux", "state": "terminal",
                      "head_sha": "a" * 40, "run_id": "7"}
-        receipt = tool("tend_waitfor", condition, "wait-pr", "wait-pr")
+        wait = condition
+        if (root / "attempt-fixture").exists():
+            wait = {"url": url, "event": "ci", "head_sha": "a" * 40, "run_id": "51", "run_attempt": 2}
+        receipt = tool("tend_waitfor", wait, "wait-pr", "wait-pr")
         tool("tend_subscribe", {**condition, "state": "success", "required": True}, "required-pr", "required-pr")
         tool("tend_subscribe", {"url": url, "event": "ci", "state": "pending"}, "optional-pr", "optional-pr")
         (root / "wait-registration.json").write_text(json.dumps(receipt))
@@ -448,8 +451,12 @@ elif role == "external-resumed":
     inputs = work_context(items)["child_inputs"]
     assert {fact["mode"] for fact in inputs} == {"wait", "required", "optional"}, inputs
     hit = next(fact for fact in inputs if fact["mode"] == "wait")
-    assert hit["watch_id"] == saved["operation_id"] and hit["fact"]["run_id"] == "7", hit
-    assert hit["fact"]["state"] == "success"
+    assert hit["watch_id"] == saved["operation_id"], hit
+    if (root / "attempt-fixture").exists():
+        assert saved["action"]["condition"]["state"] == "terminal"
+        assert (hit["fact"]["run_id"], hit["fact"]["run_attempt"], hit["fact"]["state"]) == ("51", 2, "failure")
+    else:
+        assert hit["fact"]["run_id"] == "7" and hit["fact"]["state"] == "success"
     cached = tool("tend_waitfor", saved["action"]["condition"], "already-observed", "already-observed")
     assert cached["action"]["kind"] == "confirm_external"
     assert cached["action"]["fact_id"] == hit["fact_id"]

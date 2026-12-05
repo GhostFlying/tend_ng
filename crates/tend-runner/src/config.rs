@@ -188,6 +188,7 @@ impl Config {
             handoff_slots: true,
             codebase_review_comments: true,
             direct_issue_owners: true,
+            github_attempts: true,
             cq_watches: true,
             timer_waits: true,
             dynamic_categories: true,

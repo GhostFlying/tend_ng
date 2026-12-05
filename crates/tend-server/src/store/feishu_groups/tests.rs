@@ -750,6 +750,7 @@ fn pull_notices_follow_the_current_binding_and_ignore_observations() -> Result<(
             ci: Some(ci.into()),
             head_branch: None,
             head_repository: None,
+            mergeable: None,
             merge_commit_sha: None,
         };
         store.observe_pull(&later, Ok((facts, vec![])))?;

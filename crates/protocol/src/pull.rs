@@ -178,6 +178,9 @@ pub struct PullFacts {
     pub head_repository: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_commit_sha: Option<String>,
+    /// GitHub's mergeable answer for the observed head. None includes UNKNOWN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mergeable: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
