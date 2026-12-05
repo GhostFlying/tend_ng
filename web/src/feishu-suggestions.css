@@ -1,86 +1,21 @@
-.app[data-feishu="true"] {
+.fs-page {
   --fs-ink: #202224;
   --fs-muted: #656a6c;
   --fs-line: #e4e6e7;
-  --fs-rail: #f6f7f7;
   --fs-selected: #edf2ef;
   --fs-accent: #246e5c;
+  --fs-hover: color-mix(in srgb, var(--fs-selected), var(--bg) 50%);
   color: var(--fs-ink);
   font-synthesis: none;
 }
 @media (prefers-color-scheme: dark) {
-  .app[data-feishu="true"] {
+  .fs-page {
     --fs-ink: var(--label);
     --fs-muted: var(--muted);
     --fs-line: var(--border);
-    --fs-rail: var(--sidebar);
     --fs-selected: #283832;
     --fs-accent: #91c9b7;
   }
-}
-
-.app[data-feishu="true"] .sidebar {
-  position: relative;
-  overflow: auto;
-  display: flex;
-  flex-direction: column;
-  border-color: var(--fs-line);
-  background: var(--fs-rail);
-}
-.app[data-feishu="true"] .brand {
-  padding: 24px 21px 0;
-  font-size: 24px;
-  letter-spacing: -0.8px;
-  margin-bottom: 28px;
-}
-.app[data-feishu="true"] .brand-mark {
-  width: 30px;
-  height: 30px;
-  font-size: 18px;
-  letter-spacing: normal;
-}
-.app[data-feishu="true"] .brand .connection {
-  position: absolute;
-  bottom: 24px;
-  left: 26px;
-}
-.app[data-feishu="true"] .sidebar > nav {
-  padding: 6px 12px 62px;
-}
-.app[data-feishu="true"] .sidebar nav a,
-.fs-rail-notice > button {
-  font-size: 14px;
-  font-weight: 520;
-  height: 43px;
-  padding-inline: 14px;
-}
-.app[data-feishu="true"] .sidebar nav a[aria-current="page"] {
-  font-weight: 650;
-}
-.app[data-feishu="true"] .sidebar .resource-nav a {
-  height: 42px;
-}
-.fs-rail-notice > button {
-  color: inherit;
-  width: 100%;
-  display: flex;
-  flex-direction: row;
-  justify-content: start;
-  align-items: center;
-  gap: 12px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-}
-.fs-rail-notice > button:hover {
-  background: var(--active);
-}
-.fs-rail-notice .notifications {
-  position: fixed;
-  inset: 68px auto auto var(--sidebar-width);
-}
-.app[data-feishu="true"] .fs-rail-notice .notifications a {
-  justify-content: start;
 }
 
 .fs-page {
@@ -90,7 +25,6 @@
   min-height: 0;
   min-width: 0;
   background: var(--bg);
-  --fs-hover: color-mix(in srgb, var(--fs-selected), var(--bg) 50%);
 }
 .fs-page :focus-visible {
   outline-color: var(--fs-accent);
@@ -102,6 +36,7 @@
   flex: none;
 }
 .fs-intro {
+  position: relative;
   display: flex;
   flex: none;
   justify-content: space-between;
@@ -110,6 +45,16 @@
   gap: 10px;
   padding: 0 30px;
   border-bottom: 1px solid var(--fs-line);
+}
+.fs-intro-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+.fs-intro-notice {
+  display: flex;
+  align-items: center;
 }
 .fs-intro h1 {
   font-size: 19px;
@@ -582,52 +527,9 @@
     padding-inline: 28px;
   }
 }
-@media (min-width: 761px) and (max-width: 1023px) {
-  .app[data-feishu="true"] .brand {
-    padding: 20px 16px 16px;
-    margin-bottom: 0;
-    font-size: 18px;
-    letter-spacing: normal;
-  }
-  .app[data-feishu="true"] .brand-mark {
-    width: 28px;
-    height: 28px;
-    font-size: 14px;
-  }
-  .app[data-feishu="true"] .sidebar > nav {
-    padding: 12px;
-  }
-  .app[data-feishu="true"] .sidebar nav > a,
-  .app[data-feishu="true"] .sidebar .board-nav-row > a,
-  .app[data-feishu="true"] .sidebar .resource-nav a {
-    height: 40px;
-    padding: 0;
-    justify-content: center;
-  }
-  .app[data-feishu="true"] .fs-rail-notice > button {
-    height: 40px;
-    padding: 0;
-    justify-content: center;
-    gap: 0;
-  }
-  .app[data-feishu="true"] .fs-rail-notice .notifications-label {
-    display: none;
-  }
-}
 @media (max-width: 760px) {
-  .app[data-feishu="true"] .sidebar {
+  .fs-intro-notice {
     display: none;
-  }
-  .app[data-feishu="true"] .phone-nav {
-    min-height: 53px;
-  }
-  .app[data-feishu="true"] .phone-item {
-    min-height: 52px;
-    font-size: 10px;
-  }
-  .app[data-feishu="true"] .phone-item svg {
-    width: 18px;
-    height: 18px;
   }
   .fs-intro {
     height: 53px;

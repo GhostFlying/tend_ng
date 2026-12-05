@@ -11,7 +11,6 @@ type IconName =
   | "more"
   | "notice"
   | "clock"
-  | "bell"
   | "scan"
   | "left"
   | "right"
@@ -70,9 +69,6 @@ export function NavIcon({ name }: { name: IconName }) {
         <circle cx="10" cy="10" r="7" />
         <path d="M10 5.5v4.8l3 1.7" />
       </>
-    ),
-    bell: (
-      <path d="M4 13.5h12L14.4 11V7.5a4.4 4.4 0 0 0-8.8 0V11zm4.2 2.8a2 2 0 0 0 3.6 0" />
     ),
     notice: (
       <>
@@ -143,7 +139,7 @@ export function PhoneNavigation({
         <NavIcon name="feishu" />
         飞书建议
       </a>
-      {!feishu && <Notifications mobileIcon={<NavIcon name="notice" />} />}
+      <Notifications mobileIcon={<NavIcon name="notice" />} />
       <a
         className="phone-item"
         href="/more"

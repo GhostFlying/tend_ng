@@ -3,8 +3,8 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { chromium } from "playwright";
 
-// Compare the shared global sidebar on the main Chat and Feishu suggestions
-// pages at the desktop, collapsed, and phone breakpoints.
+// Click between the main Chat and Feishu suggestions in the same document and
+// compare the shared navigation at desktop, collapsed, and phone breakpoints.
 const base = process.env.TEND_URL;
 const output = process.env.TEND_SCREENSHOTS;
 if (!base) throw new Error("Set TEND_URL to the locally served Web build.");
@@ -93,98 +93,329 @@ try {
       return json({});
     });
 
-    async function open(path, selector) {
-      await page.goto(base + path);
-      await page.locator(selector).waitFor();
+    async function openMain() {
+      await page.locator(".app.connected .lane.chat").waitFor();
     }
-    async function measure() {
-      return page.evaluate(() => {
+    async function openFeishu() {
+      await page.locator(".fs-page").waitFor();
+      if (mobile) {
+        await page.getByRole("region", { name: "群列表" }).waitFor();
+      } else {
+        await page.locator(".fs-detail").waitFor();
+      }
+    }
+    async function capture(label) {
+      const snapshot = await page.evaluate(() => {
+        const box = (element) => {
+          if (!element) return null;
+          const rect = element.getBoundingClientRect();
+          const round = (value) => Math.round(value * 10) / 10;
+          return {
+            x: round(rect.x),
+            y: round(rect.y),
+            width: round(rect.width),
+            height: round(rect.height),
+          };
+        };
+        const style = (element) => {
+          if (!element) return null;
+          const computed = globalThis.getComputedStyle(element);
+          return {
+            fontSize: computed.fontSize,
+            fontWeight: computed.fontWeight,
+            borderRightColor: computed.borderRightColor,
+          };
+        };
+        const visible = (element) =>
+          !!element && element.getClientRects().length > 0;
         const sidebar = document.querySelector(".sidebar");
-        const navLabel = sidebar?.querySelector("nav a span");
-        const noticeLabel = document.querySelector(
-          ".fs-rail-notice .notifications-label",
-        );
-        const brandMark = document.querySelector(".brand-mark");
-        const feed = document.querySelector(".fs-feed");
-        const panel = document.querySelector(".fs-panel");
-        const detail = document.querySelector(".fs-detail");
+        const nav = sidebar?.querySelector("nav");
+        const link = (selector) => ({
+          box: box(nav?.querySelector(selector)),
+          style: style(nav?.querySelector(selector)),
+          current: nav?.querySelector(selector)?.getAttribute("aria-current"),
+        });
         const phone = document.querySelector(".phone-nav");
-        const width = (element) =>
-          Math.round(element?.getBoundingClientRect().width ?? 0);
-        const display = (element) =>
-          element ? globalThis.getComputedStyle(element).display : null;
+        const labelDisplay = (selector) => {
+          const label = nav?.querySelector(`${selector} span`);
+          return label ? globalThis.getComputedStyle(label).display : null;
+        };
         return {
-          sidebarWidth: width(sidebar),
-          sidebarDisplay: display(sidebar),
-          navLabelDisplay: display(navLabel),
-          noticeLabelDisplay: display(noticeLabel),
-          brandMarkRight: Math.round(
-            brandMark?.getBoundingClientRect().right ?? 0,
-          ),
-          feedWidth: width(feed),
-          panelWidth: width(panel),
-          detailWidth: width(detail),
-          detailOverflow: detail ? detail.scrollWidth - detail.clientWidth : 0,
-          phoneDisplay: display(phone),
+          probe: globalThis.__feishuSidebarProbe,
           overflow:
             document.documentElement.scrollWidth -
             document.documentElement.clientWidth,
+          sidebar: box(sidebar),
+          sidebarBackground: sidebar
+            ? globalThis.getComputedStyle(sidebar).backgroundColor
+            : null,
+          sidebarDisplay: sidebar
+            ? globalThis.getComputedStyle(sidebar).display
+            : null,
+          brand: box(document.querySelector(".brand")),
+          brandMark: box(document.querySelector(".brand-mark")),
+          navOrder: nav
+            ? [...nav.children].map((element) => {
+                if (element.matches(".board-nav-row")) return "board-row";
+                if (element.matches(".resource-nav")) return "resources";
+                return (
+                  element.getAttribute("aria-label") ||
+                  element.textContent.trim()
+                );
+              })
+            : [],
+          links: {
+            chat: link('a[href="/"]'),
+            board: link(".board-nav-row > a"),
+            feishu: link('a[href="/feishu-suggestions"]'),
+            maintenance: link('a[href="/maintenance-suggestions"]'),
+            schedules: link('.resource-nav a[href="/schedules"]'),
+          },
+          resources: box(nav?.querySelector(".resource-nav")),
+          feishuLabelDisplay: labelDisplay('a[href="/feishu-suggestions"]'),
+          maintenanceLabelDisplay: labelDisplay(
+            'a[href="/maintenance-suggestions"]',
+          ),
+          phoneItems: phone
+            ? [...phone.children].map((element) => ({
+                label:
+                  element.getAttribute("aria-label") ||
+                  element.textContent.trim(),
+                box: box(element),
+                current: element.getAttribute("aria-current"),
+              }))
+            : [],
+          phoneDisplay: phone
+            ? globalThis.getComputedStyle(phone).display
+            : null,
+          notifications: {
+            header: visible(
+              document.querySelector(
+                '.header-actions button[aria-label="通知"]',
+              ),
+            ),
+            intro: visible(
+              document.querySelector(
+                '.fs-intro-notice button[aria-label="通知"]',
+              ),
+            ),
+            phone: visible(
+              document.querySelector('.phone-nav button[aria-label="通知"]'),
+            ),
+          },
         };
       });
+      if (output)
+        await page.screenshot({
+          path: join(output, `${label}-sidebar-${width}.png`),
+        });
+      return snapshot;
     }
-    async function expectSteady(metrics) {
-      assert.equal(metrics.overflow, 0, `no page overflow at ${width}`);
-      if (width >= 1024) {
-        assert.equal(metrics.sidebarWidth, 288, `wide rail at ${width}`);
-        assert.notEqual(
-          metrics.navLabelDisplay,
-          "none",
-          `nav labels stay visible at ${width}`,
+    function expectNavigationStable(before, after, stage) {
+      assert.equal(after.probe, before.probe, `same document at ${width}`);
+      assert.equal(after.overflow, 0, `no page overflow at ${width}`);
+      assert.deepEqual(
+        after.sidebar,
+        before.sidebar,
+        `${stage} sidebar at ${width}`,
+      );
+      assert.equal(
+        after.sidebarBackground,
+        before.sidebarBackground,
+        `${stage} sidebar background at ${width}`,
+      );
+      assert.deepEqual(after.brand, before.brand, `${stage} brand at ${width}`);
+      assert.deepEqual(
+        after.brandMark,
+        before.brandMark,
+        `${stage} brand mark at ${width}`,
+      );
+      assert.deepEqual(
+        after.navOrder,
+        before.navOrder,
+        `${stage} navigation order at ${width}`,
+      );
+      for (const name of [
+        "chat",
+        "board",
+        "feishu",
+        "maintenance",
+        "schedules",
+      ]) {
+        assert.deepEqual(
+          after.links[name].box,
+          before.links[name].box,
+          `${stage} ${name} entry stays put at ${width}`,
         );
-      } else if (!mobile) {
-        assert.equal(metrics.sidebarWidth, 64, `collapsed rail at ${width}`);
+        assert.deepEqual(
+          after.links[name].style,
+          before.links[name].style,
+          `${stage} ${name} entry keeps its type at ${width}`,
+        );
+      }
+      assert.deepEqual(
+        after.resources,
+        before.resources,
+        `${stage} resource area at ${width}`,
+      );
+      assert.deepEqual(
+        after.phoneItems.map(({ label, box }) => ({ label, box })),
+        before.phoneItems.map(({ label, box }) => ({ label, box })),
+        `${stage} phone navigation at ${width}`,
+      );
+      if (mobile) {
         assert.equal(
-          metrics.navLabelDisplay,
-          "none",
-          `nav labels collapse at ${width}`,
+          after.phoneItems.length,
+          5,
+          `notification stays in phone navigation at ${width}`,
         );
-        assert.ok(
-          metrics.brandMarkRight <= 64,
-          `brand stays inside the rail at ${width}`,
+        assert.equal(after.sidebarDisplay, "none", "mobile rail is hidden");
+        assert.equal(
+          after.phoneDisplay,
+          "flex",
+          "phone navigation is available",
+        );
+      } else if (width >= 1024) {
+        assert.equal(after.sidebar.width, 288, `wide rail at ${width}`);
+        assert.notEqual(
+          after.feishuLabelDisplay,
+          "none",
+          `Feishu label stays visible at ${width}`,
         );
       } else {
-        assert.equal(metrics.sidebarDisplay, "none", "mobile rail is hidden");
-        assert.equal(metrics.phoneDisplay, "flex", "phone nav is available");
-      }
-      if (!mobile) {
-        for (const name of ["飞书建议", "维护建议"]) {
-          assert.equal(
-            await page.getByRole("link", { name, exact: true }).count(),
-            1,
-            `${name} keeps an accessible name at ${width}`,
-          );
-        }
+        assert.equal(after.sidebar.width, 64, `collapsed rail at ${width}`);
+        assert.equal(
+          after.feishuLabelDisplay,
+          "none",
+          `Feishu label collapses at ${width}`,
+        );
+        assert.equal(
+          after.maintenanceLabelDisplay,
+          "none",
+          `maintenance label collapses at ${width}`,
+        );
+        assert.ok(
+          after.brandMark.x + after.brandMark.width <= 64,
+          `brand stays inside the rail at ${width}`,
+        );
       }
     }
+    async function expectNotificationPopover(trigger, panel) {
+      await trigger.click();
+      await panel.waitFor();
+      const rect = await panel.boundingBox();
+      assert.ok(rect, "notification popover is visible");
+      assert.ok(rect.x >= 0 && rect.x + rect.width <= width + 1);
+      assert.ok(rect.y >= 0 && rect.y + rect.height <= 900 + 1);
+      const activityLink = panel.locator(".activity > a").first();
+      await activityLink.waitFor();
+      assert.equal(await activityLink.getAttribute("href"), "/issues/329");
+      await trigger.click();
+    }
 
-    await open("/", ".app.connected .content");
-    await expectSteady(await measure());
-
-    await open(
-      mobile ? "/feishu-suggestions" : "/feishu-suggestions?chat=oc_apps",
-      ".fs-page",
-    );
-    const metrics = await measure();
-    await expectSteady(metrics);
-    assert.equal(metrics.detailOverflow, 0, `detail fits at ${width}`);
-    if (!mobile) {
-      assert.ok(metrics.feedWidth > 0, "group list keeps its width");
-      assert.ok(metrics.detailWidth > 0, "group detail keeps its width");
+    await page.goto(base + "/");
+    await openMain();
+    const probe = await page.evaluate(() => {
+      globalThis.__feishuSidebarProbe = `probe-${Math.random()}`;
+      return globalThis.__feishuSidebarProbe;
+    });
+    await page.waitForTimeout(100);
+    const main = await capture("main");
+    assert.equal(main.probe, probe, "probe survives the first measurement");
+    if (mobile) {
       assert.equal(
-        metrics.noticeLabelDisplay === "none",
-        width <= 1023,
-        `notification label follows the rail at ${width}`,
+        main.notifications.phone,
+        true,
+        "phone notification is visible",
       );
+      await expectNotificationPopover(
+        page.locator('.phone-nav button[aria-label="通知"]'),
+        page.locator(".phone-nav .notifications"),
+      );
+      await page.locator('.phone-nav a[href="/feishu-suggestions"]').click();
+    } else {
+      assert.equal(
+        main.notifications.header,
+        true,
+        "header notification is visible",
+      );
+      await expectNotificationPopover(
+        page.locator('.header-actions button[aria-label="通知"]'),
+        page.locator(".header-actions .notifications"),
+      );
+      await page
+        .locator('.sidebar nav > a[href="/feishu-suggestions"]')
+        .click();
+    }
+    await openFeishu();
+    const feishu = await capture("feishu");
+    expectNavigationStable(main, feishu, "feishu");
+    if (mobile) {
+      assert.equal(
+        main.phoneItems.find((entry) => entry.current === "page")?.label,
+        "主对话",
+        "main Chat starts current in phone navigation",
+      );
+      assert.equal(
+        feishu.phoneItems.find((entry) => entry.current === "page")?.label,
+        "飞书建议",
+        "Feishu is current in phone navigation",
+      );
+    } else {
+      assert.equal(feishu.links.chat.current, null, "main Chat is not current");
+      assert.equal(
+        feishu.links.feishu.current,
+        "page",
+        "Feishu entry is current",
+      );
+      assert.equal(main.links.chat.current, "page", "main Chat starts current");
+      assert.equal(
+        main.links.feishu.current,
+        null,
+        "Feishu entry starts inactive",
+      );
+    }
+    assert.equal(feishu.overflow, 0, `Feishu page has no overflow at ${width}`);
+    if (mobile) {
+      assert.equal(
+        feishu.notifications.phone,
+        true,
+        "phone notification remains",
+      );
+      await expectNotificationPopover(
+        page.locator('.phone-nav button[aria-label="通知"]'),
+        page.locator(".phone-nav .notifications"),
+      );
+    } else {
+      for (const name of ["飞书建议", "维护建议"]) {
+        assert.equal(
+          await page.getByRole("link", { name, exact: true }).count(),
+          1,
+          `${name} keeps an accessible name at ${width}`,
+        );
+      }
+      assert.equal(
+        feishu.notifications.intro,
+        true,
+        "Feishu notification is visible",
+      );
+      assert.equal(
+        feishu.notifications.header,
+        false,
+        "header action is not duplicated",
+      );
+      await expectNotificationPopover(
+        page.locator('.fs-intro-notice button[aria-label="通知"]'),
+        page.locator(".fs-intro-notice .notifications"),
+      );
+      const detail = await page.locator(".fs-detail").evaluate((element) => ({
+        width: element.getBoundingClientRect().width,
+        overflow: element.scrollWidth - element.clientWidth,
+      }));
+      assert.ok(detail.width > 0, "group detail keeps its width");
+      assert.equal(detail.overflow, 0, `detail fits at ${width}`);
+      const feed = await page.locator(".fs-feed").boundingBox();
+      assert.ok(feed?.width > 0, "group list keeps its width");
     }
 
     await page.getByRole("button", { name: "更多扫描设置" }).click();
@@ -195,36 +426,7 @@ try {
     assert.ok(menuBox.x >= 0 && menuBox.x + menuBox.width <= width + 1);
     await page.getByRole("button", { name: "更多扫描设置" }).click();
 
-    if (!mobile) {
-      await page.locator(".fs-rail-notice > button").click();
-      const notifications = page.locator(".fs-rail-notice .notifications");
-      await notifications.waitFor();
-      const box = await notifications.boundingBox();
-      assert.ok(box, "notification popover is visible");
-      assert.ok(box.x >= metrics.sidebarWidth - 1);
-      assert.ok(box.x + box.width <= width + 1);
-      const activityLink = notifications.locator(".activity > a").first();
-      await activityLink.waitFor();
-      assert.equal(await activityLink.getAttribute("href"), "/issues/329");
-      const activityLayout = await activityLink.evaluate((link) => {
-        const style = globalThis.getComputedStyle(link);
-        return {
-          justifyContent: style.justifyContent,
-          paddingLeft: style.paddingLeft,
-        };
-      });
-      assert.equal(
-        activityLayout.justifyContent,
-        "start",
-        `popover links keep their alignment at ${width}`,
-      );
-      assert.equal(
-        activityLayout.paddingLeft,
-        "14px",
-        `popover links keep their inset at ${width}`,
-      );
-      await page.locator(".fs-rail-notice > button").click();
-    } else {
+    if (mobile) {
       const list = page.getByRole("region", { name: "群列表" });
       await list.getByRole("link", { name: /移动端测试协作/ }).click();
       await page
@@ -235,14 +437,20 @@ try {
       await page.getByRole("link", { name: "返回群列表" }).click();
       await list.getByRole("link", { name: /移动端测试协作/ }).waitFor();
     }
-    if (output)
-      await page.screenshot({
-        path: join(output, `feishu-sidebar-${width}.png`),
-      });
+
+    if (mobile) {
+      await page.locator('.phone-nav a[href="/"]').click();
+    } else {
+      await page.locator('.sidebar nav > a[href="/"]').click();
+    }
+    await openMain();
+    const returned = await capture("main-return");
+    expectNavigationStable(main, returned, "return");
+    assert.equal(returned.probe, probe, "round trip stays in one document");
     assert.deepEqual(errors, []);
     await context.close();
   }
 } finally {
   await browser.close();
 }
-console.log("Feishu sidebar alignment verification passed.");
+console.log("Feishu sidebar same-document alignment verification passed.");
