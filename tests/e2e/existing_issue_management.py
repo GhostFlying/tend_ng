@@ -131,12 +131,34 @@ def runner_reads(s):
           "including a revision chain over 1 MiB without exposing TEND_TOKEN or gaining target writes")
 
 
+def runner_reads_large_publication(s):
+    with s.start(), s.runner():
+        wait_for(lambda: sql(s.db, "SELECT id FROM runners WHERE id='demo-runner'"), bool)
+        source = s.cli("issue", "create", fixture.ATTACHMENT_SOURCE,
+                       "--title", fixture.ATTACHMENT_TITLE, "--category", "implementation")
+        ref = f"#{source['short_number']}"
+        earlier, latest = wait_for(lambda: s.cli("issue", "read", ref).get("reports", []),
+                                  lambda rows: len(rows) == 2 and bool(rows[1]["artifacts"]), timeout=120)
+        assert len(latest["artifacts"]) == fixture.ATTACHMENT_COUNT
+        assert all(file["available"] for file in latest["artifacts"])
+        assert len(json.dumps({**latest, "text":fixture.LARGE_REPORT}, separators=(",", ":")).encode()) > 1024 * 1024
+        (s.root / "runner-read-large-target.json").write_text(json.dumps(
+            {"ref":ref, "latest":latest["report_id"], "older":earlier["report_id"],
+             "artifacts":[file["id"] for file in latest["artifacts"]]}))
+        reader = s.cli("issue", "create", fixture.ATTACHMENT_READER, "--category", "implementation")["issue_id"]
+        wait_for((s.root / "runner-read-large-passed").exists, bool, timeout=35)
+        wait_for(lambda: s.cli("issue", "read", reader)["status"], lambda status: status == "completed")
+    print("PASS Runner resumes a single oversized report's complete evidence list and can independently read earlier publications")
+
+
 def main():
     args = args_for_test(__doc__)
     with TemporaryDirectory(prefix="tend-existing-topic-") as tmp, telegram() as tg, fixture_process_lifetime() as fds:
         router_topic(Scenario(args, Path(tmp), tg, fds, forum=False), tg)
     with TemporaryDirectory(prefix="tend-runner-read-") as tmp, telegram() as tg, fixture_process_lifetime() as fds:
         runner_reads(Scenario(args, Path(tmp), tg, fds))
+    with TemporaryDirectory(prefix="tend-runner-report-parts-") as tmp, telegram() as tg, fixture_process_lifetime() as fds:
+        runner_reads_large_publication(Scenario(args, Path(tmp), tg, fds))
 
 
 if __name__ == "__main__":

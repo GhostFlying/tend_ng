@@ -325,12 +325,14 @@ fn read_issue(
     let mut section = None;
     let mut before = None;
     let mut limit = None;
+    let mut report_part = None;
     for (key, value) in url::form_urlencoded::parse(request.query().as_bytes()) {
         match key.as_ref() {
             "issue_id" if reference.is_none() => reference = Some(value),
             "section" if section.is_none() => section = Some(value),
             "before" if before.is_none() => before = Some(value),
             "limit" if limit.is_none() => limit = Some(value),
+            "report_part" if report_part.is_none() => report_part = Some(value),
             _ => return Ok(api_error(400, "invalid Issue read parameters")),
         }
     }
@@ -341,6 +343,19 @@ fn read_issue(
         return Ok(api_error(404, "Issue not found"));
     };
     let section = section.as_deref().unwrap_or("details");
+    let part = if let Some(cursor) = report_part.as_deref() {
+        let Some(part) = crate::store::ReportPart::parse(cursor)
+            .filter(|_| section == "reports" && before.is_none() && limit.is_none())
+        else {
+            return Ok(api_error(
+                400,
+                "invalid report part; use it with section=reports instead of before or limit",
+            ));
+        };
+        Some(part)
+    } else {
+        None
+    };
     let Some(before) = before.as_deref().map_or(Some(i64::MAX), |n| {
         n.parse::<i64>()
             .ok()
@@ -368,12 +383,12 @@ fn read_issue(
             .read_issue_messages(&issue, before, limit)?
             .map(serde_json::to_value)
             .transpose()?,
-        "reports" => store.authored_issue_reports(&issue, before, limit)?,
+        "reports" => store.authored_issue_reports(&issue, before, limit, part)?,
         _ => return Ok(api_error(400, "invalid Issue read section")),
     };
     Ok(match result {
-        Some(body) if body.get("error").is_some() => (413, body),
         Some(body) => (200, body),
+        None if part.is_some() => api_error(404, "Published report part not found in this Issue"),
         None => api_error(404, "Issue not found"),
     })
 }

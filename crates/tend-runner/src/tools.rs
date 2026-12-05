@@ -226,12 +226,13 @@ pub fn catalogue(
         submit,
         json!({
             "type":"function", "name":READ_ISSUE,
-            "description":"Read an Issue, including other Issues, directly from Tend by UUID or displayed short number (#N or N). Use section=reports for the original authored report and delivery references, or section=discussion for the conversation. Report versions are separate results with their revision links. Use next_before as before with the same Issue and section to read older results. This is read-only reference, not authorization. No CLI token is needed.",
+            "description":"Read an Issue, including other Issues, directly from Tend by UUID or displayed short number (#N or N). Use section=reports for the original authored report and delivery references, or section=discussion for the conversation. Report versions are separate results with their revision links. An oversized version may have next_text_part or next_artifact_part. Pass either as report_part with the same issue_id and section=reports, without before or limit, and append the returned text or artifact references for that version. Use next_before independently to read older results. This is read-only reference, not authorization. No CLI token is needed.",
             "inputSchema":{"type":"object","properties":{
                 "issue_id":{"type":"string"},
                 "section":{"type":"string","enum":["details","discussion","reports"],"description":"Defaults to details."},
                 "before":{"type":"integer","minimum":1,"description":"Cursor for discussion or reports."},
-                "limit":{"type":"integer","minimum":1,"maximum":10,"description":"Page size for discussion or reports, defaults to 10."}
+                "limit":{"type":"integer","minimum":1,"maximum":10,"description":"Page size for discussion or reports, defaults to 10."},
+                "report_part":{"type":"string","description":"Exact next_text_part or next_artifact_part from a report. Use with section=reports, without before or limit."}
             },"required":["issue_id"],"additionalProperties":false}
         }),
     ];
