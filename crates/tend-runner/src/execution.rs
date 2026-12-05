@@ -318,7 +318,7 @@ fn native_context(
         .map(|metadata| (metadata.len(), metadata.modified().ok()));
     let configuration = serde_json::to_string(&json!({
         "runner": run.assignment.placement.runner_id,
-        "binding": run.assignment.workspace_key.as_ref().or(run.assignment.parent_issue_id.as_ref()),
+        "binding": run.assignment.workspace_key(),
         "cwd": cwd,
         "agent": agent,
         "program": program,
@@ -609,6 +609,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         store.server_feature("cq_watches")?,
         store.server_feature("timer_waits")?,
         store.server_feature("task_model_requirements")?,
+        store.server_feature("recursive_issue_trees")?,
     );
     if run.assignment.uses_owner_input() && store.server_feature("issue_schedules")? {
         tools.push(protocol::schedule_tool(false));
@@ -866,7 +867,10 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
                 *history = crate::store::bounded_background(history.drain(..).map(Ok))?;
             }
         }
-        if run.assignment.owns_root() {
+        if tools
+            .iter()
+            .any(|tool| tool["name"] == "tend_delegate_work")
+        {
             let choices = store.run_category_choices(&run.id)?;
             input["delegation_decision"] = json!({
                 "enabled_work_categories": choices.get("categories").unwrap_or(&choices),
@@ -1072,13 +1076,19 @@ impl std::error::Error for StopRequested {}
 
 fn assignment_input(assignment: &protocol::TaskAssignment, reused: bool) -> Result<Value> {
     if !reused {
-        return Ok(serde_json::to_value(assignment)?);
+        let mut input = serde_json::to_value(assignment)?;
+        input
+            .as_object_mut()
+            .unwrap()
+            .remove("inherited_owner_refs");
+        return Ok(input);
     }
     let mut identity = json!({
         "resumed": true,
         "task_id": assignment.task_id, "issue_id": assignment.issue_id,
         "chat_id": assignment.chat_id, "source_message_id": assignment.source_message_id,
         "placement": assignment.placement,
+        "root_issue_id": assignment.root_issue_id, "depth": assignment.depth,
         "parent_issue_id": assignment.parent_issue_id, "workspace_key": assignment.workspace_key,
         "agent_role": assignment.agent_role, "scheduled": assignment.scheduled,
         "review": assignment.review, "investigation": assignment.investigation
@@ -1358,7 +1368,9 @@ impl TurnHandler for Handler<'_> {
         }
         if call.tool == "tend_agent_candidates"
             && call.namespace.is_none()
-            && self.run.assignment.owns_root()
+            && self.run.assignment.uses_owner_input()
+            && (self.run.assignment.owns_root()
+                || self.store.server_feature("recursive_issue_trees")?)
         {
             let (catalogue, directory) = self.store.selection_directory()?;
             if call

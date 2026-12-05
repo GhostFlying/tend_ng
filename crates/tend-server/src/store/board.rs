@@ -462,7 +462,7 @@ fn enrich_cards(
 fn read_progress(db: &Connection, roots: &str) -> Result<HashMap<String, Progress>> {
     let mut query = db.prepare_cached(&format!(
         "{TREE}, work AS (
-             SELECT tree.root, t.id, t.status, COALESCE(t.workspace_key, i.parent_issue_id) AS workspace,
+             SELECT tree.root, t.id, t.status, COALESCE(t.workspace_key, CASE WHEN i.parent_issue_id IS NOT NULL THEN i.root_issue_id END) AS workspace,
                     EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id = i.id) AS parked,
                     COALESCE(json_extract(r.observation, '$.phase.waiting_for_external'), 0) AS external,
                     COALESCE(json_extract(r.observation, '$.phase.waiting_for_attention'), 0) AS reply,

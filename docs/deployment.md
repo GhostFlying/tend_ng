@@ -104,6 +104,8 @@ Router 根必填 `router` 和 `app_servers` 对象，`router.app_server` 是必�
 
 退役可在数组中给原条目设 `enabled: false`，也可原子写入不含该条目的有效数组。写入 `[]` 恢复内置分类，自定义 ID 保留停用记录。**删除文件不会停用分类**。默认路径缺文件静默跳过并保留原目录；显式路径缺失或内容无效会报错。启动时有已保存快照便沿用，无已保存快照则启动失败（默认路径缺文件是正常情况，首次启用内置分类）。运行时读到无效更新不会覆盖原目录。 [分类字段](../crates/protocol/src/categories.rs) · [分类快照实现](../crates/tend-server/src/store/categories.rs)
 
+Server 数据库 v121 在启动事务中回填 Issue 的树根、深度与待处理 Attention 的负责父项。按既有顺序先升级 Server，再升级 Runner；两端声明 `recursive_issue_trees` 后可用递归委派。旧 Runner 的子作者仍在原树根下创建绑定审阅，沿原路处理问题与同机接替。用 `sqlite3 -readonly "$SERVER_DB" "SELECT depth,count(*) FROM issues GROUP BY depth"` 核对层数。回退 v120 前恢复升级前的 Server 数据库备份。
+
 Server 数据库 v120 将已保存目录中的 `issue-router` 设为停用，升级后用 `tend agent categories` 核对分类。已领取的历史任务保留绑定并使用 Work Agent 指引。显式分类配置仍按部署者的声明加载，普通决策仅列 Work 分类。回退 v119 二进制前须恢复升级前的数据库备份。
 
 在 Linux 上部署原生 Router 配置的固定视图时，服务环境需要能运行 `bwrap`（Bubblewrap、用户命名空间）、`/bin/mount` 和 `/usr/bin/setpriv`。可以用 `command -v bwrap`、`test -x /bin/mount`、`test -x /usr/bin/setpriv` 和 `test -c /dev/fuse` 做只读前检；存在不代表服务沙箱允许实际 mount。旧配置文件被移除后的恢复还需服务可打开 `/dev/fuse` 并执行相邻的 `tend-router-view`，以便保持旧文件可读，同时让该目录的其他文件仍写入原位置。helper 由 Server 内部执行，不是独立服务。没有固定视图能力的平台不要依赖这条旧配置恢复路径。 [固定视图实现](../crates/tend-server/src/router/config_view.rs) · [挂载脚本](../crates/tend-server/src/router/config_view.sh) · [FUSE helper](../crates/tend-server/config-view/main.go)

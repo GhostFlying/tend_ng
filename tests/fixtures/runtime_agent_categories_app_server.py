@@ -195,10 +195,8 @@ def execute(assignment, items):
         write("owner-resumed.json", result)
         return
     if name == "hot-child":
-        assert "tend_delegate_work" not in tools
-        assert "tend_report_result" not in tools
-        result["forbidden"] = tool(
-            "tend_delegate_work", work("must-not-create", "hot-work"), False, unlisted=True)
+        assert {"tend_delegate_work", "tend_report_result"} <= tools.keys()
+        assert assignment["delegation_decision"]["enabled_work_categories"]
     if name in ("hot-top", "economy"):
         assert "tend_submit_artifact" in tools and "tend_report_result" in tools
     # Do not close the children while the Owner is testing its own Attention.

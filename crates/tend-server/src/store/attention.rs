@@ -18,7 +18,7 @@ pub(super) fn withdraw(
     request: &WithdrawAttention,
 ) -> Result<()> {
     let changed = db.execute(
-        "UPDATE attentions AS a SET withdrawal_operation_id = ?1
+        "UPDATE attentions AS a SET withdrawal_operation_id = ?1, pending_parent_issue_id = NULL
           WHERE a.id = ?2 AND a.issue_id = ?3
             AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
             AND NOT EXISTS (SELECT 1 FROM proposal_versions v WHERE v.attention_id = a.id)
@@ -133,28 +133,39 @@ pub fn register(
     let mut request = request.clone();
     request.reply_to = None;
     db.execute(
-        "INSERT INTO attentions (id, issue_id, task_id, source_seq, request) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, issue, task, source, serde_json::to_string(&request)?],
+        "INSERT INTO attentions (id, issue_id, task_id, source_seq, request, pending_parent_issue_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, issue, task, source, serde_json::to_string(&request)?, parent],
     )?;
-    if let Some(parent) = parent {
-        if let Some(target) = coordination::target_task(db, parent)? {
-            coordination::enqueue(
-                db,
-                &target,
-                IssueInput {
-                    input_id: id.to_owned(),
-                    child_issue_id: issue.to_owned(),
-                    child_task_id: task.to_owned(),
-                    summary: request.question.clone(),
-                    cause: IssueInputCause::AttentionRequested {
-                        attention_id: id.to_owned(),
-                        request: request.clone(),
-                    },
+    notify_upstream(db, id, id, issue, task, parent, request)
+}
+
+fn notify_upstream(
+    db: &Connection,
+    input: &str,
+    id: &str,
+    issue: &str,
+    task: &str,
+    parent: Option<&str>,
+    request: AttentionRequest,
+) -> Result<()> {
+    let Some(parent) = parent else {
+        return enqueue_router(db, id);
+    };
+    if let Some(target) = coordination::target_task(db, parent)? {
+        coordination::enqueue(
+            db,
+            &target,
+            IssueInput {
+                input_id: input.to_owned(),
+                child_issue_id: issue.to_owned(),
+                child_task_id: task.to_owned(),
+                summary: request.question.clone(),
+                cause: IssueInputCause::AttentionRequested {
+                    attention_id: id.to_owned(),
+                    request,
                 },
-            )?;
-        }
-    } else {
-        enqueue_router(db, id)?;
+            },
+        )?;
     }
     Ok(())
 }
@@ -173,24 +184,38 @@ fn enqueue_router(db: &Connection, id: &str) -> Result<()> {
 pub fn apply_parent(
     db: &Connection,
     actor: &str,
+    actor_task: &str,
     id: &str,
-    answer: Option<(&str, &str)>,
+    operation: &str,
+    answer: Option<&str>,
 ) -> Result<()> {
     let child = db
         .query_row(
-            "SELECT a.issue_id, a.task_id FROM attentions a JOIN issues i ON i.id = a.issue_id
-         WHERE a.id = ?1 AND i.parent_issue_id = ?2 AND a.answer_input_id IS NULL
+            "SELECT a.issue_id, a.task_id, a.request, i.parent_issue_id FROM attentions a JOIN issues i ON i.id = a.pending_parent_issue_id
+         WHERE a.id = ?1 AND i.id = ?2 AND a.answer_input_id IS NULL
            AND a.question_seq IS NULL AND a.withdrawal_operation_id IS NULL
            AND NOT EXISTS (SELECT 1 FROM proposal_versions WHERE attention_id = a.id)",
             params![id, actor],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)),
         )
         .optional()?;
-    if let Some((issue, task)) = child {
-        if let Some((op, answer)) = answer {
-            answer_task(db, id, &issue, &task, op, answer, None)?;
+    if let Some((issue, task, request, next_parent)) = child {
+        if let Some(answer) = answer {
+            answer_task(db, id, &issue, &task, operation, answer, None)?;
         } else {
-            enqueue_router(db, id)?;
+            db.execute(
+                "UPDATE attentions SET pending_parent_issue_id=?2 WHERE id=?1",
+                params![id, next_parent],
+            )?;
+            notify_upstream(
+                db,
+                operation,
+                id,
+                actor,
+                actor_task,
+                next_parent.as_deref(),
+                serde_json::from_str(&request)?,
+            )?;
         }
     }
     Ok(())
@@ -247,7 +272,7 @@ pub(super) fn answer_task(
         },
     )?;
     db.execute(
-        "UPDATE attentions SET answer_input_id = ?2, answer_seq = ?3, answer = ?4 WHERE id = ?1",
+        "UPDATE attentions SET pending_parent_issue_id=NULL, answer_input_id = ?2, answer_seq = ?3, answer = ?4 WHERE id = ?1",
         params![id, input_id, source.map(|message| message.seq), answer],
     )?;
     Ok(())

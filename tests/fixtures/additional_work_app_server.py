@@ -108,7 +108,7 @@ def worker():
     elif owner["placement"]["agent"]["category"] == "review":
         app.call("tend_deliver_review", {"conclusion": "Fixture commit checked.", "evidence": "Read the fixed candidate."})
     elif "parent_issue_id" in owner:
-        assert "delegation_decision" not in owner
+        assert owner["delegation_decision"]["enabled_work_categories"]
         app.call("tend_post_issue_message", {"text": "新增难点：先核对非原任务的共享资源边界。"})
         app.call("tend_close_issue", {"summary": f"{title}已完成。"})
     finish(p)

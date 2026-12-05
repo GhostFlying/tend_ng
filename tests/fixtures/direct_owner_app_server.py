@@ -292,7 +292,7 @@ elif title == "multi":
                     if item["kind"] == "issue_closed"}) == 2, inputs
         publish("Both independent deliveries are complete.")
 elif title in {"a", "b"}:
-    assert "parent_issue_id" in assignment and "tend_report_result" not in tools
+    assert "parent_issue_id" in assignment and "tend_report_result" in tools
     assert (Path.cwd() / "repos/example/README.md").is_file()
     tool("tend_close_issue", summary=f"Delivered independent result {title}.")
 else:

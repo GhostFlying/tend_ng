@@ -59,6 +59,8 @@ jobs:
           python3 -B tests/e2e/proposal_approval.py target/release/tend-server target/release/tend target/release/tend-runner --multiple-proposals
       - name: Check direct Issue ownership and delivery endpoints
         run: python3 -B tests/e2e/direct_owner.py target/release/tend-server target/release/tend target/release/tend-runner
+      - name: Check recursive Issue routing and original file delivery
+        run: python3 -B tests/e2e/coordination.py target/release/tend-server target/release/tend target/release/tend-runner --scenario recursive
       - name: Check direct interactive Issues and live Runner commentary
         run: python3 -B tests/e2e/direct_interactive_issues.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Scoped CQ waits and restart

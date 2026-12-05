@@ -142,6 +142,60 @@ def issue_chat(turn, assignment, items, tools):
             issue_chat_control(json.loads(line), {**history, "itemsView": "full"})
 
 
+def recursive_turn(assignment, facts):
+    depth = assignment.get("depth", 0)
+    assert {"tend_agent_candidates", "tend_report_result", "tend_delegate_work"} <= tools
+    assert assignment["delegation_decision"]["enabled_work_categories"]
+    assert Path.cwd().name == (assignment["root_issue_id"] if depth else assignment["issue_id"])
+    if not facts:
+        if depth == 1:
+            receipt = tool("tend_delegate_work", {"title": "Prepare original", "objective": "Write the guide",
+                           "category": "implementation"}, "grandchild", "grandchild")
+            (root / "grandchild.json").write_text(json.dumps(receipt))
+        else:
+            assert depth == 2
+            tool("tend_request_attention", {"question": "Use the current filename?"}, "local", "local")
+        return
+    for fact in facts:
+        kind = fact["kind"]
+        if kind == "issue_message":
+            message = fact["message"]
+            assert message["text"] == "Preserve the original file."
+            if depth < 2:
+                dispatch = "grandchild.json" if depth else "delegation.json"
+                child = json.loads((root / dispatch).read_text())["action"]["issue_id"]
+                tool("tend_forward_issue_message", {"message_id": message["id"], "child_issue_id": child},
+                     "supplement", "supplement")
+            else:
+                (root / "grandchild-source").write_text(message["owner_source"]["message_id"])
+        elif kind == "attention_requested":
+            args = {"attention_id": fact["attention_id"]}
+            if fact["request"]["question"] == "Use the current filename?":
+                assert depth == 1
+                tool("tend_answer_child_attention", {**args, "answer": "Use guide.txt"}, "decide", "decide")
+            else:
+                tool("tend_escalate_attention", args, "escalate", "escalate")
+        elif kind == "attention_answered" and fact["answer"] == "Use guide.txt":
+            assert depth == 2 and "user_message_id" not in fact
+            tool("tend_request_attention", {"question": "Which guide?", "options": ["精简版", "完整版"]},
+                 "ask-user", "ask-user")
+        elif kind in ("attention_answered", "child_report"):
+            if kind == "attention_answered":
+                assert depth == 2 and fact["user_text"] == "用精简版。"
+                assert fact["user_source"]["message_id"] == fact["user_message_id"]
+                file = Path("repos/example/guide.txt")
+                file.write_text("Grandchild original.\n")
+                file_id = tool("tend_submit_artifact", {"path": str(file)}, "file", "file")["operation_id"]
+            else:
+                [file] = fact["artifacts"]
+                assert depth < 2 and fact["summary"] == "The requested guide is ready."
+                assert file["available"] and file["name"] == "guide.txt"
+                file_id = file["id"]
+            tool("tend_report_result", {"summary": "The requested guide is ready.", "artifact_ids": [file_id]},
+                 "report", "report")
+            tool("tend_close_issue", {"summary": "Original delivered"}, "close", "close")
+
+
 root = Path(sys.argv[1])
 scenario = sys.argv[2]
 history_home = Path(os.environ.get("CODEX_HOME", root))
@@ -194,6 +248,9 @@ if scenario == "external-wait":
         role = "child"
 thread_id = f"fixture-{role}-thread"
 turn_id = f"fixture-{role}-turn"
+if scenario == "recursive":
+    import uuid
+    thread_id += uuid.uuid4().hex
 if role == "proposal-continue" and (root / "both-decisions.jsonl").exists():
     thread_id += "-next"
     turn_id += "-next"
@@ -285,6 +342,8 @@ if role == "parent":
     if scenario == "late-close":
         (root / "original-parent.json").write_text(json.dumps(assignment))
         tool("tend_close_issue", {"summary": "The main objective is settled."}, "early-close", "early-close")
+elif scenario == "recursive":
+    recursive_turn(assignment, work_context(items).get("child_inputs", []))
 elif role == "child":
     assert {"tend_close_issue", "tend_submit_artifact"} <= tools
     expected_worker = "selected-worker" if scenario == "native-review" else "worker"

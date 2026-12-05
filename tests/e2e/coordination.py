@@ -21,7 +21,7 @@ def main():
     for executable in ("server", "cli", "runner"):
         parser.add_argument(executable, type=lambda value: Path(value).resolve())
     parser.add_argument("--scenario", choices=(
-        "explicit-close", "task-only", "no-candidate", "late-close", "parent-failed",
+        "recursive", "explicit-close", "task-only", "no-candidate", "late-close", "parent-failed",
     ),
                         default="explicit-close")
     args = parser.parse_args()
@@ -78,7 +78,9 @@ def main():
             try:
                 with server(args.server, root, env, listen=address):
                     wait_for(lambda: cli("runner", "list"), bool)
-                    cli("chat", "send", "main", "Dispatch from Chat.")
+                    request = ("请为示例仓库整理使用说明。需要我决定时就在这里问。"
+                               if args.scenario == "recursive" else "Dispatch from Chat.")
+                    cli("chat", "send", "main", request)
                     messages = wait_for(lambda: cli("chat", "read", "main")["messages"],
                                         lambda rows: rows and rows[0]["router_state"] == "completed")
                     [parent] = messages[0]["issue_ids"]
@@ -99,6 +101,34 @@ def main():
                         runner.terminate()
                         runner.wait(timeout=7)
                         runner = start_runner(target, stderr)
+                    if args.scenario == "recursive":
+                        [question] = wait_for(lambda: [m for m in cli("chat", "read", "main")["messages"]
+                                                       if m.get("attention")], bool)
+                        supplement = cli("issue", "message", parent, "Preserve the original file.")["message_id"]
+                        wait_for(lambda: (root / "grandchild-source").exists(), bool)
+                        assert (root / "grandchild-source").read_text() == supplement
+                        cli("chat", "send", "main", "用精简版。", "--reply-to", question["id"])
+                        for depth in (2, 1):
+                            [(task,)] = wait_for(lambda: sql("server",
+                                "SELECT t.id FROM issues i JOIN tasks t ON t.issue_id=i.id "
+                                "WHERE i.depth=? AND i.state='closed'", depth), bool)
+                            [(target,)] = wait_for(lambda: sql("server",
+                                "SELECT task_id FROM issue_inputs WHERE payload->>'kind'='child_report' "
+                                "AND payload->>'child_task_id'=?", task), bool)
+                            expire_child_window(root, "child_report", task=target)
+                        [message] = wait_for(lambda: [m for m in cli("chat", "read", "main")["messages"]
+                                                      if m.get("artifacts")], bool)
+                        [file] = message["artifacts"]
+                        assert sql("server", "SELECT i.depth,i.root_issue_id FROM issues i "
+                                   "JOIN issue_reports r ON r.issue_id=i.id JOIN report_artifacts f "
+                                   "ON f.report_id=r.id WHERE f.artifact_id=? ORDER BY i.depth", file["id"]) == [
+                                       (0, parent), (1, parent), (2, parent)]
+                        assert subprocess.check_output([args.cli, "artifact", "download", file["id"]],
+                                                       env=connected) == b"Grandchild original.\n"
+                        assert sql("server", "SELECT count(*) FROM router_inputs WHERE report_id IS NOT NULL") == [(1,)]
+                        assert cli("issue", "read", parent)["issue_state"] == "closed"
+                        print("PASS recursive delegation, shared workspace and one original through three reports")
+                        return
                     expire_child_window(root, "issue_closed" if child_closes else "task_stopped")
                     final = wait_for(lambda: cli("issue", "read", parent),
                                      lambda view: view["status"] == "completed"

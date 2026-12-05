@@ -899,15 +899,21 @@ impl Store {
         } else {
             outcome
         };
+        let can_continue = !cancelled && tx.query_row(
+            "SELECT coalesce((SELECT operation->'action'->>'state'='open' FROM local_work_operations
+             WHERE assignment_id=?1 AND operation->'action'->>'kind'='set_issue_state'
+             ORDER BY rowid DESC LIMIT 1),NOT ?2)",
+            params![assignment_id, run.assignment.issue_cancelled_at_assignment], |row| row.get::<_, bool>(0),
+        )?;
         let waiting_for_external =
-            !cancelled && coordination::waiting_for_external(&tx, assignment_id)?;
+            can_continue && coordination::waiting_for_external(&tx, assignment_id)?;
         let waiting_for_attention =
-            !cancelled && coordination::waiting_for_attention(&tx, assignment_id)?;
+            can_continue && coordination::waiting_for_attention(&tx, assignment_id)?;
         let has_unread = coordination::has_unread_input(&tx, assignment_id)?;
         let queued_input = outcome == RunOutcome::Completed && has_unread;
         let waiting_for_review =
-            !cancelled && coordination::waiting_for_review(&tx, assignment_id)?;
-        let waiting_for_children = !cancelled
+            can_continue && coordination::waiting_for_review(&tx, assignment_id)?;
+        let waiting_for_children = can_continue
             && !queued_input
             && (waiting_for_review || coordination::has_followup(&tx, assignment_id)?);
         // A successful stop can already prove same-Task queued input. Otherwise

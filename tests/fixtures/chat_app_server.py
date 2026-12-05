@@ -382,7 +382,7 @@ for line in sys.stdin:
                     assert report["artifacts"] == []
                     case = {"answer": "I also verified the repository command."}
                 else:
-                    assert report["original_request"] in {"Dispatch from Chat.", WEB_REQUEST}
+                    assert report["original_request"] in {"Dispatch from Chat.", WEB_REQUEST, ATTENTION_REQUEST}
                     assert report["summary"] == "The requested guide is ready."
                     [file] = report["artifacts"]
                     assert file["name"] == "guide.txt"

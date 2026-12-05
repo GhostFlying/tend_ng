@@ -94,9 +94,9 @@ def exercise(address, root, token, web, screenshots):
     started = {"state": "started"}
     sync(run("child", "initial", started, [child_input]), run("leaf", "initial", started))
 
-    def post(note_id, issue, text, reply_to=None):
+    def post(note_id, issue, text, reply_to=None, run_suffix="initial"):
         result = sync({"kind": "operation", "data": {
-            "operation_id": note_id, "run_id": f"{issue}-initial",
+            "operation_id": note_id, "run_id": f"{issue}-{run_suffix}",
             "assignment_id": f"{issue}-claim",
             "action": {"kind": "post_issue_message", "text": text, "reply_to": reply_to},
         }})
@@ -145,13 +145,19 @@ def exercise(address, root, token, web, screenshots):
         queued, {**delayed, "state": "queued"},
     ], "An immediate Web input releases the prefix but is not a delayed member"
 
-    post("multi-target", "leaf", "另一个接收方也需要核对示例。")
+    # Each Agent message goes one hop up. Both pending batches are visible in the subtree.
+    continuation = api("POST", "issues/child/messages", {
+        "operation_id": "continue", "text": "请更新复核进度。",
+    })
+    resumed = sync(run("child", "update", started, [continuation["message_id"]]))
+    assert resumed["confirmed_runs"] == ["child-update-started"]
+    post("child-progress", "child", "正在核对离线步骤。", run_suffix="update")
+    post("leaf-update", "leaf", "已核对运行样例。")
     fresh = [batch for batch in batches() if batch["state"] == "delayed"]
-    assert {b["task_id"]: b["recipient_name"] for b in fresh} == {
-        "parent-task": "Laurel", "child-task": "Cedar",
+    assert {b["task_id"]: (b["recipient_name"], b["after_message_id"]) for b in fresh} == {
+        "parent-task": ("Laurel", "child-progress"), "child-task": ("Cedar", "leaf-update"),
     }
-    assert len(fresh) == 2 and all(b["after_message_id"] == "multi-target" for b in fresh)
-    assert len({b["batch_id"] for b in fresh}) == 2
+    assert len(fresh) == len({b["batch_id"] for b in fresh}) == 2
     assert [b for b in batches("child") if b["state"] == "delayed"] == fresh
 
     # The temporary ledger advances both the scheduling field and the original
@@ -179,9 +185,9 @@ def exercise(address, root, token, web, screenshots):
                        "VALUES(?,'parent','agent','Fixture','History filler')",
                        [(f"filler-{index}",) for index in range(60)])
     latest = timeline()
-    assert latest["next_before"] and not any(m["id"] == "multi-target" for m in latest["messages"])
+    assert latest["next_before"] and not any(m["id"] == "leaf-update" for m in latest["messages"])
     older = timeline(before=latest["next_before"])
-    assert any(m["id"] == "multi-target" for m in older["messages"])
+    assert any(m["id"] == "leaf-update" for m in older["messages"])
     assert latest["receipts"]["batches"] == older["receipts"]["batches"] == batches()
 
 

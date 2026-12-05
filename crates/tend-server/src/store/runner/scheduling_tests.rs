@@ -54,6 +54,7 @@ fn runner(id: &str, limit: u32, available: u32) -> RunnerProfile {
         timer_waits: true,
         dynamic_categories: false,
         task_model_requirements: false,
+        recursive_issue_trees: false,
         terminal_usage: false,
         repo_guidance: false,
     }
@@ -1380,3 +1381,5 @@ fn model_requirements_survive_no_match_restart_busy_hosts_and_redelivery() -> Re
     std::fs::remove_dir_all(directory)?;
     Ok(())
 }
+
+mod recursive;

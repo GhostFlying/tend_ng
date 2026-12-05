@@ -464,6 +464,21 @@ impl Store {
 
         let operation_id = protocol::new_id();
         let mut action = build(&operation_id)?;
+        if run.assignment.parent_issue_id.is_some()
+            && matches!(
+                action,
+                WorkAction::Delegate { .. }
+                    | WorkAction::ReportIssue { .. }
+                    | WorkAction::ForwardIssueMessage { .. }
+                    | WorkAction::EscalateAttention { .. }
+                    | WorkAction::AnswerChildAttention { .. }
+            )
+        {
+            ensure!(
+                self.server_feature("recursive_issue_trees")?,
+                "Server has not advertised recursive Issue trees"
+            );
+        }
         let assignment_id = &run.assignment.placement.assignment_id;
         if let WorkAction::RequestReview {
             issue_id,
@@ -592,25 +607,28 @@ impl Store {
             )?;
             ensure!(confirmed, "Reference a child thread observed in this Issue");
         }
+        let inherited = run.assignment.inherited_owner_refs.as_ref();
         if let WorkAction::ForwardIssueMessage {
             child_issue_id,
             message_id,
         } = &action
         {
             let known = self.0.query_row(
-                "SELECT EXISTS(
+                "SELECT (EXISTS(
                    SELECT 1 FROM local_issue_inputs i JOIN received_assignments a ON a.id = i.assignment_id
                    WHERE json_extract(i.payload, '$.message.id') = ?1
                      AND json_extract(i.payload, '$.message.issue_id') = ?3
                      AND json_extract(i.payload, '$.message.kind') IN ('user', 'relay')
                      AND json_extract(a.contract, '$.issue_id') = ?3
-                ) AND EXISTS(
+                ) OR ?4) AND (EXISTS(
                    SELECT 1 FROM local_task_intents o JOIN received_assignments a ON a.id = o.assignment_id
-                   WHERE json_extract(o.operation, '$.action.kind') = 'delegate'
+                   WHERE json_extract(o.operation, '$.action.kind') IN ('delegate','request_review')
                      AND json_extract(o.operation, '$.action.issue_id') = ?2
                      AND json_extract(a.contract, '$.issue_id') = ?3
-                )",
-                params![message_id, child_issue_id, run.assignment.issue_id],
+                ) OR ?5)",
+                params![message_id, child_issue_id, run.assignment.issue_id,
+                    inherited.is_some_and(|refs|refs.messages.contains(message_id)),
+                    inherited.is_some_and(|refs|refs.children.contains(child_issue_id))],
                 |row| row.get::<_, bool>(0),
             )?;
             ensure!(
@@ -704,12 +722,12 @@ impl Store {
         {
             let known = self.0.query_row(
                 "SELECT EXISTS(SELECT 1 FROM local_issue_inputs i JOIN received_assignments a ON a.id = i.assignment_id
-                    WHERE i.id = ?1 AND json_extract(i.payload, '$.kind') = 'attention_requested'
+                    WHERE i.payload->>'attention_id' = ?1 AND i.payload->>'kind' = 'attention_requested'
                     AND json_extract(a.contract, '$.issue_id') = ?2)",
                 params![attention_id, run.assignment.issue_id], |row| row.get::<_, bool>(0),
             )?;
             ensure!(
-                known,
+                known || inherited.is_some_and(|refs| refs.attentions.contains(attention_id)),
                 "Question {attention_id} has not been received by this Issue"
             );
         }
@@ -718,8 +736,9 @@ impl Store {
         {
             let mut known = self.0.prepare(
                 "SELECT EXISTS(SELECT 1 FROM local_issue_inputs i JOIN received_assignments a ON a.id = i.assignment_id
-                 WHERE i.id = ?1 AND json_extract(i.payload, '$.kind') = 'artifact_available'
-                 AND json_extract(a.contract, '$.issue_id') = ?2
+                 WHERE a.contract->>'issue_id' = ?2 AND ((i.id=?1 AND i.payload->>'kind'='artifact_available')
+                    OR (i.payload->>'kind'='child_report' AND EXISTS(
+                        SELECT 1 FROM json_each(i.payload,'$.artifacts') f WHERE f.value->>'id'=?1)))
                  UNION ALL
                  SELECT 1 FROM local_task_intents o JOIN received_assignments a ON a.id = o.assignment_id
                  WHERE o.id = ?1 AND json_extract(o.operation, '$.action.kind') = 'submit_artifact'
@@ -727,8 +746,9 @@ impl Store {
             )?;
             for id in artifact_ids {
                 ensure!(
-                    known.query_row(params![id, run.assignment.issue_id], |row| row
-                        .get::<_, bool>(0))?,
+                    inherited.is_some_and(|refs| refs.artifacts.contains(id))
+                        || known.query_row(params![id, run.assignment.issue_id], |row| row
+                            .get::<_, bool>(0))?,
                     "Delivery {id} was neither submitted nor received by this Issue"
                 );
             }
@@ -794,7 +814,7 @@ impl Store {
         {
             ensure!(
                 self.server_feature("additional_work_delegation")?
-                    && run.assignment.owns_root()
+                    && run.assignment.can_delegate()
                     && run.assignment.role() == Some(protocol::AgentRole::Work)
                     && protocol::valid_additional_work_reason(reason),
                 "Additional-work delegation requires a supported implementation Owner, a new implementation objective, and a reason describing its separate acceptance"
@@ -1552,6 +1572,215 @@ mod delivery_tests {
     }
 
     #[test]
+    fn cancelling_owner_finishes_with_an_outstanding_delegate() -> Result<()> {
+        fn assert_stop(store: &Store, state: &str, waiting: bool, queued: bool) -> Result<()> {
+            let stopped = store.0.query_row(
+                "SELECT a.execution_state, coalesce(o.observation->'phase'->>'waiting_for_children',0),
+                    coalesce(o.observation->'phase'->>'queued_input',0)
+                 FROM run_outbox o JOIN received_assignments a ON a.id=o.assignment_id
+                 WHERE o.record_kind='run' AND o.observation->'phase'->>'state'='stopped'",
+                [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)),
+            )?;
+            assert_eq!(stopped, (state.to_owned(), waiting, queued));
+            Ok(())
+        }
+
+        for (reopen, unread) in [(false, false), (true, false), (false, true)] {
+            let (root, mut config, mut store, run) = claimed_owner()?;
+            store.0.execute(
+                "UPDATE received_assignments SET execution_state='active'",
+                [],
+            )?;
+            let delegate = json!({"operation_id":"delegate","run_id":"run","assignment_id":"assignment",
+                "action":{"kind":"delegate","issue_id":"child","task_id":"child-task","category":"implementation",
+                "work":{"title":"Child","objective":"Deliver the child work"}}});
+            store.0.execute("INSERT INTO local_work_operations VALUES ('delegate','assignment','run','delegate','{}',?)",
+                [delegate.to_string()])?;
+            let mut note = json!({
+                "assignment_id":"assignment","input_id":"note","child_issue_id":"issue","child_task_id":"task",
+                "kind":"issue_message","summary":"Finish the cancellation record.",
+                "message":{"id":"note","issue_id":"issue","issue_title":"Fixture","kind":"user",
+                           "author":"Owner","text":"Finish the cancellation record."}
+            });
+            if unread {
+                accept_input(&store.0, &serde_json::from_value(note.clone())?)?;
+            }
+            for state in ["cancelled"].into_iter().chain(reopen.then_some("open")) {
+                let call = ToolCall {
+                    call_id: state.into(),
+                    thread_id: "thread".into(),
+                    turn_id: "turn".into(),
+                    namespace: None,
+                    tool: "tend_set_issue_state".into(),
+                    arguments: json!({"state":state,"reason":"Change of plan"}),
+                };
+                assert!(
+                    store
+                        .accept_operation(&run, &call, &config, |op| tools::action(
+                            &run, &call, &root, &root, op, true, true
+                        ))?
+                        .is_some()
+                );
+            }
+            store.finish(&run, protocol::RunOutcome::Completed, None, None, &[], None)?;
+            if unread {
+                assert_stop(&store, "queued", false, true)?;
+                config.runner_id = "replacement".into();
+                let mut successor = Store::open(&root.join("replacement.sqlite"), &config)?;
+                let mut assignment = serde_json::to_value(&run.assignment)?;
+                assignment["placement"]["runner_id"] = json!(config.runner_id);
+                assignment["placement"]["assignment_id"] = json!("new");
+                assignment["issue_cancelled_at_assignment"] = json!(true);
+                assignment["handoff"] = json!({"phase":"queued","operations":[delegate]});
+                note["assignment_id"] = json!("new");
+                let reply =
+                    json!({"assignments":[assignment],"confirmed_receipts":[],"inputs":[note]});
+                successor.apply_sync(&config, serde_json::from_value(reply)?, true)?;
+                let continuation = successor.next_queued_run(1)?.expect("queued handoff");
+                assert_eq!(continuation.inputs.len(), 1);
+                assert_eq!(continuation.inputs[0].input_id, "note");
+                assert!(has_followup(&successor.0, "new")?);
+                successor.finish(
+                    &continuation,
+                    protocol::RunOutcome::Completed,
+                    None,
+                    None,
+                    &[],
+                    None,
+                )?;
+                assert_stop(&successor, "finished", false, false)?;
+            } else {
+                assert_stop(
+                    &store,
+                    if reopen { "waiting" } else { "finished" },
+                    reopen,
+                    false,
+                )?;
+            }
+            std::fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_owner_can_route_previously_received_facts_offline() -> Result<()> {
+        let (root, config, mut store, mut run) = claimed_owner()?;
+        run.assignment.inherited_owner_refs = Some(protocol::OwnerRoutingRefs {
+            artifacts: vec!["file".into()],
+            attentions: vec!["question".into()],
+            children: vec!["child".into()],
+            messages: vec!["supplement".into()],
+        });
+        let mut call = |tool: &str, args: serde_json::Value| {
+            let call = ToolCall {
+                call_id: protocol::new_id(),
+                thread_id: "thread".into(),
+                turn_id: "turn".into(),
+                namespace: None,
+                tool: tool.into(),
+                arguments: args,
+            };
+            store.accept_operation(&run, &call, &config, |op| {
+                tools::action(&run, &call, &root, &root, op, true, true)
+            })
+        };
+        assert!(
+            call(
+                "tend_report_result",
+                json!({"summary":"Deliver","artifact_ids":["unrelated"]})
+            )
+            .is_err()
+        );
+        assert!(
+            call(
+                "tend_report_result",
+                json!({"summary":"Deliver","artifact_ids":["file"]})
+            )?
+            .is_some()
+        );
+        assert!(
+            call(
+                "tend_answer_child_attention",
+                json!({"attention_id":"question","answer":"Continue"})
+            )?
+            .is_some()
+        );
+        assert!(
+            call(
+                "tend_forward_issue_message",
+                json!({"message_id":"supplement","child_issue_id":"child"})
+            )?
+            .is_some()
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn deepest_work_keeps_parent_tools_and_review_but_rejects_delegation_locally() -> Result<()> {
+        let (root, _, _, mut run) = claimed_owner()?;
+        run.assignment.parent_issue_id = Some("parent".into());
+        run.assignment.root_issue_id = Some("tree".into());
+        run.assignment.depth = Some(protocol::MAX_ISSUE_DEPTH);
+        let (_, offered) = tools::catalogue(
+            &run.assignment,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+        );
+        let offered: std::collections::HashSet<_> = offered
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        for name in [
+            "tend_answer_child_attention",
+            "tend_escalate_attention",
+            "tend_agent_candidates",
+            "tend_request_review",
+            "tend_forward_issue_message",
+            "tend_report_result",
+        ] {
+            assert!(offered.contains(name), "{name}");
+        }
+        for name in [
+            "tend_delegate_work",
+            "tend_publish_investigation",
+            "tend_propose_approval",
+        ] {
+            assert!(!offered.contains(name), "{name}");
+        }
+        let call = ToolCall {
+            call_id: "too-deep".into(),
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            namespace: None,
+            tool: "tend_delegate_work".into(),
+            arguments: json!({"title":"Extra","objective":"Extra","category":"implementation"}),
+        };
+        assert_eq!(
+            tools::action(&run, &call, &root, &root, "op", true, true)
+                .unwrap_err()
+                .to_string(),
+            protocol::DELEGATION_DEPTH_ERROR
+        );
+        assert_eq!(run.assignment.workspace_path(), "workspaces/tree");
+        run.assignment.root_issue_id = None;
+        assert_eq!(run.assignment.workspace_path(), "workspaces/parent");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn reviewer_cannot_invoke_owner_actions_or_bind_a_report() -> Result<()> {
         let (root, _config, _store, mut run) = claimed_owner()?;
         run.assignment.placement.agent.category = "review".into();
@@ -1952,6 +2181,7 @@ mod delivery_tests {
                 false,
                 false,
                 enabled,
+                false,
                 false,
                 false,
                 false,

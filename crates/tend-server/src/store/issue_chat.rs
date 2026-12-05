@@ -297,22 +297,15 @@ pub fn agent_message(
         params![id, run, text, reply],
     )?;
     let saved = message(db, id)?;
-    let ancestors = {
-        let mut statement = db.prepare(
-            "WITH RECURSIVE parents(id) AS (
-                SELECT parent_issue_id FROM issues WHERE id = ?1 AND parent_issue_id IS NOT NULL
-                UNION ALL SELECT i.parent_issue_id FROM issues i JOIN parents p ON i.id = p.id
-                 WHERE i.parent_issue_id IS NOT NULL
-             ) SELECT id FROM parents",
-        )?;
-        statement
-            .query_map([&saved.issue_id], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for issue in ancestors {
-        if let Some(target) = coordination::latest_task(db, &issue)? {
-            enqueue(db, &target, task, &saved)?;
-        }
+    let parent: Option<String> = db.query_row(
+        "SELECT parent_issue_id FROM issues WHERE id=?1",
+        [&saved.issue_id],
+        |r| r.get(0),
+    )?;
+    if let Some(parent) = parent
+        && let Some(target) = coordination::latest_task(db, &parent)?
+    {
+        enqueue(db, &target, task, &saved)?;
     }
     Ok(())
 }

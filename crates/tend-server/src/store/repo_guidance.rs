@@ -45,7 +45,7 @@ pub(super) fn needed_for_replacement(db: &Connection, old: &str) -> Result<bool>
     let categories = super::categories::read(db)?;
     let mut tasks = db.prepare(
         "SELECT t.id,t.category,i.parent_issue_id IS NULL,t.repo_ids FROM tasks t JOIN issues i ON i.id=t.issue_id
-         LEFT JOIN handoff_roots h ON h.root_id=coalesce(i.parent_issue_id,i.id)
+         LEFT JOIN handoff_roots h ON h.root_id=i.root_issue_id
          LEFT JOIN runner_assignments a ON a.id=t.current_assignment
          WHERE t.repo_guidance_version IS NOT NULL AND t.status NOT IN ('completed','failed','cancelled')
            AND (coalesce(h.runner_id,t.pinned_runner_id)=?1 OR

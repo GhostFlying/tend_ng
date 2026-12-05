@@ -65,7 +65,7 @@ impl Store {
             let mut query = tx.prepare(
                 "WITH scope AS MATERIALIZED (
                     SELECT id, task_id, acknowledged, execution_state,
-                        coalesce(json_extract(contract, '$.parent_issue_id'), json_extract(contract, '$.issue_id')) AS root
+                        coalesce(json_extract(contract, '$.root_issue_id'), json_extract(contract, '$.parent_issue_id'), json_extract(contract, '$.issue_id')) AS root
                      FROM received_assignments
                  )
                  SELECT a.id, a.task_id, a.execution_state FROM scope a
@@ -107,9 +107,7 @@ impl Store {
                        json_extract(o.operation, '$.action.kind') = 'delegate'
                        OR (json_extract(o.operation, '$.action.kind') = 'submit_artifact'
                          AND EXISTS (SELECT 1 FROM received_assignments a WHERE a.id = ?1
-                            AND json_extract(a.contract, '$.parent_issue_id') IS NULL
-                            AND json_extract(a.contract, '$.placement.agent.category') != 'issue-router'
-                            AND coalesce(json_extract(a.contract, '$.agent_role'), '') != 'coordinator'))
+                            AND coalesce(a.contract->>'agent_role', a.contract->>'$.placement.agent.category') != 'review'))
                        OR (json_extract(o.operation, '$.action.kind') = 'request_review'
                          AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i WHERE i.assignment_id = ?1
                            AND i.run_id IS NOT NULL AND json_extract(i.payload, '$.kind') = 'review_finished'

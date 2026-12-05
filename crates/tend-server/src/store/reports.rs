@@ -105,22 +105,81 @@ pub fn enqueue(
         "INSERT INTO issue_reports (id, issue_id, summary) VALUES (?1, ?2, ?3)",
         params![operation.operation_id, issue, summary],
     )?;
-    for id in files {
+    if !files.is_empty() {
+        let linked = db.execute(
+            &format!(
+                "{} INSERT INTO report_artifacts (report_id, artifact_id)
+                SELECT ?2, a.id FROM json_each(?3) f JOIN artifacts a ON a.id=f.value
+                WHERE a.issue_id=?1 OR (a.published=1 AND a.issue_id IN (SELECT id FROM tree))
+                ORDER BY f.key",
+                super::issue_chat::TREE
+            ),
+            params![issue, operation.operation_id, serde_json::to_string(files)?],
+        )?;
         ensure!(
-            db.execute(
-                "INSERT INTO report_artifacts (report_id, artifact_id)
-             SELECT ?1, a.id FROM artifacts a JOIN issues i ON i.id = a.issue_id
-             WHERE a.id = ?2 AND (i.id = ?3 OR (i.parent_issue_id = ?3 AND a.published = 1))",
-                params![operation.operation_id, id, issue],
-            )? == 1,
+            linked == files.len(),
             "Report file does not belong to the Issue tree"
         );
+    }
+    if db
+        .prepare_cached("SELECT 1 FROM issues WHERE id=? AND parent_issue_id IS NOT NULL")?
+        .exists([issue])?
+    {
+        return deliver_child_report(db, &operation.operation_id);
     }
     db.execute(
         "INSERT INTO router_inputs (chat_id, message_seq, report_id)
          SELECT chat_id, seq, ?2 FROM chat_messages WHERE seq = ?1",
         params![source, operation.operation_id],
     )?;
+    Ok(())
+}
+
+// Report intake and file publication can arrive in either order. Both settle the
+// same parent input in the transaction which first has all published originals.
+pub(super) fn deliver_child_report(db: &Connection, report: &str) -> Result<()> {
+    let ready = db
+        .query_row(
+            "SELECT i.parent_issue_id, i.id, run.task_id, r.summary FROM issue_reports r
+         JOIN issues i ON i.id=r.issue_id JOIN runner_operations o ON o.id=r.id
+         JOIN task_runs run ON run.id=o.operation->>'run_id'
+         WHERE r.id=?1 AND i.parent_issue_id IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM issue_inputs WHERE id=r.id)
+           AND NOT EXISTS(SELECT 1 FROM report_artifacts f JOIN artifacts a ON a.id=f.artifact_id
+                          WHERE f.report_id=r.id AND a.published=0)",
+            [report],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((parent, child_issue_id, child_task_id, summary)) = ready
+        && let Some(target) = super::coordination::latest_task(db, &parent)?
+    {
+        let artifacts = db
+            .prepare_cached(
+                "SELECT a.id, a.name, a.bytes, a.available FROM report_artifacts f
+            JOIN artifacts a ON a.id=f.artifact_id WHERE f.report_id=? ORDER BY f.rowid",
+            )?
+            .query_map([report], super::artifacts::artifact)?
+            .collect::<rusqlite::Result<_>>()?;
+        super::coordination::enqueue(
+            db,
+            &target,
+            protocol::IssueInput {
+                input_id: report.to_owned(),
+                child_issue_id,
+                child_task_id,
+                summary,
+                cause: protocol::IssueInputCause::ChildReport { artifacts },
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -258,7 +317,7 @@ fn legacy_reports(db: &Connection, issue: &str) -> Result<Vec<(i64, IssueDeliver
          JOIN chat_artifacts c ON c.message_id = m.id
          JOIN artifacts a ON a.id = c.artifact_id
          JOIN issues i ON i.id = a.issue_id
-         JOIN topic ON topic.seq = i.source_seq AND (i.id = topic.id OR i.parent_issue_id = topic.id)
+         JOIN topic ON topic.seq = i.source_seq AND i.root_issue_id = topic.id
            AND topic.chat_id = m.chat_id AND topic.source_id = m.reply_to
          JOIN tasks t ON t.id = a.task_id AND t.issue_id = i.id
          JOIN issue_short_numbers n ON n.issue_id = i.id

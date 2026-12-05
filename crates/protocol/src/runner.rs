@@ -181,6 +181,8 @@ pub struct RunnerProfile {
     pub repo_guidance: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub task_model_requirements: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive_issue_trees: bool,
 }
 
 impl RunnerProfile {
@@ -224,6 +226,11 @@ pub struct Placement {
     pub agent: AgentProfile,
 }
 
+/// Root Work has depth zero. A bound Review may sit one level below the deepest Work.
+pub const MAX_ISSUE_DEPTH: u32 = 3;
+pub const DELEGATION_DEPTH_ERROR: &str =
+    "Maximum Issue delegation depth reached; complete this work in the current Task";
+
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TaskAssignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,6 +252,10 @@ pub struct TaskAssignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_issue_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_issue_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<crate::HandoffContext>,
@@ -258,7 +269,18 @@ pub struct TaskAssignment {
     pub review_history: Vec<IssueInput>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_message_history: Vec<crate::OwnerMessageHistory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_owner_refs: Option<OwnerRoutingRefs>,
     pub work: DispatchIssue,
+}
+
+/// Existing Issue references a successor can use without the predecessor's local receipts.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OwnerRoutingRefs {
+    pub artifacts: Vec<String>,
+    pub attentions: Vec<String>,
+    pub children: Vec<String>,
+    pub messages: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -285,12 +307,23 @@ impl TaskAssignment {
         matches!(self.role(), Some(AgentRole::Coordinator | AgentRole::Work))
     }
 
-    pub fn workspace_path(&self) -> String {
-        match self
-            .workspace_key
+    pub fn can_delegate(&self) -> bool {
+        self.uses_owner_input()
+            && self
+                .depth
+                .unwrap_or(u32::from(self.parent_issue_id.is_some()))
+                < MAX_ISSUE_DEPTH
+    }
+
+    pub fn workspace_key(&self) -> Option<&str> {
+        self.workspace_key
             .as_deref()
+            .or(self.root_issue_id.as_deref())
             .or(self.parent_issue_id.as_deref())
-        {
+    }
+
+    pub fn workspace_path(&self) -> String {
+        match self.workspace_key() {
             Some(key) => format!("workspaces/{key}"),
             None => format!("tasks/{}", self.task_id),
         }
@@ -446,6 +479,8 @@ pub struct RunnerSyncReply {
     pub github_attempts: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub task_model_requirements: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive_issue_trees: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cq_watches: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -682,6 +717,9 @@ pub enum IssueInputCause {
         comment: crate::CodebaseReviewComment,
     },
     IssueClosed,
+    ChildReport {
+        artifacts: Vec<Artifact>,
+    },
     IssueMessage {
         message: IssueMessage,
     },

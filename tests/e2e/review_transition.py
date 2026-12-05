@@ -141,7 +141,7 @@ def exercise(args, root):
                       "JOIN runner_assignments a ON a.id = json_extract(op.operation, '$.assignment_id') "
                       "JOIN tasks t ON t.id = a.task_id "
                       "WHERE v.review_issue_id = ? AND v.author_issue_id = t.issue_id", review_issue)
-        assert cli("issue", "read", review_issue)["parent_issue_id"] == parent != owner_issue
+        assert cli("issue", "read", review_issue)["parent_issue_id"] == owner_issue != parent
         [dispatch] = [row for row in cli("issue", "messages", review_issue)["messages"] if row["kind"] == "dispatch"]
         assert dispatch["id"] == operation and dispatch["source_message_id"] is None
         assert dispatch["dispatch_provenance"] == {"origin": "issue_delegation", "agent_name": sender}

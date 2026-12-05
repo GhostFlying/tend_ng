@@ -49,7 +49,7 @@ Token 用量是个人参考面板，用于查看 Tend 已记录到的模型请�
 | 名称 | 职责 |
 | --- | --- |
 | **Router Agent（Router）** | 由 Server 托管并直接绑定主 Chat 的助手，可显式配置显示名。接收主 Chat 的用户输入、Issue 上报和归属未定的事实，负责判断、路由、跨 Issue 协调和回复用户。 [Router 托管与恢复](chat-routing.md#router-托管与恢复) |
-| **Work Agent** | 直接拥有顶层或子 Issue，负责调查、实施、验证、交付与结案。顶层 Owner 可按需拆分独立工作。按具体工作要求选择具名配置。 |
+| **Work Agent** | 直接拥有顶层或子 Issue，负责调查、实施、验证、交付与结案。各级 Owner 可按需拆分独立工作。按具体工作要求选择具名配置。 |
 | **Review Agent** | 通过 `review` 分配的具名 Agent，担任审阅子 Issue 的 Owner 并交付独立审阅结果。 |
 
 Issue Owner 表示当前 Issue 的负责人。Server 为顶层 Issue 和各子 Issue 分配各自的具名 Agent，Runner 持久领取后责任生效。每个 Owner 保留各自的派发、执行和 session 身份。持续推进期间沿用当前 Owner，必要时按原角色交接。
@@ -64,15 +64,15 @@ Issue Owner 表示当前 Issue 的负责人。Server 为顶层 Issue 和各子 I
 | **Run** | Runner 对 Task 的一段实际执行。保存启动、原生回合、结果和停妥证据。一个 Run 可以包含多个 Codex 回合。 |
 | **Codex session** | 执行上下文及历史，可跨 Run 复用以提高缓存命中率。新 session 从本轮输入和持久工作摘要接续，具体记录按需查询。 [Session 接续](agent-tools.md#session-接续) |
 
-通过 Tend 委派工作统一走子 Issue。顶层 Work Agent 默认直接执行，只有独立分工才创建工作子 Issue。父子各自保存目标、Owner 和结果。
+通过 Tend 委派工作统一走子 Issue。各级 Work Agent 默认直接执行，按独立分工创建工作子 Issue。根深度为 0，最多委派至深度 3，绑定 Review 可再深一层。父子各自保存目标、Owner 和结果。
 
 顶层 Owner 取得本地委派回执并处理完手头工作后可结束本轮，停妥后归还 slot。普通子 Issue 状态变化、Agent 留言及新交付立即入账，经每个父 Task 的固定五分钟窗口合并唤醒。用户输入、控制请求和明确阻塞及时送达。顶层结案后同样收到这些输入并唤醒 顶层 Owner，其自身 Run 确认开始时重开，由它判断是否再次结案。晚到的原记录及结果保存在来源子 Issue。 [父子 Issue 的等待与唤醒](task-lifecycle.md#父子-issue-的等待与唤醒)
 
-Work Agent 可在任意阶段提交产物。各 Issue 的 Owner 显式决定自己负责的 Issue 何时结案。父 Issue 可在子 Issue 仍在推进时由 顶层 Owner 结案，子 Issue 继续按各自的实际状态记录。调查默认直接交付，复杂实现的预置 prompt 指引 Work Agent 寻求对实际候选的独立审阅。Codex 原生 subagent 的审阅记录保存在当前工作子 Issue，委派给 Review Agent 则创建 `review` 子 Issue。 [工作委派与结案](task-lifecycle.md#工作委派与-issue-结案) · [独立审阅](task-lifecycle.md#独立审阅)
+Work Agent 可在任意阶段提交产物。各 Issue 的 Owner 显式决定自己负责的 Issue 何时结案。父 Issue 可在子 Issue 仍在推进时由其 Owner 结案，子 Issue 继续按各自的实际状态记录。调查默认直接交付，复杂实现的预置 prompt 指引 Work Agent 寻求对实际候选的独立审阅。Codex 原生 subagent 的审阅记录保存在当前工作子 Issue，委派给 Review Agent 则创建 `review` 子 Issue。 [工作委派与结案](task-lifecycle.md#工作委派与-issue-结案) · [独立审阅](task-lifecycle.md#独立审阅)
 
 由 Tend 委派的审阅在双方 Run 不重叠的前提下复用原作者的 workspace。候选、结论和证据按每轮请求回传原作者 Task。作者可按发现修订并提交下一候选，沿原 Review Issue 和 Task 复审。普通 Issue 事实仍按原委派关系上报。 [独立审阅](task-lifecycle.md#独立审阅)
 
-取消整个 Issue 时，顶层 Owner 沿委派关系逐级转达，预期停止取消范围内的工作。停止控制发出后，顶层 Owner 可以记录父 Issue 已取消。子执行保持真实状态，由 Runner 根据停妥证据更新。父 Issue 可以在旧子执行停止待确认时重开，旧停止控制继续作用于原执行。 [取消与逐级停止](task-lifecycle.md#取消与逐级停止) · [重开后的接续](task-lifecycle.md#重开后的接续)
+Owner 取消自己的 Issue 时，Server 记录取消状态，并向其子树中尚在执行的 Task 发送停止控制。子执行保持真实状态，由 Runner 根据停妥证据更新。父 Issue 可以在旧子执行停止待确认时重开，旧停止控制继续作用于原执行。 [取消与逐级停止](task-lifecycle.md#取消与逐级停止) · [重开后的接续](task-lifecycle.md#重开后的接续)
 
 ## 3. 任务分配、执行与工作区
 

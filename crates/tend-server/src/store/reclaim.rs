@@ -75,14 +75,14 @@ impl Store {
         if state == "open" || super::retention::blocks_manual(&tx,issue)? || tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_reclaims WHERE issue_id = ?1 AND receipt IS NULL) OR EXISTS(
                 SELECT 1 FROM tasks t JOIN issues i ON i.id = t.issue_id
-                WHERE (i.id = ?1 OR i.parent_issue_id = ?1) AND t.status NOT IN ('completed','failed','cancelled'))",
+                WHERE i.root_issue_id = ?1 AND t.status NOT IN ('completed','failed','cancelled'))",
             [issue], |row| row.get::<_, bool>(0),
         )? { return Ok(ResultState::Conflict) }
         let mut keys = vec![issue.to_owned()];
         {
             let mut query = tx.prepare(
                 "SELECT DISTINCT t.workspace_key FROM tasks t JOIN issues i ON i.id = t.issue_id
-                 WHERE i.parent_issue_id = ?1 AND t.workspace_key IS NOT NULL ORDER BY t.workspace_key",
+                 WHERE i.root_issue_id = ?1 AND t.workspace_key != ?1 ORDER BY t.workspace_key",
             )?;
             keys.extend(
                 query
