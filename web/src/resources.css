@@ -246,6 +246,12 @@
   font-size: 12px;
 }
 
+.agent-category-disabled {
+  display: block;
+  color: var(--warning);
+  font-size: 12px;
+}
+
 .agent-state {
   white-space: nowrap;
 }

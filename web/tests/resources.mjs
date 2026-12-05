@@ -36,6 +36,15 @@ async function exerciseCategories(page, width) {
     });
   const visibleAgents = page.locator(".agent-row .agent-identity strong");
   const refresh = page.getByRole("button", { name: "重新读取", exact: true });
+  const rows = page.locator("button.agent-row");
+  const agentRow = (id) =>
+    rows.filter({
+      has: page.locator(".agent-identity").getByText(id, { exact: true }),
+    });
+  const disabledText = "分类已停用 · 不接新任务";
+  const disabledMark = (row) => row.getByText(disabledText, { exact: true });
+  const cedar = agentRow("Cedar");
+  const rowan = agentRow("Rowan");
 
   await agentsTab.click();
   await runnerFilter.selectOption("");
@@ -51,9 +60,10 @@ async function exerciseCategories(page, width) {
   await category.selectOption({ label });
   assert.equal(await category.inputValue(), custom);
   assert.deepEqual((await visibleAgents.allTextContents()).sort(), [
-    "Aspen",
+    "Cedar",
     "Rowan",
   ]);
+  assert.equal(await disabledMark(rows).count(), 0);
   await capture(page, `agents-runtime-filter-${width}.png`);
 
   await categoryTab.click();
@@ -65,7 +75,7 @@ async function exerciseCategories(page, width) {
   assert.equal(await published.getByRole("link").count(), 2);
   await capture(page, `agents-runtime-categories-${width}.png`);
 
-  if (width !== 1440 || !categoryConfig || !fixtureDb) return;
+  if (!categoryConfig || !fixtureDb) return;
   const directoryRoute = "**/api/v1/agents";
   await agentsTab.click();
   await category.selectOption("review");
@@ -85,9 +95,10 @@ async function exerciseCategories(page, width) {
   await category.selectOption(custom);
   assert.equal(await category.inputValue(), custom);
   assert.deepEqual((await visibleAgents.allTextContents()).sort(), [
-    "Aspen",
+    "Cedar",
     "Rowan",
   ]);
+  assert.equal(await disabledMark(rows).count(), 0);
   assert.equal(await category.locator('option[value="review"]').count(), 0);
   await categoryTab.click();
   await published.getByText("目录未确认", { exact: true }).waitFor();
@@ -118,6 +129,10 @@ async function exerciseCategories(page, width) {
     )
     .all();
   try {
+    db.exec(`
+      UPDATE runners SET last_seen=unixepoch() WHERE id IN ('current-runner','previous-runner');
+      UPDATE runners SET last_seen=unixepoch() - 60 WHERE id='idle-runner';
+    `);
     await publish([
       { ...declaration, display_name: "Specialized delivery", enabled: false },
       next,
@@ -137,9 +152,68 @@ async function exerciseCategories(page, width) {
       "Specialized delivery（已停用）",
     );
     assert.deepEqual((await visibleAgents.allTextContents()).sort(), [
-      "Aspen",
+      "Cedar",
       "Rowan",
     ]);
+    await disabledMark(cedar).waitFor();
+    await disabledMark(rowan).waitFor();
+    await cedar.getByText("在线", { exact: true }).waitFor();
+    await cedar.getByText("1 个任务运行中", { exact: true }).waitFor();
+    await rowan.getByText("离线", { exact: true }).waitFor();
+    assert.equal(await disabledMark(rows).count(), 2);
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+      width,
+    );
+    await capture(page, `agent-category-disabled-${width}.png`);
+
+    await category.selectOption("");
+    const online = agentRow("worker").filter({ hasText: "current-runner" });
+    const offline = agentRow("worker").filter({ hasText: "idle-runner" });
+    await online.getByText("在线", { exact: true }).waitFor();
+    await offline.getByText("离线", { exact: true }).waitFor();
+    await agentRow("Juniper").waitFor();
+    assert.equal(await disabledMark(rows).count(), 2);
+    assert.equal(await disabledMark(online).count(), 0);
+    assert.equal(await disabledMark(offline).count(), 0);
+    assert.equal(await disabledMark(agentRow("Juniper")).count(), 0);
+
+    if (width === 1440) {
+      // Keep serving the disabled catalogue, but simulate a legacy/partial
+      // response or an unreadable enabled value for the linked category.
+      for (const variant of ["missing", "unreadable"]) {
+        const partial = async (route) => {
+          const response = await route.fetch();
+          const json = await response.json();
+          if (variant === "missing") delete json.categories;
+          else
+            json.categories.find(({ id }) => id === custom).enabled = "false";
+          await route.fulfill({ response, json });
+        };
+        await page.route(directoryRoute, partial);
+        await refresh.click();
+        await disabledMark(cedar).waitFor({ state: "hidden" });
+        assert.equal(await disabledMark(rows).count(), 0);
+        await cedar.getByText("在线", { exact: true }).waitFor();
+        await cedar.getByText("1 个任务运行中", { exact: true }).waitFor();
+        await page.unroute(directoryRoute, partial);
+        await refresh.click();
+        await disabledMark(cedar).waitFor();
+      }
+    }
+
+    await category.selectOption(custom);
+    await publish([declaration, next]);
+    await refresh.click();
+    await disabledMark(cedar).waitFor({ state: "hidden" });
+    assert.equal(await disabledMark(rows).count(), 0);
+    assert.equal(await selectedOption.textContent(), label);
+    await cedar.getByText("在线", { exact: true }).waitFor();
+    await cedar.getByText("1 个任务运行中", { exact: true }).waitFor();
+    await rowan.getByText("离线", { exact: true }).waitFor();
+    await capture(page, `agent-category-reenabled-${width}.png`);
+
+    if (width !== 1440) return;
     await category.selectOption(next.id);
     assert.equal(await visibleAgents.count(), 0);
     await category.selectOption(custom);
@@ -159,13 +233,14 @@ async function exerciseCategories(page, width) {
     await selectedOption.waitFor({ state: "detached" });
     await page.waitForURL((current) => !current.searchParams.has("category"));
     assert.equal(await category.inputValue(), "");
-    assert.ok(!(await visibleAgents.allTextContents()).includes("Aspen"));
+    assert.ok(!(await visibleAgents.allTextContents()).includes("Cedar"));
     await categoryTab.click();
     await published.getByText("已停用", { exact: true }).waitFor();
     assert.equal(await published.getByRole("link").count(), 0);
   } finally {
     const restore = db.prepare("UPDATE runners SET profile=? WHERE id=?");
     for (const { id, profile } of profiles) restore.run(profile, id);
+    db.exec("UPDATE runners SET last_seen=unixepoch() WHERE id='idle-runner'");
     db.close();
     await publish(original);
   }
@@ -354,12 +429,16 @@ try {
 
     if (fixtureDb) {
       // The controlled category reload above can outlast the fixture's
-      // one-shot heartbeats. Refresh them before testing live host activity.
+      // one-shot heartbeats and move the sample into the next elapsed minute.
+      // Anchor both observations immediately before testing host activity.
       const db = new DatabaseSync(fixtureDb);
       try {
-        db.exec(
-          "UPDATE runners SET last_seen=unixepoch() WHERE id IN ('current-runner','previous-runner','idle-runner')",
-        );
+        db.exec(`
+          UPDATE runners SET last_seen=unixepoch()
+            WHERE id IN ('current-runner','previous-runner','idle-runner');
+          UPDATE task_runs SET observation=json_set(observation, '$.started_at', unixepoch() - 258)
+            WHERE id='run-87';
+        `);
       } finally {
         db.close();
       }
@@ -498,5 +577,5 @@ try {
   await browser.close();
 }
 console.log(
-  "PASS desktop and mobile dynamic category filters, live catalogue updates and keyboard/touch Runner activity",
+  "PASS desktop and mobile category filters and row status, live catalogue updates and keyboard/touch Runner activity",
 );

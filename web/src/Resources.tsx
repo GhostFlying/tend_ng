@@ -165,11 +165,13 @@ function Refresh({ onClick }: { onClick: () => void }) {
 
 function AgentRow({
   entry,
+  categoryDisabled,
   selected,
   failed,
   onClick,
 }: {
   entry: Entry;
+  categoryDisabled: boolean;
   selected: boolean;
   failed: boolean;
   onClick: (button: HTMLButtonElement) => void;
@@ -188,6 +190,11 @@ function AgentRow({
       <span className="agent-identity">
         <strong>{entryName(entry)}</strong>
         <span className="agent-activity">{activity(entry, failed)}</span>
+        {categoryDisabled && (
+          <span className="agent-category-disabled">
+            分类已停用 · 不接新任务
+          </span>
+        )}
         <small>
           {runner ? runner.profile.runner_id : "主对话、路由 · router"}
         </small>
@@ -356,6 +363,11 @@ export function Agents(props: Props) {
   const restore = useRef<{ row: HTMLButtonElement; top: number } | null>(null);
   const all = data ? entries(data) : [];
   const categories = directoryCategories(data?.categories, all);
+  const disabledCategories = new Set(
+    categories
+      .filter(({ declared }) => declared?.enabled === false)
+      .map(({ id }) => id),
+  );
   const filterCategories = categories.filter(
     ({ agents, declared }) =>
       agents.length > 0 ||
@@ -720,6 +732,9 @@ export function Agents(props: Props) {
                   <AgentRow
                     key={entry.key}
                     entry={entry}
+                    categoryDisabled={disabledCategories.has(
+                      entry.agent.category ?? "",
+                    )}
                     selected={selected?.key === entry.key}
                     failed={failed}
                     onClick={(row) => {

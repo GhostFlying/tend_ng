@@ -23,12 +23,12 @@ DYNAMIC_CATEGORY = dict(
 
 def seed_runner_categories(ledger):
     for runner, name, category in [
-        ("current-runner", "Aspen", DYNAMIC_CATEGORY["id"]),
+        ("current-runner", "Cedar", DYNAMIC_CATEGORY["id"]),
         ("idle-runner", "Rowan", DYNAMIC_CATEGORY["id"]),
         ("previous-runner", "Juniper", "catalogue-lag-fixture"),
         ("retired-runner", "Excluded", "retired-category-fixture"),
     ]:
-        agent = {"id": name, "category": category, "revision": "1", "model": "fixture-specialized"}
+        agent = {"id": name, "category": category, "revision": "one", "model": "fixture-specialized"}
         ledger.execute("UPDATE runners SET profile=json_insert(profile,'$.agents[#]',json(?)) WHERE id=?",
                        (json.dumps(agent), runner))
 
@@ -40,7 +40,7 @@ def seed_activity(ledger):
     ledger.execute("INSERT INTO sqlite_sequence(name,seq) VALUES ('issue_short_numbers',85)")
     rows = [
         (86, None, "展示派发来源与接手记录", None),
-        (87, "issue-86", "实现派发与接手条目", ("current-runner", "Cedar", "implementation", "running", "started", 258)),
+        (87, "issue-86", "实现派发与接手条目", ("current-runner", "Cedar", DYNAMIC_CATEGORY["id"], "running", "started", 258)),
         (88, "issue-86", "汇总时间线展示与验收", ("current-runner", "Laurel", "issue-router", "running", "started", 423)),
         (89, None, "修订派发与 Attention 指引", ("previous-runner", "Maple", "review", "running", "started", None)),
         (90, "issue-89", "不展示已暂停 Task", ("previous-runner", "Maple", "review", "waiting", "stopped", None)),
