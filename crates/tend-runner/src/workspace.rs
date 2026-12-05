@@ -142,10 +142,7 @@ pub(crate) fn check_workspace_aliases(root: &Path, stage: &Path) -> Result<()> {
 }
 
 fn workspace_key(run: &LocalRun) -> Option<&str> {
-    run.assignment
-        .workspace_key
-        .as_deref()
-        .or(run.assignment.parent_issue_id.as_deref())
+    run.assignment.workspace_key()
 }
 
 pub fn prepare(

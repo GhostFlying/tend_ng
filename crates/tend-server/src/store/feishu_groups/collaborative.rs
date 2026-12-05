@@ -108,7 +108,7 @@ const INPUT_WORK: &str = "
     LEFT JOIN external_watches watch ON watch.id=delivery.watch_id AND watch.task_id=t.id AND watch.mode='wait'
     LEFT JOIN tend_reviews rev ON input.payload->>'kind'='review_finished'
         AND rev.result_input_id=input.id AND rev.author_task_id=t.id
-    LEFT JOIN issues child ON input.payload->>'kind' IN ('issue_closed','task_stopped','task_cancelled','artifact_available')
+    LEFT JOIN issues child ON input.payload->>'kind' IN ('issue_closed','task_stopped','task_cancelled','artifact_available','child_report')
         AND child.id=input.payload->>'child_issue_id' AND child.parent_issue_id=t.issue_id
     WHERE input.task_id=:task AND NOT input.withheld";
 

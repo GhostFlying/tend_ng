@@ -153,10 +153,10 @@ fn idle(db: &Connection, workspace: &Workspace) -> Result<std::result::Result<Id
             SELECT 1 FROM retention_bindings b JOIN tasks t ON t.issue_id=b.issue_id
             JOIN issues i ON i.id=t.issue_id WHERE b.workspace_id=?1 AND t.current_assignment IS NULL
               AND t.status NOT IN ('completed','failed','cancelled')
-              AND coalesce('workspaces/'||coalesce(t.workspace_key,i.parent_issue_id),'tasks/'||t.id)=?2)
+              AND coalesce('workspaces/'||coalesce(t.workspace_key, CASE WHEN i.parent_issue_id IS NOT NULL THEN i.root_issue_id END),'tasks/'||t.id)=?2)
          OR EXISTS(
             SELECT 1 FROM retention_bindings b JOIN issues i ON i.id=b.issue_id
-            JOIN workspace_reclaims w ON w.issue_id=coalesce(i.parent_issue_id,i.id)
+            JOIN workspace_reclaims w ON w.issue_id=i.root_issue_id
             WHERE b.workspace_id=?1 AND w.receipt IS NULL)",
         params![workspace.id, workspace.path], |row| row.get::<_, bool>(0),
     )?;
@@ -184,7 +184,7 @@ pub(super) fn blocks_manual(db: &Connection, root_issue: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM retention_operations o
           JOIN retention_bindings b ON b.workspace_id=o.workspace_id JOIN issues i ON i.id=b.issue_id
-          WHERE o.receipt IS NULL AND (i.id=?1 OR i.parent_issue_id=?1))",
+          WHERE o.receipt IS NULL AND i.root_issue_id=?1)",
         [root_issue], |row| row.get(0),
     )?)
 }

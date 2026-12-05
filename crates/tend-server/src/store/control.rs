@@ -341,6 +341,21 @@ pub fn transition(
     Ok(ResultState::Found(()))
 }
 
+pub(super) fn stop_subtree(db: &Connection, issue: &str, except: Option<&str>) -> Result<()> {
+    let tasks = db
+        .prepare(&format!(
+            "{} SELECT t.id FROM tasks t JOIN tree ON tree.id=t.issue_id
+        WHERE t.id IS NOT ?2 AND t.status NOT IN ('completed','failed','cancelled')",
+            super::issue_chat::TREE
+        ))?
+        .query_map(params![issue, except], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for task in tasks {
+        submit(db, &protocol::new_id(), &task, None, &ControlAction::Stop)?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn new_control(
         &mut self,
@@ -391,20 +406,7 @@ impl Store {
         )?;
         let result = transition(&tx, issue, request)?;
         if !prior && request.state == "cancelled" && matches!(result, ResultState::Found(())) {
-            let tasks = {
-                let mut query = tx.prepare(
-                    "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION ALL
-                       SELECT i.id FROM issues i JOIN tree p ON i.parent_issue_id = p.id)
-                     SELECT t.id FROM tasks t JOIN tree ON tree.id = t.issue_id
-                       WHERE t.status NOT IN ('completed', 'failed', 'cancelled')",
-                )?;
-                query
-                    .query_map([issue], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for task in tasks {
-                submit(&tx, &protocol::new_id(), &task, None, &ControlAction::Stop)?;
-            }
+            stop_subtree(&tx, issue, None)?;
         }
         super::board::commit(tx)?;
         Ok(result)

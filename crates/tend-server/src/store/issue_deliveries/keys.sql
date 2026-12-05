@@ -17,10 +17,13 @@ LEFT JOIN chat_messages original ON original.id=m.source_message_id;
 
 CREATE TEMP VIEW issue_delivery_input_keys AS
 SELECT p.id, t.issue_id AS target_issue, coalesce(sender.issue_id,source.id) AS source_issue,
-    source.id AS original_issue, CASE WHEN sender.id IS NOT NULL THEN sent.id END AS forward_run, p.task_id,
+    coalesce(question.issue_id,source.id) AS original_issue, CASE WHEN sender.id IS NOT NULL THEN sent.id END AS forward_run, p.task_id,
     a.id AS assignment_id, p.wake_at,
-    CASE WHEN m.entry_seq IS NOT NULL THEN e.kind ELSE 'input' END AS entry_kind,
+    CASE WHEN m.entry_seq IS NOT NULL THEN e.kind
+         WHEN p.payload->>'kind'='child_report' THEN 'activity' ELSE 'input' END AS entry_kind,
     CASE WHEN m.entry_seq IS NOT NULL THEN e.source_key
+         WHEN p.payload->>'kind'='child_report' THEN json_array('report',p.id)
+         WHEN p.payload->>'kind'='attention_requested' THEN coalesce(p.payload->>'attention_id',p.id)
          WHEN p.payload->>'kind'='external_fact' AND p.payload->>'fact_id' IS NOT NULL
              THEN json_array(CASE WHEN p.payload->'fact'->>'event'='cq' THEN 'cq'
                  WHEN p.payload->'fact'->>'url' LIKE 'https://code.byted.org/%' THEN 'codebase_pull'
@@ -37,6 +40,7 @@ SELECT p.id, t.issue_id AS target_issue, coalesce(sender.issue_id,source.id) AS 
 FROM issue_inputs p
 JOIN tasks t ON t.id=p.task_id
 JOIN issues source ON source.id=p.payload->>'child_issue_id'
+LEFT JOIN attentions question ON p.payload->>'kind'='attention_requested' AND question.id=p.payload->>'attention_id'
 LEFT JOIN runner_assignments a ON a.id=t.current_assignment AND a.state='accepted'
 LEFT JOIN issue_delivery_messages m ON m.message_id=p.payload->'message'->>'id'
     AND m.issue_id=source.id AND p.payload->>'kind'='issue_message'
@@ -52,7 +56,7 @@ LEFT JOIN task_runs sent ON sent.id=op.operation->>'run_id' AND sent.assignment_
 LEFT JOIN tasks sender ON sender.id=sent.task_id AND sender.issue_id=original.issue_id
 LEFT JOIN issue_delivery_entries e ON e.seq=m.entry_seq
 WHERE p.payload->>'kind' IN ('timer_due','external_fact','codebase_review_comment','issue_closed',
-    'issue_message','attention_requested','attention_answered','artifact_available',
+    'issue_message','child_report','attention_requested','attention_answered','artifact_available',
     'no_candidate','review_finished','review_requested','task_cancelled','task_stopped')
   AND (p.payload->>'kind'!='issue_message' OR m.entry_seq IS NOT NULL)
   AND (p.payload->>'kind'!='codebase_review_comment' OR p.payload->>'mode'='required');

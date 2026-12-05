@@ -326,10 +326,11 @@ mod tests {
              INSERT INTO router_attempts (seq, number, id, thread_id) VALUES (1, 1, 'attempt', 'thread');
              INSERT INTO issues (id, source_seq, title, objective, parent_issue_id) VALUES
                  ('root', 1, 'Root', '', NULL), ('child', 1, 'Child', '', 'root'),
-                 ('neighbor', 1, 'Neighbor', '', NULL);
+                 ('grandchild', 1, 'Grandchild', '', 'child'), ('neighbor', 1, 'Neighbor', '', NULL);
              INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities) VALUES
                  ('root-task', 'root', 'issue-router', 'awaiting_assignment', '[]', '[]'),
                  ('child-task', 'child', 'implementation', 'reserved', '[]', '[]'),
+                 ('grand-task', 'grandchild', 'implementation', 'awaiting_assignment', '[]', '[]'),
                  ('neighbor-task', 'neighbor', 'issue-router', 'awaiting_assignment', '[]', '[]');
              INSERT INTO router_dispatches (operation_id, issue_id, task_id, attempt_id, call_id, request)
                  VALUES ('dispatch', 'root', 'root-task', 'attempt', 'call', '{}');
@@ -350,6 +351,7 @@ mod tests {
         assert!(
             parked(&store.db, "root")?
                 && parked(&store.db, "child")?
+                && parked(&store.db, "grandchild")?
                 && !parked(&store.db, "neighbor")?
         );
         assert_eq!(
@@ -366,7 +368,7 @@ mod tests {
                 [],
                 |r| r.get::<_, u32>(0)
             )?,
-            2
+            3
         );
         assert!(matches!(
             store.start_issue("child", None, Some("child-start"), &Default::default())?,

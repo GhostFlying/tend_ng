@@ -156,6 +156,32 @@ pub(super) fn apply_receipt(
     if updated == 0 {
         return Ok(false);
     }
+    // An older Runner can stop its native Run yet keep the cancelling Owner waiting
+    // locally. Preserve any accepted input for the Owner's next turn.
+    if status == "waiting"
+        && matches!(
+            effective.phase,
+            RunPhase::Stopped {
+                queued_input: false,
+                ..
+            }
+        )
+        && db
+            .prepare_cached(
+                "SELECT 1 FROM tasks t JOIN issues i ON i.id=t.issue_id
+            WHERE t.id=? AND i.state='cancelled'",
+            )?
+            .exists([&observation.task_id])?
+        && !super::control::stop_on_current(db, &observation.task_id, "pending")?
+    {
+        super::control::submit(
+            db,
+            &protocol::new_id(),
+            &observation.task_id,
+            None,
+            &protocol::ControlAction::Stop,
+        )?;
+    }
     // Keep the hot task status projection small. The exact receipt and Issue
     // timeline retain the final text independently of board and scheduler reads.
     db.execute(

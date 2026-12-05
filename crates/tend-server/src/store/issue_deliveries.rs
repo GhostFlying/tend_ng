@@ -556,6 +556,7 @@ const RECEIPT_JOINS: &str = "
     LEFT JOIN runner_assignments a ON a.id=coalesce(r.assignment_id,
         CASE WHEN t.id=x.enqueued_task AND t.current_assignment=x.enqueued_assignment THEN x.enqueued_assignment END)
     LEFT JOIN runner_operations op ON op.id=CASE p.payload->>'kind'
+        WHEN 'child_report' THEN p.id
         WHEN 'review_requested' THEN p.id
         WHEN 'review_finished' THEN p.payload->>'source_id'
         WHEN 'attention_requested' THEN p.id

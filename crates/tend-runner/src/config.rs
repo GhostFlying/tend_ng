@@ -191,6 +191,7 @@ impl Config {
             timer_waits: true,
             dynamic_categories: true,
             task_model_requirements: true,
+            recursive_issue_trees: true,
             terminal_usage: true,
             repo_guidance: true,
         }

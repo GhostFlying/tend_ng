@@ -257,6 +257,7 @@ impl Store {
                 ("independent_group_posts", reply.independent_group_posts),
                 ("task_model_requirements", reply.task_model_requirements),
                 ("inline_investigations", reply.inline_investigations),
+                ("recursive_issue_trees", reply.recursive_issue_trees),
                 ("github_attempts", reply.github_attempts),
                 ("cq_watches", reply.cq_watches),
                 ("timer_waits", reply.timer_waits),

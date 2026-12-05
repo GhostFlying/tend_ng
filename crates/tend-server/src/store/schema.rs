@@ -48,7 +48,34 @@ const MIGRATIONS: &[Migration] = &[
             WHERE entry.value->>'id'='issue-router'")?;
         Ok(())
     },
+    recursive_issue_trees,
 ];
+
+fn recursive_issue_trees(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("ALTER TABLE issues ADD COLUMN root_issue_id TEXT REFERENCES issues(id);
+        ALTER TABLE issues ADD COLUMN depth INTEGER NOT NULL DEFAULT 0;
+        WITH RECURSIVE tree(id, root, depth) AS (
+            SELECT id, id, 0 FROM issues WHERE parent_issue_id IS NULL
+            UNION ALL
+            SELECT i.id, t.root, t.depth + 1 FROM tree t JOIN issues i ON i.parent_issue_id=t.id
+        )
+        UPDATE issues SET (root_issue_id, depth)=(tree.root, tree.depth) FROM tree WHERE issues.id=tree.id;
+        CREATE INDEX issues_by_root ON issues(root_issue_id);
+        CREATE TRIGGER issue_tree_insert AFTER INSERT ON issues BEGIN
+            UPDATE issues SET (root_issue_id, depth) = (
+                SELECT root_issue_id, depth + 1 FROM issues WHERE id=NEW.parent_issue_id
+                UNION ALL SELECT NEW.id, 0 WHERE NEW.parent_issue_id IS NULL
+            ) WHERE id=NEW.id;
+        END;
+        ALTER TABLE attentions ADD COLUMN pending_parent_issue_id TEXT REFERENCES issues(id);
+        UPDATE attentions AS a SET pending_parent_issue_id=i.parent_issue_id FROM issues i
+        WHERE i.id=a.issue_id AND i.parent_issue_id IS NOT NULL AND a.answer_input_id IS NULL
+          AND a.question_seq IS NULL AND a.withdrawal_operation_id IS NULL
+          AND NOT EXISTS(SELECT 1 FROM router_inputs r WHERE r.attention_id=a.id);
+        CREATE INDEX attentions_by_pending_parent ON attentions(pending_parent_issue_id) WHERE pending_parent_issue_id IS NOT NULL;
+        CREATE INDEX report_artifacts_by_file ON report_artifacts(artifact_id, report_id);")?;
+    Ok(())
+}
 
 fn migrate_group_discussion(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(

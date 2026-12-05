@@ -41,6 +41,7 @@ pub fn catalogue(
     cq_watches: bool,
     timer_waits: bool,
     task_model_requirements: bool,
+    recursive_issue_trees: bool,
 ) -> (&'static str, Vec<Value>) {
     let role = assignment.role();
     macro_rules! instructions {
@@ -166,7 +167,7 @@ pub fn catalogue(
     });
     let issue_state = json!({
         "type":"function", "name":"tend_set_issue_state",
-        "description":"Record your Issue as cancelled or explicitly reopen it. For cancellation, coordinate child work and request the affected Task stops.",
+        "description":"Record your Issue as cancelled or explicitly reopen it. Cancellation requests stops for outstanding descendant Tasks.",
         "inputSchema":{"type":"object","properties":{"state":{"type":"string","enum":["open","cancelled"]}, "reason":{"type":"string"}},
                        "required":["state","reason"],"additionalProperties":false}
     });
@@ -255,7 +256,7 @@ pub fn catalogue(
                             "required":["title"],"additionalProperties":false}
         }));
     }
-    if assignment.owns_root() {
+    if assignment.uses_owner_input() && (assignment.owns_root() || recursive_issue_trees) {
         let mut delegate = json!({
             "type": "function",
             "name": DELEGATE,
@@ -284,7 +285,7 @@ pub fn catalogue(
                 "description":"Only for newly added implementation work the current tier cannot deliver appropriately. State the concrete new difficulty and independent acceptance boundary. Omit for ordinary splits, review, retry and continuation."
             });
         }
-        if inline_investigations {
+        if assignment.owns_root() && inline_investigations {
             catalogue.push(json!({
                 "type":"function","name":INVESTIGATION,
                 "description":"Publish the complete investigation in the original discussion. The saved message ID (operation_id) also registers its formal result. Use that ID as after_report_id for its review. Reuse the receipt on recovery. Use corrects only to correct an earlier conclusion. Attach separately requested or independently needed materials. Answer ordinary follow-ups in the discussion.",
@@ -298,7 +299,7 @@ pub fn catalogue(
         let report = json!({
             "type": "function",
             "name": REPORT,
-            "description": "Return a result to the Router in the original Chat. Reference immutable delivery file IDs submitted by this Issue or received in child inputs.",
+            "description": "Return a result to the parent Issue, or to the original discussion for a top-level Issue. Reference immutable delivery file IDs submitted by this Issue or received in child inputs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -331,7 +332,7 @@ pub fn catalogue(
         let escalate = json!({
             "type": "function",
             "name": ESCALATE,
-            "description": "Forward the original child question to the Router when the user needs to decide.",
+            "description": "Forward this unresolved question one level upstream, keeping its original Attention ID.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"attention_id": {"type": "string"}},
@@ -358,8 +359,11 @@ pub fn catalogue(
                 "child_issue_id":{"type":"string"},"message_id":{"type":"string"}
             },"required":["child_issue_id","message_id"],"additionalProperties":false}
         });
-        catalogue.extend([delegate, candidates, report, escalate, answer, forward]);
-        if proposal_approval {
+        if assignment.can_delegate() {
+            catalogue.push(delegate);
+        }
+        catalogue.extend([candidates, report, escalate, answer, forward]);
+        if assignment.owns_root() && proposal_approval {
             catalogue.push(json!({
                 "type":"function", "name": PROPOSE,
                 "description": "Ask the user to approve one exact version of a delivered report, only when the user asked this Issue to wait for approval. Reference the tend_report_result operation ID and one immutable Markdown attachment from it. Use version 1 for a new proposal. To revise the same unresolved choice, reference the original Attention ID in replaces and use the next version and a new report and Markdown original. Put the exact version and the concrete next action in question and action. The receipt is local acceptance. Do not create a separate Attention for revisions.",
@@ -763,7 +767,7 @@ pub fn action(
                 independent: post.independent,
             })
         }
-        FORWARD if run.assignment.owns_root() => {
+        FORWARD if run.assignment.uses_owner_input() => {
             let forward: Forward = serde_json::from_value(call.arguments.clone())?;
             ensure!(
                 protocol::valid_id(&forward.child_issue_id)
@@ -775,7 +779,11 @@ pub fn action(
                 message_id: forward.message_id,
             })
         }
-        DELEGATE if run.assignment.owns_root() => {
+        DELEGATE if run.assignment.uses_owner_input() => {
+            ensure!(
+                run.assignment.can_delegate(),
+                protocol::DELEGATION_DEPTH_ERROR
+            );
             let args: Delegation = serde_json::from_value(call.arguments.clone())?;
             ensure!(
                 !args.title.trim().is_empty()
@@ -900,7 +908,7 @@ pub fn action(
                 artifact_ids: args.artifact_ids,
             })
         }
-        REPORT if run.assignment.owns_root() => {
+        REPORT if run.assignment.uses_owner_input() => {
             let mut args: Report = serde_json::from_value(call.arguments.clone())?;
             ensure!(!args.summary.trim().is_empty(), "Summarize the result");
             let mut seen = HashSet::new();
@@ -985,7 +993,7 @@ pub fn action(
                 },
             })
         }
-        ESCALATE if run.assignment.owns_root() => {
+        ESCALATE if run.assignment.uses_owner_input() => {
             let args: Escalation = serde_json::from_value(call.arguments.clone())?;
             ensure!(
                 protocol::valid_id(&args.attention_id),
@@ -995,7 +1003,7 @@ pub fn action(
                 attention_id: args.attention_id,
             })
         }
-        ANSWER if run.assignment.owns_root() => {
+        ANSWER if run.assignment.uses_owner_input() => {
             let args: ChildAnswer = serde_json::from_value(call.arguments.clone())?;
             ensure!(
                 protocol::valid_id(&args.attention_id) && !args.answer.trim().is_empty(),
@@ -1047,6 +1055,8 @@ mod tests {
             issue_id: "issue".into(),
             source_message_id: "message".into(),
             chat_id: "chat".into(),
+            root_issue_id: parent_issue_id.map(str::to_owned),
+            depth: parent_issue_id.map(|_| 1),
             parent_issue_id: parent_issue_id.map(str::to_owned),
             workspace_key: None,
             handoff: None,
@@ -1055,6 +1065,7 @@ mod tests {
             review: None,
             review_history: Vec::new(),
             owner_message_history: Vec::new(),
+            inherited_owner_refs: None,
             work: DispatchIssue {
                 requirements: Default::default(),
                 title: "Test issue".into(),
@@ -1086,6 +1097,7 @@ mod tests {
             false,
             false,
             false,
+            true,
         )
     }
 
@@ -1100,6 +1112,7 @@ mod tests {
         ] {
             let (instructions, tools) = catalogue(
                 &assignment(category, role, parent),
+                true,
                 true,
                 true,
                 true,

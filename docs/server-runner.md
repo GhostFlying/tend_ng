@@ -130,7 +130,7 @@ assignment 只携带快照 ID。准备好工作区后，Runner 从该版本为�
 
 ## Workspace 分配
 
-**已确认。** 顶层 Issue 需要代码时，在所属 Runner 上共用一个 workspace。直接 Owner 的首个 Task 绑定顶层 Issue 的 workspace key，按原 repo 和起点挂载，分支沿 Run 事实供同一 PR/MR 发现入口使用。子 Issue 默认使用共用的工作目录。上层 Issue Agent 在拆分时按需为子 Issue 指定独立 worktree，Runner 按派发准备目录并记录实际绑定。续跑或更换 session 时沿原绑定恢复。
+**已确认。** 顶层 Issue 需要代码时，在所属 Runner 上共用一个 workspace。直接 Owner 的首个 Task 绑定顶层 Issue 的 workspace key，按原 repo 和起点挂载，分支沿 Run 事实供同一 PR/MR 发现入口使用。任意深度的工作子 Issue 默认使用树根的工作目录。`isolated_workspace` 使该子项使用自己的 Issue ID 作为目录键，绑定 Review 沿用作者的实际目录。Server 按树根检查接替和整树回收。新 Runner 接续已有 Owner 时，assignment 带上仍可引用的原件、子项、留言和待答问题 ID，支持离线转交。上层 Issue Agent 在拆分时按需为子 Issue 指定独立 worktree，Runner 按派发准备目录并记录实际绑定。续跑或更换 session 时沿原绑定恢复。
 
 角色 Skill 指引 Work Agent 使用已分配的目录。工作中发现需要独立 worktree 时，Work Agent 向上级提出，由上层 Issue Agent 决定并在派发中指定。Git 命令保持可用，Agent 按仓库约定使用。 [Agent 工具与本地受理](agent-tools.md#调用接口)
 

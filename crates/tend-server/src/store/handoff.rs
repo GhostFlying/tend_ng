@@ -7,6 +7,28 @@ use std::{ops::RangeInclusive, path::Path};
 
 const HOST_DATA_POLICY: u8 = 1;
 
+// A restarted Runner still has its own receipts. A different Runner receives only
+// reference IDs for the same local admission checks, without replaying consumed inputs.
+pub(super) fn owner_routing_refs(
+    db: &Connection,
+    issue: &str,
+    runner: &str,
+) -> Result<Option<protocol::OwnerRoutingRefs>> {
+    let sql = format!("{} SELECT json_object(
+        'artifacts',(SELECT json_group_array(a.id) FROM tree JOIN artifacts a ON a.issue_id=tree.id
+                     WHERE a.issue_id=?1 OR a.published),
+        'attentions',(SELECT json_group_array(id) FROM attentions WHERE pending_parent_issue_id=?1),
+        'children',(SELECT json_group_array(id) FROM issues WHERE parent_issue_id=?1),
+        'messages',(SELECT json_group_array(id) FROM issue_messages WHERE issue_id=?1 AND kind IN ('user','relay')))
+        WHERE EXISTS(SELECT 1 FROM tasks t JOIN runner_assignments a ON a.task_id=t.id
+                     WHERE t.issue_id=?1 AND a.state='accepted' AND a.runner_id!=?2)",super::issue_chat::TREE);
+    let refs: Option<String> = db
+        .prepare_cached(&sql)?
+        .query_row(params![issue, runner], |r| r.get(0))
+        .optional()?;
+    Ok(refs.map(|raw| serde_json::from_str(&raw)).transpose()?)
+}
+
 #[derive(serde::Serialize)]
 pub struct Retirement {
     host_data_policy: u8,
@@ -214,7 +236,7 @@ pub fn apply(db: &Connection, runner: &str, proof: &HandoffProof) -> Result<Proo
         return Ok(Rejected);
     }
     let original = db.query_row(
-        "SELECT coalesce(i.parent_issue_id, i.id), t.status, t.current_assignment,
+        "SELECT i.root_issue_id, t.status, t.current_assignment,
                 json_extract(a.contract, '$.placement.agent.id'), a.contract
            FROM runner_assignments a JOIN tasks t ON t.id = a.task_id JOIN issues i ON i.id = t.issue_id
            WHERE a.id = ?1 AND a.runner_id = ?2 AND a.task_id = ?3 AND a.state = 'accepted'",
@@ -456,6 +478,7 @@ impl Store {
             || predecessor.github_attempts && !successor.github_attempts
             || predecessor.cq_watches && !successor.cq_watches
             || predecessor.timer_waits && !successor.timer_waits
+            || predecessor.recursive_issue_trees && !successor.recursive_issue_trees
             || (predecessor.repo_guidance && !successor.repo_guidance && super::repo_guidance::needed_for_replacement(&tx,old)?)
             || predecessor.host_id != successor.host_id
             || !workspace.is_some_and(|path| Path::new(path).is_absolute())
@@ -661,6 +684,7 @@ mod budget_tests {
             timer_waits: false,
             dynamic_categories: false,
             task_model_requirements: false,
+            recursive_issue_trees: false,
             terminal_usage: false,
             repo_guidance: false,
         };

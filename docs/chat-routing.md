@@ -172,7 +172,7 @@ Telegram Bot 与 Forum 分别验证。仍是成员且能发文字的受限部署
 
 ## 结果怎样回来
 
-Work Agent 将交付、证据和剩余事项保存在来源子 Issue。业务状态改变、Agent 的显式留言及新交付沿委派关系从各级上级的持久队列送达，直到顶层 Issue Owner。普通子项事实立即可读，但父 Task 的调度以首条普通事实后的固定五分钟窗口合并。直接用户输入、Attention、控制和明确阻塞及时处理，并在同一目标先释放此前已受理的窗口，不另行开启 Run。绑定的 Tend 审阅结论按本轮请求直接进入原作者 Task。作者显式请求复审时，候选和结果留在原 Review Issue、Task，不另开对话或改责任链。审阅不能代替原 Chat 的用户确认。各顶层 Owner 对照原承诺，将结果和自己的或子项的交付引用分别上报给 Router。直接 Owner 提交的文件可以和报告在同一回合受理，Router 等原件首次可用后才发布该报告。Server 持久入队并保留来源 Issue 和原话题。 [父子 Issue 的等待与唤醒](task-lifecycle.md#父子-issue-的等待与唤醒)
+Work Agent 将交付、证据和剩余事项保存在来源子 Issue。业务状态改变、Agent 的显式留言及新交付进入直接父项的持久队列。父项按自己的交付目标向上一级报告，可引用子树已发布的原件。普通子项事实立即可读，但父 Task 的调度以首条普通事实后的固定五分钟窗口合并。直接用户输入、Attention、控制和明确阻塞及时处理，并在同一目标先释放此前已受理的窗口，不另行开启 Run。绑定的 Tend 审阅结论按本轮请求直接进入原作者 Task。作者显式请求复审时，候选和结果留在原 Review Issue、Task，不另开对话或改责任链。审阅不能代替原 Chat 的用户确认。各顶层 Owner 对照原承诺，将结果和自己的或子项的交付引用分别上报给 Router。直接 Owner 提交的文件可以和报告在同一回合受理，Router 等原件首次可用后才发布该报告。Server 持久入队并保留来源 Issue 和原话题。 [父子 Issue 的等待与唤醒](task-lifecycle.md#父子-issue-的等待与唤醒)
 
 合入请求的交付以仓库既有合入门禁、定向验证和核对远端 main SHA 为终点。仅当用户明确要求时继续等 CI 绿、出包或部署。需要观察时由一位责任人观察并沿责任链共享对应 SHA 与结果，等待已有子项输入时结束当前回合。
 
@@ -200,7 +200,7 @@ Issue、Work 和 Review Agent 正常结束一轮时，Runner 将该轮最终答�
 
 Agent 用原生终答完成普通讨论，按本回合实际消费的留言关联原问题。单条 Issue 输入保留具体引用，多条保留全部输入身份。原 Chat 转达的顶层跟进和 Attention 答复中的问题可自动回到原讨论，不需要调用显式留言工具。子 Issue 终答不会单独唤醒上级，正式交付、人工决策、审阅和结案各沿原操作。历史 Runner 的显式留言仍沿原协议收录。 [Agent 工具与本地受理](agent-tools.md)
 
-派发保留原目标和 Chat 或 Issue 链接。Chat 派发沿原消息区分主会话与其他会话，只有来自主会话且保存了名称才显示名称。Issue 委派展示原操作所属 assignment 中的委派者，不要求委派者是目标的树形父级，例如绑定审阅可由同级作者发起。Runner 的接受确认是另一条只读接手事件，不是回复目标或 Owner 输入，不代表已有 Run。 [派发来源与确认接手](plans/issue-timeline-dispatch-provenance.md)
+派发保留原目标和 Chat 或 Issue 链接。Chat 派发沿原消息区分主会话与其他会话，只有来自主会话且保存了名称才显示名称。Issue 委派展示原操作所属 assignment 中的委派者，支持递归的 Runner 将新绑定的 Review 挂在作者 Issue 下；同级布局的旧 Runner 审阅仍显示原作者。Runner 的接受确认是另一条只读接手事件，不是回复目标或 Owner 输入，不代表已有 Run。 [派发来源与确认接手](plans/issue-timeline-dispatch-provenance.md)
 
 已确认由 Owner 的 Run 消费的 required MR 评审评论在对应执行前默认收起，摘要保留原接收 Agent、Issue 和可证实的批次。父子分别收件时各自有摘要。展开可查看原输入中的评论正文和已保存的出处。 [MR 评审评论收件](plans/issue-review-comment-receipts.md)
 

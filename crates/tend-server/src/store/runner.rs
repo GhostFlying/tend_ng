@@ -216,7 +216,7 @@ pub(super) fn validate_task_requirements(db: &Connection, task: &str) -> Result<
         read_dispatch,
     )?;
     let (runner, named): (Option<String>, Option<String>) = db.query_row(
-        "SELECT coalesce(h.runner_id,t.pinned_runner_id), t.pinned_agent_id FROM tasks t JOIN issues i ON i.id=t.issue_id LEFT JOIN handoff_roots h ON h.root_id=coalesce(i.parent_issue_id,i.id) WHERE t.id=?1",
+        "SELECT coalesce(h.runner_id,t.pinned_runner_id), t.pinned_agent_id FROM tasks t JOIN issues i ON i.id=t.issue_id LEFT JOIN handoff_roots h ON h.root_id=i.root_issue_id WHERE t.id=?1",
         [task], |r| Ok((r.get(0)?,r.get(1)?)))?;
     check_new_work(
         db,
@@ -246,7 +246,7 @@ pub(super) fn freeze_task_agents(db: &Connection, task: &str) -> Result<()> {
         return Ok(());
     };
     let (pinned_runner, named): (Option<String>, Option<String>) = db.query_row(
-        "SELECT coalesce(h.runner_id,t.pinned_runner_id), t.pinned_agent_id FROM tasks t JOIN issues i ON i.id=t.issue_id LEFT JOIN handoff_roots h ON h.root_id=coalesce(i.parent_issue_id,i.id) WHERE t.id=?1",
+        "SELECT coalesce(h.runner_id,t.pinned_runner_id), t.pinned_agent_id FROM tasks t JOIN issues i ON i.id=t.issue_id LEFT JOIN handoff_roots h ON h.root_id=i.root_issue_id WHERE t.id=?1",
         [task],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -418,7 +418,7 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks t JOIN issue_parks p ON p.issue_id = t.issue_id WHERE t.id = ?1)
          OR EXISTS(SELECT 1 FROM tasks t JOIN issues i ON i.id = t.issue_id
-             JOIN workspace_reclaims w ON w.issue_id = coalesce(i.parent_issue_id, i.id) AND w.receipt IS NULL
+             JOIN workspace_reclaims w ON w.issue_id = i.root_issue_id AND w.receipt IS NULL
              WHERE t.id = ?1)",
         [&dispatch.task_id], |row| row.get::<_, bool>(0),
     )? { return Ok(()) }
@@ -429,14 +429,16 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
     else {
         return Ok(());
     };
-    let (pinned, named, previous, workspace_key, continuation) = db.query_row(
-        "SELECT coalesce(h.runner_id, t.pinned_runner_id), t.pinned_agent_id, t.previous_task_id, t.workspace_key, t.handoff
+    let (pinned, named, previous, workspace_key, continuation, root_issue_id, depth) = db.query_row(
+        "SELECT coalesce(h.runner_id, t.pinned_runner_id), t.pinned_agent_id, t.previous_task_id, t.workspace_key, t.handoff,
+                CASE WHEN i.parent_issue_id IS NOT NULL THEN i.root_issue_id END, i.depth
          FROM tasks t JOIN issues i ON i.id = t.issue_id
-         LEFT JOIN handoff_roots h ON h.root_id = coalesce(i.parent_issue_id, i.id)
+         LEFT JOIN handoff_roots h ON h.root_id = i.root_issue_id
          WHERE t.id = ?1",
         [&dispatch.task_id],
         |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?,
-                  row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?)),
+                  row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?,
+                  row.get::<_, Option<String>>(5)?, row.get::<_, u32>(6)?)),
     )?;
     let review = apply_review_round(db, &mut dispatch)?;
     let bound_author = db.query_row(
@@ -458,7 +460,9 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
             continue;
         }
         let profile = &available.profile;
-        if !profile.supports_category(category, top_level) {
+        if !profile.supports_category(category, top_level)
+            || depth > 1 && review.is_none() && !profile.recursive_issue_trees
+        {
             continue;
         }
         if pinned.as_ref().is_some_and(|id| id != &profile.runner_id) {
@@ -491,12 +495,12 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
         if db.query_row(
             "SELECT EXISTS(
                SELECT 1 FROM tasks candidate JOIN issues c ON c.id = candidate.issue_id
-               JOIN handoff_roots h ON h.root_id = coalesce(c.parent_issue_id, c.id)
-               JOIN issues i ON coalesce(i.parent_issue_id, i.id) = coalesce(c.parent_issue_id, c.id)
+               JOIN handoff_roots h ON h.root_id = c.root_issue_id
+               JOIN issues i ON i.root_issue_id = c.root_issue_id
                JOIN tasks holder ON holder.issue_id = i.id AND holder.id != candidate.id
                LEFT JOIN runner_assignments a ON a.id = holder.current_assignment
                WHERE candidate.id = ?1
-                 AND coalesce(holder.workspace_key, i.parent_issue_id) = coalesce(candidate.workspace_key, c.parent_issue_id)
+                 AND coalesce(holder.workspace_key, CASE WHEN i.parent_issue_id IS NOT NULL THEN i.root_issue_id END) = coalesce(candidate.workspace_key, CASE WHEN c.parent_issue_id IS NOT NULL THEN c.root_issue_id END)
                  AND holder.status NOT IN ('completed','failed','cancelled')
                  AND (a.runner_id IS NULL OR a.runner_id != ?2 OR a.state != 'accepted')
                  AND ((SELECT json_extract(r.observation, '$.phase.waiting_for_external')
@@ -509,11 +513,9 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
         let path = review
             .as_ref()
             .and_then(|review| review.author_workspace.clone())
-            .unwrap_or_else(|| {
-                match workspace_key.as_ref().or(dispatch.parent_issue_id.as_ref()) {
-                    Some(key) => format!("workspaces/{key}"),
-                    None => format!("tasks/{}", dispatch.task_id),
-                }
+            .unwrap_or_else(|| match workspace_key.as_ref().or(root_issue_id.as_ref()) {
+                Some(key) => format!("workspaces/{key}"),
+                None => format!("tasks/{}", dispatch.task_id),
             });
         if super::retention::blocks_path(db, &profile.host_id, &path)? {
             continue;
@@ -572,6 +574,10 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
             .and_then(|review| review.author_workspace.as_deref())
         {
             path.strip_prefix("workspaces/").map(str::to_owned)
+        } else if depth > 1 {
+            // Retention and older workspace claim readers know only the explicit key
+            // and the immediate parent. Freeze the shared root in recursive contracts.
+            workspace_key.or_else(|| root_issue_id.clone())
         } else {
             workspace_key
         };
@@ -589,14 +595,23 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
                 )
             })
             .transpose()?;
-        let owner_message_history = if matches!(
+        let (owner_message_history, inherited_owner_refs) = if matches!(
             category.role,
             protocol::AgentRole::Work | protocol::AgentRole::Coordinator
-        ) && (followup.is_some() || continuation.is_some())
+        ) && (followup.is_some()
+            || continuation.is_some())
         {
-            super::issue_chat::owner_message_history(db, &dispatch.issue_id)?
+            let refs = if profile.recursive_issue_trees {
+                super::handoff::owner_routing_refs(db, &dispatch.issue_id, &placement.runner_id)?
+            } else {
+                None
+            };
+            (
+                super::issue_chat::owner_message_history(db, &dispatch.issue_id)?,
+                refs,
+            )
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let feishu_group_source = db
             .prepare_cached(
@@ -651,6 +666,8 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
             issue_id: dispatch.issue_id,
             source_message_id: dispatch.source_message_id,
             chat_id: dispatch.chat_id,
+            depth: root_issue_id.as_ref().map(|_| depth),
+            root_issue_id,
             parent_issue_id: dispatch.parent_issue_id,
             workspace_key,
             handoff: continuation
@@ -661,6 +678,7 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
             review,
             review_history,
             owner_message_history,
+            inherited_owner_refs,
             work: dispatch.work,
         };
         let contract = serde_json::to_string(&assignment)?;
@@ -830,7 +848,7 @@ impl Store {
         let pending = {
             let mut statement = self.db.prepare(
                 "SELECT t.rowid, t.id, coalesce(h.runner_id, t.pinned_runner_id), t.pinned_agent_id
-                 FROM tasks t JOIN issues i ON i.id = t.issue_id LEFT JOIN handoff_roots h ON h.root_id = coalesce(i.parent_issue_id, i.id)
+                 FROM tasks t JOIN issues i ON i.id = t.issue_id LEFT JOIN handoff_roots h ON h.root_id = i.root_issue_id
                  WHERE t.status = 'awaiting_assignment' AND t.rowid > ?1
                  ORDER BY t.rowid LIMIT ?2",
             )?;
@@ -1007,6 +1025,7 @@ impl Store {
                 review_group_replies: true,
                 independent_group_posts: true,
                 task_model_requirements: true,
+                recursive_issue_trees: true,
                 inline_investigations: true,
                 github_attempts: profile.github_attempts,
                 cq_watches: profile.cq_watches,
@@ -1387,6 +1406,7 @@ impl Store {
             review_group_replies: true,
             independent_group_posts: true,
             task_model_requirements: true,
+            recursive_issue_trees: true,
             inline_investigations: true,
             github_attempts: profile.github_attempts,
             cq_watches: profile.cq_watches,
@@ -1552,6 +1572,7 @@ mod tests {
                 timer_waits: false,
                 dynamic_categories: false,
                 task_model_requirements: false,
+                recursive_issue_trees: false,
                 terminal_usage: false,
                 repo_guidance: false,
             },

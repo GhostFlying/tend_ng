@@ -1039,10 +1039,57 @@ fn existing_v119_catalogue_retires_only_issue_router() -> Result<()> {
         [serde_json::to_string(&entries)?],
     )?;
     migrate(&mut db, MIGRATIONS)?;
-    assert_eq!(version(&db)?, 120);
+    assert_eq!(version(&db)?, SCHEMA_VERSION);
     assert_eq!(
         crate::store::categories::read(&db)?,
         protocol::default_agent_categories()
     );
+    Ok(())
+}
+
+#[test]
+fn v120_tree_backfill_preserves_original_attention_recipient_and_router_handoff() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut db, &MIGRATIONS[..(120 - BASELINE) as usize])?;
+    db.execute_batch("INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Work');
+        INSERT INTO issues(id,source_seq,title,objective,parent_issue_id) VALUES
+            ('root',1,'Root','',NULL),('child',1,'Child','','root'),('leaf',1,'Leaf','','child'),
+            ('other',1,'Other','',NULL);
+        INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
+        INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+            VALUES('task','leaf','implementation','waiting','[]','[]');
+        INSERT INTO runner_operations(id,runner_id,operation) VALUES ('local','runner','{}'),('up','runner','{}');
+        INSERT INTO attentions(id,issue_id,task_id,source_seq,request) VALUES
+            ('local','leaf','task',1,'{}'),('up','leaf','task',1,'{}');
+        INSERT INTO router_inputs(chat_id,message_seq,attention_id) VALUES('main',1,'up');")?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert_eq!(version(&db)?, 121);
+    let tree = db
+        .prepare("SELECT root_issue_id, depth FROM issues ORDER BY rowid")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        tree,
+        [
+            ("root".into(), 0),
+            ("root".into(), 1),
+            ("root".into(), 2),
+            ("other".into(), 0)
+        ]
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT pending_parent_issue_id FROM attentions WHERE id='local'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "child"
+    );
+    assert!(db.query_row(
+        "SELECT pending_parent_issue_id IS NULL FROM attentions WHERE id='up'",
+        [],
+        |r| r.get::<_, bool>(0)
+    )?);
     Ok(())
 }

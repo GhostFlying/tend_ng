@@ -203,6 +203,12 @@ impl Store {
             [&artifact.id],
         )? != 0
         {
+            for report in tx
+                .prepare_cached("SELECT report_id FROM report_artifacts WHERE artifact_id=?")?
+                .query_map([&artifact.id], |r| r.get::<_, String>(0))?
+            {
+                super::reports::deliver_child_report(&tx, &report?)?;
+            }
             let (issue, task, parent): (String, String, Option<String>) = tx.query_row(
                 "SELECT a.issue_id, a.task_id, i.parent_issue_id FROM artifacts a
                  JOIN issues i ON i.id = a.issue_id WHERE a.id = ?1",

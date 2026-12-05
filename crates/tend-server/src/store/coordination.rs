@@ -7,6 +7,11 @@ use protocol::{
 use rusqlite::{Connection, OptionalExtension, params};
 
 const CHILD_WINDOW_MS: i64 = 300_000;
+// The outer Issue is i. Walking upward also covers cancellation of an intermediate Issue.
+const CANCELLED_TREE: &str = "EXISTS (WITH RECURSIVE lineage(parent,state) AS (
+    SELECT i.parent_issue_id,i.state UNION ALL
+    SELECT p.parent_issue_id,p.state FROM issues p JOIN lineage l ON p.id=l.parent
+) SELECT 1 FROM lineage WHERE state='cancelled')";
 const NOW_MS: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 
 pub fn apply(
@@ -39,7 +44,7 @@ pub fn apply(
     let source = db
         .query_row(
             "SELECT i.id, i.source_seq, i.parent_issue_id, t.category, t.id, a.contract,
-                json_extract(r.observation, '$.turn_id') IS NOT NULL
+                json_extract(r.observation, '$.turn_id') IS NOT NULL, i.depth
          FROM task_runs r JOIN runner_assignments a ON a.id = r.assignment_id
          JOIN tasks t ON t.id = r.task_id AND t.id = a.task_id
          JOIN issues i ON i.id = t.issue_id
@@ -54,6 +59,7 @@ pub fn apply(
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, bool>(6)?,
+                    row.get::<_, u32>(7)?,
                 ))
             },
         )
@@ -66,6 +72,7 @@ pub fn apply(
         source_task,
         contract,
         has_turn,
+        depth,
     )) = source
     else {
         return Ok(false);
@@ -84,21 +91,25 @@ pub fn apply(
         }
         role
     };
-    let owns_root =
-        parent_issue.is_none() && matches!(role, AgentRole::Coordinator | AgentRole::Work);
-    if !owns_root
+    let owner = matches!(role, AgentRole::Coordinator | AgentRole::Work);
+    let owns_root = parent_issue.is_none() && owner;
+    if !owner
         && matches!(
             operation.action,
             WorkAction::ReportIssue { .. }
-                | WorkAction::PublishInvestigation { .. }
                 | WorkAction::ForwardIssueMessage { .. }
                 | WorkAction::EscalateAttention { .. }
                 | WorkAction::AnswerChildAttention { .. }
-                | WorkAction::AskAttention {
-                    proposal: Some(_),
-                    ..
-                }
         )
+        || !owns_root
+            && matches!(
+                operation.action,
+                WorkAction::PublishInvestigation { .. }
+                    | WorkAction::AskAttention {
+                        proposal: Some(_),
+                        ..
+                    }
+            )
     {
         return Ok(false);
     }
@@ -131,7 +142,11 @@ pub fn apply(
         ..
     } = &operation.action
     {
-        if !owns_root
+        anyhow::ensure!(
+            depth < protocol::MAX_ISSUE_DEPTH,
+            protocol::DELEGATION_DEPTH_ERROR
+        );
+        if !owner
             || !work.requirements.valid()
             || !super::categories::read(db)?.iter().any(|entry| {
                 entry.id == *requested
@@ -344,12 +359,17 @@ pub fn apply(
             let author: TaskAssignment = serde_json::from_str(&contract)?;
             let workspace = author.workspace_path();
             let unavailable = if !rereview {
-                let coordination_parent = parent_issue.as_deref().unwrap_or(&source_issue);
+                // N-1 groups handoffs by immediate parent and handles Review questions at the root.
+                let review_parent = if runner.recursive_issue_trees {
+                    &source_issue
+                } else {
+                    parent_issue.as_ref().unwrap_or(&source_issue)
+                };
                 delegate(
                     db,
                     runner,
                     operation,
-                    coordination_parent,
+                    review_parent,
                     &source_task,
                     source_message,
                     issue_id,
@@ -617,7 +637,14 @@ pub fn apply(
             super::attention::withdraw(db, &source_issue, operation, request)?;
         }
         WorkAction::EscalateAttention { attention_id } => {
-            super::attention::apply_parent(db, &source_issue, attention_id, None)?;
+            super::attention::apply_parent(
+                db,
+                &source_issue,
+                &source_task,
+                attention_id,
+                &operation.operation_id,
+                None,
+            )?;
         }
         WorkAction::AnswerChildAttention {
             attention_id,
@@ -626,8 +653,10 @@ pub fn apply(
             super::attention::apply_parent(
                 db,
                 &source_issue,
+                &source_task,
                 attention_id,
-                Some((&operation.operation_id, answer)),
+                &operation.operation_id,
+                Some(answer),
             )?;
         }
         WorkAction::ForwardIssueMessage {
@@ -678,6 +707,7 @@ pub fn apply(
                 },
             )?;
             if state == "cancelled" {
+                super::control::stop_subtree(db, &source_issue, Some(&source_task))?;
                 super::timer::withdraw(db, &source_task)?;
                 super::timer::discard_unread(db, &source_task)?;
             }
@@ -913,6 +943,18 @@ fn delegate(
         super::backlog::park_late_child(db, issue_id, task_id)?;
         return Ok(None);
     }
+    if matches!(operation.action, WorkAction::Delegate { .. })
+        && db.query_row(
+            &format!("SELECT {CANCELLED_TREE} FROM issues i WHERE i.id=?1"),
+            [parent_issue],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        // Keep the offline operation and dispatch receipt, but settle the unclaimed Task here.
+        db.execute("UPDATE tasks SET status='cancelled' WHERE id=?", [task_id])?;
+        db.execute("UPDATE issues SET state='cancelled' WHERE id=?", [issue_id])?;
+        return Ok(None);
+    }
     let catalogue = super::categories::read(db)?;
     // Runner-side admission is durable. A disable or removal between local
     // acceptance and upload does not change the child's execution contract.
@@ -1075,7 +1117,6 @@ pub(super) fn report_task_stop(db: &Connection, observation: &RunObservation) ->
     if !waiting && *outcome != RunOutcome::Cancelled
         && db.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM issue_inputs WHERE task_id = ?1 AND run_id IS NULL AND NOT withheld
-                AND json_extract(payload, '$.kind') != 'review_finished'
                 AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.input_id = issue_inputs.id)
                 AND NOT EXISTS (SELECT 1 FROM issue_attention_replies r WHERE r.input_id = issue_inputs.id)
                 AND ({})
@@ -1146,25 +1187,29 @@ pub(super) fn target_due_task(db: &Connection, issue: &str) -> Result<Option<Str
 fn find_target_task(db: &Connection, issue: &str, barrier: bool) -> Result<Option<String>> {
     let original = db
         .query_row(
-            "SELECT t.id, t.status, a.contract FROM admitted_tasks t
+            &format!(
+                "SELECT t.id, t.status, a.contract, {CANCELLED_TREE} FROM admitted_tasks t
              JOIN issues i ON i.id = t.issue_id AND i.state != 'cancelled'
              LEFT JOIN runner_assignments a ON a.id = t.current_assignment
              WHERE t.issue_id = ?1
-             ORDER BY t.rowid DESC LIMIT 1",
+             ORDER BY t.rowid DESC LIMIT 1"
+            ),
             [issue],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             },
         )
         .optional()?;
-    let Some((previous, status, contract)) = original else {
+    let Some((previous, status, contract, cancelled_tree)) = original else {
         return Ok(None);
     };
     if !matches!(status.as_str(), "completed" | "failed" | "cancelled")
+        || cancelled_tree
         || super::backlog::parked(db, issue)?
         || super::control::stop_on_current(db, &previous, "pending")?
     {
@@ -1213,21 +1258,15 @@ fn find_target_task(db: &Connection, issue: &str, barrier: bool) -> Result<Optio
     if prior.is_none() {
         super::runner::freeze_task_agents(db, &task)?;
     }
-    db.execute(
-        &format!("UPDATE issue_inputs SET task_id = ?2 WHERE task_id = ?1 AND run_id IS NULL AND NOT withheld
-           AND json_extract(payload, '$.kind') != 'review_finished'
-           AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.input_id = issue_inputs.id)
-           AND NOT EXISTS (SELECT 1 FROM issue_attention_replies r WHERE r.input_id = issue_inputs.id)
-           AND ({})", super::external::CAN_FOLLOW_TASK),
-        params![previous, task],
-    )?;
+    move_pending(db, &previous, &task)?;
     Ok(Some(task))
 }
 
 pub(super) fn move_pending(db: &Connection, previous: &str, task: &str) -> Result<()> {
     db.execute(
         &format!("UPDATE issue_inputs SET task_id = ?2 WHERE task_id = ?1 AND run_id IS NULL AND NOT withheld
-           AND json_extract(payload, '$.kind') NOT IN ('review_requested','review_finished','attention_answered')
+           AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.input_id = issue_inputs.id)
+           AND NOT EXISTS (SELECT 1 FROM issue_attention_replies r WHERE r.input_id = issue_inputs.id)
            AND ({})", super::external::CAN_FOLLOW_TASK),
         params![previous, task],
     )?;
@@ -1281,6 +1320,7 @@ fn enqueue_at(db: &Connection, task: &str, input: IssueInput, now: i64) -> Resul
     let ordinary = match &input.cause {
         IssueInputCause::IssueClosed
         | IssueInputCause::ArtifactAvailable { .. }
+        | IssueInputCause::ChildReport { .. }
         | IssueInputCause::TaskStopped {
             outcome: RunOutcome::Completed,
             ..
@@ -1371,7 +1411,7 @@ fn due_terminal() -> String {
        AND (t.status != 'cancelled' OR issue_inputs.payload->>'kind' NOT IN ('codebase_review_comment','external_fact'))
        AND ({})
        AND NOT EXISTS (SELECT 1 FROM tend_reviews v WHERE v.review_task_id = t.id)
-       AND i.state != 'cancelled'
+       AND NOT {CANCELLED_TREE}
        AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id = t.issue_id)
        AND NOT EXISTS(SELECT 1 FROM task_controls c WHERE c.task_id = t.id AND c.state = 'pending'
          AND json_extract(c.action, '$.kind') = 'stop') LIMIT 32", super::external::CAN_FOLLOW_TASK)
@@ -1551,6 +1591,7 @@ pub(super) fn pending_inputs_for(
              AND (?6 OR json_extract(i.payload, '$.kind') != 'review_requested')
              AND (?8 OR i.payload->'fact'->>'event' IS NOT 'cq')
              AND (?9 OR i.payload->>'kind' != 'timer_due')
+             AND (i.payload->>'kind' != 'child_report' OR (SELECT profile->>'recursive_issue_trees' FROM runners WHERE id=?1))
              AND (i.payload->>'kind' != 'codebase_review_comment' OR (?7 AND ?4 >= 2))
              AND ((i.payload->>'kind' != 'codebase_review_comment'
                    AND NOT EXISTS(SELECT 1 FROM mr_state_deliveries d WHERE d.input_id=i.id))
