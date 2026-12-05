@@ -344,7 +344,7 @@ fn read_issue(
     };
     let section = section.as_deref().unwrap_or("details");
     let part = if let Some(cursor) = report_part.as_deref() {
-        let Some(part) = crate::store::ReportPart::parse(cursor)
+        let Some(part) = crate::store::ReportPartCursor::parse(cursor)
             .filter(|_| section == "reports" && before.is_none() && limit.is_none())
         else {
             return Ok(api_error(
@@ -387,6 +387,7 @@ fn read_issue(
         _ => return Ok(api_error(400, "invalid Issue read section")),
     };
     Ok(match result {
+        Some(body) if body.get("restart_before").is_some() => (409, body),
         Some(body) => (200, body),
         None if part.is_some() => api_error(404, "Published report part not found in this Issue"),
         None => api_error(404, "Issue not found"),

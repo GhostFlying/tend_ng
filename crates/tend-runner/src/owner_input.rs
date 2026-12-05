@@ -224,18 +224,19 @@ impl Server {
                 }
             },
             Err(ureq::Error::Status(status, response)) => {
-                let body = decode_read::<Value>(response).ok();
-                fail(
-                    body.as_ref()
-                        .and_then(|b| b["error"].as_str())
-                        .unwrap_or_else(|| {
-                            if status == 404 {
-                                "Issue read unavailable on this Server"
-                            } else {
-                                "Server could not complete the read-only Issue request"
-                            }
-                        }),
-                )
+                if let Ok(body) = decode_read::<Value>(response)
+                    && body["error"].is_string()
+                {
+                    return ToolOutput {
+                        success: false,
+                        body,
+                    };
+                }
+                fail(if status == 404 {
+                    "Issue read unavailable on this Server"
+                } else {
+                    "Server could not complete the read-only Issue request"
+                })
             }
             Err(error) => {
                 eprintln!("Cannot reach Server for Runner Issue read: {error:#}");

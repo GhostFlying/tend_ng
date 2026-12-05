@@ -14,3 +14,4 @@ ATTACHMENT_READER = "Read the original and all evidence references"
 ATTACHMENT_COUNT = 700
 SMALL_REPORT = "Earlier independently published report."
 LARGE_REPORT = "Report with all evidence.\n" + "b" * 216_000
+LARGE_RELAY = "Legacy published relay.\n" + "c" * 216_000
