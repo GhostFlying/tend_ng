@@ -86,15 +86,22 @@ def runner_reads(s):
         number, source = s.number(fixture.SOURCE)
         ref = f"#{number}"
         published = wait_for(lambda: s.cli("issue", "read", ref).get("reports", []),
-                             lambda rows: len(rows) == 2)
+                             lambda rows: len(rows) == len(fixture.ORIGINALS), timeout=25)
         assert all(report["text"] == fixture.RELAY for report in published)
+        assert sum(len(text.encode()) for text in fixture.ORIGINALS) > 1024 * 1024
+        versions = [report["report_id"] for report in published]
+        for old, new in zip(versions, versions[1:]):
+            assert s.cli("report", "backfill", old, new)["created"]
+        [head] = s.cli("issue", "read", ref)["reports"]
+        assert head["report_id"] == versions[-1] and len(head["history"]) == len(versions) - 1
         assert not sql(s.db, "SELECT issue_id FROM telegram_issue_topics WHERE issue_id=?", source)
         s.cli("issue", "message", ref, fixture.DISCUSSION)
         wait_for(lambda: s.cli("issue", "messages", ref)["messages"],
                  lambda rows: any(r["text"] == "Final for Source discussion recorded\n\nThe complete fixture answer."
                                   for r in rows))
         before = s.cli("issue", "messages", ref)["messages"]
-        (s.root / "runner-read-target.json").write_text(json.dumps({"ref":ref, "id":source, "cli":str(s.args.cli)}))
+        (s.root / "runner-read-target.json").write_text(json.dumps(
+            {"ref":ref, "id":source, "cli":str(s.args.cli), "versions":versions}))
         reader = s.cli("issue", "create", fixture.READER, "--category", "implementation")["issue_id"]
         try:
             observed = wait_for(lambda: json.loads(ready.read_text()) if ready.exists() else None, bool)
@@ -121,7 +128,7 @@ def runner_reads(s):
         finally:
             release.touch()
     print("PASS real Runner dynamic call reads another Issue's detail, paged discussion and authored reports "
-          "without exposing TEND_TOKEN or gaining target writes")
+          "including a revision chain over 1 MiB without exposing TEND_TOKEN or gaining target writes")
 
 
 def main():

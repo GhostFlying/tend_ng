@@ -285,21 +285,36 @@ def read_existing_issue_fixture(target):
     assert len(seen) == len({row["id"] for row in seen})
     assert any(row["text"] == existing_issue_case.DISCUSSION for row in seen), seen
 
-    reports = {"issue_id":target["ref"], "section":"reports", "limit":1}
-    latest = call("tend_read_issue", reports)
-    earlier = call("tend_read_issue", {**reports, "before":latest["next_before"]})
-    [a], [b] = latest["reports"], earlier["reports"]
-    assert {a["text"], b["text"]} == set(existing_issue_case.ORIGINALS)
-    assert earlier["next_before"] is None and a["report_id"] != b["report_id"]
+    reports = {"issue_id":target["ref"], "section":"reports"}
+    latest = call("tend_read_issue", {**reports, "limit":1})
+    [head] = latest["reports"]
+    assert head["report_id"] == target["versions"][-1] and latest["next_before"] is not None
+    assert head["text"] in existing_issue_case.ORIGINALS
+
+    page = call("tend_read_issue", reports)
+    assert 1 < len(page["reports"]) < len(target["versions"]) and page["next_before"] is not None
+    seen = page["reports"][:]
+    while page["next_before"] is not None:
+        assert len(seen) < len(target["versions"])
+        page = call("tend_read_issue", {**reports, "before":page["next_before"]})
+        seen.extend(page["reports"])
+    assert seen[0] == head
+    version_ids = [row["report_id"] for row in seen]
+    assert version_ids == target["versions"][::-1]
+    assert {row["text"] for row in seen} == set(existing_issue_case.ORIGINALS)
+    for i, row in enumerate(seen):
+        assert not row.get("history"), row["report_id"]
+        assert row.get("previous_report_id") == (version_ids[i + 1] if i + 1 < len(seen) else None)
+        assert row.get("superseded_by_report_id") == (version_ids[i - 1] if i > 0 else None)
     assert any(file["name"] == "evidence.txt" and file["available"]
-               for report in (a, b) for file in report["artifacts"])
+               for report in seen for file in report["artifacts"])
     assert not call("tend_read_issue", {"issue_id":target["id"],"section":"rename"},
                     allow_unavailable=True)
     assert not call("tend_rename_issue", {"issue_id":target["id"],"title":"Wrong target"},
                     allow_unavailable=True)
     call("tend_rename_issue", {"title":"Reader renamed only itself"})
     (root / "runner-read-evidence.json").write_text(json.dumps({"issue_id":detail["issue_id"],
-                                                              "reports":[a["report_id"], b["report_id"]]}))
+                                                              "reports":version_ids}))
     wait_file("finish-cross-issue-read")
 
 
@@ -382,8 +397,8 @@ if assignment["work"]["objective"] == existing_issue_case.SOURCE:
         evidence = Path("evidence.txt")
         evidence.write_text("Original evidence, retained by the source Issue.\n")
         artifact = call("tend_submit_artifact", {"path":str(evidence)})["operation_id"]
-        call("tend_report_result", {"summary":existing_issue_case.ORIGINALS[0], "artifact_ids":[artifact]})
-        call("tend_report_result", {"summary":existing_issue_case.ORIGINALS[1]})
+        for i, original in enumerate(existing_issue_case.ORIGINALS):
+            call("tend_report_result", {"summary":original, "artifact_ids":[artifact] if i == 0 else []})
     else:
         terminal, native_items = native_reply("Source discussion recorded")
 elif assignment["work"]["objective"] == existing_issue_case.READER:
