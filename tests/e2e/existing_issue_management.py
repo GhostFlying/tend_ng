@@ -6,8 +6,9 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 import json
+import sqlite3
 
-from telegram_issue_topics import Scenario, args_for_test, fixture_process_lifetime, sql, telegram, wait_for
+from telegram_issue_topics import Scenario, args_for_test, fixture_process_lifetime, server, sql, telegram, wait_for
 
 import existing_issue_case as fixture
 
@@ -132,13 +133,14 @@ def runner_reads(s):
 
 
 def runner_reads_large_publication(s):
-    with s.start(), s.runner():
+    with server(s.args.server, s.root, s.env, listen=s.address, pass_fds=s.pass_fds), s.runner():
         wait_for(lambda: sql(s.db, "SELECT id FROM runners WHERE id='demo-runner'"), bool)
-        source = s.cli("issue", "create", fixture.ATTACHMENT_SOURCE,
-                       "--title", fixture.ATTACHMENT_TITLE, "--category", "implementation")
-        ref = f"#{source['short_number']}"
+        s.cli("chat", "send", "main", fixture.ATTACHMENT_SOURCE)
+        number, _ = s.number(fixture.ATTACHMENT_TITLE)
+        ref = f"#{number}"
         earlier, latest = wait_for(lambda: s.cli("issue", "read", ref).get("reports", []),
                                   lambda rows: len(rows) == 2 and bool(rows[1]["artifacts"]), timeout=120)
+        assert latest["text"] == fixture.LARGE_RELAY and earlier["text"] == fixture.RELAY
         assert len(latest["artifacts"]) == fixture.ATTACHMENT_COUNT
         assert all(file["available"] for file in latest["artifacts"])
         assert len(json.dumps({**latest, "text":fixture.LARGE_REPORT}, separators=(",", ":")).encode()) > 1024 * 1024
@@ -146,9 +148,24 @@ def runner_reads_large_publication(s):
             {"ref":ref, "latest":latest["report_id"], "older":earlier["report_id"],
              "artifacts":[file["id"] for file in latest["artifacts"]]}))
         reader = s.cli("issue", "create", fixture.ATTACHMENT_READER, "--category", "implementation")["issue_id"]
+        wait_for((s.root / "runner-read-large-original-checked").exists, bool, timeout=35)
+        # The relay already omits the shared first artifact, since that was
+        # delivered on the same topic by the older report. Remove only the exact
+        # mapping to model retained pre-mapping data on this isolated Server.
+        with sqlite3.connect(s.db) as db:
+            message = latest["message_id"]
+            [count] = db.execute("SELECT count(*) FROM chat_artifacts WHERE message_id=?", (message,)).fetchone()
+            assert count == fixture.ATTACHMENT_COUNT - 1, count
+            assert db.execute("DELETE FROM issue_report_publications WHERE message_id=?", (message,)).rowcount == 1
+        (s.root / "runner-read-legacy-ready").touch()
+        wait_for((s.root / "runner-read-legacy-part-captured").exists, bool)
+        receipt = s.cli("report", "backfill", earlier["report_id"], latest["report_id"],
+                        "--new-message", latest["message_id"])
+        assert receipt["created"]
+        (s.root / "runner-read-backfilled").touch()
         wait_for((s.root / "runner-read-large-passed").exists, bool, timeout=35)
         wait_for(lambda: s.cli("issue", "read", reader)["status"], lambda status: status == "completed")
-    print("PASS Runner resumes a single oversized report's complete evidence list and can independently read earlier publications")
+    print("PASS Runner resumes an oversized report, reads older publications independently, and rejects a stale continuation after legacy backfill")
 
 
 def main():

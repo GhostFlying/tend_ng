@@ -379,7 +379,9 @@ for line in sys.stdin:
                         case["drop_before_start"] = 2
                 elif report["original_request"] == existing_issue_case.ATTACHMENT_SOURCE:
                     assert report["summary"] in {existing_issue_case.SMALL_REPORT, existing_issue_case.LARGE_REPORT}
-                    case = {"answer": existing_issue_case.RELAY}
+                    answer = (existing_issue_case.LARGE_RELAY
+                              if report["summary"] == existing_issue_case.LARGE_REPORT else existing_issue_case.RELAY)
+                    case = {"answer": answer}
                 elif report["original_request"] == existing_issue_case.SOURCE:
                     assert report["summary"] in existing_issue_case.ORIGINALS
                     case = {"answer": existing_issue_case.RELAY, "topic_background": report["issue_id"]}
@@ -428,7 +430,7 @@ for line in sys.stdin:
                 case = {"answer": "Backlog request accepted."}
             elif text.startswith(PARK_FOREIGN_ISSUE):
                 case = {"answer": "Cannot park a different Chat's Issue."}
-            elif topic_request or text == existing_issue_case.SOURCE:
+            elif topic_request or text in {existing_issue_case.SOURCE, existing_issue_case.ATTACHMENT_SOURCE}:
                 case = {}
             else:
                 case = cases[text]
@@ -606,9 +608,10 @@ for line in sys.stdin:
                                  (text, json.dumps(receipt)))
                 database.commit()
                 answer = receipt.get("topic_url") or receipt.get("error") or receipt["state"]
-            elif text == existing_issue_case.SOURCE:
+            elif text in {existing_issue_case.SOURCE, existing_issue_case.ATTACHMENT_SOURCE}:
+                title = existing_issue_case.ATTACHMENT_TITLE if text == existing_issue_case.ATTACHMENT_SOURCE else text
                 receipt = decision_tool("tend_dispatch_issue", {
-                    "title":text, "objective":text, "category":"implementation",
+                    "title":title, "objective":text, "category":"implementation",
                 }, thread_id, turn_id, params["clientUserMessageId"])
                 answer = f"Fixture work on #{receipt['short_number']}."
             elif text == "TG create topic from Router":

@@ -28,7 +28,7 @@ def respond(request, result):
     send(id=request["id"], result=result)
 
 
-def call(tool, arguments, call_id=None, allow_unavailable=False):
+def call(tool, arguments, call_id=None, allow_unavailable=False, expect_error=False):
     request_id = str(uuid.uuid4())
     send(id=request_id, method="item/tool/call", params={
         "threadId": thread, "turnId": turn, "callId": call_id or request_id,
@@ -42,7 +42,7 @@ def call(tool, arguments, call_id=None, allow_unavailable=False):
     reply = response["result"]
     if allow_unavailable and not reply["success"]:
         return None
-    assert reply["success"], reply
+    assert reply["success"] != expect_error, reply
     return json.loads(reply["contentItems"][0]["text"])
 
 
@@ -331,18 +331,39 @@ def read_large_publication(target):
     assert previous["report_id"] == target["older"] and previous["text"] == existing_issue_case.SMALL_REPORT
     assert older["next_before"] is None
 
-    ids = [file["id"] for file in latest["artifacts"]]
-    assert all(file["available"] for file in latest["artifacts"])
     assert not call("tend_read_issue", {**request, "issue_id":target["reader"],
                                       "report_part":latest["next_artifact_part"]}, allow_unavailable=True)
-    while cursor := latest.get("next_artifact_part"):
-        assert len(ids) < len(target["artifacts"])
-        continuation = call("tend_read_issue", {**request, "report_part":cursor})
-        [latest] = continuation["reports"]
-        assert latest["report_id"] == target["latest"] and "text" not in latest
-        assert all(file["available"] for file in latest["artifacts"])
-        ids.extend(file["id"] for file in latest["artifacts"])
-    assert ids == target["artifacts"]
+
+    def all_refs(report):
+        ids = []
+        while True:
+            assert report["report_id"] == target["latest"]
+            assert all(file["available"] for file in report["artifacts"])
+            ids.extend(file["id"] for file in report["artifacts"])
+            if not (cursor := report.get("next_artifact_part")):
+                return ids
+            assert len(ids) < len(target["artifacts"])
+            continuation = call("tend_read_issue", {**request, "report_part":cursor})
+            [report] = continuation["reports"]
+            assert "text" not in report
+
+    assert all_refs(latest) == target["artifacts"]
+    (root / "runner-read-large-original-checked").touch()
+    wait_file("runner-read-legacy-ready")
+    legacy = call("tend_read_issue", {**request, "limit":1})
+    [relay] = legacy["reports"]
+    assert relay["message_id"] == latest["message_id"] and "report_id" not in relay
+    assert relay["text"] == existing_issue_case.LARGE_RELAY
+    assert relay["artifacts"][0]["id"] == target["artifacts"][1]
+    old_cursor = relay["next_artifact_part"]
+    (root / "runner-read-legacy-part-captured").touch()
+    wait_file("runner-read-backfilled")
+    stale = call("tend_read_issue", {**request, "report_part":old_cursor}, expect_error=True)
+    assert "source changed" in stale["error"] and stale["restart_before"] > legacy["next_before"]
+    fresh = call("tend_read_issue", {**request, "before":stale["restart_before"], "limit":1})
+    [head] = fresh["reports"]
+    assert head["message_id"] == latest["message_id"] and head["text"] == existing_issue_case.LARGE_REPORT
+    assert all_refs(head) == target["artifacts"]
     (root / "runner-read-large-passed").touch()
 
 
@@ -436,12 +457,13 @@ elif assignment["work"]["objective"] == existing_issue_case.READER:
     assert assignment["issue_id"] != target["id"]
     read_existing_issue_fixture(target)
 elif assignment["work"]["objective"] == existing_issue_case.ATTACHMENT_SOURCE:
-    call("tend_report_result", {"summary":existing_issue_case.SMALL_REPORT})
     files = []
     for i in range(existing_issue_case.ATTACHMENT_COUNT):
         evidence = Path(f"evidence-{i:04d}-" + "x" * 90 + ".txt")
         evidence.write_text("Isolated evidence file.\n")
         files.append(call("tend_submit_artifact", {"path":str(evidence)})["operation_id"])
+        if i == 0:
+            call("tend_report_result", {"summary":existing_issue_case.SMALL_REPORT, "artifact_ids":files})
     call("tend_report_result", {"summary":existing_issue_case.LARGE_REPORT, "artifact_ids":files})
 elif assignment["work"]["objective"] == existing_issue_case.ATTACHMENT_READER:
     target = json.loads((root / "runner-read-large-target.json").read_text())
