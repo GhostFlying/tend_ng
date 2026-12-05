@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { chromium } from "playwright";
+import { collectPageErrors } from "./console-errors.mjs";
 
 // Click between the main Chat and Feishu suggestions in the same document and
 // compare the shared navigation at desktop, collapsed, and phone breakpoints.
@@ -11,13 +12,23 @@ if (!base) throw new Error("Set TEND_URL to the locally served Web build.");
 if (output) await mkdir(output, { recursive: true });
 const now = Date.parse("2026-12-02T18:40:00+08:00") / 1000;
 const activity = {
-  seq: 1,
+  seq: 2,
   issue_id: "issue-329",
   short_number: 329,
   issue_title: "校验签名",
   previous: "waiting",
   current: "running",
   changed_at: now,
+};
+const earlierActivity = {
+  ...activity,
+  seq: 1,
+  issue_id: "issue-328",
+  short_number: 328,
+  issue_title: "准备验收",
+  previous: "running",
+  current: "completed",
+  changed_at: now - 3600,
 };
 const group = {
   chat_id: "oc_apps",
@@ -51,7 +62,12 @@ const item = {
 };
 const browser = await chromium.launch();
 try {
-  for (const width of [1440, 1100, 1024, 900, 761, 760, 390]) {
+  const cases = [
+    ...[1440, 1100, 1024, 900, 761, 760, 390].map((width) => ({ width })),
+    { width: 1440, feishuFirst: true },
+    { width: 900, feishuFirst: true },
+  ];
+  for (const { width, feishuFirst } of cases) {
     const mobile = width <= 760;
     const context = await browser.newContext({
       viewport: { width, height: 900 },
@@ -62,19 +78,38 @@ try {
       colorScheme: "light",
     });
     const page = await context.newPage();
+    page.setDefaultTimeout(10000);
     const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+    collectPageErrors(page, errors);
     await page.clock.setFixedTime(now * 1000);
     await context.route("**/api/v1/**", async (route) => {
       const req = route.request();
-      const { pathname } = new URL(req.url());
+      const { pathname, searchParams } = new URL(req.url());
       const json = (body) => route.fulfill({ json: body });
       if (pathname === "/api/v1/web/session")
         return route.fulfill({ status: 204 });
       if (pathname === "/api/v1/chats/main/messages")
         return json({ messages: [], next_before: null });
       if (pathname === "/api/v1/chats/main/notifications")
-        return json({ activities: [activity], next_before: null });
+        return searchParams.get("before") === "2"
+          ? json({ activities: [earlierActivity], next_before: null })
+          : json({ activities: [activity], next_before: 2 });
+      if (pathname === "/api/v1/issues/329/overview")
+        return json({
+          id: activity.issue_id,
+          short_number: activity.short_number,
+          title: activity.issue_title,
+          stage: "running",
+          objective: "核对测试包签名。",
+          repo_ids: [],
+          chat_id: "main",
+          source_message_id: "",
+          children: [],
+          pulls: [],
+          artifacts: [],
+        });
+      if (pathname === "/api/v1/issues/329/messages")
+        return json({ messages: [], next_before: null });
       if (pathname === "/api/v1/feishu-suggestions/boards")
         return json({
           boards: [group],
@@ -93,18 +128,27 @@ try {
       return json({});
     });
 
+    const online = page.locator('.sidebar .connection[data-online="true"]');
+    const navLink = (href) =>
+      page.locator(
+        `${mobile ? ".phone-nav" : ".sidebar nav"} a[href="${href}"]`,
+      );
     async function openMain() {
       await page.locator(".app.connected .lane.chat").waitFor();
+      await page.waitForURL(base + "/");
+      await online.waitFor({ state: "attached" });
     }
     async function openFeishu() {
-      await page.locator(".fs-page").waitFor();
+      await page.waitForURL(base + "/feishu-suggestions");
+      await page.getByRole("heading", { name: "飞书建议" }).waitFor();
       if (mobile) {
         await page.getByRole("region", { name: "群列表" }).waitFor();
       } else {
         await page.locator(".fs-detail").waitFor();
       }
+      await online.waitFor({ state: "attached" });
     }
-    async function capture(label) {
+    async function capture(label, withScreenshot = true) {
       const snapshot = await page.evaluate(() => {
         const box = (element) => {
           if (!element) return null;
@@ -123,12 +167,15 @@ try {
           return {
             fontSize: computed.fontSize,
             fontWeight: computed.fontWeight,
+            lineHeight: computed.lineHeight,
+            padding: computed.padding,
             borderRightColor: computed.borderRightColor,
           };
         };
         const visible = (element) =>
           !!element && element.getClientRects().length > 0;
         const sidebar = document.querySelector(".sidebar");
+        const connection = sidebar?.querySelector(".connection");
         const nav = sidebar?.querySelector("nav");
         const link = (selector) => ({
           box: box(nav?.querySelector(selector)),
@@ -152,8 +199,15 @@ try {
           sidebarDisplay: sidebar
             ? globalThis.getComputedStyle(sidebar).display
             : null,
+          navPadding: style(nav)?.padding,
           brand: box(document.querySelector(".brand")),
+          brandStyle: style(document.querySelector(".brand")),
           brandMark: box(document.querySelector(".brand-mark")),
+          connection: {
+            box: visible(connection) ? box(connection) : null,
+            text: connection?.textContent,
+          },
+          createIssue: box(nav?.querySelector(".board-nav-create")),
           navOrder: nav
             ? [...nav.children].map((element) => {
                 if (element.matches(".board-nav-row")) return "board-row";
@@ -205,10 +259,15 @@ try {
           },
         };
       });
-      if (output)
-        await page.screenshot({
-          path: join(output, `${label}-sidebar-${width}.png`),
-        });
+      if (output && label) {
+        const name = `${label}-sidebar-${width}`;
+        await writeFile(
+          join(output, `${name}.json`),
+          JSON.stringify(snapshot, null, 2),
+        );
+        if (withScreenshot)
+          await page.screenshot({ path: join(output, `${name}.png`) });
+      }
       return snapshot;
     }
     function expectNavigationStable(before, after, stage) {
@@ -226,9 +285,29 @@ try {
       );
       assert.deepEqual(after.brand, before.brand, `${stage} brand at ${width}`);
       assert.deepEqual(
+        after.brandStyle,
+        before.brandStyle,
+        `${stage} brand style at ${width}`,
+      );
+      assert.equal(
+        after.navPadding,
+        before.navPadding,
+        `${stage} nav padding at ${width}`,
+      );
+      assert.deepEqual(
         after.brandMark,
         before.brandMark,
         `${stage} brand mark at ${width}`,
+      );
+      assert.deepEqual(
+        after.connection,
+        before.connection,
+        `${stage} connection at ${width}`,
+      );
+      assert.deepEqual(
+        after.createIssue,
+        before.createIssue,
+        `${stage} create issue button at ${width}`,
       );
       assert.deepEqual(
         after.navOrder,
@@ -277,6 +356,7 @@ try {
         );
       } else if (width >= 1024) {
         assert.equal(after.sidebar.width, 288, `wide rail at ${width}`);
+        assert.ok(after.connection.box, `connection stays visible at ${width}`);
         assert.notEqual(
           after.feishuLabelDisplay,
           "none",
@@ -284,6 +364,11 @@ try {
         );
       } else {
         assert.equal(after.sidebar.width, 64, `collapsed rail at ${width}`);
+        assert.equal(
+          after.connection.box,
+          null,
+          `connection stays hidden at ${width}`,
+        );
         assert.equal(
           after.feishuLabelDisplay,
           "none",
@@ -310,16 +395,78 @@ try {
       const activityLink = panel.locator(".activity > a").first();
       await activityLink.waitFor();
       assert.equal(await activityLink.getAttribute("href"), "/issues/329");
-      await trigger.click();
+      await panel.getByText("已接续", { exact: true }).waitFor();
+      await panel.getByRole("button", { name: "关闭", exact: true }).click();
+      await panel.waitFor({ state: "hidden" });
     }
 
-    await page.goto(base + "/");
-    await openMain();
+    await page.goto(base + (feishuFirst ? "/feishu-suggestions" : "/"));
+    await (feishuFirst ? openFeishu() : openMain());
+    assert.equal(await page.title(), "Tend");
     const probe = await page.evaluate(() => {
       globalThis.__feishuSidebarProbe = `probe-${Math.random()}`;
       return globalThis.__feishuSidebarProbe;
     });
-    await page.waitForTimeout(100);
+
+    if (feishuFirst) {
+      const direct = await capture("feishu-direct");
+      assert.equal(direct.links.feishu.current, "page");
+      await navLink("/").click();
+      await openMain();
+      const switched = await capture("main-from-feishu");
+      expectNavigationStable(direct, switched, "from direct Feishu to Chat");
+      assert.equal(switched.links.chat.current, "page");
+      await navLink("/feishu-suggestions").click();
+      await openFeishu();
+      const returned = await capture("feishu-return");
+      expectNavigationStable(direct, returned, "back to direct Feishu");
+      assert.equal(returned.links.feishu.current, "page");
+
+      // The rail collapses responsively, without a manual toggle.
+      await page.setViewportSize({
+        width: width === 1440 ? 900 : 1440,
+        height: 900,
+      });
+      const resized = await capture();
+      assert.equal(resized.sidebar.width, width === 1440 ? 64 : 288);
+      assert.equal(resized.feishuLabelDisplay === "none", width === 1440);
+      assert.equal(resized.connection.box === null, width === 1440);
+      assert.equal(resized.links.feishu.current, "page");
+      await page.setViewportSize({ width, height: 900 });
+      expectNavigationStable(direct, await capture(), "after viewport resize");
+
+      const trigger = page
+        .locator(".fs-intro-notice")
+        .getByRole("button", { name: "通知" });
+      const panel = page.getByRole("region", { name: "工作通知" });
+      await trigger.press("Enter");
+      const next = panel.getByRole("button", { name: "读取更早的通知" });
+      await next.click();
+      const older = panel.getByRole("link", { name: "#328 准备验收" });
+      await older.waitFor();
+      await panel.getByText("执行完成", { exact: true }).waitFor();
+      await next.waitFor({ state: "hidden" });
+      await capture("feishu-notifications");
+      await older.press("Escape");
+      await panel.waitFor({ state: "hidden" });
+      assert.equal(
+        await trigger.evaluate((element) => element === document.activeElement),
+        true,
+      );
+      await trigger.press("Enter");
+      await panel.getByRole("link", { name: "#329 校验签名" }).click();
+      await page.waitForURL(base + "/issues/329");
+      await page.getByRole("heading", { name: "#329 校验签名" }).waitFor();
+      await panel.waitFor({ state: "hidden" });
+      assert.equal(
+        await page.evaluate(() => globalThis.__feishuSidebarProbe),
+        probe,
+      );
+      assert.deepEqual(errors, []);
+      await context.close();
+      continue;
+    }
+
     const main = await capture("main");
     assert.equal(main.probe, probe, "probe survives the first measurement");
     if (mobile) {
@@ -332,7 +479,6 @@ try {
         page.locator('.phone-nav button[aria-label="通知"]'),
         page.locator(".phone-nav .notifications"),
       );
-      await page.locator('.phone-nav a[href="/feishu-suggestions"]').click();
     } else {
       assert.equal(
         main.notifications.header,
@@ -343,9 +489,34 @@ try {
         page.locator('.header-actions button[aria-label="通知"]'),
         page.locator(".header-actions .notifications"),
       );
-      await page
-        .locator('.sidebar nav > a[href="/feishu-suggestions"]')
-        .click();
+    }
+    if (width === 1440 || width === 900) {
+      // The shell has switched routes but the lazy page stylesheet has not
+      // arrived. Measure that intermediate state before opening the gate.
+      const stylesheet = /\/assets\/FeishuSuggestions-[^/]+\.css$/;
+      const release = Promise.withResolvers();
+      await context.route(stylesheet, async (route) => {
+        await release.promise;
+        await route.continue();
+      });
+      try {
+        await Promise.all([
+          page.waitForRequest(stylesheet),
+          navLink("/feishu-suggestions").click(),
+        ]);
+        await page
+          .locator(
+            '.sidebar a[href="/feishu-suggestions"][aria-current="page"]',
+          )
+          .waitFor();
+        assert.equal(await page.locator(".fs-page").count(), 0);
+        const pending = await capture("feishu-css-pending", false);
+        expectNavigationStable(main, pending, "before Feishu stylesheet");
+      } finally {
+        release.resolve();
+      }
+    } else {
+      await navLink("/feishu-suggestions").click();
     }
     await openFeishu();
     const feishu = await capture("feishu");
@@ -438,11 +609,7 @@ try {
       await list.getByRole("link", { name: /移动端测试协作/ }).waitFor();
     }
 
-    if (mobile) {
-      await page.locator('.phone-nav a[href="/"]').click();
-    } else {
-      await page.locator('.sidebar nav > a[href="/"]').click();
-    }
+    await navLink("/").click();
     await openMain();
     const returned = await capture("main-return");
     expectNavigationStable(main, returned, "return");
