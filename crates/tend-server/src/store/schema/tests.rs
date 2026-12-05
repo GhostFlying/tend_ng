@@ -31,6 +31,280 @@ fn migrate(db: &mut Connection, steps: &[Migration]) -> Result<()> {
 }
 
 #[test]
+fn collaborative_upgrade_preserves_delivered_history_and_discards_dormant_only_wake() -> Result<()>
+{
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    assert_eq!(version(&db)?, 117);
+    db.execute_batch(
+        r#"INSERT INTO chat_messages(id,chat_id,text) VALUES('root','main','Fixture');
+         INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Fixture','Original work');
+         INSERT INTO pulls(url,provider,repository,number) VALUES('mr','codebase','lynx/repo',17);
+         INSERT INTO issue_group_bindings(id,issue_id,chat_id,review_url,state)
+            VALUES('review','issue','oc_group','mr','active');
+         INSERT INTO issue_group_inbox(chat,provider_id,binding,local_id,author_id,is_owner)
+            VALUES('oc_group','om_read','review','read','ou_peer',0),
+                  ('oc_group','om_stale','review','stale','ou_peer',0);
+         INSERT INTO issue_messages(id,issue_id,kind,author,text)
+            VALUES('read','issue','user','Peer','Delivered'),('stale','issue','user','Peer','Old CQ card');
+         INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities,previous_task_id)
+            VALUES('finished','issue','implementation','completed','[]','[]',NULL),
+                  ('wake','issue','implementation','awaiting_assignment','[]','[]','finished');
+         INSERT INTO issue_inputs(id,task_id,payload)
+            VALUES('stale','wake','{"kind":"issue_message","message":{"id":"stale"}}');
+         INSERT INTO issue_group_outbox(binding,kind,source,provider_id)
+            VALUES('review','message_post','old-reply','om_reply');
+         INSERT INTO issue_group_outbox(binding,kind,source)
+            VALUES('review','message_post','old-pending');"#,
+    )?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert_eq!(version(&db)?, 118);
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM issue_group_bindings WHERE id='review'
+        AND activated_at_ms IS NULL AND activation_floor_ms>0"
+        )?
+        .exists([])?
+    );
+    assert!(
+        db.prepare("SELECT 1 FROM issue_inputs WHERE id='stale' AND withheld")?
+            .exists([])?
+    );
+    assert!(
+        db.prepare("SELECT 1 FROM tasks WHERE id='wake' AND status='cancelled'")?
+            .exists([])?
+    );
+    assert!(
+        db.prepare("SELECT 1 FROM issue_messages WHERE id='read'")?
+            .exists([])?
+    );
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM issue_group_outbox WHERE source='old-reply' AND provider_id='om_reply'"
+        )?
+        .exists([])?
+    );
+    assert!(
+        db.prepare("SELECT 1 FROM issue_group_outbox WHERE source='old-pending' AND skipped")?
+            .exists([])?
+    );
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    Ok(())
+}
+
+#[test]
+fn collaborative_upgrade_replays_an_offered_start_and_steer_with_original_ids() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    db.execute_batch(r#"
+        INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Fixture');
+        INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Fixture','Scope');
+        INSERT INTO pulls(url,provider,repository,number) VALUES('mr','codebase','lynx/repo',17);
+        INSERT INTO issue_group_bindings(id,issue_id,chat_id,review_url,state) VALUES('room','issue','oc_case','mr','active');
+        INSERT INTO issue_group_inbox(chat,provider_id,binding,local_id,author_id,is_owner)
+            VALUES('oc_case','om_start','room','offered','ou_peer',0),
+                ('oc_case','om_steer','room','steer','ou_peer',0);
+        INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
+        INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities,previous_task_id)
+           VALUES('prior','issue','implementation','completed','[]','[]',NULL),
+                 ('next','issue','implementation','accepted','[]','[]','prior'),
+                 ('live','issue','implementation','running','[]','[]',NULL);
+        INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+           VALUES('offer','next','runner','{"placement":{"agent":{"id":"Legacy"}}}','accepted',0),
+                 ('live-assignment','live','runner','{"placement":{"agent":{"id":"Legacy"}}}','accepted',0);
+        UPDATE tasks SET current_assignment='offer' WHERE id='next';
+        UPDATE tasks SET current_assignment='live-assignment' WHERE id='live';
+        INSERT INTO issue_inputs(id,task_id,payload) VALUES
+           ('offered','next','{"kind":"issue_message","message":{"id":"offered"}}'),
+           ('steer','live','{"kind":"issue_message","message":{"id":"steer"}}');
+        INSERT INTO task_runs(id,assignment_id,task_id,observation)
+           VALUES('already-started','live-assignment','live','{"turn_id":"turn","phase":{"state":"started"}}');
+        INSERT INTO issue_input_steers(input_id,run_id) VALUES('steer','already-started');
+    "#)?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert!(
+        db.prepare("SELECT 1 FROM task_controls WHERE task_id='next' AND state='pending'")?
+            .exists([])?
+    );
+    assert!(
+        crate::store::coordination::pending_inputs_for(
+            &db,
+            "runner",
+            None,
+            2,
+            true,
+            true,
+            true,
+            true,
+            i64::MAX
+        )?
+        .is_empty()
+    );
+    let start = serde_json::from_value(serde_json::json!({
+        "event_id":"late-start","assignment_id":"offer","task_id":"next","run_id":"already-offered",
+        "thread_id":"thread","turn_id":"turn","input_ids":["offered"],"phase":{"state":"started"}
+    }))?;
+    let steer = protocol::IssueSteerReceipt {
+        event_id: "late-steer".into(),
+        assignment_id: "live-assignment".into(),
+        input_id: "steer".into(),
+        run_id: "already-started".into(),
+        received_ms: None,
+    };
+    for _ in 0..2 {
+        assert!(crate::store::run::apply(&db, "runner", &start)?);
+        assert!(crate::store::coordination::confirm_issue_steer(
+            &db, "runner", &steer
+        )?);
+    }
+    assert!(db.prepare("SELECT 1 FROM issue_inputs WHERE id='offered' AND withheld AND run_id='already-offered'")?.exists([])?);
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM issue_input_steers WHERE input_id='steer' AND receipt_id='late-steer'"
+        )?
+        .exists([])?
+    );
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    Ok(())
+}
+
+#[test]
+fn collaborative_upgrade_keeps_prepared_external_sends_and_skips_only_unsent_silence() -> Result<()>
+{
+    let mut db = Connection::open_in_memory()?;
+    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    db.execute_batch(r#"
+        INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Fixture');
+        INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Fixture','Scope');
+        INSERT INTO issue_group_bindings(id,issue_id,chat_id,state)
+            VALUES('manual','issue','oc_manual','active');
+        INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES
+            ('single','issue','agent','Agent','Prepared'),('silent','issue','agent','Agent',char(9)||'<silent/>'||char(10));
+        INSERT OR IGNORE INTO issue_group_outbox(binding,kind,source) VALUES
+            ('manual','message_post','single'),('manual','message_post','silent'),('manual','report_parts','split');
+        UPDATE issue_group_outbox SET reply_id='om_parent',reply_thread='omt_original',single_content='{}' WHERE source='single';
+        UPDATE issue_group_outbox SET reply_id='om_parent',reply_thread='omt_original' WHERE source='split';
+        INSERT INTO issue_group_report_parts(seq,part,provider_id)
+            SELECT seq,1,'om_first' FROM issue_group_outbox WHERE source='split';
+        INSERT INTO issue_group_report_parts(seq,part,content)
+            SELECT seq,2,'{}' FROM issue_group_outbox WHERE source='split';
+    "#)?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM issue_group_bindings WHERE id='manual' AND activated_at_ms IS NOT NULL"
+        )?
+        .exists([])?
+    );
+    let preserved:i64=db.query_row("SELECT count(*) FROM issue_group_outbox
+        WHERE binding='manual' AND NOT skipped AND legacy_reply AND reply_id='om_parent' AND reply_thread='omt_original'",[],|r|r.get(0))?;
+    assert_eq!(preserved, 2);
+    assert!(
+        db.prepare("SELECT 1 FROM issue_group_outbox WHERE source='silent' AND skipped")?
+            .exists([])?
+    );
+    assert!(
+        db.prepare("SELECT 1 FROM issue_messages WHERE id='silent'")?
+            .exists([])?
+    );
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM issue_group_report_parts WHERE part=1 AND provider_id='om_first'"
+        )?
+        .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
+fn collaborative_upgrade_and_topic_queue_hold_only_unconfirmed_silence() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    db.execute_batch(r#"
+        INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Fixture');
+        INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Fixture','Scope');
+        INSERT INTO main_channel_bindings(id,platform,enabled) VALUES('tg','telegram',1);
+        INSERT INTO telegram_issue_topics(issue_id,channel,chat_id,thread,dedicated,create_state)
+            VALUES('issue','tg',-100123,42,1,'confirmed');
+        INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES
+            ('unprepared','issue','agent','Agent','    <silent/>'),
+            ('prepared','issue','agent','Agent',char(160)||'<silent/>'||char(9)),
+            ('confirmed','issue','agent','Agent','    <silent/>');
+        INSERT OR IGNORE INTO telegram_issue_outbox(issue,kind,source)
+            SELECT 'issue','message_post',id FROM issue_messages;
+        UPDATE telegram_issue_outbox SET prepared=1 WHERE source IN ('prepared','confirmed');
+        INSERT INTO telegram_issue_parts(seq,part,body,state,provider_id)
+            SELECT seq,0,'    <silent/>',CASE source WHEN 'confirmed' THEN 'sent' ELSE 'pending' END,
+                   CASE source WHEN 'confirmed' THEN 333 END
+            FROM telegram_issue_outbox WHERE prepared;
+        INSERT INTO telegram_issue_parts(seq,part,body,state)
+            SELECT seq,1,'    <silent/>','uncertain' FROM telegram_issue_outbox WHERE source='prepared';
+    "#)?;
+    migrate(&mut db, MIGRATIONS)?;
+    let parts = db
+        .prepare(
+            "SELECT o.source,p.state,p.provider_id FROM telegram_issue_outbox o
+         LEFT JOIN telegram_issue_parts p ON p.seq=o.seq WHERE o.prepared ORDER BY o.source,p.part",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        parts,
+        [
+            ("confirmed".into(), Some("sent".into()), Some(333)),
+            ("prepared".into(), Some("skipped".into()), None),
+            ("prepared".into(), Some("uncertain".into()), None),
+            ("unprepared".into(), None, None),
+        ]
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM issue_messages", [], |r| r
+            .get::<_, i64>(0))?,
+        3
+    );
+
+    let mut store = Store { db };
+    let topic = store.telegram_topics("tg", Some(-100123))?.pop().unwrap();
+    assert!(!store.telegram_deliveries_pending(&topic)?);
+    store.db.execute_batch(
+        r#"
+        INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES
+            ('late-unprepared','issue','agent','Agent','    <silent/>'),
+            ('late-prepared','issue','agent','Agent','    <silent/>');
+        INSERT OR IGNORE INTO telegram_issue_outbox(issue,kind,source)
+            SELECT 'issue','message_post',id FROM issue_messages WHERE id GLOB 'late-*';
+        UPDATE telegram_issue_outbox SET prepared=1 WHERE source='late-prepared';
+        INSERT INTO telegram_issue_parts(seq,part,body)
+            SELECT seq,0,'    <silent/>' FROM telegram_issue_outbox WHERE source='late-prepared';
+    "#,
+    )?;
+    assert!(store.prepare_telegram_delivery(&topic, None)?);
+    assert!(!store.prepare_telegram_delivery(&topic, None)?);
+    assert!(!store.telegram_deliveries_pending(&topic)?);
+    assert!(store.next_telegram_delivery(&topic)?.is_none());
+    store.db.execute_batch(
+        "INSERT INTO issue_messages(id,issue_id,kind,author,text)
+             VALUES('ordinary','issue','agent','Agent','An ordinary reply.');
+         INSERT OR IGNORE INTO telegram_issue_outbox(issue,kind,source)
+             VALUES('issue','message_post','ordinary');",
+    )?;
+    assert!(store.prepare_telegram_delivery(&topic, None)?);
+    assert_eq!(
+        store.next_telegram_delivery(&topic)?.unwrap().text,
+        "An ordinary reply."
+    );
+    Ok(())
+}
+
+#[test]
 fn released_schema_and_populated_database_survive_startup() -> Result<()> {
     let fixture = Fixture::new()?;
     let packed = concat!(
@@ -703,7 +977,7 @@ fn dialogue_upgrade_117_preserves_closed_positions_and_indexes_only_current_dial
     migrate(&mut upgraded, &MIGRATIONS[..(116 - BASELINE) as usize])?;
     assert_eq!(version(&upgraded)?, 116);
     let cursors = seed(&upgraded)?;
-    migrate(&mut upgraded, MIGRATIONS)?;
+    migrate(&mut upgraded, &MIGRATIONS[..(117 - BASELINE) as usize])?;
     assert_eq!(version(&upgraded)?, 117);
 
     let mut fresh = Connection::open_in_memory()?;
@@ -720,7 +994,11 @@ fn dialogue_upgrade_117_preserves_closed_positions_and_indexes_only_current_dial
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     };
-    assert_eq!(inspect(&upgraded)?, [(cursors.0, false), (cursors.1, true)]);
+    let indexed = inspect(&upgraded)?;
+    assert_eq!(indexed, [(cursors.0, false), (cursors.1, true)]);
+    migrate(&mut upgraded, MIGRATIONS)?;
+    assert_eq!(version(&upgraded)?, 118);
+    assert_eq!(inspect(&upgraded)?, indexed);
     assert_eq!(inspect(&upgraded)?, inspect(&fresh)?);
     let history = upgraded
         .prepare(&super::super::activity::entry_query(false))?

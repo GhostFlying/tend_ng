@@ -203,7 +203,7 @@ def check(s, tg):
             expose_review_rooms(*sorted(rooms))
             s.cli("pr","link",mid,mr,"physical-review-alias")
             wait_for(lambda:s.cli("issue","feishu-group",mid)["review_groups"],
-                     lambda rows:{r["chat_id"] for r in rows if r["state"]=="active" and r["mr_url"]==mr}==rooms,
+                     lambda rows:{r["chat_id"] for r in rows if r["state"]=="dormant" and r["mr_url"]==mr}==rooms,
                      timeout=32)
             assert s.cli("issue","feishu-group",retired)["state"]=="stopped"
             s.cli("issue","rename",issue,"Do not rename physical review alias")
@@ -255,7 +255,7 @@ def rename_ordered_with_review_discovery(s):
         wait_for(at_request.exists, bool)
         assert json.loads(at_request.read_text()) == []
         wait_for(lambda: s.cli("issue", "feishu-group", review)["review_groups"],
-                 lambda rows: len(rows) == 1 and rows[0]["state"] == "active" and rows[0]["chat_id"] == chat,
+                 lambda rows: len(rows) == 1 and rows[0]["state"] == "dormant" and rows[0]["chat_id"] == chat,
                  timeout=40)
         before = sql(s.provider, "SELECT name FROM title_history WHERE chat=? AND method='PUT'", chat)
         assert len(before) == 1 and "Concurrent review rename" in before[0][0]

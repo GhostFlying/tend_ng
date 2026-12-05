@@ -285,19 +285,6 @@ pub fn apply(
     let route = match &operation.action {
         WorkAction::PublishInvestigation { corrects, .. } => Some((corrects.as_deref(), false)),
         WorkAction::ReportIssue { reply_to, .. } => Some((reply_to.as_deref(), reply_to.is_some())),
-        WorkAction::AskStageAttention {
-            request, report_id, ..
-        } => Some((
-            request.reply_to.as_deref().or(Some(report_id)),
-            request.reply_to.is_some(),
-        )),
-        WorkAction::AskAttention { request, proposal } => Some((
-            request
-                .reply_to
-                .as_deref()
-                .or_else(|| proposal.as_ref().map(|p| p.report_id.as_str())),
-            request.reply_to.is_some(),
-        )),
         WorkAction::PostIssueMessage { reply_to, .. } => Some((
             attention_reply
                 .as_ref()
@@ -550,7 +537,7 @@ pub fn apply(
         WorkAction::ReportIssue {
             summary,
             artifact_ids,
-            ..
+            reply_to,
         } => {
             super::reports::enqueue(
                 db,
@@ -560,6 +547,14 @@ pub fn apply(
                 summary,
                 artifact_ids,
             )?;
+            if reply_to.is_some() {
+                super::feishu_groups::collaborative::stage_explicit(
+                    db,
+                    &source_issue,
+                    &operation.operation_id,
+                    "report_parts",
+                )?;
+            }
         }
         WorkAction::AskAttention {
             request,
@@ -784,6 +779,21 @@ pub fn apply(
                     db,
                     &source_issue,
                     Some(&operation.operation_id),
+                )?;
+            }
+            if reply_to.is_some() {
+                super::feishu_groups::collaborative::stage_explicit(
+                    db,
+                    &source_issue,
+                    &operation.operation_id,
+                    "message_post",
+                )?;
+            } else {
+                super::feishu_groups::collaborative::stage_legacy_unquoted(
+                    db,
+                    &operation.run_id,
+                    &source_task,
+                    &operation.operation_id,
                 )?;
             }
             if owns_root && !independent {
@@ -1061,7 +1071,7 @@ pub(super) fn report_task_stop(db: &Connection, observation: &RunObservation) ->
     }
     if !waiting && *outcome != RunOutcome::Cancelled
         && db.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM issue_inputs WHERE task_id = ?1 AND run_id IS NULL
+            &format!("SELECT EXISTS(SELECT 1 FROM issue_inputs WHERE task_id = ?1 AND run_id IS NULL AND NOT withheld
                 AND json_extract(payload, '$.kind') != 'review_finished'
                 AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.input_id = issue_inputs.id)
                 AND NOT EXISTS (SELECT 1 FROM issue_attention_replies r WHERE r.input_id = issue_inputs.id)
@@ -1201,7 +1211,7 @@ fn find_target_task(db: &Connection, issue: &str, barrier: bool) -> Result<Optio
         super::runner::freeze_task_agents(db, &task)?;
     }
     db.execute(
-        &format!("UPDATE issue_inputs SET task_id = ?2 WHERE task_id = ?1 AND run_id IS NULL
+        &format!("UPDATE issue_inputs SET task_id = ?2 WHERE task_id = ?1 AND run_id IS NULL AND NOT withheld
            AND json_extract(payload, '$.kind') != 'review_finished'
            AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.input_id = issue_inputs.id)
            AND NOT EXISTS (SELECT 1 FROM issue_attention_replies r WHERE r.input_id = issue_inputs.id)
@@ -1213,7 +1223,7 @@ fn find_target_task(db: &Connection, issue: &str, barrier: bool) -> Result<Optio
 
 pub(super) fn move_pending(db: &Connection, previous: &str, task: &str) -> Result<()> {
     db.execute(
-        &format!("UPDATE issue_inputs SET task_id = ?2 WHERE task_id = ?1 AND run_id IS NULL
+        &format!("UPDATE issue_inputs SET task_id = ?2 WHERE task_id = ?1 AND run_id IS NULL AND NOT withheld
            AND json_extract(payload, '$.kind') NOT IN ('review_requested','review_finished','attention_answered')
            AND ({})", super::external::CAN_FOLLOW_TASK),
         params![previous, task],
@@ -1227,7 +1237,7 @@ pub(super) fn flush_pending(db: &Connection, task: &str) -> Result<Option<String
     let group = protocol::new_id();
     let changed = db.execute(
         "INSERT OR IGNORE INTO issue_input_flushes(input_id, flush_id)
-         SELECT id, ?2 FROM issue_inputs WHERE task_id = ?1 AND run_id IS NULL",
+         SELECT id, ?2 FROM issue_inputs WHERE task_id = ?1 AND run_id IS NULL AND NOT withheld",
         params![task, group],
     )?;
     Ok((changed > 0).then_some(group))
@@ -1304,7 +1314,7 @@ pub(super) fn enqueue_with_window(
         "INSERT INTO issue_inputs (id, task_id, payload, wake_at)
          VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN coalesce((
              SELECT min(wake_at) FROM issue_inputs
-             WHERE task_id = ?2 AND run_id IS NULL AND wake_at > ?5
+             WHERE task_id = ?2 AND run_id IS NULL AND NOT withheld AND wake_at > ?5
          ), ?6) END)
          ON CONFLICT(id) DO NOTHING",
         params![
@@ -1353,7 +1363,7 @@ impl super::Store {
 fn due_terminal() -> String {
     format!("SELECT DISTINCT t.issue_id FROM issue_inputs
      JOIN tasks t ON t.id = issue_inputs.task_id JOIN issues i ON i.id = t.issue_id
-     WHERE issue_inputs.run_id IS NULL AND issue_inputs.wake_at <= CAST(unixepoch('subsec') * 1000 AS INTEGER)
+     WHERE issue_inputs.run_id IS NULL AND NOT issue_inputs.withheld AND issue_inputs.wake_at <= CAST(unixepoch('subsec') * 1000 AS INTEGER)
        AND t.status IN ('completed', 'failed', 'cancelled') AND t.current_assignment IS NOT NULL
        AND (t.status != 'cancelled' OR issue_inputs.payload->>'kind' NOT IN ('codebase_review_comment','external_fact'))
        AND ({})
@@ -1374,7 +1384,7 @@ fn release_terminal_windows(db: &Connection) -> Result<()> {
             db.execute(
                 &format!(
                     "UPDATE issue_inputs SET task_id = ?2
-                 WHERE run_id IS NULL AND wake_at IS NOT NULL AND task_id IN (
+                 WHERE run_id IS NULL AND NOT withheld AND wake_at IS NOT NULL AND task_id IN (
                     SELECT id FROM tasks WHERE issue_id = ?1 AND id != ?2
                        AND status IN ('completed','failed','cancelled')
                  ) AND ({})",
@@ -1472,7 +1482,7 @@ pub(super) fn needs_serialized_wake(
              WHERE a.runner_id=?1 AND (?2 IS NULL OR t.id=?2)
                AND a.state IN ('issued','accepted')
                AND t.status IN ('awaiting_receipt','accepted','waiting','running')
-               AND p.run_id IS NULL AND p.wake_at <= ?3
+               AND p.run_id IS NULL AND NOT p.withheld AND p.wake_at <= ?3
                AND p.payload->>'kind' NOT IN ('codebase_review_comment','external_fact')
                AND EXISTS(SELECT 1 FROM codebase_comment_links WHERE issue_id=t.issue_id)
          )",
@@ -1527,7 +1537,7 @@ pub(super) fn pending_inputs_for(
            LEFT JOIN issue_input_order o ON o.input_id = i.id
            LEFT JOIN issue_input_flushes f ON f.input_id = i.id
            JOIN runner_assignments a ON a.id = t.current_assignment
-           WHERE i.run_id IS NULL AND a.runner_id = ?1 AND (?3 IS NULL OR t.id = ?3)
+           WHERE i.run_id IS NULL AND NOT i.withheld AND a.runner_id = ?1 AND (?3 IS NULL OR t.id = ?3)
              AND t.status IN ('awaiting_receipt', 'accepted', 'waiting', 'running')
              AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id = t.issue_id)
              AND NOT EXISTS(SELECT 1 FROM retention_bindings b JOIN retention_operations o

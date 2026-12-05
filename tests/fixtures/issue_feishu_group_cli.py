@@ -476,7 +476,11 @@ elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bo
     assert "start_time" not in params and "end_time" not in params
     if container == "omt_denied":
         sys.exit(1)
-    if container == "omt_prior":
+    if container.startswith("oc_review"):
+        assert params["container_id_type"] == "chat"
+        rows = db.execute("SELECT * FROM messages WHERE chat=? ORDER BY created DESC", (container,))
+        data = {"has_more": False, "items": [dm_raw(row) for row in rows]}
+    elif container == "omt_prior":
         assert params["container_id_type"] == "thread"
         data = {"has_more": False, "items": [{"message_id": "om_reply", "parent_id": "om_root",
                 "sender":{"id":"ou_other"}, "body":{"content":"Only change the fixture parser."}}]}

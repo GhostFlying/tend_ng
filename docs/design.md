@@ -108,6 +108,8 @@ Issue Chat 默认显示该 Issue 具名 Agent 正常回合的最终答复。Agen
 
 主 Chat 的普通 Router 回合按对话串行。用户消息即时收件，选择下一轮时优先于普通后台回报。 [Router 的下一轮输入](chat-routing.md#router-的下一轮输入)
 
+飞书自建专属群保留导航、历史及进展；外部协作群（含自动发现的 Codebase MR 评审群）在部署者首次结构化 @Tend 或明确绑定前保持静默。激活后持续收件，普通答复以原生终答投递群主线，内部决策不出外部群。外部协作者可讨论，但不能代替部署者授权操作。 [群收发](chat-routing.md#issue-的飞书关联群)
+
 Telegram 可用专属 Forum Topic 或本人明确呼叫的外部群作为 Issue 对话入口，与私聊共用一个持久收件流。独立出站保留原话题和回复身份。仅 Tend 自建的工作群及专属 Topic 用标题呈现少数用户可见里程碑，运行子阶段通过导航摘要和进展消息呈现。 [话题与外部群](chat-routing.md#issue-的-telegram-话题与外部群)
 
 ### PR 与 Issue 关联

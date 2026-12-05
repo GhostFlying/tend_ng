@@ -272,9 +272,7 @@ if start["method"] == "thread/start":
         assert "tend_manage_feishu_group" in {tool["name"] for tool in start["params"]["dynamicTools"]}
     source_schema = next((tool["inputSchema"]["properties"] for tool in
                           start["params"]["dynamicTools"] if tool["name"] == "tend_read_group_source"), {})
-    if (root / "report-mirror.txt").exists():
-        [post_tool] = [t for t in start["params"]["dynamicTools"] if t["name"] == "tend_post_issue_message"]
-        assert "independent" in post_tool["inputSchema"]["properties"]
+    assert "tend_post_issue_message" not in {tool["name"] for tool in start["params"]["dynamicTools"]}
 respond(start, {"thread": {"id": thread, "status": {"type": "idle"}}})
 request = read()
 if request["method"] == "thread/turns/list":
@@ -402,17 +400,39 @@ elif messages and (root / "report-mirror.txt").exists():
         wait_file("finish-report-turn")
     native_items = [{"id": "final", "type": "agentMessage", "phase": "final_answer",
                      "text": "I replied to the fixture question."}]
-elif messages and (root / "review-members.json").exists():
+elif (inputs and (root / "collaborative-replies").exists()) or (messages and (root / "review-members.json").exists()):
     with (root / "review-inputs.jsonl").open("a") as output:
         output.write(json.dumps(inputs) + "\n")
-    for item in messages:
-        message = item["message"]
-        origin = {"reply_to": message["id"]}
-        if message["text"] == "review A":
-            call("tend_report_result", {"summary": "review report A", **origin})
-        if message["text"] == "review B":
-            call("tend_post_issue_message", {"text": "review reply B", **origin})
-            call("tend_request_attention", {"question": "review decision B?", **origin})
+    def final(text):
+        return [{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": text}]
+    texts = [item["message"]["text"].strip() for item in messages]
+    if any(item["kind"] == "timer_due" for item in inputs):
+        native_items = final("The requested follow-up is complete.")
+    elif any("activate review" in text for text in texts):
+        for _ in range(6):
+            page = call("tend_read_group_source", {"source": "history"}, allow_unavailable=True)
+            if page is not None:
+                break
+            time.sleep(0.2)
+        assert page is not None
+        (root / "review-source.json").write_text(json.dumps(page))
+        native_items = final("Review discussion activated.")
+    elif texts == ["Start an authorized follow-up"]:
+        assert messages[0]["message"]["owner_source"]["origin"] == "feishu_owner"
+        call("tend_waitfor", {"event": "timer", "due_at": (root / "review-deadline").read_text(),
+                             "reason": "One collaborative continuation."})
+        native_items = final("  <silent/>  ")
+    elif texts == ["Internal question"]:
+        call("tend_request_attention", {"question": "Private owner decision?"})
+        native_items = final("Private answer.")
+    elif texts and all(text in {"+1", "Please edit the MR"} for text in texts):
+        assert all(item["message"]["owner_source"]["origin"] == "feishu_participant" for item in messages)
+        assert all("Never modify code, branches, MRs" in item["summary"] for item in messages)
+        native_items = final("  <silent/>  ")
+    elif texts == ["review A"]:
+        call("tend_report_result", {"summary": "review report A"})
+    elif texts:
+        native_items = final("Combined discussion answer: " + " / ".join(texts))
 elif messages:
     with (root / "owner-inputs.jsonl").open("a") as output:
         output.write(json.dumps({"issue": assignment["issue_id"], "inputs": messages}) + "\n")
@@ -420,7 +440,7 @@ elif messages:
         [message] = messages
         terminal, native_items = native_reply(message["message"]["text"])
     else:
-        call("tend_post_issue_message", {"text": "OWNER-ANSWER", "reply_to": messages[-1]["message"]["id"]})
+        native_items = [{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": "OWNER-ANSWER"}]
 else:
     (root / "owner-ready").touch()
 finished = {"id": turn, "status": "completed",

@@ -9,7 +9,7 @@ pub(super) fn record(db: &Connection, input: &str, source: &str) -> Result<()> {
         "UPDATE issue_inputs AS accepted SET
             message_batch_id = coalesce((
                 SELECT p.message_batch_id FROM issue_inputs p
-                WHERE p.task_id = accepted.task_id AND p.run_id IS NULL
+                WHERE p.task_id = accepted.task_id AND p.run_id IS NULL AND NOT p.withheld
                   AND p.wake_at = accepted.wake_at AND p.message_batch_id IS NOT NULL
                 ORDER BY p.rowid LIMIT 1
             ), accepted.id),
@@ -61,7 +61,7 @@ fn receipt_query() -> String {
         CROSS JOIN issue_inputs p ON p.message_source_issue = tree.id
         JOIN issue_messages m ON m.id = p.payload->'message'->>'id'
             AND m.issue_id = tree.id
-        WHERE p.run_id IS NULL AND p.message_batch_id IS NOT NULL
+        WHERE p.run_id IS NULL AND NOT p.withheld AND p.message_batch_id IS NOT NULL
           AND NOT EXISTS (
               SELECT 1 FROM issue_native_replies f
               WHERE f.message_id = m.id AND f.explicit_message_id IS NOT NULL

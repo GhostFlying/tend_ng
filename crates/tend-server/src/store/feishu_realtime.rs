@@ -664,7 +664,8 @@ impl Store {
                  SELECT last.turn_id,last.item_id FROM issue_run_commentary last
                  WHERE last.run_id=r.id AND last.text<>'' ORDER BY last.seq DESC,last.item_id LIMIT 1)
              LEFT JOIN issue_group_progress p ON p.binding=b.id AND p.run_id=r.id
-             WHERE b.id=? AND b.state='active' AND b.review_url IS NULL AND r.observation->>'$.phase.state'='started'
+             WHERE b.id=? AND b.state='active' AND b.review_url IS NULL AND b.creation_key IS NOT NULL
+             AND r.observation->>'$.phase.state'='started'
              AND {ordinary}
              AND (p.run_id IS NULL OR (NOT p.finished AND NOT p.fenced AND p.provider_id IS NOT NULL
                   AND (c.seq,c.item_id) IS NOT (p.rendered_seq,p.rendered_item)))
@@ -673,20 +674,6 @@ impl Store {
                 run:r.get(0)?,provider:r.get(1)?,reply:None,attempt:None,seq:r.get(2)?,item:r.get(3)?,text:r.get(4)?,wait_ms:r.get(5)?,
             }),
         ).optional()?)
-    }
-
-    pub(crate) fn group_progress_reply(&self, binding: &str, run: &str) -> Result<Option<String>> {
-        Ok(self.db.query_row(
-                "SELECT CASE WHEN count(*)=1 THEN min(provider_id) END FROM issue_group_inbox
-                 WHERE binding=?1 AND local_id IN (
-                    SELECT input.id FROM issue_inputs input WHERE input.run_id=?2 AND input.payload->>'$.kind'='issue_message'
-                    UNION SELECT dmsg.attention_source_message FROM issue_inputs input
-                      JOIN issue_delivery_inputs dmsg ON dmsg.input_id=input.id WHERE input.run_id=?2
-                    UNION SELECT x.local_id FROM issue_group_reactions x WHERE x.binding=?1 AND x.initial_task=(
-                      SELECT task_id FROM task_runs WHERE id=?2)
-                      AND ?2=(SELECT first.id FROM task_runs first WHERE first.task_id=x.initial_task ORDER BY first.rowid LIMIT 1))",
-                params![binding,run], |r| r.get(0),
-            )?)
     }
 
     pub(crate) fn reserve_group_progress(&self, binding: &str, p: &Progress) -> Result<()> {

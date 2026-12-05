@@ -314,15 +314,17 @@ jq -c '{type:"url_verification", token:.intake.verification_token, challenge:"te
 
 兼容性：推荐 webhook 使用上面列出的 v2 入口。解析器也接受 v2 信封内的 `card.action.trigger_v1`，以及没有 `schema`（或为 `null`）、有顶层 `action` 对象的旧式卡片回调。旧式回调核对顶层 `app_id` 和 `verification_token`（缺键时用 `token`）；菜单/卡片还校验操作者和事件/操作标识。旧式回调若用 `token` 充当验证凭据，不能同时用它当操作标识。
 
-普通工作群激活后由长连接或 webhook 即时收件，并通过周期历史扫描按原飞书消息 ID 补收与去重。已接入的评审群沿其独立轮询和话题路由收件。外部群只有部署者对原 Bot 的结构化 @ 实时事件才建立或接续 Issue，实时事件丢失时**没有周期补收**。Owner 可用 `tend_read_group_source` 按需读取该 Bot 可见的原群及话题历史作为参考，不会重放漏掉的回调，也不会把其他普通群消息变成任务输入。 [收件实现](../crates/tend-server/src/feishu/group_intake.rs) · [群历史对账](../crates/tend-server/src/feishu/issue_groups.rs)
+专属工作群和已激活的外部协作群由长连接或已配置的 webhook 即时收件，也按原飞书消息 ID 周期补收与去重。仅轮询模式同样支持评审群激活。自动发现的 Codebase MR 群完成入群后显示 `dormant`，部署者首次结构化 @Tend 后才收件。手动绑定经群类型和成员检查后直接激活。外部协作群不设导航、不发进展气泡；Owner 可用 `tend_read_group_source` 阅读该 Bot 可见的原群历史。 [群收发](chat-routing.md#issue-的飞书关联群)
 
 想集中查看又不被工作群打扰，可在飞书客户端创建消息标签规则，匹配群标题中的 `· Tend` 并开启「免打扰」。这不影响 Tend 收件，也不修改群设置。
 
 ### 既有群就地接替与只读验收
 
-**普通旧工作群**可在原群接替。先把新 Bot 加入这些群，确认本人及新 Bot 都在群、Bot 可发言与置顶，且新用户 profile 可读原导航、群历史及话题。用旧桥核对未确认出站后，保持同一 Server DB，带 `--web-origin` 和专属群配置重启。切换不换群、不重置 Issue 或游标；新 Bot 在原群发布自己的导航并请求置顶。用 `tend issue feishu-group '#123'`（不加 `create`、`bind` 或 `stop`）核对绑定、激活和导航，在飞书查实际链接与置顶，再由部署者移除只用于旧桥接的机器人。
+**Tend 自建的专属工作群**可在原群接替。先把新 Bot 加入这些群，确认本人及新 Bot 都在群、Bot 可发言与置顶，且新用户 profile 可读原导航、群历史及话题。用旧桥核对未确认出站后，保持同一 Server DB，带 `--web-origin` 和专属群配置重启。切换不换群、不重置 Issue 或游标；新 Bot 在原群发布自己的导航并请求置顶。用 `tend issue feishu-group '#123'`（不加 `create`、`bind` 或 `stop`）核对绑定、激活和导航，在飞书查实际链接与置顶，再由部署者移除只用于旧桥接的机器人。
 
-**回调接入的外部群**绑定原应用、本人和 Bot 身份，把新 Bot 加进群不能迁移绑定。若这些绑定还要继续工作，保留原群桥接身份，不用新 profile 替换它。外部群和评审群都不是普通工作群导航接替的对象，不期待新置顶。外部群用同一条只读命令核对绑定与已有收发记录，按原 Bot 可见范围核对来源；评审群看 `review_groups` 的状态、原群话题历史和已有回复。 [接替契约](plans/issue-group-identity.md) · [渠道路由](chat-routing.md#issue-的飞书关联群)
+**回调接入的外部群**绑定原应用、本人和 Bot 身份，把新 Bot 加进群不能迁移绑定。若这些绑定还要继续工作，保留原群桥接身份，不用新 profile 替换它。手动绑定、提及接入的外部群及评审群都不参与专属工作群导航接替，不期待新置顶。外部群用同一条只读命令核对绑定与已有收发记录，按原 Bot 可见范围核对来源；评审群看 `review_groups` 的状态、`activated_at_ms`、`activated_by_message_id` 及已有出站。 [接替契约](plans/issue-group-identity.md) · [渠道路由](chat-routing.md#issue-的飞书关联群)
+
+停止同步使用 `tend issue feishu-group <issue> stop [<oc_chat_id>]`。未指定群时先停止未停止的非评审绑定，再尝试唯一的评审绑定；有多个评审绑定时按返回的群 ID 指定。已发起的出站可完成，Stop 提交后不会为该绑定再发起新发送。
 
 ## 飞书建议
 
@@ -412,9 +414,11 @@ Agent 修改文件时用同目录临时文件（保留服务所需权限），�
 
 Server schema 114 随常规启动自动迁移飞书进展记录。它保留升级前未确认的发送及原消息 ID，后续由 Server 在相关会话和话题历史中核实，不要求部署者改配置或应用权限。可对 Server 库执行 `sqlite3 -readonly /srv/tend/server.sqlite 'PRAGMA user_version;'` 核对 schema 版本，并用 `tend issue feishu-group <issue>` 核对原群绑定。
 
-Server schema 115 随启动迁移，为首次创建的专属群保存历史队列边界和分段发送的查证位置。已有绑定沿用原投递进度，升级前待确认的消息保留原发送格式。使用上面的只读命令核对版本和绑定。
+Server schema 115 随启动迁移，为首次创建的专属群保存历史队列边界和分段发送的查证位置。已有绑定沿用原投递进度和消息回执。使用上面的只读命令核对版本和绑定。
 
 Server schema 117 随启动事务自动为 Issue 动态创建并补齐当前可见位置的稀疏索引。大库首次启动可能需要更多时间。不改原动态、Runner 协议、平台权限或部署配置。用 `sqlite3 -readonly /srv/tend/server.sqlite 'PRAGMA user_version;'` 核对返回 `117`。旧 Server 不应直接打开已升级的库，回退沿用上述快照约定。
+
+Server schema 118 随启动迁移。既有 Codebase MR 群回到静默状态，保留已交付的原文和回执。阻止其旧未消费输入继续派发，仅由这些输入造成的未开始接续仍按原任务发停止命令。较旧 Runner 已收到的输入与 Steer ID 不删除，已经发生的 Run 启动或 Steer 回执仍可重放。已激活的手动或提及绑定保留出站队列。旧版已准备的单条或分段发送保留原请求键与父消息，并沿 v117 的定位方式查证重试。未保存话题时查询原父消息当前的归属，无法恢复未记录的历史首发选项，查证失败则稍后重试。飞书和 Telegram Issue Topic 中未确认的旧静默标记不再发送，原文和已确认回执不删。新飞书出站走群主线。部署者须在每个要继续工作的评审群重新结构化 @Tend。无需新增权限。用上面的只读 SQLite 命令核对版本 `118`，再用 `tend issue feishu-group <issue>` 查激活状态。
 
 ### Runner 常规同机接替
 

@@ -106,8 +106,8 @@ if not reused:
     assert defense_review in tools[review_tool]["description"]
     assert defense_review in tools["tend_record_review"]["description"]
     if model == "fixture-reviewer":
-        assert "Your final reply appears in this Issue automatically." in start["params"]["developerInstructions"]
-        assert "tend_post_issue_message" in tool_names
+        assert "Use the normal final reply to answer Issue questions." in start["params"]["developerInstructions"]
+    assert "tend_post_issue_message" not in tool_names
     (root / f"{thread}.json").write_text(json.dumps([model, cwd]))
     respond(start, {"thread": {"id": thread}})
 assert Path(cwd) == Path.cwd()

@@ -454,8 +454,7 @@ fn work_group_posts_wait_for_their_run_not_for_a_timer_or_a_report_receipt() -> 
     )?;
     apply_group_operation(&store, "other-question", post(&older))?;
     let other = store.group_outgoing(&first, origin)?.unwrap();
-    assert_eq!(other.reply_id.as_deref(), Some("older"));
-    assert!(!other.in_thread);
+    assert_eq!(other.reply_id, None);
     assert!(
         matches!(other.body, OutgoingBody::Message {link, ..} if link.ends_with("other-question"))
     );
@@ -485,20 +484,17 @@ fn work_group_posts_wait_for_their_run_not_for_a_timer_or_a_report_receipt() -> 
     apply_group_operation(&store, "late-copy", post(&current))?;
     let late = store.group_outgoing(&first, origin)?.unwrap();
     assert!(matches!(late.body, OutgoingBody::Message { .. }));
-    assert_eq!(late.reply_id.as_deref(), Some("current"));
+    assert_eq!(late.reply_id, None);
     store.group_outcome(late.seq, Some("om_quote"))?;
     assert!(store.group_outgoing(&first, origin)?.is_none());
-    store.change_group("issue", "stop", "stop", None)?;
-    let next = store.change_group("issue", "bind-next", "bind", Some("oc_next"))?;
-    store.activate_group(next["binding_id"].as_str().unwrap(), "oc_next")?;
-    let second = store.active_groups()?.pop().unwrap();
-    apply_group_operation(&store, "other-group", post(&current))?;
-    let independent = store.group_outgoing(&second, origin)?.unwrap();
-    assert!(matches!(independent.body, OutgoingBody::Message { .. }));
-    assert!(independent.reply_id.is_none());
-    let retry = store.group_outgoing(&second, origin)?.unwrap();
-    assert_eq!((retry.seq, &retry.key), (independent.seq, &independent.key));
-    store.group_outcome(retry.seq, Some("om_other_group"))?;
+    assert_eq!(
+        store.db.query_row(
+            "SELECT reply_to FROM issue_messages WHERE id='late-copy'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        current
+    );
     Ok(())
 }
 
@@ -1163,7 +1159,7 @@ fn quoted_approval_cannot_change_version_or_speak_for_the_owner() -> Result<()> 
 #[test]
 fn backlog_discussion_can_attach_without_a_runner_claim() -> Result<()> {
     let (mut store, _) = setup()?;
-    let status = store.change_group("child", "bind-child", "bind", Some("oc_child"))?;
+    let status = store.change_group("child", "create-child", "create", None)?;
     store.activate_group(status["binding_id"].as_str().unwrap(), "oc_child")?;
     let binding = store
         .active_groups()?
@@ -1382,6 +1378,15 @@ fn withdrawing_a_published_question_is_visible_and_late_feishu_reply_stays_feedb
     Ok(())
 }
 
+fn prior_internal_turn(db: &Connection) -> Result<()> {
+    db.execute(
+        r#"INSERT INTO task_runs(id,assignment_id,task_id,observation)
+           VALUES('settled-original','assign','task','{"turn_id":"prior","phase":{"state":"stopped","outcome":"completed"}}')"#,
+        [],
+    )?;
+    Ok(())
+}
+
 fn review_binding(store: &mut Store, issue: &str, number: i64, chat: &str) -> Result<Binding> {
     let url = format!("https://code.byted.org/lynx/template-assembler/merge_requests/{number}");
     let mr = protocol::PullRef::parse(&url).unwrap();
@@ -1405,29 +1410,480 @@ fn review_binding(store: &mut Store, issue: &str, number: i64, chat: &str) -> Re
 }
 
 #[test]
-fn review_only_group_retains_its_poll_route_when_callback_arrives() -> Result<()> {
+fn dormant_review_activates_only_from_verified_owner_mention() -> Result<()> {
     let (mut store, _) = setup()?;
     let chat = "oc_review";
     let review = review_binding(&mut store, "issue", 17, chat)?;
-    let request = "Could you explain this review?";
-    verified_mention(&mut store, chat, "om_review", request)?;
-    store.ingest_group_message(&review, chat, input("om_review", true, request, None))?;
-    verified_mention(&mut store, chat, "om_review", request)?;
+    let received = |store: &Store| count(&store.db, "SELECT count(*) FROM issue_group_inbox");
+    for (id, owner, mentioned) in [
+        ("om_card", false, false),
+        ("om_peer", false, true),
+        ("om_owner", true, false),
+    ] {
+        store.ingest_group_callback(
+            chat,
+            "app",
+            "ou_owner",
+            "bot",
+            Incoming {
+                immediate: mentioned,
+                ..input(id, owner, "Not an authorized activation", None)
+            },
+        )?;
+        assert_eq!(received(&store)?, 0);
+    }
+    store.ingest_group_callback(
+        chat,
+        "app",
+        "ou_owner",
+        "bot",
+        Incoming {
+            immediate: true,
+            created_ms: 42500,
+            ..input("om_start", true, "Explain this review", None)
+        },
+    )?;
+    assert_eq!(received(&store)?, 1);
+    for (id, stamp) in [("om_old", 42499), ("om_new", 42501), ("om_new", 42501)] {
+        store.ingest_group_history(
+            &review,
+            chat,
+            Incoming {
+                created_ms: stamp,
+                ..input(id, false, id, None)
+            },
+            Some(("app", "ou_owner", "bot")),
+        )?;
+    }
+    assert_eq!(received(&store)?, 2);
+    assert_eq!(
+        store.db.query_row(
+            "SELECT activated_by_message_id,activated_at_ms FROM issue_group_bindings WHERE id=?",
+            [&review.id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        )?,
+        ("om_start".into(), 42500)
+    );
     assert_eq!(
         count(
             &store.db,
-            "SELECT count(*) FROM issue_group_bindings WHERE chat_id='oc_review'"
+            "SELECT count(*) FROM issue_group_outbox WHERE binding=(SELECT id FROM issue_group_bindings WHERE chat_id='oc_review')"
         )?,
-        1
+        0
     );
+    Ok(())
+}
+
+#[test]
+fn external_handoff_survives_a_bound_review_and_is_spent_by_the_author() -> Result<()> {
+    let (mut store, _) = setup()?;
+    prior_internal_turn(&store.db)?;
+    let group = review_binding(&mut store, "issue", 17, "oc_review")?;
+    store.ingest_group_callback(
+        "oc_review",
+        "app",
+        "ou_owner",
+        "bot",
+        Incoming {
+            immediate: true,
+            ..input("om_owner", true, "Ask for a review", None)
+        },
+    )?;
+    let db = &store.db;
+    let owner_input: String = db.query_row(
+        "SELECT local_id FROM issue_group_inbox WHERE provider_id='om_owner'",
+        [],
+        |r| r.get(0),
+    )?;
+    let author = |id: &str, input: &str| -> Result<protocol::RunObservation> {
+        Ok(serde_json::from_value(json!({
+            "event_id":format!("{id}-start"),"assignment_id":"assign","task_id":"task","run_id":id,
+            "thread_id":"thread","turn_id":format!("{id}-turn"),"input_ids":[input],"phase":{"state":"started"}
+        }))?)
+    };
+    let mut first = author("first", &owner_input)?;
+    assert!(crate::store::run::apply(db, "runner", &first)?);
+    db.execute_batch(
+        r#"INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+            VALUES('review-task','child','review','accepted','[]','[]');
+         INSERT INTO runner_operations(id,runner_id,operation) VALUES('review-request','runner','{"run_id":"first"}');
+         INSERT INTO tend_reviews(request_id,author_issue_id,author_task_id,review_issue_id,review_task_id,candidate,scope)
+            VALUES('review-request','issue','task','child','review-task','fixture','Read only');"#,
+    )?;
+    first.event_id = "first-stop".into();
+    first.phase = serde_json::from_value(
+        json!({"state":"stopped","outcome":"completed","waiting_for_children":true}),
+    )?;
+    first.final_reply = Some("<silent/>".into());
+    assert!(crate::store::run::apply(db, "runner", &first)?);
+    assert!(
+        db.prepare("SELECT 1 FROM issue_external_handoffs WHERE task_id='task' AND binding=?")?
+            .exists([&group.id])?
+    );
+    assert!(
+        !db.prepare("SELECT 1 FROM issue_group_outbox WHERE source='first-stop'")?
+            .exists([])?
+    );
+    db.execute_batch(
+        r#"INSERT INTO issue_inputs(id,task_id,payload)
+            VALUES('verdict','task','{"kind":"review_finished"}');
+           UPDATE tend_reviews SET result_input_id='verdict' WHERE request_id='review-request';
+           UPDATE tasks SET status='completed' WHERE id='review-task';
+           UPDATE issues SET state='closed' WHERE id='child';"#,
+    )?;
+    let mut resumed = author("resumed", "verdict")?;
+    assert!(crate::store::run::apply(db, "runner", &resumed)?);
+    resumed.event_id = "resumed-stop".into();
+    resumed.phase = serde_json::from_value(json!({"state":"stopped","outcome":"completed"}))?;
+    resumed.final_reply = Some("Review complete.".into());
+    assert!(crate::store::run::apply(db, "runner", &resumed)?);
+    assert!(db.prepare("SELECT 1 FROM issue_group_outbox WHERE binding=? AND source='resumed-stop' AND reply_id IS NULL")?.exists([&group.id])?);
+    assert!(
+        !db.prepare("SELECT 1 FROM issue_external_handoffs")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
+fn early_child_wake_keeps_handoff_but_a_mixed_private_answer_never_leaves() -> Result<()> {
+    let (mut store, _) = setup()?;
+    prior_internal_turn(&store.db)?;
+    let room = review_binding(&mut store, "issue", 17, "oc_case")?;
+    store.ingest_group_callback(
+        "oc_case",
+        "app",
+        "ou_owner",
+        "bot",
+        Incoming {
+            immediate: true,
+            ..input("om_work", true, "Ask child to investigate", None)
+        },
+    )?;
+    let db = &store.db;
+    let origin: String = db.query_row(
+        "SELECT local_id FROM issue_group_inbox WHERE provider_id='om_work'",
+        [],
+        |r| r.get(0),
+    )?;
+    let start = |id: &str, inputs: Vec<String>| -> Result<protocol::RunObservation> {
+        let r = serde_json::from_value(
+            json!({"event_id":format!("{id}-start"),"assignment_id":"assign","task_id":"task","run_id":id,
+            "thread_id":"thread","turn_id":format!("{id}-turn"),"input_ids":inputs,"phase":{"state":"started"}}),
+        )?;
+        assert!(crate::store::run::apply(db, "runner", &r)?);
+        Ok(r)
+    };
+    let mut initial = start("first", vec![origin])?;
+    db.execute_batch(r#"INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+        VALUES('child-task','child','implementation','completed','[]','[]');
+      UPDATE issues SET state='closed' WHERE id='child';
+      INSERT INTO runner_operations(id,runner_id,operation) VALUES('delegated','runner','{"run_id":"first"}');
+      INSERT INTO child_dispatches(task_id,operation_id) VALUES('child-task','delegated');
+      INSERT INTO issue_inputs(id,task_id,payload)
+        VALUES('child-done','task','{"kind":"issue_closed","child_issue_id":"child","child_task_id":"child-task"}'),
+              ('private','task','{"kind":"issue_message","message":{"id":"private"}}'),
+              ('private-next','task','{"kind":"issue_message","message":{"id":"private-next"}}');"#)?;
+    initial.event_id = "first-stop".into();
+    initial.final_reply = Some("<silent/>".into());
+    initial.phase = serde_json::from_value(
+        json!({"state":"stopped","outcome":"completed","queued_input":true}),
+    )?;
+    assert!(crate::store::run::apply(db, "runner", &initial)?);
+    let pending = || -> Result<bool> {
+        Ok(db
+            .prepare("SELECT 1 FROM issue_external_handoffs WHERE binding=?")?
+            .exists([&room.id])?)
+    };
+    assert!(pending()?);
+    let mut private = start("private-run", vec!["private".into()])?;
+    private.event_id = "private-stop".into();
+    private.final_reply = Some("Private only.".into());
+    private.phase = initial.phase.clone();
+    assert!(crate::store::run::apply(db, "runner", &private)?);
+    assert!(pending()?);
+    let mut mixed = start(
+        "mixed-run",
+        vec!["private-next".into(), "child-done".into()],
+    )?;
+    mixed.event_id = "mixed-stop".into();
+    mixed.final_reply = Some("Private answer alongside child result.".into());
+    mixed.phase = serde_json::from_value(json!({"state":"stopped","outcome":"completed"}))?;
+    assert!(crate::store::run::apply(db, "runner", &mixed)?);
+    assert!(!pending()?);
+    assert!(
+        !db.prepare("SELECT 1 FROM issue_group_outbox WHERE binding=?")?
+            .exists([&room.id])?
+    );
+    Ok(())
+}
+
+#[test]
+fn undivided_outputs_require_the_same_room_for_discussion_and_continuation() -> Result<()> {
+    for (timer_room, scoped) in [
+        (None, false),
+        (Some("oc_other"), false),
+        (Some("oc_input"), true),
+    ] {
+        let (mut store, _) = setup()?;
+        prior_internal_turn(&store.db)?;
+        let input_room = review_binding(&mut store, "issue", 17, "oc_input")?;
+        let other_room = review_binding(&mut store, "issue", 18, "oc_other")?;
+        for (chat, id) in [("oc_input", "om_input"), ("oc_other", "om_other")] {
+            store.ingest_group_callback(
+                chat,
+                "app",
+                "ou_owner",
+                "bot",
+                Incoming {
+                    immediate: true,
+                    ..input(id, true, "External discussion", None)
+                },
+            )?;
+        }
+        let db = &store.db;
+        let local = |id: &str| -> Result<String> {
+            Ok(db.query_row(
+                "SELECT local_id FROM issue_group_inbox WHERE provider_id=?",
+                [id],
+                |r| r.get(0),
+            )?)
+        };
+        let discussion = local("om_input")?;
+        db.execute_batch(r#"
+            INSERT INTO owner_timers(id,task_id,timer,deadline_ms,state)
+            VALUES('due','task','{"due_at":"2026-12-05T00:00:00Z","reason":"First result"}',0,'fired'),
+                  ('waiting','task','{"due_at":"2026-12-06T00:00:00Z","reason":"Later result"}',2147483647000,'active');
+            INSERT INTO issue_inputs(id,task_id,payload)
+            VALUES('due','task','{"kind":"timer_due","watch_id":"due"}');
+        "#)?;
+        let handoff = match timer_room {
+            Some("oc_input") => Some((&input_room.id, discussion.clone())),
+            Some("oc_other") => Some((&other_room.id, local("om_other")?)),
+            _ => None,
+        };
+        if let Some((binding, original)) = &handoff {
+            db.execute(
+                "INSERT INTO issue_external_handoffs VALUES('task',?,?)",
+                params![binding, original],
+            )?;
+            db.execute_batch(
+                "INSERT INTO issue_external_handoff_sources VALUES
+                ('task','timer','due'),('task','timer','waiting');",
+            )?;
+        }
+        let mut run: protocol::RunObservation = serde_json::from_value(json!({
+            "event_id":"begin","assignment_id":"assign","task_id":"task",
+            "run_id":"run","thread_id":"thread","turn_id":"turn",
+            "input_ids":[discussion,"due"],"phase":{"state":"started"}
+        }))?;
+        assert!(crate::store::run::apply(db, "runner", &run)?);
+        apply_group_operation(
+            &store,
+            "legacy",
+            json!({
+                "kind":"post_issue_message","text":"Undivided legacy reply","independent":true
+            }),
+        )?;
+        apply_group_operation(
+            &store,
+            "report",
+            json!({
+                "kind":"report_issue","summary":"Undivided report","artifact_ids":[]
+            }),
+        )?;
+        apply_group_operation(
+            &store,
+            "explicit",
+            json!({
+                "kind":"report_issue","reply_to":discussion,"summary":"Addressed report","artifact_ids":[]
+            }),
+        )?;
+        run.event_id = "final".into();
+        run.final_reply = Some("Undivided native final.".into());
+        run.phase = serde_json::from_value(json!({"state":"stopped","outcome":"completed"}))?;
+        assert!(crate::store::run::apply(db, "runner", &run)?);
+        let deliveries = db.prepare(
+            "SELECT source,binding FROM issue_group_outbox
+             WHERE binding IN (?,?) AND source IN ('explicit','legacy','final','report') ORDER BY source,binding"
+        )?.query_map(params![input_room.id,other_room.id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut expected = vec![("explicit".into(), input_room.id.clone())];
+        if scoped {
+            expected
+                .extend(["final", "legacy", "report"].map(|id| (id.into(), input_room.id.clone())));
+        }
+        assert_eq!(deliveries, expected, "{timer_room:?}");
+        let pending: Option<String> = db.query_row(
+            "SELECT h.binding FROM issue_external_handoffs h
+             JOIN issue_external_handoff_sources s ON s.task_id=h.task_id WHERE s.source_id='waiting'",
+            [], |r| r.get(0),
+        ).optional()?;
+        assert_eq!(pending.as_ref(), handoff.as_ref().map(|(id, _)| *id));
+    }
+    Ok(())
+}
+
+#[test]
+fn private_initial_dispatch_is_not_reclassified_by_a_later_external_steer() -> Result<()> {
+    let (mut store, _) = setup()?;
+    let room = review_binding(&mut store, "issue", 17, "oc_case")?;
+    let mut run = serde_json::from_value(
+        json!({"event_id":"start","assignment_id":"assign","task_id":"task",
+        "run_id":"first","thread_id":"thread","turn_id":"turn","phase":{"state":"started"}}),
+    )?;
+    assert!(crate::store::run::apply(&store.db, "runner", &run)?);
+    store.ingest_group_callback(
+        "oc_case",
+        "app",
+        "ou_owner",
+        "bot",
+        Incoming {
+            immediate: true,
+            ..input("om_steer", true, "Separate external question", None)
+        },
+    )?;
+    let input_id = store.db.query_row(
+        "SELECT local_id FROM issue_group_inbox WHERE provider_id='om_steer'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(coordination::confirm_issue_steer(
+        &store.db,
+        "runner",
+        &protocol::IssueSteerReceipt {
+            event_id: "ack".into(),
+            assignment_id: "assign".into(),
+            input_id,
+            run_id: "first".into(),
+            received_ms: None,
+        }
+    )?);
+    run.event_id = "stop".into();
+    run.final_reply = Some("Private and public input were both present.".into());
+    run.phase = serde_json::from_value(json!({"state":"stopped","outcome":"completed"}))?;
+    assert!(crate::store::run::apply(&store.db, "runner", &run)?);
+    assert!(
+        !store
+            .db
+            .prepare("SELECT 1 FROM issue_group_outbox WHERE binding=?")?
+            .exists([room.id])?
+    );
+    Ok(())
+}
+
+#[test]
+fn accepted_explicit_report_uses_only_its_active_room_even_if_the_run_fails() -> Result<()> {
+    for (mixed, outcome) in [(true, "completed"), (false, "completed"), (true, "failed")] {
+        let (mut store, _) = setup()?;
+        let a = review_binding(&mut store, "issue", 17, "oc_a")?;
+        let b = review_binding(&mut store, "issue", 18, "oc_b")?;
+        for (chat, msg) in [("oc_a", "om_a"), ("oc_b", "om_b")] {
+            store.ingest_group_callback(
+                chat,
+                "app",
+                "ou_owner",
+                "bot",
+                Incoming {
+                    immediate: true,
+                    ..input(msg, true, "External feedback", None)
+                },
+            )?;
+        }
+        let db = &store.db;
+        let local = |provider: &str| -> Result<String> {
+            Ok(db.query_row(
+                "SELECT local_id FROM issue_group_inbox WHERE provider_id=?",
+                [provider],
+                |r| r.get(0),
+            )?)
+        };
+        let (original, other) = (local("om_a")?, local("om_b")?);
+        let input_ids = if mixed {
+            vec![original.clone(), other]
+        } else {
+            vec![]
+        };
+        let mut run = serde_json::from_value(
+            json!({"event_id":"start","assignment_id":"assign","task_id":"task",
+            "run_id":"run","thread_id":"thread","turn_id":"turn","input_ids":input_ids,"phase":{"state":"started"}}),
+        )?;
+        assert!(crate::store::run::apply(db, "runner", &run)?);
+        apply_group_operation(
+            &store,
+            "explicit",
+            json!({"kind":"report_issue","reply_to":original,"summary":"A only","artifact_ids":[]}),
+        )?;
+        let staged = || {
+            db.query_row(
+                "SELECT count(*) FROM issue_group_outbox WHERE source='explicit' AND binding=? AND reply_id IS NULL",
+                [&a.id], |r| r.get::<_, i64>(0),
+            )
+        };
+        assert_eq!(staged()?, 1);
+        run.event_id = "end".into();
+        run.final_reply = Some(
+            if mixed {
+                "No undivided answer"
+            } else {
+                "Internal answer"
+            }
+            .into(),
+        );
+        run.phase = serde_json::from_value(json!({"state":"stopped","outcome":outcome}))?;
+        assert!(crate::store::run::apply(db, "runner", &run)?);
+        assert_eq!(staged()?, 1);
+        assert!(
+            !db.prepare(
+                "SELECT 1 FROM issue_group_outbox WHERE binding=? OR (binding=? AND source='end')"
+            )?
+            .exists(params![b.id, a.id])?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_selects_review_rooms_and_fences_provider_write_admission() -> Result<()> {
+    let (mut store, dedicated) = setup()?;
+    let a = review_binding(&mut store, "issue", 17, "oc_a")?;
+    let b = review_binding(&mut store, "issue", 18, "oc_b")?;
     assert_eq!(
-        store.db.query_row(
-            "SELECT binding FROM issue_group_inbox WHERE provider_id='om_review'",
-            [],
-            |r| r.get::<_, String>(0)
-        )?,
-        review.id
+        store.change_group("issue", "primary", "stop", None)?["binding_id"],
+        dedicated.id
     );
+    let multi = store.change_group("issue", "multi", "stop", None)?;
+    assert!(
+        multi["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("oc_a") && s.contains("oc_b"))
+    );
+    let room = store.group_outbound_fence("oc_a");
+    let guard = room.lock().unwrap();
+    assert_eq!(
+        operate(
+            &store.db,
+            "issue",
+            "held",
+            "stop",
+            Some("oc_a"),
+            CreatePolicy::AllowResume
+        )?["error"],
+        ROOM_BUSY
+    );
+    assert!(store.group_live(&a.id)?);
+    drop(guard);
+    assert_eq!(
+        store.change_group("issue", "held", "stop", Some("oc_a"))?["binding_id"],
+        a.id
+    );
+    assert!(!store.group_live_at_write_barrier(&a.id)?);
+    assert!(store.group_live(&b.id)?);
+    assert_eq!(
+        store.change_group("issue", "last", "stop", None)?["binding_id"],
+        b.id
+    );
+    assert!(!store.group_live_at_write_barrier(&b.id)?);
     Ok(())
 }
 
@@ -1530,6 +1986,14 @@ fn shared_review_room_requires_consistent_mr_and_thread_and_retries_keep_one_rec
     assert!(store.feishu_chat_rule("ou_owner", chat)?.blocked);
     let a = review_binding(&mut store, "issue", 17, chat)?;
     let b = review_binding(&mut store, "child", 18, chat)?;
+    store.db.execute(
+        "UPDATE issue_group_bindings SET activated_at_ms=41000 WHERE id=?",
+        [&a.id],
+    )?;
+    store.db.execute(
+        "UPDATE issue_group_bindings SET activated_at_ms=41000 WHERE id=?",
+        [&b.id],
+    )?;
     let ambiguous = input("om_mixed", false, "review this", None);
     for binding in [&a, &b] {
         store.ingest_group_message(binding, chat, Incoming { ..ambiguous })?;
@@ -1607,207 +2071,13 @@ fn shared_review_room_requires_consistent_mr_and_thread_and_retries_keep_one_rec
 }
 
 #[test]
-fn only_the_same_feishu_locator_on_the_same_native_mr_coalesces_in_either_order() -> Result<()> {
-    let (mut store, _) = setup()?;
-    let b = review_binding(&mut store, "issue", 17, "oc_a")?;
-    let url = b.review_url.as_deref().unwrap();
-    let mr = protocol::PullRef::parse(url).unwrap();
-    let observe = |store: &mut Store, facts: Vec<protocol::CodebaseReviewComment>| -> Result<()> {
-        let snapshot = store.codebase_poll_started(&mr)?;
-        store.observe_codebase_comments(&mr, &Ok(facts), snapshot)
-    };
-    let fact = |id: &str, source: Option<&str>| -> Result<protocol::CodebaseReviewComment> {
-        Ok(serde_json::from_value(
-            json!({"id":id,"source":"thread_comment","repository":mr.repository,
-            "number":mr.number,"url":url,"body":"same prose","created_at":"2026-11-30T08:00:00Z",
-            "feishu_source":source.map(|id|json!({"chat_id":"oc_a","message_id":id}))}),
-        )?)
-    };
-    observe(&mut store, vec![])?;
-    store.ingest_group_message(&b, "oc_a", input("om_first", false, "same prose", None))?;
-    observe(
-        &mut store,
-        vec![
-            fact("1", Some("om_first"))?,
-            fact("2", Some("om_later"))?,
-            fact("3", None)?,
-        ],
-    )?;
-    let native: String = store.db.query_row(
-        "SELECT input_id FROM issue_review_native WHERE provider_id='om_later'",
-        [],
-        |r| r.get(0),
-    )?;
-    review::capture(
-        &store.db,
-        "issue",
-        "late-output",
-        "run",
-        Some(&native),
-        true,
-    )?;
-    store.db.execute("INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES('late-output','issue','agent','A','native first reply')",[])?;
-    assert_eq!(
-        count(
-            &store.db,
-            "SELECT count(*) FROM issue_review_deferred WHERE source='late-output'"
-        )?,
-        1
-    );
-    assert_eq!(store.due_review_originals(&b, "oc_a")?, ["om_later"]);
-    let _other = review_binding(&mut store, "child", 18, "oc_a")?;
-    store.ingest_group_message(&b, "oc_a", input("om_later", false, "same prose", None))?;
-    assert_eq!(
-        count(
-            &store.db,
-            "SELECT count(*) FROM issue_review_deferred WHERE source='late-output'"
-        )?,
-        0
-    );
-    assert_eq!(
-        count(
-            &store.db,
-            "SELECT count(*) FROM issue_group_outbox WHERE source='late-output' AND reply_id='om_later'"
-        )?,
-        1
-    );
-    coordination::flush_pending(&store.db, "task")?;
-    let deliveries = coordination::pending_inputs_at(
-        &store.db,
-        "runner",
-        Some("task"),
-        2,
-        false,
-        true,
-        i64::MAX,
-    )?;
-    let native_message = deliveries
-        .iter()
-        .find_map(|d| match &d.input.cause {
-            IssueInputCause::CodebaseReviewComment {
-                review_message: Some(m),
-                ..
-            } => Some(m),
-            _ => None,
-        })
-        .expect("verified native-first source accompanies the original input");
-    assert_eq!(
-        native_message
-            .feishu_review_source
-            .as_ref()
-            .unwrap()
-            .message_id,
-        "om_later"
-    );
-    assert_eq!(
-        native_message
-            .owner_source
-            .as_ref()
-            .unwrap()
-            .author_id
-            .as_deref(),
-        Some("ou_member")
-    );
-    let routed = count(
-        &store.db,
-        "SELECT count(*) FROM issue_inputs WHERE payload->>'kind'='issue_message'",
-    )?;
-    assert_eq!(routed, 1);
-    assert_eq!(
-        count(
-            &store.db,
-            "SELECT count(*) FROM codebase_comment_sightings WHERE input_id IS NOT NULL"
-        )?,
-        2
-    );
-    assert_eq!(
-        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
-        2
-    );
-    assert_eq!(
-        count(
-            &store.db,
-            "SELECT count(*) FROM codebase_comment_sightings s JOIN issue_review_routes r ON s.input_id=r.source JOIN issue_group_inbox f ON r.local_id=f.local_id WHERE f.provider_id='om_later'"
-        )?,
-        1
-    );
-    Ok(())
-}
-
-#[test]
-fn late_review_identity_recovers_owner_confirmation_and_ambiguous_replies() -> Result<()> {
-    let (mut store, _) = setup()?;
-    let b = review_binding(&mut store, "issue", 17, "oc_a")?;
-    let _other = review_binding(&mut store, "child", 18, "oc_a")?;
-    let mr = protocol::PullRef::parse(b.review_url.as_ref().unwrap()).unwrap();
-    let root = || input("om_root", true, "Proceed with the quoted plan.", None);
-    let answer = || Incoming {
-        immediate: true,
-        ..input("om_reply", false, "One additional concern", Some("om_root"))
-    };
-    store.ingest_group_message(&b, "oc_a", root())?;
-    store.ingest_group_message(&b, "oc_a", answer())?;
-    assert!(store.due_review_originals(&b, "oc_a")?.is_empty());
-    for facts in [
-        vec![],
-        vec![serde_json::from_value(json!({
-            "source":"thread_comment","repository":mr.repository,"number":mr.number,"url":mr.url(),"id":"1","body":"Proceed with the quoted plan.",
-            "created_at":"2026-11-30T08:00:00Z","feishu_source":{"chat_id":"oc_a","message_id":"om_root"}
-        }))?],
-    ] {
-        let snapshot = store.codebase_poll_started(&mr)?;
-        store.observe_codebase_comments(&mr, &Ok(facts), snapshot)?;
-    }
-    coordination::flush_pending(&store.db, "task")?;
-    let native: String =
-        store
-            .db
-            .query_row("SELECT input_id FROM issue_review_native", [], |r| r.get(0))?;
-    store.db.execute_batch(r#"INSERT INTO task_runs(id,assignment_id,task_id,observation) VALUES('claimed','assign','task','{"turn_id":"native"}')"#)?;
-    assert_eq!(
-        store.db.execute(
-            "UPDATE issue_inputs SET run_id='claimed' WHERE id=?",
-            [&native]
-        )?,
-        1
-    );
-    assert_eq!(store.due_review_originals(&b, "oc_a")?, ["om_root"]);
-    store.ingest_group_message(&b, "oc_a", root())?;
-    store.ingest_group_message(&b, "oc_a", root())?;
-    assert_eq!(store.due_review_originals(&b, "oc_a")?, ["om_reply"]);
-    store.ingest_group_message(&b, "oc_a", answer())?;
-    let pending = coordination::pending_inputs_at(
-        &store.db,
-        "runner",
-        Some("task"),
-        2,
-        false,
-        true,
-        i64::MAX,
-    )?;
-    assert_eq!(pending.len(), 2);
-    let owner = protocol::OwnerMessageHistory::from_input(&pending[0].input).unwrap();
-    assert_eq!(owner.text.as_deref(), Some(root().text));
-    assert!(protocol::OwnerMessageHistory::from_input(&pending[1].input).is_none());
-    let original = store
-        .read_owner_original("runner", "assign", &native)?
-        .unwrap();
-    assert_eq!(original.source, owner.source);
-    assert_eq!(
-        store
-            .read_owner_history("runner", "assign")?
-            .unwrap()
-            .messages,
-        [original]
-    );
-    assert!(store.due_review_originals(&b, "oc_a")?.is_empty());
-    Ok(())
-}
-
-#[test]
 fn unresolved_thread_recovery_orders_multiple_pages_and_retries() -> Result<()> {
     let (mut store, _) = setup()?;
     let b = review_binding(&mut store, "issue", 17, "oc_a")?;
+    store.db.execute(
+        "UPDATE issue_group_bindings SET activated_at_ms=41000 WHERE id=?",
+        [&b.id],
+    )?;
     let _other = review_binding(&mut store, "child", 18, "oc_a")?;
     let ids: Vec<String> = (0..33).map(|i| format!("om_{:02}", 33 - i)).collect();
     let reply = |i: usize| Incoming {
@@ -1862,6 +2132,10 @@ fn review_forwarding_stays_in_tend_and_an_explicit_work_reply_keeps_its_destinat
 {
     let (mut store, work) = setup()?;
     let review_room = review_binding(&mut store, "issue", 17, "oc_a")?;
+    store.db.execute(
+        "UPDATE issue_group_bindings SET activated_at_ms=41000 WHERE id=?",
+        [&review_room.id],
+    )?;
     store.change_group("child", "child-work", "bind", Some("oc_child"))?;
     store.ingest_group_message(&review_room, "oc_a", input("om_a", false, "Feedback", None))?;
     store.ingest_group_message(
@@ -1930,7 +2204,12 @@ fn review_forwarding_stays_in_tend_and_an_explicit_work_reply_keeps_its_destinat
 #[test]
 fn steered_question_changes_reply_scope_only_after_confirmed_delivery() -> Result<()> {
     let (mut store, _) = setup()?;
+    prior_internal_turn(&store.db)?;
     let room = review_binding(&mut store, "issue", 17, "oc_a")?;
+    store.db.execute(
+        "UPDATE issue_group_bindings SET activated_at_ms=41000 WHERE id=?",
+        [&room.id],
+    )?;
     let mut keys = Vec::<String>::new();
     for (id, thread) in [("om_first", "omt_first"), ("om_second", "omt_second")] {
         store.ingest_group_message(
@@ -1975,58 +2254,25 @@ fn steered_question_changes_reply_scope_only_after_confirmed_delivery() -> Resul
         )?);
     }
     review::capture(&store.db, "issue", "after", "run", None, false)?;
-    assert_eq!(destination("after")?, None);
+    assert!(keys.contains(&destination("after")?.unwrap()));
     run.event_id = "stop".into();
     run.final_reply = Some("I received both questions.".into());
     run.phase = serde_json::from_value(json!({"state":"stopped","outcome":"completed"}))?;
     assert!(crate::store::run::apply(&store.db, "runner", &run)?);
-    assert_eq!(destination("stop")?, None);
+    assert!(keys.contains(&destination("stop")?.unwrap()));
+    assert_eq!(
+        store.db.query_row(
+            "SELECT binding,reply_id FROM issue_group_outbox WHERE source='stop'",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        )?,
+        (room.id, None)
+    );
     let (reply_to, sources): (Option<String>,String) = store.db.query_row(
         "SELECT m.reply_to,r.user_message_ids FROM issue_native_replies r JOIN issue_messages m ON m.id=r.message_id WHERE r.run_id='run'",
         [], |row| Ok((row.get(0)?,row.get(1)?)))?;
     assert_eq!(reply_to, None);
     assert_eq!(serde_json::from_str::<Vec<String>>(&sources)?, keys);
-    Ok(())
-}
-
-#[test]
-fn failed_review_thread_preserves_order_without_blocking_another_thread() -> Result<()> {
-    let (mut store, _) = setup()?;
-    let b = review_binding(&mut store, "issue", 17, "oc_a")?;
-    for (id, thread) in [("om_a", "omt_a"), ("om_a2", "omt_a"), ("om_b", "omt_b")] {
-        store.ingest_group_message(
-            &b,
-            "oc_a",
-            Incoming {
-                thread: Some(thread),
-                ..input(id, false, "message", None)
-            },
-        )?;
-        store.db.execute("INSERT INTO issue_messages(id,issue_id,kind,author,text,reply_to)
-            SELECT 'out-'||provider_id,'issue','agent','A','reply',local_id FROM issue_group_inbox WHERE provider_id=?",[id])?;
-    }
-    let first = store.group_outgoing(&b, "origin")?.unwrap();
-    assert_eq!(first.reply_id.as_deref(), Some("om_a"));
-    store.retry_group_delivery(first.seq)?;
-    let second = store.group_outgoing(&b, "origin")?.unwrap();
-    assert_eq!(second.reply_id.as_deref(), Some("om_b"));
-    store.group_outcome(second.seq, Some("om_answer_b"))?;
-    assert!(store.group_outgoing(&b, "origin")?.is_none());
-    store.db.execute(
-        "UPDATE issue_group_outbox SET retry_at=0 WHERE seq=?",
-        [first.seq],
-    )?;
-    let retried = store.group_outgoing(&b, "origin")?.unwrap();
-    assert_eq!(retried.key, first.key);
-    store.group_outcome(first.seq, Some("om_answer_a"))?;
-    assert_eq!(
-        store
-            .group_outgoing(&b, "origin")?
-            .unwrap()
-            .reply_id
-            .as_deref(),
-        Some("om_a2")
-    );
     Ok(())
 }
 
@@ -2059,7 +2305,7 @@ fn membership_callback_invalidates_an_inflight_observation_and_the_history_windo
         &binding,
         "oc_test",
         input("om_window", true, "Ordinary comment", None),
-        Some(true),
+        None,
     )?;
     store.ingest_group_callback(
         "oc_test",
@@ -2293,7 +2539,7 @@ fn old_dedicated_peer_history_does_not_inherit_the_owner_shortcut() -> Result<()
         &binding,
         "oc_test",
         input("om_peer", false, "Before I left", None),
-        Some(true),
+        None,
     )?;
     let urgent = |store: &Store, id: &str| -> Result<bool> {
         Ok(store.db.query_row(
@@ -2307,7 +2553,7 @@ fn old_dedicated_peer_history_does_not_inherit_the_owner_shortcut() -> Result<()
         &binding,
         "oc_test",
         input("om_owner", true, "Owner shortcut", None),
-        Some(true),
+        None,
     )?;
     assert!(urgent(&store, "om_owner")?);
     store.ingest_group_history(
@@ -2317,7 +2563,7 @@ fn old_dedicated_peer_history_does_not_inherit_the_owner_shortcut() -> Result<()
             immediate: true,
             ..input("om_mention", false, "Structured mention", None)
         },
-        Some(true),
+        None,
     )?;
     assert!(urgent(&store, "om_mention")?);
     Ok(())

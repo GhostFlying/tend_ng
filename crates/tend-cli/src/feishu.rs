@@ -42,8 +42,11 @@ pub fn issue_group_change(args: &[String]) -> Result<protocol::ChangeIssueFeishu
         ["bind", chat, rest @ ..] if valid_feishu_chat_id(chat) => {
             (Bind, Some(chat.to_string()), rest)
         }
+        ["stop", chat, rest @ ..] if valid_feishu_chat_id(chat) => {
+            (Stop, Some(chat.to_string()), rest)
+        }
         ["stop", rest @ ..] => (Stop, None, rest),
-        _ => bail!("use create, bind <oc_chat_id> or stop"),
+        _ => bail!("use create, bind <oc_chat_id> or stop [<oc_chat_id>]"),
     };
     let operation_id = match remaining {
         [] => protocol::new_id(),

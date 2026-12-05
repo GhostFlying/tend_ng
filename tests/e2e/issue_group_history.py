@@ -111,10 +111,10 @@ def exercise(args, root, fds):
     with start():
         wait_for(lambda: delivered(quoted), bool, timeout=45)
         assert sql(provider, """SELECT count(*) FROM messages m JOIN posts p ON p.id=m.id
-            WHERE m.parent='om_topic_root' AND instr(p.content,?)>0""", "#message-" + quoted) == [(3,)]
+            WHERE m.parent IS NULL AND instr(p.content,?)>0""", "#message-" + quoted) == [(3,)]
         assert sql(provider, "SELECT count(*) FROM attempts WHERE text LIKE 'Issue 留言 · 2/%'") == [(3,)]
         scans = [json.loads(line) for line in (root / "bot-history-requests").read_text().splitlines()]
-        assert any(p["container_id_type"] == "thread" and p["container_id"] == "omt_case" for p in scans)
+        assert any(p["container_id_type"] == "chat" and p["container_id"] == "oc_group2" for p in scans)
     # The same text fits in one post at the short origin and two at the
     # long origin. Lose an acknowledgement on each side of that boundary.
     boundary = "x" * 14_899

@@ -237,7 +237,7 @@ def run(args, root, fds):
         assert sql(db, "SELECT count(*) FROM tasks WHERE issue_id=?",group["issue_id"]) == [(1,)]
 
         [(progress,)] = wait_for(lambda: sql(provider, "SELECT id FROM messages WHERE chat=? AND text LIKE '%RT FIRST RT single%'", chat), bool)
-        assert reply_placement(provider, progress) == [("om_single_live", 0, None)]
+        assert reply_placement(provider, progress) == []
         wait_for(lambda: sql(provider, "SELECT id FROM reactions WHERE target='om_single_live'"), bool)
         (root / f"{group['issue_id']}-advance").touch()
         (root / f"{group['issue_id']}-finish").touch()
@@ -285,7 +285,7 @@ def run(args, root, fds):
             sent = cli("issue", "message", "#1", "Quoted with the long connection active", f"quote-{source}", "--reply-to", local)
             [(receipt,)] = wait_for(lambda: sql(db, "SELECT provider_id FROM issue_group_outbox WHERE source=? AND provider_id IS NOT NULL",
                                               sent["message_id"]), bool)
-            assert reply_placement(provider, receipt) == [(source, int(thread is not None), thread)]
+            assert reply_placement(provider, receipt) == []
 
         generation = sql(db, "SELECT membership_generation FROM issue_group_bindings WHERE id=?", binding)[0][0]
         counts.write_text('{"user_count":1}')

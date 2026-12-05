@@ -36,6 +36,7 @@ const MIGRATIONS: &[Migration] = &[
         Ok(())
     },
     super::activity::migrate_dialogue,
+    super::feishu_groups::collaborative::migrate,
 ];
 
 fn migrate_group_discussion(tx: &Transaction<'_>) -> Result<()> {

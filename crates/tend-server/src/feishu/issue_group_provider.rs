@@ -46,7 +46,7 @@ pub(super) struct GroupBot {
 }
 
 impl GroupBot {
-    fn mentioned(&self, raw: &Value) -> bool {
+    pub(super) fn mentioned(&self, raw: &Value) -> bool {
         raw["mentions"].as_array().into_iter().flatten().any(|m| {
             let (target, id) = match m["id_type"].as_str() {
                 Some("app_id") => (self.app_id.as_deref(), m["id"].as_str()),
@@ -54,6 +54,7 @@ impl GroupBot {
                 None if m["id"].is_object() => {
                     (self.open_id.as_deref(), m["id"]["open_id"].as_str())
                 }
+                None => (self.open_id.as_deref(), m["id"].as_str()),
                 _ => return false,
             };
             target.is_some() && id == target
@@ -563,38 +564,20 @@ impl Reader {
         Ok(messages)
     }
 
-    pub(super) fn group_send(
-        &self,
-        chat: &str,
-        reply: Option<&str>,
-        in_thread: bool,
-        key: &str,
-        text: &str,
-    ) -> Result<String> {
+    pub(super) fn group_send(&self, chat: &str, key: &str, text: &str) -> Result<String> {
         let mut body = text_body(text);
         body["uuid"] = json!(request_key(key)?);
         body["receive_id"] = json!(chat);
-        Ok(self.send_group_body(chat, reply, in_thread, body)?.id)
+        Ok(self.send_group_body(chat, body)?.id)
     }
 
-    pub(super) fn group_send_post(
-        &self,
-        chat: &str,
-        reply: Option<&str>,
-        in_thread: bool,
-        key: &str,
-        content: &str,
-    ) -> Result<String> {
-        Ok(self
-            .group_post_receipt(chat, reply, in_thread, key, content)?
-            .id)
+    pub(super) fn group_send_post(&self, chat: &str, key: &str, content: &str) -> Result<String> {
+        Ok(self.group_post_receipt(chat, key, content)?.id)
     }
 
     pub(super) fn group_post_receipt(
         &self,
         chat: &str,
-        reply: Option<&str>,
-        in_thread: bool,
         key: &str,
         content: &str,
     ) -> Result<GroupPostReceipt> {
@@ -603,51 +586,57 @@ impl Reader {
             body.to_string().len() < POST_REQUEST_LIMIT,
             "Feishu group post exceeds request budget"
         );
-        self.send_group_body(chat, reply, in_thread, body)
+        self.send_group_body(chat, body)
     }
 
-    fn send_group_body(
+    // Only prepared pre-v116 deliveries carry a provider reply placement.
+    pub(super) fn retry_group_reply(
         &self,
-        chat: &str,
-        reply: Option<&str>,
+        parent: &str,
         in_thread: bool,
-        mut body: Value,
-    ) -> Result<GroupPostReceipt> {
-        ensure!(provider_id(chat, "oc_"), "invalid Feishu group ID");
-        let data = if let Some(parent) = reply {
-            ensure!(
-                provider_id(parent, "om_"),
-                "invalid Feishu group reply target"
-            );
-            body.as_object_mut()
-                .expect("message body")
-                .remove("receive_id");
-            body["reply_in_thread"] = json!(in_thread);
-            self.group_bot_api(
-                "POST",
-                &format!("/open-apis/im/v1/messages/{parent}/reply"),
-                None,
-                Some(body),
-                false,
-            )?
+        key: &str,
+        post: bool,
+        text: &str,
+    ) -> Result<String> {
+        ensure!(
+            provider_id(parent, "om_"),
+            "invalid legacy Feishu reply target"
+        );
+        let mut body = if post {
+            let mut body = post_body("", &request_key(key)?, text);
+            body.as_object_mut().unwrap().remove("receive_id");
+            body
         } else {
-            self.group_bot_api(
-                "POST",
-                "/open-apis/im/v1/messages",
-                Some(json!({"receive_id_type":"chat_id"})),
-                Some(body),
-                false,
-            )?
+            let mut body = text_body(text);
+            body["uuid"] = json!(request_key(key)?);
+            body
         };
+        body["reply_in_thread"] = json!(in_thread);
+        let data = self.group_bot_api(
+            "POST",
+            &format!("/open-apis/im/v1/messages/{parent}/reply"),
+            None,
+            Some(body),
+            false,
+        )?;
+        Ok(id_field(&data, "message_id", "om_")
+            .context("missing original-route Feishu delivery ID")?
+            .into())
+    }
+
+    fn send_group_body(&self, chat: &str, body: Value) -> Result<GroupPostReceipt> {
+        ensure!(provider_id(chat, "oc_"), "invalid Feishu group ID");
+        let data = self.group_bot_api(
+            "POST",
+            "/open-apis/im/v1/messages",
+            Some(json!({"receive_id_type":"chat_id"})),
+            Some(body),
+            false,
+        )?;
         let id = id_field(&data, "message_id", "om_")
             .context("missing delivered Feishu message ID")?
             .into();
-        // A successful topic reply normally returns its thread ID. If the
-        // receipt did not identify that topic, resolve the sent message before
-        // using it as the final answer rather than assuming it landed in chat.
-        let location = group_message_location(&data)
-            .ok()
-            .filter(|location| !in_thread || location.in_thread());
+        let location = group_message_location(&data).ok();
         Ok(GroupPostReceipt { id, location })
     }
 

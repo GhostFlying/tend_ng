@@ -71,15 +71,15 @@ App Server 以 `item/tool/call` 交给执行端，回调携带 `threadId`、`tur
 
 旧 Tend 已为逻辑请求固定 `request_id`，Web 发消息前会生成并保存到发送记录。#393 记录了负责人事件已被处理、SQLite ACK 写入超时后原执行中止的情况。新版收件与推进所需记录一起提交，各入站操作的回执从已提交记录生成，故障恢复沿原身份读取。 [旧请求身份](https://github.com/GhostFlying/tend/blob/83bc15ae/internal/protocol/envelope.go#L16-L32) · [旧 Web 发送记录](https://github.com/GhostFlying/tend/blob/83bc15ae/web/src/queue/sendQueue.ts#L182-L217) · [负责人 ACK 恢复](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/plans/manager-run-timeout-recovery.md#L1-L8) · [首个切片的定向验收](plans/first-product-slice.md#最少验收)
 
-Server 启用 Issue 飞书群后，Owner 可用 `tend_manage_feishu_group` 为本 Issue 创建群、绑定指定群或停止同步。Runner 只持久受理原操作，Server 同步后执行并记录群状态。若同一个物理群正在改名，Server 持久等待，改名释放后按原操作 ID 执行并重新核对当前绑定。用户通过 `tend issue feishu-group <issue>` 查看状态，在该命令后加 `create`、`bind <oc_chat_id>` 或 `stop` 发起对应操作。直接 CLI 绑定遇到改名可沿同一操作 ID 重试。群成员的讨论可在既定目标内采纳，扩大范围或需要本人决定时交给用户。
+Server 启用 Issue 飞书群后，Owner 可用 `tend_manage_feishu_group` 为本 Issue 创建群、绑定指定群或停止同步。Runner 只持久受理原操作，Server 同步后执行并记录群状态。若同一个物理群正在改名，Server 持久等待，改名释放后按原操作 ID 执行并重新核对当前绑定。用户通过 `tend issue feishu-group <issue>` 查看状态，在该命令后加 `create`、`bind <oc_chat_id>` 或 `stop [<oc_chat_id>]` 发起对应操作。未指定停止目标时先选择未停止的非评审绑定，否则要求唯一评审绑定。多个评审绑定会返回群 ID 供选择。Owner 工具可以在 `stop` 时指定同一个 `chat_id`。直接 CLI 绑定遇到改名可沿同一操作 ID 重试。群成员的讨论可在既定目标内采纳，扩大范围或需要本人决定时交给用户。
 
-Router 用户明确要求建立新 Issue 并拉群时，用 `tend_dispatch_issue` 的可选 `create_feishu_group: true`。常规派发默认不建群。派发与创建请求一起持久受理，工具回执的 `feishu_group` 给出当前状态，确认后可用原操作 ID 的 `tend_read_dispatch` 查链接。建群不需要预选仓库，按实际工作决定 `repo_ids`，Owner 可后续用 `tend_mount_repo`。Owner 的原生 commentary 在普通飞书工作群上用一条临时进展消息显示，显式正式交付与独立留言不需要改用 commentary。 [群收发与入口](chat-routing.md#issue-的飞书关联群)
+Router 用户明确要求建立新 Issue 并拉群时，用 `tend_dispatch_issue` 的可选 `create_feishu_group: true`。常规派发默认不建群。派发与创建请求一起持久受理，工具回执的 `feishu_group` 给出当前状态，确认后可用原操作 ID 的 `tend_read_dispatch` 查链接。建群不需要预选仓库，按实际工作决定 `repo_ids`，Owner 可后续用 `tend_mount_repo`。只有 Tend 自建的专属工作群会把 Owner 的原生 commentary 显示为一条临时进展消息，显式正式交付与独立留言不需要改用 commentary。 [群收发与入口](chat-routing.md#issue-的飞书关联群)
 
 用户明确要求专用 Telegram Topic 时，Router 用 `tend_create_issue` 或 `tend_dispatch_issue` 创建 Issue 时可传 `create_telegram_topic: true`。Direct Issue API 使用同一可选字段，CLI 使用 `tend issue create --telegram-topic`。用 `tend issue telegram-topic <issue>` 查绑定及链接，附 `create` 或 `stop` 管理同步。Issue 详情的 `telegram_topic` 显示当前状态；工具创建回执仅证明已受理。未启用 Forum 时普通 Topic 申请不可用，私聊快捷入口仍可创建 Issue。 [Telegram 契约](chat-routing.md#issue-的-telegram-话题与外部群)
 
-外部群直接创建的 Issue 可用 `tend_read_group_source` 按需读取专属 Bot 可见的本群和已识别话题。后续页用 `next_page_token` 和同一个 `thread_id`，旧 Runner 可把 `next_before` 作为数值 `before` 读取后续页。收到字节片段时，用 `next_before` 和 `next_offset` 读完并拼接，再解析 JSON。升级前已发给同一群绑定的数值游标及字节偏移仍能续读此前捕获的原件。群历史仅供参考，不替代部署者授权。需要仓库时用 `tend_mount_repo` 挂载登记仓库。 [外部群收件](chat-routing.md#issue-的飞书关联群)
+已激活的外部协作群（包括 Codebase MR 评审群）的 Owner 可用 `tend_read_group_source` 按需读取专属 Bot 可见的本群和已识别话题。有多个群时传入原消息的 `chat_id`，后续页保留该群与 `thread_id`，用 `next_page_token` 分页，旧 Runner 可把 `next_before` 作为数值 `before` 读取后续页。收到字节片段时，用 `next_before` 和 `next_offset` 读完并拼接，再解析 JSON。升级前已发给同一群绑定的数值游标及字节偏移仍能续读此前捕获的原件。群历史仅供参考，不替代部署者授权。需要仓库时用 `tend_mount_repo` 挂载登记仓库。 [外部群收件](chat-routing.md#issue-的飞书关联群)
 
-顶层 Owner 用 `tend_post_issue_message` 发进展、确认或独立答复时，可设置 `independent: true`，让工作群不等待本轮结束。复述正式交付时不要标成独立；工作群会关联本轮实际投往该群的报告，保留附件。两种留言都保留原 Issue 消息身份。
+新回合不提供 `tend_post_issue_message`。普通问答、讨论和跟进统一使用原生 `final_reply`，Server 按实际消费的输入保留引用，并把 Attention 答复中的追问送回原对话。空白终答和独立标记 `<silent/>` 不产生公开留言或群投递。进展使用原生 commentary，报告、文件、审阅和决策继续使用各自的工具。旧 Runner 的显式留言、原回执及引用保持可查。
 
 `tend_propose_approval` 由支持该能力的 Server 开启。顶层 Issue Owner 可以引用具体的正式报告操作和 Markdown 原件登记待批准版本。修订以原 Attention ID 和下一个版本提交，不登记第二个等待义务。回执仍是 Runner 本地受理。 [结构化方案批准](plans/inline-proposal-approval.md#implemented-contract)
 

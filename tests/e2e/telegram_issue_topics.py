@@ -519,23 +519,24 @@ def review_origin_stays_in_feishu(s, tg):
         wait_for((s.root / "owner-ready").exists, bool)
         s.cli("pr", "link", issue, mr, "telegram-review-origin")
         wait_for(lambda: s.cli("issue", "feishu-group", issue)["review_groups"],
-                 lambda rows: len(rows) == 2 and all(r["state"] == "active" for r in rows),
-                 timeout=30)
-        stamp = int(time.time() * 1000)
-        with sqlite3.connect(s.provider) as db:
-            db.executemany("INSERT INTO messages VALUES(?,?,'user','ou_reviewer','Ada',?,NULL,?)", [
-                ("om_a", stamp, "review A", "oc_review_a"),
-                ("om_b", stamp + 1, "review B", "oc_review_b")])
-            db.executemany("INSERT INTO message_meta VALUES(?,?)", [
-                ("om_a", json.dumps({"thread_id": "omt_a"})),
-                ("om_b", json.dumps({"thread_id": "omt_b", "mentions": [
-                    {"id": "cli_group", "id_type": "app_id"}]}))])
+                 lambda rows: len(rows) == 2 and all(r["state"] == "dormant" for r in rows),
+                 timeout=65)
+        for suffix, body, kind in (("a", "review A", "report_parts"), ("b", "review B", "message_post")):
+            chat, mid = "oc_review_" + suffix, "om_" + suffix
+            with sqlite3.connect(s.provider) as db:
+                db.execute("INSERT INTO messages VALUES(?,?,'user','ou_owner','Owner',?,NULL,?)",
+                           (mid, time.time_ns() // 1_000_000, body, chat))
+                db.execute("INSERT INTO message_meta VALUES(?,?)", (mid, json.dumps({
+                    "thread_id": "omt_" + suffix, "mentions": [{"id": "cli_group", "id_type": "app_id"}]})))
+            wait_for(lambda: sql(s.db, """SELECT o.provider_id FROM issue_group_outbox o
+                         JOIN issue_group_bindings b ON b.id=o.binding
+                         WHERE b.chat_id=? AND o.kind=? AND o.provider_id IS NOT NULL""", chat, kind),
+                     bool, timeout=48)
         wait_for(lambda: sql(s.db, """SELECT b.chat_id,o.reply_id,o.kind FROM issue_group_outbox o
                      JOIN issue_group_bindings b ON b.id=o.binding
-                     WHERE o.reply_id IS NOT NULL AND o.provider_id IS NOT NULL ORDER BY o.kind"""),
-                 lambda rows: rows == [("oc_review_b", "om_b", "attention"),
-                                       ("oc_review_b", "om_b", "message_post"),
-                                       ("oc_review_a", "om_a", "report_parts")], timeout=48)
+                     WHERE b.review_url IS NOT NULL AND o.provider_id IS NOT NULL ORDER BY o.kind"""),
+                 lambda rows: rows == [("oc_review_b", None, "message_post"),
+                                       ("oc_review_a", None, "report_parts")], timeout=48)
         ordinary = "Ordinary Issue delivery after scoped review output"
         s.cli("issue", "message", issue, ordinary)
         wait_for(lambda: s.find(ordinary, chat=tg.forum, thread=thread), bool)
@@ -546,24 +547,7 @@ def review_origin_stays_in_feishu(s, tg):
         assert not any(s.find(text, chat=tg.forum, thread=thread) for text in
                        ("review report A", "review reply B", "review decision B?"))
 
-        # Exercise the deferred replay deterministically. For a revised
-        # proposal, the originating Attention and outgoing operation differ.
-        with sqlite3.connect(s.db) as db:
-            db.execute("SAVEPOINT deferred_route")
-            db.execute("INSERT INTO issue_review_routes(source,native_input) VALUES('unresolved-origin','native-review')")
-            db.execute("INSERT INTO issue_group_dispatch VALUES(?,'proposal_revision','revision-op','unresolved-origin',2)", (issue,))
-            assert db.execute("SELECT origin FROM issue_review_deferred WHERE source='revision-op'").fetchall() == [
-                ("unresolved-origin",)]
-            assert not db.execute("SELECT 1 FROM telegram_issue_outbox WHERE source='revision-op'").fetchall()
-            db.execute("""UPDATE issue_review_routes SET local_id=(
-                SELECT local_id FROM issue_group_inbox WHERE provider_id='om_b')
-                WHERE source='unresolved-origin'""")
-            assert db.execute("SELECT reply_id,reply_thread FROM issue_group_outbox WHERE source='revision-op'").fetchall() == [
-                ("om_b", "omt_b")]
-            assert not db.execute("SELECT 1 FROM issue_review_deferred WHERE source='revision-op'").fetchall()
-            assert not db.execute("SELECT 1 FROM telegram_issue_outbox WHERE source='revision-op'").fetchall()
-            db.execute("ROLLBACK TO deferred_route")
-    print("PASS explicit and deferred Feishu review output stays in its original threads")
+    print("PASS active Feishu review output stays in its original group main timeline")
 
 
 def live_photo_payload(tg, name):
@@ -735,19 +719,18 @@ def rejected_private_notice_does_not_block(s, tg):
     print("PASS a rejected private notice is terminal across restart while rate limiting and ordinary text still retry")
 
 
-def review_message(s, provider_id, text):
+def review_message(s, provider_id, text, *, owner=False):
     created_ms = time.time_ns() // 1_000_000
     with sqlite3.connect(s.provider) as db:
-        db.execute("INSERT INTO messages VALUES(?,?,'user','ou_reviewer','Ada',?,NULL,'oc_review')",
-                   (provider_id, created_ms, text))
+        db.execute("INSERT INTO messages VALUES(?,?,'user',?,'Fixture',?,NULL,'oc_review')",
+                   (provider_id, created_ms, "ou_owner" if owner else "ou_reviewer", text))
         db.execute("INSERT INTO message_meta VALUES(?,?)", (provider_id, json.dumps({
             "thread_id": "omt_review_progress", "mentions": [{"id": "cli_group", "id_type": "app_id"}]})))
     return created_ms
 
 
-def no_implicit_room_final(s, run):
+def mixed_final_stays_in_issue(s, run):
     [(final,)] = wait_for(lambda: sql(s.db, "SELECT message_id FROM issue_native_replies WHERE run_id=?", run), bool)
-    assert sql(s.db, "SELECT local_id,native_input FROM issue_review_routes WHERE source=?", final) == [(None, None)]
     assert not sql(s.db, "SELECT 1 FROM telegram_issue_outbox WHERE source=?", final)
     assert not sql(s.db, "SELECT 1 FROM issue_group_outbox WHERE source=?", final)
 
@@ -835,7 +818,7 @@ def reverse_mixed_commentary(s, tg, issue, thread, work, gate):
                 wait_for(lambda: sql(s.db, "SELECT receipt_id FROM issue_input_steers WHERE input_id=? AND receipt_id IS NOT NULL", input_id), bool)
             s.marker(issue, "finish").touch()
             if mode == "receipt":
-                no_implicit_room_final(s, run)
+                mixed_final_stays_in_issue(s, run)
                 end = "本轮已结束"
             else:
                 end = "TG FINAL TG live"
@@ -876,8 +859,8 @@ def review_only_commentary(s, tg, *, mixed=False):
         work = wait_for(lambda: s.cli("issue", "feishu-group", issue), lambda row: row["state"] == "active")
         s.cli("pr", "link", issue, mr, "review-progress-link")
         wait_for(lambda: s.cli("issue", "feishu-group", issue)["review_groups"],
-                 lambda rows: len(rows) == 1 and rows[0]["state"] == "active", timeout=40)
-        review_message(s, "om_progress_source", "TG live")
+                 lambda rows: len(rows) == 1 and rows[0]["state"] == "dormant", timeout=40)
+        review_message(s, "om_progress_source", "TG live", owner=True)
         [(run,)] = wait_for(lambda: sql(s.db, """SELECT c.run_id FROM issue_run_commentary c
                 JOIN issue_inputs i ON i.run_id=c.run_id
                 JOIN issue_review_routes r ON r.source=i.payload->'message'->>'id'
@@ -894,10 +877,10 @@ def review_only_commentary(s, tg, *, mixed=False):
             time.sleep(2)
         s.marker(issue, "finish").touch()
         if mixed:
-            no_implicit_room_final(s, run)
+            mixed_final_stays_in_issue(s, run)
         else:
             [(answer,)] = wait_for(lambda: sql(s.provider, "SELECT id FROM messages WHERE chat='oc_review' AND text LIKE '%TG FINAL TG live%'"), bool)
-            assert reply_placement(s.provider, answer) == [("om_progress_source", 1, "omt_review_progress")]
+            assert reply_placement(s.provider, answer) == []
         assert not sql(s.db, "SELECT 1 FROM telegram_issue_progress WHERE issue=? AND run=?", issue, run)
         assert not sql(s.db, "SELECT 1 FROM issue_group_progress WHERE binding=? AND run_id=?", work["binding_id"], run)
         assert not s.find("TG FIRST TG live", thread=thread)

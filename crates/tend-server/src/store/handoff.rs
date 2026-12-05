@@ -232,7 +232,7 @@ pub fn apply(db: &Connection, runner: &str, proof: &HandoffProof) -> Result<Proo
     let next_review_round = is_current
         && (proof.context.phase == HandoffPhase::Finished || proof.context.native_thread.is_some())
         && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM issue_inputs WHERE task_id = ?1 AND run_id IS NULL
+            "SELECT EXISTS(SELECT 1 FROM issue_inputs WHERE task_id = ?1 AND run_id IS NULL AND NOT withheld
                         AND json_extract(payload, '$.kind') = 'review_requested')",
             [&proof.task_id],
             |row| row.get::<_, bool>(0),

@@ -38,6 +38,7 @@ pub(crate) struct Gateway {
     app: String,
     bot: Option<String>,
     token: Option<[u8; 32]>,
+    live: bool,
     identity: Identity,
 }
 
@@ -56,7 +57,7 @@ enum BotIdentity {
 }
 
 impl Gateway {
-    pub(super) fn new(config: Config, reader: Reader, app: &str) -> Result<Option<Self>> {
+    pub(super) fn new(config: Config, reader: Reader, app: &str) -> Result<Self> {
         let mode = config
             .mode
             .unwrap_or(if config.verification_token.is_some() {
@@ -85,23 +86,25 @@ impl Gateway {
                     config.verification_token.is_none(),
                     "Feishu verification_token is only used in webhook mode"
                 );
-                if matches!(mode, Mode::Poll) {
-                    return Ok(None);
-                }
                 None
             }
         };
-        Ok(Some(Self {
+        Ok(Self {
             reader,
             app: app.into(),
             bot: config.bot_open_id,
             token,
+            live: matches!(mode, Mode::LongConnection),
             identity: Default::default(),
-        }))
+        })
     }
 
     pub(crate) fn webhook(&self) -> bool {
         self.token.is_some()
+    }
+
+    pub(super) fn long_connection(&self) -> bool {
+        self.live
     }
 
     fn checked_identity(&mut self, generation: &Generation) -> Result<BotIdentity> {
@@ -242,12 +245,12 @@ impl Gateway {
                 if sender == bot {
                     return Ok(());
                 }
-                let mentioned = event["mentions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|m| m["id"] == bot || m["id"]["open_id"] == bot);
-                let original = (mentioned
+                let identity = super::issue_group_provider::GroupBot {
+                    app_id: Some(self.app.clone()),
+                    open_id: Some(bot.clone()),
+                };
+                let mentioned = identity.mentioned(event);
+                let original = ((mentioned || (owner && !event["mentions"].is_array()))
                     && matches!(event["message_type"].as_str(), Some("text" | "post")))
                 .then(|| {
                     self.reader
@@ -256,6 +259,8 @@ impl Gateway {
                         .ok()
                 })
                 .flatten();
+                let mentioned =
+                    mentioned || original.as_ref().is_some_and(|raw| identity.mentioned(raw));
                 let text = group_event_text(event, content, original.as_ref(), &bot);
                 self.group_message(
                     store,
@@ -267,7 +272,9 @@ impl Gateway {
                         id: id.into(),
                         text,
                         created_ms,
-                        parent: event_id(event, "reply_to", "om_").map(str::to_owned),
+                        parent: event_id(event, "reply_to", "om_")
+                            .or_else(|| event_id(event, "parent_id", "om_"))
+                            .map(str::to_owned),
                         root: event_id(event, "root_id", "om_").map(str::to_owned),
                         thread: event_id(event, "thread_id", "omt_").map(str::to_owned),
                     },
@@ -392,11 +399,6 @@ impl Gateway {
             return Ok(accepted);
         };
         let owner = sender == self.reader.owner_open_id;
-        let mentioned = m["mentions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|v| v["id"]["open_id"] == bot);
         if m["chat_type"] != "group"
             && !(m["chat_type"] == "p2p" && owner && m["message_type"] == "text")
         {
@@ -446,6 +448,30 @@ impl Gateway {
             }
             return Ok(accepted);
         }
+        let identity = super::issue_group_provider::GroupBot {
+            app_id: Some(self.app.clone()),
+            open_id: Some(bot.into()),
+        };
+        let original = (owner
+            && !m["mentions"].is_array()
+            && matches!(m["message_type"].as_str(), Some("text" | "post")))
+        .then(|| {
+            self.reader
+                .bounded(Duration::from_secs(2))
+                .group_message_original(chat, &message_id, sender)
+                .ok()
+        })
+        .flatten();
+        let mentioned =
+            identity.mentioned(m) || original.as_ref().is_some_and(|raw| identity.mentioned(raw));
+        let reference = |field, prefix| {
+            id(field, prefix).or_else(|| {
+                original
+                    .as_ref()
+                    .and_then(|raw| event_id(raw, field, prefix))
+                    .map(str::to_owned)
+            })
+        };
         self.group_message(
             store,
             chat,
@@ -456,9 +482,9 @@ impl Gateway {
                 id: message_id,
                 text,
                 created_ms,
-                parent: id("parent_id", "om_"),
-                root: id("root_id", "om_"),
-                thread: id("thread_id", "omt_"),
+                parent: reference("parent_id", "om_"),
+                root: reference("root_id", "om_"),
+                thread: reference("thread_id", "omt_"),
             },
         )?;
         Ok(accepted)
@@ -645,7 +671,7 @@ fn entry_response(result: Admission, toast: bool) -> (u16, Value) {
 mod tests {
     use super::*;
 
-    fn gateway(config: Value) -> Result<Option<Gateway>> {
+    fn gateway(config: Value) -> Result<Gateway> {
         Gateway::new(
             serde_json::from_value(config)?,
             Reader::for_entry("lark-cli".into(), None, "ou_owner".into()),
@@ -655,13 +681,10 @@ mod tests {
 
     #[test]
     fn config_defaults_to_long_connection_and_preserves_legacy_tokens() -> Result<()> {
-        assert!(!gateway(json!({}))?.unwrap().webhook());
-        assert!(gateway(json!({"mode":"poll"}))?.is_none());
-        assert!(
-            gateway(json!({"bot_open_id":"ou_bot","verification_token":"token"}))?
-                .unwrap()
-                .webhook()
-        );
+        assert!(gateway(json!({}))?.long_connection());
+        let poll = gateway(json!({"mode":"poll"}))?;
+        assert!(!poll.long_connection() && !poll.webhook());
+        assert!(gateway(json!({"bot_open_id":"ou_bot","verification_token":"token"}))?.webhook());
         for invalid in [
             json!({"mode":"webhook","bot_open_id":"ou_bot"}),
             json!({"verification_token":"token"}),

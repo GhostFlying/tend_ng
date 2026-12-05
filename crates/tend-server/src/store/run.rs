@@ -186,7 +186,7 @@ pub(super) fn apply_receipt(
             super::board::record_reopen(db, issue)?;
         }
     } else {
-        super::native_replies::record(db, observation)?;
+        super::native_replies::record(db, effective)?;
     }
     db.execute(
         "INSERT INTO runner_run_events (id, runner_id, observation) VALUES (?1, ?2, ?3)",
