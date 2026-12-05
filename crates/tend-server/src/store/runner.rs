@@ -753,6 +753,7 @@ impl Store {
                     .retain(|id| directory.iter().any(|c| c.id == *id));
                 candidates.push(AgentCandidate {
                     runner_id: profile.runner_id.clone(),
+                    host_id: profile.host_id.clone(),
                     available: available.contains(&profile.runner_id),
                     agent,
                 });

@@ -47,6 +47,8 @@ CLI 的 `tend agent candidates implementation '{"model":"shared","reasoning_effo
 
 ## 部署分类目录
 
+Server 的候选 API、CLI 和 Router 为每一项返回稳定的 `host_id` 与本代 `runner_id`。用户指定机器时按 Host 匹配，再用候选的 Runner 和 Agent 身份派发。Owner 的候选来自同一台本机 Runner，因此在结果顶层返回两项身份。
+
 Server 从数据库旁的 `<db stem>.agent-categories.json` 发布权威快照，也可通过 `--agent-categories` 指定路径。文件仅覆盖部署声明的条目，既有五个 Runner 分类仍作为默认项。分类由稳定 ID、显示名、用途、角色、顶层/委派范围和启停状态组成。角色及范围是 ID 的不可变属性。整份声明验证后才替换快照，删除自定义 ID 时保留禁用记录。保留内置 ID 及角色/范围，内置项可显式覆盖显示名、说明或启停状态。`router` 和 `feishu-router` 只作为 Server 本机目录项展示，不是 Runner 候选，也不改变已有本机服务配置。
 
 Runner 角色是有限集合。`coordinator` 只能作为顶层协调 Owner，`work` 可分别加入顶层或委派范围，`review` 只可作为审阅子项。顶层 Work Agent 仍可按原约定报告和委派独立子项，子 Work Agent 不会获得顶层工具。分类 ID、描述和候选名称不授予权限。专用的绑定独立审阅工具仍使用 `review`，自定义 Review 分类可用于显式委派的普通审阅。Server 上的写入检查和 Runner 原生工具均以领取契约里的角色和 Issue 归属为准。

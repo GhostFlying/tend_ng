@@ -17,6 +17,10 @@ static TEMPLATE: LazyLock<Mutex<Store>> = LazyLock::new(|| {
 });
 
 impl Store {
+    pub(crate) fn fixture_db(&self) -> &rusqlite::Connection {
+        &self.db
+    }
+
     pub(crate) fn test_fixture(path: &Path) -> Result<Self> {
         if path != Path::new(":memory:") {
             File::create_new(path)?;

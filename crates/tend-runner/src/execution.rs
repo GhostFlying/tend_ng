@@ -1355,7 +1355,8 @@ impl TurnHandler for Handler<'_> {
                 return Ok(ToolOutput {
                     success: true,
                     body: json!({
-                        "runner_id": self.config.runner_id, "categories": categories, "capabilities": directory,
+                        "runner_id": self.config.runner_id, "host_id": self.config.host_id,
+                        "categories": categories, "capabilities": directory,
                     }),
                 });
             }
@@ -1393,7 +1394,7 @@ impl TurnHandler for Handler<'_> {
                         return Ok(ToolOutput {
                             success: true,
                             body: json!({
-                                "runner_id": profile.runner_id, "category": category,
+                                "runner_id": profile.runner_id, "host_id": profile.host_id, "category": category,
                                 "candidates": candidates, "reason": reason, "code": candidates.is_empty().then_some("no_matching_configuration"),
                             }),
                         });
