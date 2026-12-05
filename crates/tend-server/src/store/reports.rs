@@ -431,24 +431,38 @@ pub(super) fn delivery_reports(db: &Connection, issue: &str) -> Result<Vec<Issue
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum ReportPart {
+enum ReportPart {
     Text(usize),
     Artifacts(usize),
 }
 
-impl ReportPart {
-    pub(crate) fn parse(cursor: &str) -> Option<(&str, Self)> {
+#[derive(Clone, Copy)]
+pub(crate) struct ReportPartCursor<'a> {
+    publication: &'a str,
+    report_id: Option<&'a str>,
+    part: ReportPart,
+}
+
+impl<'a> ReportPartCursor<'a> {
+    pub(crate) fn parse(cursor: &'a str) -> Option<Self> {
         let (part, cursor) = cursor.split_once(':')?;
-        let (message, offset) = cursor.split_once(':')?;
+        let (publication, cursor) = cursor.split_once(':')?;
+        let (report_id, offset) = cursor.split_once(':')?;
         let offset = offset.parse::<usize>().ok()?;
-        if !protocol::valid_id(message) {
+        let report_id = (!report_id.is_empty()).then_some(report_id);
+        if !protocol::valid_id(publication) || report_id.is_some_and(|id| !protocol::valid_id(id)) {
             return None;
         }
-        match part {
-            "text" => Some((message, Self::Text(offset))),
-            "artifacts" => Some((message, Self::Artifacts(offset))),
-            _ => None,
-        }
+        let part = match part {
+            "text" => ReportPart::Text(offset),
+            "artifacts" => ReportPart::Artifacts(offset),
+            _ => return None,
+        };
+        Some(Self {
+            publication,
+            report_id,
+            part,
+        })
     }
 }
 
@@ -458,7 +472,7 @@ impl super::Store {
         issue: &str,
         before: i64,
         limit: usize,
-        part: Option<(&str, ReportPart)>,
+        part: Option<ReportPartCursor<'_>>,
     ) -> Result<Option<Value>> {
         let tx = self.db.unchecked_transaction()?;
         let Some(short_number) = tx
@@ -485,7 +499,8 @@ impl super::Store {
             Authored(RevisionMember),
             Legacy(IssueDeliveryReport),
         }
-        let selected = |seq, message: &str| part.map_or(seq < before, |(id, _)| id == message);
+        let selected =
+            |seq, message: &str| part.map_or(seq < before, |cursor| cursor.publication == message);
         let mut rows: Vec<_> = members
             .into_iter()
             .filter(|(_, member)| selected(member.seq, &member.version.message_id))
@@ -531,11 +546,23 @@ impl super::Store {
                 }
                 Row::Legacy(report) => serde_json::to_value(report)?,
             };
+            // A legacy relay can be superseded by an exact backfill for the
+            // same publication. Its text and attachment order are different.
+            if let Some(cursor) = part
+                && cursor.report_id != report["report_id"].as_str()
+            {
+                return Ok(Some(json!({
+                    "error":"Report publication source changed. Discard the old parts and reread the version with before=restart_before.",
+                    "restart_before":seq.saturating_add(1),
+                })));
+            }
             let size = serde_json::to_vec(&report)?.len() + usize::from(!results.is_empty());
             let budget = protocol::MAX_OWNER_READ_BYTES - bytes;
             if part.is_some() || size > budget {
                 if results.is_empty() {
-                    let Some(fragment) = split_report(report, part.map(|(_, p)| p), budget)? else {
+                    let Some(fragment) =
+                        split_report(report, part.map(|cursor| cursor.part), budget)?
+                    else {
                         return Ok(None);
                     };
                     results.push(fragment);
@@ -565,6 +592,7 @@ impl super::Store {
 // saved artifact order. Neither depends on mutable availability or titles.
 fn split_report(mut row: Value, part: Option<ReportPart>, budget: usize) -> Result<Option<Value>> {
     let id = row["message_id"].as_str().unwrap_or_default().to_owned();
+    let source = row["report_id"].as_str().unwrap_or_default().to_owned();
     let report = row.as_object_mut().expect("serialized report is an object");
     let attachments = report.remove("artifacts").unwrap_or_else(|| json!([]));
     let (text_offset, artifact_offset) = match part {
@@ -574,8 +602,9 @@ fn split_report(mut row: Value, part: Option<ReportPart>, budget: usize) -> Resu
     };
 
     // Reserve room for the two continuation fields, each with one publication
-    // ID and one numeric offset. The caller already reserved the page envelope.
-    let budget = budget - 2 * (id.len() + 80);
+    // ID, its optional authored report ID, and one numeric offset. The
+    // caller already reserved the page envelope.
+    let budget = budget - 2 * (id.len() + source.len() + 80);
     let text = report.remove("text");
     if let Some(start) = text_offset {
         let text = text.as_ref().and_then(Value::as_str).unwrap_or_default();
@@ -588,7 +617,7 @@ fn split_report(mut row: Value, part: Option<ReportPart>, budget: usize) -> Resu
             // end only at a UTF-8 boundary.
             let end = tail.floor_char_boundary((budget / 8).min(tail.len()));
             row["text"] = json!(&tail[..end]);
-            row["next_text_part"] = json!(format!("text:{id}:{}", start + end));
+            row["next_text_part"] = json!(format!("text:{id}:{source}:{}", start + end));
         }
     }
 
@@ -606,7 +635,7 @@ fn split_report(mut row: Value, part: Option<ReportPart>, budget: usize) -> Resu
         for (index, artifact) in artifacts.into_iter().enumerate().skip(start) {
             let size = serde_json::to_vec(&artifact)?.len() + usize::from(!items.is_empty());
             if bytes + size > budget {
-                row["next_artifact_part"] = json!(format!("artifacts:{id}:{index}"));
+                row["next_artifact_part"] = json!(format!("artifacts:{id}:{source}:{index}"));
                 break;
             }
             bytes += size;
@@ -733,7 +762,12 @@ mod tests {
             let Some(cursor) = result["next_text_part"].as_str() else {
                 break;
             };
-            let Some(("published", ReportPart::Text(next))) = ReportPart::parse(cursor) else {
+            let Some(ReportPartCursor {
+                publication: "published",
+                report_id: Some("report"),
+                part: ReportPart::Text(next),
+            }) = ReportPartCursor::parse(cursor)
+            else {
                 panic!("expected a valid text continuation");
             };
             assert_eq!(next, seen.len());
