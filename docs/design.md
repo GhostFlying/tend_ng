@@ -14,7 +14,7 @@ Tend NG 按可信单用户部署设计，信任用户、Agent 和已鉴权组件
 
 ## 1. 产品与交互
 
-工作主链从 **Chat → Router Agent → 顶层 Issue Owner**。一人可交付时，具名 Work Agent 直接领取原顶层 Issue/Task。多个独立交付需协调时，Issue Agent 通过工作子 Issue 委派。Router 是用户的个人助理，代理主 Chat 中与用户的所有对话，负责排序、分发和组织回报。它根据原消息、明确的 Issue 引用和对话上下文定位工作，必要时新建顶层 Issue，再把实际委派和原消息关联起来。用户主动进入 Issue Chat 发言时，可以直接和对应 Owner 对话。
+工作主链从 **Chat → Router Agent → 顶层 Issue Owner**。具名 Work Agent 直接领取原顶层 Issue/Task，按需将独立交付委派给工作子 Issue。Router 是用户的个人助理，代理主 Chat 中与用户的所有对话，负责排序、分发和组织回报。它根据原消息、明确的 Issue 引用和对话上下文定位工作，必要时新建顶层 Issue，再把实际委派和原消息关联起来。用户主动进入 Issue Chat 发言时，可以直接和对应 Owner 对话。
 
 工作子 Issue 将交付引用和待决问题沿委派关系送达上级。各级 Agent 先处理自己能决定的事项，再将需要上一级决定的问题逐级上报。各顶层 Owner 将各自的结果和需用户决定的事项提交给 Router。Router 在原 Chat 分别转述或组织汇总，按优先级及时限提出需要用户答复的事项，再沿原问题转回答复。 [结果怎样回来](chat-routing.md#结果怎样回来) · [逐级上报与用户决策](chat-routing.md#逐级上报与用户决策)
 
@@ -49,11 +49,10 @@ Token 用量是个人参考面板，用于查看 Tend 已记录到的模型请�
 | 名称 | 职责 |
 | --- | --- |
 | **Router Agent（Router）** | 由 Server 托管并直接绑定主 Chat 的助手，可显式配置显示名。接收主 Chat 的用户输入、Issue 上报和归属未定的事实，负责判断、路由、跨 Issue 协调和回复用户。 [Router 托管与恢复](chat-routing.md#router-托管与恢复) |
-| **Issue Agent** | 顶层 Issue 的协调 Owner，使用专属的 `issue-router`。按用户的原目标、授权和停点委派与验收子 Issue，跟进并汇总交付，决定顶层 Issue 何时结案。 |
-| **Work Agent** | 在工作子 Issue 担任 Owner，也可直接拥有顶层 Issue，负责调查、实施、验证、交付与结案。按具体工作要求选择具名配置。 |
+| **Work Agent** | 直接拥有顶层或子 Issue，负责调查、实施、验证、交付与结案。顶层 Owner 可按需拆分独立工作。按具体工作要求选择具名配置。 |
 | **Review Agent** | 通过 `review` 分配的具名 Agent，担任审阅子 Issue 的 Owner 并交付独立审阅结果。 |
 
-Issue Owner 表示当前 Issue 的负责人。Server 为顶层 Issue 和各子 Issue 分配各自的具名 Agent，Runner 持久领取后责任生效。Issue Agent 和 Work Agent 各自拥有派发、执行和 session 身份。持续推进期间沿用当前 Owner，必要时按原角色交接。
+Issue Owner 表示当前 Issue 的负责人。Server 为顶层 Issue 和各子 Issue 分配各自的具名 Agent，Runner 持久领取后责任生效。每个 Owner 保留各自的派发、执行和 session 身份。持续推进期间沿用当前 Owner，必要时按原角色交接。
 
 ### 工作记录
 
@@ -65,19 +64,19 @@ Issue Owner 表示当前 Issue 的负责人。Server 为顶层 Issue 和各子 I
 | **Run** | Runner 对 Task 的一段实际执行。保存启动、原生回合、结果和停妥证据。一个 Run 可以包含多个 Codex 回合。 |
 | **Codex session** | 执行上下文及历史，可跨 Run 复用以提高缓存命中率。新 session 从本轮输入和持久工作摘要接续，具体记录按需查询。 [Session 接续](agent-tools.md#session-接续) |
 
-通过 Tend 委派工作统一走子 Issue。顶层 Issue 的实际工作由工作子 Issue 承接，简单工作也走这条路径。父子各自保存目标、Owner 和结果。
+通过 Tend 委派工作统一走子 Issue。顶层 Work Agent 默认直接执行，只有独立分工才创建工作子 Issue。父子各自保存目标、Owner 和结果。
 
-Issue Agent 取得本地委派回执并处理完手头工作后可结束本轮，停妥后归还 slot。普通子 Issue 状态变化、Agent 留言及新交付立即入账，经每个父 Task 的固定五分钟窗口合并唤醒。用户输入、控制请求和明确阻塞及时送达。顶层结案后同样收到这些输入并唤醒 Issue Agent，其自身 Run 确认开始时重开，由它判断是否再次结案。晚到的原记录及结果保存在来源子 Issue。 [父子 Issue 的等待与唤醒](task-lifecycle.md#父子-issue-的等待与唤醒)
+顶层 Owner 取得本地委派回执并处理完手头工作后可结束本轮，停妥后归还 slot。普通子 Issue 状态变化、Agent 留言及新交付立即入账，经每个父 Task 的固定五分钟窗口合并唤醒。用户输入、控制请求和明确阻塞及时送达。顶层结案后同样收到这些输入并唤醒 顶层 Owner，其自身 Run 确认开始时重开，由它判断是否再次结案。晚到的原记录及结果保存在来源子 Issue。 [父子 Issue 的等待与唤醒](task-lifecycle.md#父子-issue-的等待与唤醒)
 
-Work Agent 可在任意阶段提交产物。各 Issue 的 Owner 显式决定自己负责的 Issue 何时结案。父 Issue 可在子 Issue 仍在推进时由 Issue Agent 结案，子 Issue 继续按各自的实际状态记录。调查默认直接交付，复杂实现的预置 prompt 指引 Work Agent 寻求对实际候选的独立审阅。Codex 原生 subagent 的审阅记录保存在当前工作子 Issue，委派给 Review Agent 则创建 `review` 子 Issue。 [工作委派与结案](task-lifecycle.md#工作委派与-issue-结案) · [独立审阅](task-lifecycle.md#独立审阅)
+Work Agent 可在任意阶段提交产物。各 Issue 的 Owner 显式决定自己负责的 Issue 何时结案。父 Issue 可在子 Issue 仍在推进时由 顶层 Owner 结案，子 Issue 继续按各自的实际状态记录。调查默认直接交付，复杂实现的预置 prompt 指引 Work Agent 寻求对实际候选的独立审阅。Codex 原生 subagent 的审阅记录保存在当前工作子 Issue，委派给 Review Agent 则创建 `review` 子 Issue。 [工作委派与结案](task-lifecycle.md#工作委派与-issue-结案) · [独立审阅](task-lifecycle.md#独立审阅)
 
 由 Tend 委派的审阅在双方 Run 不重叠的前提下复用原作者的 workspace。候选、结论和证据按每轮请求回传原作者 Task。作者可按发现修订并提交下一候选，沿原 Review Issue 和 Task 复审。普通 Issue 事实仍按原委派关系上报。 [独立审阅](task-lifecycle.md#独立审阅)
 
-取消整个 Issue 时，Issue Agent 沿委派关系逐级转达，预期停止取消范围内的工作。停止控制发出后，Issue Agent 可以记录父 Issue 已取消。子执行保持真实状态，由 Runner 根据停妥证据更新。父 Issue 可以在旧子执行停止待确认时重开，旧停止控制继续作用于原执行。 [取消与逐级停止](task-lifecycle.md#取消与逐级停止) · [重开后的接续](task-lifecycle.md#重开后的接续)
+取消整个 Issue 时，顶层 Owner 沿委派关系逐级转达，预期停止取消范围内的工作。停止控制发出后，顶层 Owner 可以记录父 Issue 已取消。子执行保持真实状态，由 Runner 根据停妥证据更新。父 Issue 可以在旧子执行停止待确认时重开，旧停止控制继续作用于原执行。 [取消与逐级停止](task-lifecycle.md#取消与逐级停止) · [重开后的接续](task-lifecycle.md#重开后的接续)
 
 ## 3. 任务分配、执行与工作区
 
-Server 和 Runner 各自持久化、启动和恢复。首次为顶层 Issue 选 Runner 时，Server 核对工作已明确必需的 repo 和能力，协调 Owner 使用 `issue-router`。工作子 Issue 按 repo、category 和 capability 等实际要求分配 Work Agent，必要时指名。具名 Agent 有稳定名称及实际执行配置，包括 harness、模型和推理强度。分配考虑已有的 workspace 归属，以及 Runner 上报的 repo、能力和可用 slot。首期支持显式请求 `image_gen`。 [具名 Agent 与任务分配](agent-selection.md)
+Server 和 Runner 各自持久化、启动和恢复。首次为顶层 Issue 选 Runner 时，Server 核对工作已明确必需的 repo 和能力，顶层 Owner 使用相应的 Work category。工作子 Issue 按 repo、category 和 capability 等实际要求分配 Work Agent，必要时指名。具名 Agent 有稳定名称及实际执行配置，包括 harness、模型和推理强度。分配考虑已有的 workspace 归属，以及 Runner 上报的 repo、能力和可用 slot。首期支持显式请求 `image_gen`。 [具名 Agent 与任务分配](agent-selection.md)
 
 Host 和 Runner 各有稳定身份。Server 可以按 Host 查看同一台机器上的多个 Runner，任务和执行事实归实际 Runner。 [Host 与 Runner 身份](server-runner.md#host-与-runner-身份)
 
@@ -87,7 +86,7 @@ Server 收到派发后以当前事实立即尝试匹配，并持久记录分配�
 
 slot 的运行统计反映 Runner 已确认正在执行的 Agent。等待、派发和回传各有持久状态。Runner 以本机的实际准入和停妥证据确认可用容量。 [执行 slot](server-runner.md#执行-slot)
 
-Repo 在 Runner 注册，Git 访问及实际 workspace 由本机管理。需要代码时，顶层 Issue 默认共用一个 workspace，可在根目录下挂载多个 repo 的 worktree。Work Agent 从 workspace 根启动，沿外层 `AGENTS.md` 找到各仓库并遵循各仓约定。Issue Agent 协调子项顺序和交付衔接，按需指定独立 worktree 及其起点。新 worktree 在 fetch 后沿明确指定的起点或仓库登记的默认主干开工。Runner 管理托管目录的写入权和回收，写入权的交接以实际退出或隔离为依据。首期通过 Codex App Server 以非沙箱模式运行。 [Repo 注册](server-runner.md#repo-注册) · [多仓目录布局](server-runner.md#多仓目录布局) · [新 worktree 的起点](server-runner.md#新-worktree-的起点)
+Repo 在 Runner 注册，Git 访问及实际 workspace 由本机管理。需要代码时，顶层 Issue 默认共用一个 workspace，可在根目录下挂载多个 repo 的 worktree。Work Agent 从 workspace 根启动，沿外层 `AGENTS.md` 找到各仓库并遵循各仓约定。顶层 Owner 协调子项顺序和交付衔接，按需指定独立 worktree 及其起点。新 worktree 在 fetch 后沿明确指定的起点或仓库登记的默认主干开工。Runner 管理托管目录的写入权和回收，写入权的交接以实际退出或隔离为依据。首期通过 Codex App Server 以非沙箱模式运行。 [Repo 注册](server-runner.md#repo-注册) · [多仓目录布局](server-runner.md#多仓目录布局) · [新 worktree 的起点](server-runner.md#新-worktree-的起点)
 
 顶层 Issue 结案后保留 workspace。一期按 CLI 显式请求回收，由 Runner 核对实际目录占用及执行停妥情况。 [Workspace 保留与回收](server-runner.md#workspace-保留与回收)
 
@@ -151,7 +150,7 @@ Codebase MR 评审评论按每个直接关联的 Issue 分别基线、去重和�
 | 命中有效的 `waitfor` | 经当前负责原 Task 接续的 Runner 直接交给登记等待的 Agent，每一层都适用。 |
 | 命中有明确收件人的订阅 | 沿原订阅投递给登记的 Agent。Router 由 Server 本地投递，其他角色经各自的 Runner 投递。 |
 | Codebase MR 状态变化或新评审评论 | 经当前责任 Task 的 Runner 分别交给每个直接关联的 Issue，不转投顶层 Issue。 |
-| 默认投递，已有 Issue 归属 | 经该 Issue 树所属 Runner 交给顶层 Issue Agent，保留关联的具体 Issue。 |
+| 默认投递，已有 Issue 归属 | 经该 Issue 树所属 Runner 交给顶层 顶层 Owner，保留关联的具体 Issue。 |
 | 默认投递，Issue 归属未定 | 进入 Server 本地的 Router 队列，由它判断如何关联和跟进。 |
 
 同一事实符合多笔已登记的等待、订阅或必送约定时，分别沿各自记录送达。每笔 `waitfor` 的续跑直接由原等待收件人接续。需要经 Runner 投递的输入在 Server 持久排队，Runner 离线恢复后沿原目标送达。 [Server 与 Runner 契约](server-runner.md#派发与本地接收)
@@ -196,9 +195,9 @@ Server 兼容当前与上一代 Runner 通信协议。Server 升代前核对未�
 
 | 场景 | 验收结果 |
 | --- | --- |
-| **一个 Chat 并行推进两项工作** | 用户交代 A 和 B 后继续写 C。Router 分发给各自的 Issue Agent，分别委派 Work Agent 推进。两项分别上报给 Router。用户在原话题从同一个助手收到一次 A 的结果，并收到 B 的问题，可以直接追问或作答。CLI 读取同一状态。Issue 流转可在通知查看，C 的草稿、焦点和阅读位置保留。 |
+| **一个 Chat 并行推进两项工作** | 用户交代 A 和 B 后继续写 C。Router 分发给各自的 顶层 Owner，分别直接推进或按需委派。两项分别上报给 Router。用户在原话题从同一个助手收到一次 A 的结果，并收到 B 的问题，可以直接追问或作答。CLI 读取同一状态。Issue 流转可在通知查看，C 的草稿、焦点和阅读位置保留。 |
 | **Issue 讨论和回合控制** | Issue 中能读到 Router 的派发、Agent 的最终答复和显式留言。执行过程默认收起，点开才读取对应 Run。Queue 在下一轮消费，Steer 进入指定的当前回合。模拟回合更换及回执丢失，验证原输入的去向能够查证。 [Issue Chat 验收](plans/first-product-slice.md#一期-issue-chat-验收) |
-| **外部事实批次与等待** | 用 URL 或工作分支关联 PR，核对看板上的唯一关联、链接和 Server 已采集的状态。复用同一输入验证漏登记时只在工作 Task 终态且停妥后安排一次自动补查，重放沿原操作。再为不同层的 Agent 登记 `waitfor`，核对匹配事实直接到各原等待者。默认投递经 Runner 到 Issue Agent 或 Router。加入重复事件和旧候选结果，核对同一目标每批只唤醒一次、原事实均可查。等待期间 slot 可供其他工作使用，原 Task 保留目录占用并在原目录续跑。 |
+| **外部事实批次与等待** | 用 URL 或工作分支关联 PR，核对看板上的唯一关联、链接和 Server 已采集的状态。复用同一输入验证漏登记时只在工作 Task 终态且停妥后安排一次自动补查，重放沿原操作。再为不同层的 Agent 登记 `waitfor`，核对匹配事实直接到各原等待者。默认投递经 Runner 到 顶层 Owner 或 Router。加入重复事件和旧候选结果，核对同一目标每批只唤醒一次、原事实均可查。等待期间 slot 可供其他工作使用，原 Task 保留目录占用并在原目录续跑。 |
 | **离线执行与同步恢复** | Runner 在断联时推进已领任务到约定终点，工具提交能取得本地回执。重连后仅用全量对账补齐完整留言、交付文件、结果和回执。重复同步产生一份可见结果。Runner 再次离线时，Server 仍可提供已同步的留言和文件，rollout 详情显示原 Runner 的读取状态。替换 session 后从原 Issue、输入和回执继续，资源释放依据实际停妥证据。 |
 
-先用一条 fixture 跑通 Router 从 Chat 接单、Issue Agent 委派、Work Agent 交付、Issue Agent 上报和 Router 在原话题回报，再补投递、等待和离线恢复。局部修改运行对应模块测试，共享接口变化验证受影响的边界。Tend NG 通过端到端 fixture、本地定向验证和必需的主干 PR 检查验收变更。 [主干 PR 与发布](engineering.md#主干-pr-与发布)
+先用一条 fixture 跑通 Router 从 Chat 接单、顶层 Owner 委派、Work Agent 交付、顶层 Owner 上报和 Router 在原话题回报，再补投递、等待和离线恢复。局部修改运行对应模块测试，共享接口变化验证受影响的边界。Tend NG 通过端到端 fixture、本地定向验证和必需的主干 PR 检查验收变更。 [主干 PR 与发布](engineering.md#主干-pr-与发布)

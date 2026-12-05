@@ -130,32 +130,8 @@ def exercise(args, root, env):
             assert private not in tools + instructions
         [query] = [tool for tool in json.loads(tools) if tool["name"] == "tend_query_repositories"]
         assert query["inputSchema"]["required"] == ["intent"]
-        for rule in (
-            "prioritize the user's explicit target",
-            "call tend_query_repositories with the full task intent",
-            "Ask only if remaining ambiguity would materially change the work",
-            "Skip repository discovery for ordinary conversation and routine existing-Issue follow-ups",
-            "for record-only requests use tend_record_issue",
-            "obtain one successful tend_dispatch_issue receipt",
-            "canonical repo_ids",
-            "do not call tend_agent_candidates",
-            "look up or verify the MR or PR",
-            "pin an Agent or Runner",
-            "Leave base_refs unset unless the user explicitly provides them",
-            "Pass through the named MR or PR and requested outcome",
-            "Work Agent uses its own repository access and permissions",
-            "Preserve the user's original goal, named targets, explicit limits, and stopping point",
-            "Do not add operational restrictions the user did not specify.",
-            "State an implicit stopping point as the requested outcome",
-            "without adding push, test, or merge restrictions the user did not specify",
-            "Leave repository-specific steps needed to preserve dependencies",
-            "to the Work Agent's judgment and execution within scope",
-            "the actual effect would materially expand the user's goal or authorization",
-            "explain the evidence for that expansion",
-            "make the objective read-only",
-            "stop after reporting findings without modifying or merging the MR or PR",
-        ):
-            assert rule in instructions, rule
+        assert "tend_agent_candidates as needed" in instructions
+        assert "Include base_refs only when the user specifies them" in instructions
         calls = app.execute("SELECT turn_id, tool FROM tool_calls WHERE thread_id = ? ORDER BY rowid",
                             (thread,)).fetchall()
         assert [tool for _, tool in calls] == [

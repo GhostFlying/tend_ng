@@ -59,8 +59,11 @@ impl Store {
             )
             .optional()?;
         let messages = issue_chat::owner_message_history(&tx, &issue)?;
+        let external_handoff_inputs =
+            super::feishu_groups::collaborative::pending_handoff_inputs(&tx, &task)?;
         tx.commit()?;
         Ok(Some(OwnerHistorySnapshot {
+            external_handoff_inputs,
             frontier_run_id,
             messages,
         }))

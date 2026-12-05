@@ -46,11 +46,11 @@ def router(is_router):
     p = req["params"]
     title = p["input"][-1]["text"]
     app.reply(req, {"turn": {"id": app.turn, "status": "inProgress", "items": []}})
-    body = next(item["text"] for item in p["input"] if "enabled top-level category IDs" in item["text"])
-    decision = body.split("Tend decision context for this input", 1)[1]
-    _, choices, guidance = decision.split("\n", 2)
-    app.save(f"router-{title}.json", {"choices": json.loads(choices)["categories"], "thread": p["threadId"],
-                                     "input_id": p["clientUserMessageId"], "guidance": guidance,
+    body = p["input"][0]["text"]
+    assert body.startswith("<tend_context>\n") and body.endswith("\n</tend_context>")
+    choices = json.loads(body.split("Dispatch selection for this input\n", 1)[1].splitlines()[0])
+    app.save(f"router-{title}.json", {"choices": choices["categories"], "capabilities": choices["enabled_capabilities"],
+                                     "thread": p["threadId"], "input_id": p["clientUserMessageId"],
                                      "prior_message": any(PRIOR_MESSAGE in item["text"] for item in p["input"])})
     app.save(f"dispatch-{title}.json", app.call("tend_dispatch_issue", {
         "title": title, "objective": title, "repo_ids": ["example"],
@@ -83,7 +83,7 @@ def worker():
     p = req["params"]
     owner = assignment(p["input"])
     current = context(p["input"]).get("child_inputs", [])
-    title = owner["work"]["title"]
+    title = assignment(p["input"], app.thread)["work"]["title"]
     app.reply(req, {"turn": {"id": app.turn, "status": "inProgress", "items": []}})
     app.save(f"work-{p['clientUserMessageId']}.json", {"assignment": owner, "thread": app.thread})
     notes = [entry.get("message", {}).get("text") for entry in current]
@@ -109,7 +109,6 @@ def worker():
         app.call("tend_deliver_review", {"conclusion": "Fixture commit checked.", "evidence": "Read the fixed candidate."})
     elif "parent_issue_id" in owner:
         assert "delegation_decision" not in owner
-        assert "parent Owner" in owner["additional_work_guidance"]
         app.call("tend_post_issue_message", {"text": "新增难点：先核对非原任务的共享资源边界。"})
         app.call("tend_close_issue", {"summary": f"{title}已完成。"})
     finish(p)

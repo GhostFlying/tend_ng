@@ -116,7 +116,7 @@ def main():
             "host_id": "attention-host", "runner_id": "attention-runner", "slot_limit": 1,
             "repos": [{"id": "example", "path": "example"}],
             "agents": [
-                {"id": "coordinator", "category": "issue-router", "revision": "one",
+                {"id": "coordinator", "category": "investigation", "capabilities": ["image_gen"], "revision": "one",
                  "model": "fixture-coordinator", "reasoning_effort": "low"},
                 {"id": "worker", "category": "implementation", "revision": "one",
                  "model": "fixture-worker", "capabilities": ["image_gen"]},
@@ -162,6 +162,7 @@ def main():
         (root / "delegate-now").touch()
         with runner():
             with server(args.server, root, env, listen=address, web_dir=web_dir):
+                wait_for(lambda: read("runner", "list"), bool)
                 if args.stage_delivery:
                     stage_delivery(root, read, cli, sql)
                     print("PASS stage report and artifact reach the original Chat, and the same Task resumes to close")

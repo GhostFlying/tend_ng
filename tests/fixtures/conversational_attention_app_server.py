@@ -32,7 +32,6 @@ def owner(_assignment):
         app.save("seed.json", {"attention": receipt["operation_id"], "cwd": os.getcwd()})
         return
     # Scripted outcome checks input/transport only. The live follow-up bypasses this function.
-    assert "original Issue message.id as feedback_message_id" in app.text.split("\n", 1)[0]
     records = context([{"text": app.text}])
     [message] = [item["message"] for item in records["child_inputs"]]
     [pending] = records["recovery"]["pending_owned_attentions"]

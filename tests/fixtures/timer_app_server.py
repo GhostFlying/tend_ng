@@ -53,7 +53,7 @@ def main():
         assert "timer" in tools["tend_waitfor"]["event"]["enum"]
         assert {"due_at", "reason"} <= tools["tend_waitfor"].keys()
         assert "timer" not in tools["tend_subscribe"]["event"]["enum"]
-        assert "one bounded authorized observation" in request["params"]["developerInstructions"]
+        assert "one bounded observation" in request["params"]["developerInstructions"]
         app.reply(request, {"thread": {"id": app.thread}})
     else:
         assert request["method"] == "thread/resume", request
@@ -66,13 +66,14 @@ def main():
         request = app.receive()
     assert request["method"] == "turn/start", request
     items = request["params"]["input"]
-    assignment = dispatch(items)
+    assignment = dispatch(items, app.thread)
     app.turn = str(uuid.uuid4())
     app.reply(request, {"turn": {"id": app.turn, "status": "inProgress", "items": []}})
     probe = assignment["work"]["title"] == "timer-slot"
     version = (app.root / ("updated-guidance-version" if probe else "original-guidance-version")).read_text()
     assert "Abandoned fixture note" not in json.dumps(items)
-    assert assignment["repo_guidance_version"] == version
+    if not assignment.get("resumed"):
+        assert assignment["repo_guidance_version"] == version
     expected = {"example": "Second fixture note" if probe else "First fixture note"}
     mounted = Path("repos/late").is_dir()
     late_note = "New late note" if probe else "Old late note"

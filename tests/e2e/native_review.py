@@ -45,7 +45,7 @@ def main():
             ], env=env)
             try:
                 candidates = wait_for(
-                    lambda: cli("agent", "candidates", "issue-router", json.dumps({
+                    lambda: cli("agent", "candidates", "investigation", json.dumps({
                         "repo_ids": ["example"], "required_capabilities": ["image_gen"]
                     }))["candidates"],
                     lambda rows: len(rows) == 2 and all(row["available"] for row in rows),

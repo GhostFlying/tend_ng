@@ -118,7 +118,7 @@ pub fn category_choices(categories: &[AgentCategory], top_level: bool) -> serde_
             .iter()
             .filter(|entry| entry.dispatchable(top_level))
             // Independent review has a separate Owner action and lifecycle.
-            .filter(|entry| top_level || entry.role == AgentRole::Work)
+            .filter(|entry| entry.role == AgentRole::Work)
             .map(|entry| {
                 serde_json::json!({
                     "id": entry.id,
@@ -206,10 +206,6 @@ pub fn selection_choices(
     })
 }
 
-pub const CAPABILITY_GUIDANCE: &str = "Use required_capabilities only for indispensable tools from enabled_capabilities. Technical keywords, skills, languages and acceptance criteria belong in the objective. After rejection correct your own selections in this turn and preserve every explicit user requirement.";
-
-pub const CATEGORY_CHOICE_GUIDANCE: &str = "Choose by the actual work in the original delegation, not by a target category mix. Use only the category IDs and descriptions provided for this decision. Their descriptions define deployment-specific scope and fit, so do not assume any other category or tier exists. Explain any concrete difficulty that supports the chosen category in the objective. No directory lookup is needed just to discover an ID; use candidate lookup only for current availability or a named configuration.";
-
 pub fn valid_additional_work_reason(reason: &str) -> bool {
     !reason.trim().is_empty() && reason.len() <= 2048
 }
@@ -292,7 +288,7 @@ pub fn default_agent_categories() -> Vec<AgentCategory> {
             role,
             top_level,
             delegated,
-            enabled: true,
+            enabled: id != "issue-router",
         },
     )
     .collect()
@@ -423,6 +419,14 @@ mod choice_tests {
                 true,
             ),
             work("disabled-work", "Disabled work.", true, true, false),
+            AgentCategory {
+                role: AgentRole::Coordinator,
+                ..work("coord", "Legacy", true, true, true)
+            },
+            AgentCategory {
+                role: AgentRole::Review,
+                ..work("audit", "Bound review", true, true, true)
+            },
         ];
 
         let top = by_id(&category_choices(&categories, true));
@@ -449,16 +453,6 @@ mod choice_tests {
                 .collect()
         );
         assert_eq!(delegated["delegated-only"], "Delegated custom work.");
-    }
-
-    #[test]
-    fn public_guidance_does_not_assume_named_tiers() {
-        let guidance = CATEGORY_CHOICE_GUIDANCE.to_ascii_lowercase();
-        assert!(guidance.contains("original delegation"));
-        assert!(guidance.contains("provided for this decision"));
-        assert!(!guidance.contains("economy"));
-        assert!(!guidance.contains("complex"));
-        assert!(!guidance.contains("regular implementation"));
     }
 
     #[test]

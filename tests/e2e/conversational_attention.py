@@ -74,7 +74,7 @@ def exercise(args, root, origin, words, expected):
             [body] = [part["text"] for e in events if e["type"] == "response_item"
                       and e["payload"].get("role") == "user" for part in e["payload"]["content"]
                       if part.get("text", "").startswith("Read these durable coordination records")]
-            records = json.loads(body.split("\n", 1)[1])
+            records = json.loads(body.rsplit("\n", 1)[1])
             [item] = records["current_inputs"]
             [pending] = records["recovery"]["pending_owned_attentions"]
             prompt = {"message": item["message"], "pending": pending}

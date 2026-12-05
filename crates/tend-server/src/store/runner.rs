@@ -82,7 +82,7 @@ pub(super) fn check_new_work(
     let catalogue = categories::read(db)?;
     let category = protocol::check_agent_category(&catalogue, id, Some(top_level))
         .map_err(categories::Unavailable)?;
-    let mountable = protocol::can_mount_registered_repo(category.role, id, top_level);
+    let mountable = protocol::can_mount_registered_repo(category.role, top_level);
     let guidance = match task {
         Some(task) => super::repo_guidance::required(db, task, &work.repo_ids, mountable)?,
         None => super::repo_guidance::required_for_new(db, &work.repo_ids, mountable)?,
@@ -262,7 +262,7 @@ pub(super) fn freeze_task_agents(db: &Connection, task: &str) -> Result<()> {
             db,
             task,
             &dispatch.work.repo_ids,
-            protocol::can_mount_registered_repo(category.role, &category.id, top_level),
+            protocol::can_mount_registered_repo(category.role, top_level),
         )?,
     };
     for (profile, version) in registered_profiles(db, Some(&category.id))? {
@@ -329,11 +329,7 @@ fn task_agent(
             db,
             &dispatch.task_id,
             &dispatch.work.repo_ids,
-            protocol::can_mount_registered_repo(
-                category.role,
-                &category.id,
-                dispatch.parent_issue_id.is_none(),
-            ),
+            protocol::can_mount_registered_repo(category.role, dispatch.parent_issue_id.is_none()),
         )?
     {
         return Ok(None);
@@ -602,10 +598,12 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
         } else {
             Vec::new()
         };
-        let feishu_group_source = db.prepare_cached(
-            "SELECT 1 FROM issue_group_bindings b WHERE b.issue_id=? AND b.state='active'
-             AND (b.source_app IS NOT NULL OR EXISTS(SELECT 1 FROM issue_group_origins g WHERE g.binding=b.id))"
-        )?.exists([&dispatch.issue_id])?;
+        let feishu_group_source = db
+            .prepare_cached(
+                "SELECT 1 FROM issue_group_bindings b JOIN issue_group_origins g ON g.binding=b.id
+             WHERE b.issue_id=? AND b.state='active'",
+            )?
+            .exists([&dispatch.issue_id])?;
         let scheduled = if let Some((name, planned, objective)) = db
             .query_row(
                 "SELECT s.name,o.planned_ms,o.objective FROM schedule_occurrences o
@@ -731,7 +729,7 @@ impl Store {
         let guidance = super::repo_guidance::required_for_new(
             &snapshot,
             &query.repo_ids,
-            protocol::can_mount_registered_repo(category.role, &category.id, top_level),
+            protocol::can_mount_registered_repo(category.role, top_level),
         )?;
         let required = Requirements {
             category,

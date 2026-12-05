@@ -74,11 +74,11 @@ thread = f"fixture-usage-thread-{Path.cwd().name}"
 rollout = root / f"rollout-live-{thread}.jsonl"
 respond(start, {"thread": {"id": thread, "path": str(rollout)}})
 call = read("turn/start")
-assignment = work_assignment(call["params"]["input"])
+assignment = work_assignment(call["params"]["input"], thread)
 turn = f'fixture-usage-turn-{call["params"]["clientUserMessageId"]}'
 role = assignment["placement"]["agent"]["category"]
 title = assignment["work"]["title"]
-if role == "issue-router" and not stop_case:
+if "parent_issue_id" not in assignment and not stop_case:
     # A notification can beat the response that establishes the turn identity.
     first = {"totalTokens": 24_800, "inputTokens": 24_000, "outputTokens": 800,
              "cachedInputTokens": 8_192, "reasoningOutputTokens": 0}
@@ -109,7 +109,7 @@ if title in PRICING_GROUPS:
             # without changing its authoritative Responses cache detail.
             metadata["prompt_cache_hit_tokens"] = 0
             send({"method": "rawResponse/completed", "params": params})
-elif role == "issue-router":
+elif "parent_issue_id" not in assignment:
     native_line("turn_context", {"turn_id": turn, "model": "gpt-6.2-sol"})
     usage(24_800, first)
     # This ordered round trip proves the Runner processed the notices while

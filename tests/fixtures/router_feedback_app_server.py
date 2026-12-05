@@ -52,14 +52,7 @@ for line in sys.stdin:
             respond(request, {"data":[{"name":"fixture-mcp","tools":{"lookup":contract}}], "nextCursor":None})
         case "thread/start":
             instructions = params["developerInstructions"]
-            for rule in (
-                "prefer routing it to a Work category whose description covers investigation",
-                "not keywords",
-                "Reuse a matching Issue",
-                "call tend_publish_progress before starting the multi-step tool work",
-                "Do not rely on native commentary",
-                "Acceptance does not mean the Runner claimed the work",
-            ):
+            for rule in ("repository inspection", "matching Issue", "call tend_publish_progress once", "TEND_NO_UPDATE"):
                 assert rule in instructions, rule
             assert any(t["name"] == "tend_publish_progress" for t in params["dynamicTools"])
             thread = str(uuid.uuid4())
@@ -149,7 +142,7 @@ for line in sys.stdin:
                      call_id="reworded-admission", success=False)
                 assert receipt == tool("tend_dispatch_issue", work, call_id="recovered-admission")
                 assert receipt == tool("tend_read_dispatch", {"operation_id": receipt["operation_id"]})
-                assert json.loads(context.splitlines()[-1])["committed_dispatches"] == [receipt]
+                assert json.loads(context.removesuffix("\n</tend_context>").splitlines()[-1])["committed_dispatches"] == [receipt]
                 answer = "TEND_NO_UPDATE"
             elif text == case["multi_request"]:
                 first = tool("tend_dispatch_issue", {**work, "title": "核对样例分类规则"},
@@ -174,7 +167,7 @@ for line in sys.stdin:
                 first_num, second_num = [fact["issue_number"] for fact in accepted]
                 answer = f"已受理 #{first_num} 和 #{second_num}，单凭回执不能确认 Agent 已领取。"
             elif text in (case["relay_request"], case["second_issue_reply"], case["relay_receipt_reply"]):
-                reference = json.loads(context.splitlines()[-1])
+                reference = json.loads(context.removesuffix("\n</tend_context>").splitlines()[-1])
                 [number] = reference["issue_numbers"]
                 if text != case["relay_request"]:
                     _, selected = json.loads((root / "multi-receipts").read_text())
@@ -212,7 +205,7 @@ print(json.dumps({k: (v, after[k]) for k, v in before.items() if v != after[k]})
                     notify("item/completed", item={**command, "status": "completed"})
                     # Commit on the Tend side survived losing both native history and final answer.
                     sys.exit(0)
-                assert json.loads(context.splitlines()[-1])["attempt_number"] == 2
+                assert json.loads(context.removesuffix("\n</tend_context>").splitlines()[-1])["attempt_number"] == 2
                 answer = case["answer"]
             elif text == "派发失败场景":
                 tool("tend_dispatch_issue", {**work, "title": ""}, success=False)

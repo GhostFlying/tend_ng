@@ -123,7 +123,7 @@ def owner(assignment, inputs, recovery):
         elif title == STOP_RACE:
             app.save("stop-question.json", ask(OTHER))
         elif title == COORDINATE:
-            assert assignment["placement"]["agent"]["category"] == "issue-router"
+            assert assignment["placement"]["agent"]["category"] == "implementation"
             app.save("coordinator-question.json", ask(OTHER))
         elif title == PROPOSE:
             Path("proposal.md").write_text("# Synthetic proposal v1\n")
@@ -224,7 +224,7 @@ def turn(router_session):
     else:
         context = work_context(params["input"])
         inputs = context.get("child_inputs", [])
-        final = owner(work_assignment(params["input"]), inputs, context.get("recovery"))
+        final = owner(work_assignment(params["input"], app.thread), inputs, context.get("recovery"))
         failed = (app.root / "failed-stop").exists() and any(
             item.get("message", {}).get("text") == STOP_NOTE for item in inputs)
         if final:

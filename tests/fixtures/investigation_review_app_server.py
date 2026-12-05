@@ -46,7 +46,7 @@ def router():
     text = app.text
     if text in (REQUEST, CLOSE, PARENT, GROUP):
         if text == REQUEST:
-            assert "waiting for user review into the persistent objective" in app.instructions
+            assert "wait for user review" in app.instructions
         goal = GOAL if text == REQUEST else text
         args = {"title": text, "objective": goal}
         if text != PARENT:
@@ -102,7 +102,7 @@ def owner(assignment):
     records = context([{"text": app.text}])
     inputs = records.get("child_inputs", [])
     if assignment.get("parent_issue_id"):
-        assert "child investigation" in app.instructions and "tend_publish_investigation" not in app.tools
+        assert "upstream caller" in app.instructions and "tend_publish_investigation" not in app.tools
         assert "after_report_id" not in app.tools["tend_request_attention"]["inputSchema"]["properties"]
         Path("child.md").write_text(V1)
         app.call("tend_submit_artifact", {"path": "child.md"})
@@ -133,7 +133,7 @@ def owner(assignment):
         submit(V1, "immediate")
         app.call("tend_close_issue", {"summary": V1})
     elif not inputs:
-        assert goal == GOAL and "default to waiting for user review" in app.instructions
+        assert goal == GOAL and "For an investigation, plan or stage requiring review" in app.instructions
         app.call("tend_request_attention", {"report_review": True, "question": QUESTION}, success=False)
         app.call("tend_waitfor", {"event": "timer", "due_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
                                   "reason": "等候后续样本后核对。"})

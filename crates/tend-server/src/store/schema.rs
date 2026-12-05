@@ -38,6 +38,16 @@ const MIGRATIONS: &[Migration] = &[
     super::activity::migrate_dialogue,
     task_model_requirements,
     super::feishu_groups::collaborative::migrate,
+    |tx| {
+        tx.execute_batch("ALTER TABLE router_dispatches ADD COLUMN category_defaulted INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE router_dispatches ADD COLUMN replay_request TEXT GENERATED ALWAYS AS
+                (CASE WHEN category_defaulted THEN json_remove(request, '$.category') ELSE request END) VIRTUAL;
+            UPDATE agent_category_snapshot
+            SET catalogue=json_set(catalogue, entry.fullkey || '.enabled', json('false'))
+            FROM json_each((SELECT catalogue FROM agent_category_snapshot WHERE singleton=1)) entry
+            WHERE entry.value->>'id'='issue-router'")?;
+        Ok(())
+    },
 ];
 
 fn migrate_group_discussion(tx: &Transaction<'_>) -> Result<()> {

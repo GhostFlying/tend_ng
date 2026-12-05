@@ -1,7 +1,7 @@
 """An Issue Owner that replies once to a batch of ordinary group messages."""
 import json
 import select
-from work_turn_input import assignment as work_assignment, context as work_context
+from work_turn_input import assignment as work_assignment, context as work_context, context_text
 from pathlib import Path
 import sys
 import time
@@ -81,6 +81,13 @@ def realtime_fixture(assignment, messages):
     issue = assignment["issue_id"]
     objective = assignment["work"]["objective"]
     description = messages[-1]["message"]["text"] if messages else objective
+    if description in {"RT dedicated follow-up", "RT member"}:
+        directions = context_text(items).rsplit("\n", 1)[0]
+        external = description == "RT member"
+        assert ("External Collaborative Group" in directions) == external
+        assert ("<silent/>" in directions) == external
+        if not external:
+            assert "close again when settled" not in directions
     if not description.startswith("RT "):
         return {}
     if description == "RT router":
@@ -282,7 +289,7 @@ assert request["method"] == "turn/start", request
 turn = str(uuid.uuid4())
 respond(request, {"turn": {"id": turn, "status": "inProgress", "items": []}})
 items = request["params"]["input"]
-assignment = work_assignment(items)
+assignment = work_assignment(items, thread)
 inputs = work_context(items)["child_inputs"] if len(items) > 1 else []
 messages = [i for i in inputs if i["kind"] == "issue_message"]
 direct_group = (root / "verify-group-source").exists() and (
@@ -407,8 +414,10 @@ elif (inputs and (root / "collaborative-replies").exists()) or (messages and (ro
         return [{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": text}]
     texts = [item["message"]["text"].strip() for item in messages]
     if any(item["kind"] == "timer_due" for item in inputs):
+        assert "<silent/>" in context_text(items).rsplit("\n", 1)[0]
         native_items = final("The requested follow-up is complete.")
     elif any("activate review" in text for text in texts):
+        assert "<silent/>" in context_text(items).rsplit("\n", 1)[0]
         for _ in range(6):
             page = call("tend_read_group_source", {"source": "history"}, allow_unavailable=True)
             if page is not None:
@@ -423,6 +432,7 @@ elif (inputs and (root / "collaborative-replies").exists()) or (messages and (ro
                              "reason": "One collaborative continuation."})
         native_items = final("  <silent/>  ")
     elif texts == ["Internal question"]:
+        assert "<silent/>" not in context_text(items).rsplit("\n", 1)[0]
         call("tend_request_attention", {"question": "Private owner decision?"})
         native_items = final("Private answer.")
     elif texts and all(text in {"+1", "Please edit the MR"} for text in texts):

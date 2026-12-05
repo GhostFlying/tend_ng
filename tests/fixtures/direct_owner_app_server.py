@@ -61,7 +61,7 @@ respond(start, {"thread": {"id": thread}})
 request = line()
 assert request["method"] == "turn/start", request
 items = request["params"]["input"]
-assignment = work_assignment(items)
+assignment = work_assignment(items, thread)
 inputs = work_context(items)["child_inputs"] if len(items) > 1 else []
 issue, task = assignment["issue_id"], assignment["task_id"]
 title = assignment["work"]["title"]
@@ -74,20 +74,15 @@ respond(request, {"turn": {"id": turn, "status": "inProgress", "items": []}})
 if direct:
     assert {"tend_report_result", "tend_delegate_work", "tend_submit_artifact", "tend_request_attention",
             "tend_find_pull_request", "tend_link_pull_request", "tend_request_review"} <= tools.keys()
-    assert "direct Owner of this top-level Issue" in instructions
-    assert "Do not create a placeholder child" in instructions
+    assert "Execute directly" in instructions
     assert Path.cwd() == root / "runner.runs" / "workspaces" / issue
     assert (Path.cwd() / "AGENTS.md").is_file()
-if owner["category"] != "review" and title != "legacy":
-    for rule in ("existing merge gates", "remote main SHA", "only if the user explicitly asks",
-                 "one responsible Agent", "End the current turn"):
-        assert rule in instructions, rule
-if title != "legacy":
-    assert TITLE_GUIDANCE in instructions
-    if "tend_rename_issue" in tools:
-        assert "original subject or object" in tools["tend_rename_issue"]["description"]
 if owner["category"] == "review":
-    assert TITLE_GUIDANCE in work_context_text(items)
+    assert set(tools) == {"tend_deliver_review", "tend_request_attention", "tend_submit_artifact"}
+    assert TITLE_GUIDANCE not in work_context_text(items)
+elif title != "legacy":
+    assert TITLE_GUIDANCE in instructions
+    assert "remote main SHA" in instructions
 
 if (root / "fetch-scenario").exists():
     if title == "multi" and not inputs:
@@ -220,9 +215,8 @@ elif title == "review":
         publish(f"Independent review returned to {task}.")
 elif title == "dry-run":
     assert direct
-    assert "If the user names a stage as the delivery endpoint" in instructions
-    assert "A stage named as the delivery endpoint is not a stage delivery." in instructions
-    assert "withdraw any ordinary Attention that the clarification has made obsolete" in instructions
+    assert "agreed stopping point" in instructions
+    assert "tend_withdraw_attention" in instructions
     assert "release approval is required later" in assignment["work"]["objective"]
     assert "original dispatch required user review" in assignment["work"]["objective"]
     state_file = root / "dry-run-question.json"
@@ -259,7 +253,7 @@ elif title == "dry-run":
                  check="dry-run", url="https://github.com/example/guide/pull/83")
 elif title == "approval":
     assert direct
-    assert "If the user names a stage as the delivery endpoint" in instructions
+    assert "agreed stopping point" in instructions
     if not inputs:
         tool("tend_waitfor", event="ci", state="success", head_sha="e" * 40,
              check="release-gate", url="https://github.com/example/guide/pull/84")
@@ -288,7 +282,7 @@ elif owner["category"] == "review":
     assert git("rev-parse", "HEAD") == (Path.cwd() / "candidate").read_text()
     tool("tend_deliver_review", conclusion="Fixture candidate is correct.", evidence="Exact Git SHA verified.")
 elif title == "multi":
-    assert owner["category"] == "issue-router" and "tend_submit_artifact" not in tools
+    assert owner["category"] == "investigation" and "tend_submit_artifact" in tools
     if not inputs:
         for child in ("a", "b"):
             tool("tend_delegate_work", title=child, objective=f"Deliver independent result {child}.",

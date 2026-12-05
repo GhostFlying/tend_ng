@@ -50,6 +50,8 @@ for line in sys.stdin:
             continue
         case "config/read":
             respond(call, {"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
+        case "model/list":
+            respond(call, {"data": []})
         case "thread/start":
             respond(call, {"thread": {"id": str(uuid.uuid4())}})
         case "thread/resume":
@@ -68,16 +70,16 @@ for line in sys.stdin:
                 name = items[-1]["text"].removeprefix("Upgrade fixture: ")
                 assert name in {"original", "laggard", "overlap-a", "overlap-b"}, name
                 receipt = tool(thread, turn, "tend_dispatch_issue", {
-                    "title": name, "objective": name, "repo_ids": ["example"],
+                    "title": name, "objective": name, "category": "investigation", "repo_ids": ["example"],
                 })
                 (root / f"{name}.dispatch").write_text(json.dumps(receipt))
             else:
-                assignment = work_assignment(items)
+                assignment = work_assignment(items, params["threadId"])
                 name = assignment["work"]["title"]
                 cwd = Path.cwd()
-                if name == "original" and assignment.get("handoff"):
-                    context = work_context(items)
-                    [input] = context["child_inputs"]
+                inputs = work_context(items).get("child_inputs", [])
+                if name == "original" and inputs:
+                    [input] = inputs
                     assert input["kind"] == "issue_message"
                     assert input["message"]["text"] == "Continue on the new Runner."
                     assert (cwd / "workspace-proof").read_text() == "old Runner wrote this"

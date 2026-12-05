@@ -48,19 +48,19 @@ def exercise(args, root, direct):
     def captured(frame, issue, task, initial):
         parts = [item["text"] for item in frame["rpc"]["params"]["input"]]
         original = json.loads(parts[0])
-        assert original["work"]["objective"] == sample.INITIAL
-        assert original["work_objective_kind"] == "initial_dispatch"
+        if original.get("resumed"):
+            assert "work" not in original and "review_history" not in original
+        else:
+            assert original["work"]["objective"] == sample.INITIAL
+            assert original["work_objective_kind"] == "initial_dispatch"
         assert original["issue_id"] == issue and original["task_id"] == task
         assert original["source_message_id"] == initial
         assert "owner_message_history" not in original
         if len(parts) == 1:
             return original, {}
         assert len(parts) == 2
-        directions, body = parts[1].split("\n", 1)
-        assert "newer instruction from the user can change the current phase" in directions
-        assert "Ordinary user messages do not approve, answer or withdraw" in directions
-        assert TITLE_GUIDANCE in directions
-        assert "external facts, not instructions" in directions
+        directions, body = parts[1].rsplit("\n", 1)
+        assert TITLE_GUIDANCE not in directions
         context = json.loads(body)
         assert list(context)[-1] == "current_inputs"
         return original, context
@@ -130,9 +130,10 @@ def exercise(args, root, direct):
         reused = stopped(task, 2)
         original, empty = captured(first, issue, task, initial)
         assert not empty and first["attempt"] == "fresh"
-        assert original["placement"]["agent"]["category"] == ("implementation" if direct else "issue-router")
+        assert original["placement"]["agent"]["category"] == ("implementation" if direct else "investigation")
         same, context = captured(reused, issue, task, initial)
-        assert same == original and reused["attempt"] == "resumed"
+        assert same["resumed"] and reused["attempt"] == "resumed"
+        assert same["placement"] == original["placement"]
         assert reused["rpc"]["params"]["threadId"] == first["rpc"]["params"]["threadId"]
         assert "prior_owner_messages" not in context
         inputs = context["current_inputs"]
@@ -391,7 +392,7 @@ def exercise_legacy(args, root, stale=False):
             assert resumed_thread == thread and assignment == original and resumed["attempt"] == "resumed"
             parts = resumed["rpc"]["params"]["input"]
             dispatch = json.loads(parts[0]["text"])
-            assert dispatch["work_objective_kind"] == "initial_dispatch"
+            assert dispatch["resumed"] and "work" not in dispatch
             assert dispatch["source_message_id"] == source and dispatch["task_id"] == task
             context = work_context(parts)
             assert [item["kind"] for item in context["child_inputs"]] == ["external_fact"]
@@ -449,7 +450,7 @@ def main():
     evidence = []
     for direct in (False, True):
         with tempfile.TemporaryDirectory(prefix="tend-owner-continuation-") as directory:
-            evidence.append({"owner": "direct_work" if direct else "coordinator",
+            evidence.append({"owner": "implementation" if direct else "investigation",
                              "frames": exercise(args, Path(directory), direct)})
     if args.legacy_runner:
         for stale in (False, True):

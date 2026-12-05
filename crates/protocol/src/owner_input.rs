@@ -75,8 +75,27 @@ pub struct OwnerMessageHistory {
     pub input_id: String,
     pub issue_message_id: String,
     pub source: OwnerMessageSource,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_feishu_group: bool,
     // Null represents an oversized original. Read it by the original ID.
     pub text: Option<String>,
+}
+
+impl IssueInput {
+    pub fn has_external_feishu_source(&self) -> bool {
+        match &self.cause {
+            IssueInputCause::IssueMessage { message } => {
+                message.feishu_review_source.is_some()
+                    || message.external_feishu_group == Some(true)
+            }
+            IssueInputCause::CodebaseReviewComment {
+                comment,
+                review_message,
+                ..
+            } => comment.feishu_source.is_some() || review_message.is_some(),
+            _ => false,
+        }
+    }
 }
 
 impl OwnerMessageHistory {
@@ -93,6 +112,7 @@ impl OwnerMessageHistory {
             input_id: input.input_id.clone(),
             issue_message_id: message.id.clone(),
             source: message.owner_instruction_source()?,
+            external_feishu_group: input.has_external_feishu_source(),
             text: Some(message.text.clone()),
         })
     }
@@ -103,6 +123,9 @@ pub struct OwnerHistorySnapshot {
     /// Latest Run of this assignment with a native turn confirmed by Server.
     pub frontier_run_id: Option<String>,
     pub messages: Vec<OwnerMessageHistory>,
+    /// Pending inputs whose completion the deployment owner delegated from an external room.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub external_handoff_inputs: std::collections::BTreeSet<String>,
 }
 
 pub fn owner_history_path(runner_id: &str, assignment_id: &str) -> String {
@@ -163,6 +186,7 @@ mod tests {
         OwnerMessageHistory {
             input_id: format!("input-{id}"),
             issue_message_id: format!("local-{id}"),
+            external_feishu_group: false,
             source: OwnerMessageSource {
                 origin: OwnerMessageOrigin::ChatUser,
                 conversation_id: "main".into(),

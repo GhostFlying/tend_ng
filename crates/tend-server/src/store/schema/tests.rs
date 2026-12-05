@@ -35,7 +35,7 @@ fn collaborative_upgrade_preserves_delivered_history_and_discards_dormant_only_w
 {
     let mut db = Connection::open_in_memory()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    migrate(&mut db, &MIGRATIONS[..(118 - BASELINE) as usize])?;
     assert_eq!(version(&db)?, 118);
     db.execute_batch(
         r#"INSERT INTO chat_messages(id,chat_id,text) VALUES('root','main','Fixture');
@@ -59,7 +59,7 @@ fn collaborative_upgrade_preserves_delivered_history_and_discards_dormant_only_w
             VALUES('review','message_post','old-pending');"#,
     )?;
     migrate(&mut db, MIGRATIONS)?;
-    assert_eq!(version(&db)?, 119);
+    assert_eq!(version(&db)?, SCHEMA_VERSION);
     assert!(
         db.prepare(
             "SELECT 1 FROM issue_group_bindings WHERE id='review'
@@ -97,7 +97,7 @@ fn collaborative_upgrade_preserves_delivered_history_and_discards_dormant_only_w
 fn collaborative_upgrade_replays_an_offered_start_and_steer_with_original_ids() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    migrate(&mut db, &MIGRATIONS[..(118 - BASELINE) as usize])?;
     db.execute_batch(r#"
         INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Fixture');
         INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Fixture','Scope');
@@ -174,7 +174,7 @@ fn collaborative_upgrade_replays_an_offered_start_and_steer_with_original_ids() 
 fn collaborative_upgrade_keeps_prepared_external_sends_and_skips_only_unsent_silence() -> Result<()>
 {
     let mut db = Connection::open_in_memory()?;
-    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    migrate(&mut db, &MIGRATIONS[..(118 - BASELINE) as usize])?;
     db.execute_batch(r#"
         INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Fixture');
         INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Fixture','Scope');
@@ -221,7 +221,7 @@ fn collaborative_upgrade_keeps_prepared_external_sends_and_skips_only_unsent_sil
 #[test]
 fn collaborative_upgrade_and_topic_queue_hold_only_unconfirmed_silence() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
-    migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1])?;
+    migrate(&mut db, &MIGRATIONS[..(118 - BASELINE) as usize])?;
     db.execute_batch(r#"
         INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Fixture');
         INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Fixture','Scope');
@@ -1021,5 +1021,28 @@ fn dialogue_upgrade_117_preserves_closed_positions_and_indexes_only_current_dial
         .collect::<rusqlite::Result<Vec<_>>>()?;
     assert!(history.contains(&-cursors.0));
     assert!(!history.contains(&-cursors.1));
+    Ok(())
+}
+
+#[test]
+fn existing_v119_catalogue_retires_only_issue_router() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    migrate(&mut db, &MIGRATIONS[..(119 - BASELINE) as usize])?;
+    let mut entries = protocol::default_agent_categories();
+    entries
+        .iter_mut()
+        .find(|c| c.id == "issue-router")
+        .unwrap()
+        .enabled = true;
+    db.execute(
+        "INSERT INTO agent_category_snapshot VALUES (1,?1)",
+        [serde_json::to_string(&entries)?],
+    )?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert_eq!(version(&db)?, 120);
+    assert_eq!(
+        crate::store::categories::read(&db)?,
+        protocol::default_agent_categories()
+    );
     Ok(())
 }

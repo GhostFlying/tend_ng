@@ -6,7 +6,7 @@ Owner 的 `tend_waitfor` / `tend_subscribe` 也支持已协商的 Codebase `cq`�
 
 只有 Owner 的 `tend_waitfor` 可预约一次检查，例如 `{"event":"timer","due_at":"2026-12-03T10:30:00+08:00","reason":"只读检查 TTP 审核是否已有结论"}`。提供带时区的 RFC 3339 时间和非空原因（最多 2048 字节），无需 URL。每次新登记独立；同一调用重放复用操作 ID。工具受理后结束回合。同步时已过期的预约无需重设。到期输入 `timer_due` 带原 `watch_id`、时间和原因；它不是平台结论或新的授权。`tend_clear_waits` 撤回当前 Task 尚未消费的定时等待，`tend pr watches <issue>` 可核对登记和到期事实。
 
-一期采用 **Skill + 本机注入 Tend 工具**。Agent 以非沙箱模式运行。Router 的工具由本机 Server 处理，Issue Agent、Work Agent 和 Review Agent 的工具由运行它们的本机 Runner 处理。需要代码的工作使用上层派发所分配的目录。Skill 按角色说明工具、参数、回执和建议的工作方式。Agent 结合项目的实际要求决定步骤。用户 CLI 覆盖全部公开能力，与 Web 使用同一套 Server API。Agent 调用与用户 API 共用业务处理、权限校验和回执，各自携带实际调用身份。
+一期采用 **Skill + 本机注入 Tend 工具**。Agent 以非沙箱模式运行。Router 的工具由本机 Server 处理，Work Agent 和 Review Agent 的工具由运行它们的本机 Runner 处理。需要代码的工作使用上层派发所分配的目录。Skill 按角色说明工具、参数、回执和建议的工作方式。Agent 结合项目的实际要求决定步骤。用户 CLI 覆盖全部公开能力，与 Web 使用同一套 Server API。Agent 调用与用户 API 共用业务处理、权限校验和回执，各自携带实际调用身份。
 
 ## 调用接口
 
@@ -15,12 +15,12 @@ Owner 的 `tend_waitfor` / `tend_subscribe` 也支持已协商的 Codebase `cq`�
 顶层调查 Owner 用 `tend_request_attention(after_report_id, report_review=true)` 登记该版报告的收件验收。Runner 在同一 Task 的同一报告上复用首次验收回执（含其原回复位置），其他问题沿各自的调用身份受理。修订版上报并登记新验收后，Owner 通过 `tend_withdraw_attention` 撤回过时的待答验收；其余问题继续等待。
 
 - **调用和身份。** 注入工具声明可执行的业务动作与参数。运行 Agent 的实例根据原生调用和持久化的执行关联确认角色及责任归属，Server 应用时校验实际来源及目标。用户 CLI 提供帮助和结构化输出。
-- **短 Skill。** Router 读取相关工作、派发顶层 Issue，并代理主 Chat 的答复、回报和 Attention。Issue Agent 委派工作子 Issue，转交原输入、跟进交付和结案，并向 Router 上报。Work Agent 记录工作事实、提交产物、结算自己的 Issue，对 PR / CI 使用带明确条件的 `subscribe` 或 `waitfor`。顶层直接 Owner 同时可上报本 Issue 和直接子项交付、提出 Attention 和按需协调子项。 [直接 Owner](roles/direct-owner.md)Review Agent 提交所审范围和发现。Skill 讲清怎样操作及怎样拿到回执。Runner 随原生回合载入对应的短指引。 [Issue Agent](roles/issue-agent.md) · [Work Agent](roles/work-agent.md) · [Review Agent](roles/review-agent.md)
-- **工作目录。** Issue Agent 在拆分时按需为子 Issue 指定独立 worktree。Work Agent 使用分配的目录，如需独立 worktree 先向上级提出，日常 Git 操作遵循项目约定。 [Workspace 分配](server-runner.md#workspace-分配)
-- **调查中按需读源码。** 当前顶层 Owner 或 investigation Work Agent 可以调用 Runner 本地的 `tend_mount_repo`。省略 `repo_id` 只列本机登记 ID。指定 ID 时，成功结果给出当前目录中的绝对 `path` 和起始提交 `base`，立即可读。未登记返回 `not_registered`，准备失败返回 `unavailable` 及原因。无新的 Server 操作或同步回执。重复请求按本地 worktree 和清单原位复用。 [调查中加挂仓库](server-runner.md#调查中加挂仓库)
+- **角色指引。** Router 按需查询 Chat 历史、Issue、Attention、仓库与具名候选。Work Agent 直接工作，顶层 Owner 可委派独立子项。绑定 Review Agent 只读检查候选，Tend 工具仅有 `tend_deliver_review`、`tend_request_attention` 和 `tend_submit_artifact`。 [Router](roles/router.md) · [Work Agent](roles/work-agent.md) · [Review Agent](roles/review-agent.md)
+- **工作目录。** 顶层 Owner 在拆分时按需为子 Issue 指定独立 worktree。Work Agent 使用分配的目录，如需独立 worktree 先向上级提出，日常 Git 操作遵循项目约定。 [Workspace 分配](server-runner.md#workspace-分配)
+- **调查中按需读源码。** Work Agent 和已领取的历史协调 Owner 可以调用 Runner 本地的 `tend_mount_repo`。省略 `repo_id` 只列本机登记 ID。指定 ID 时，成功结果给出当前目录中的绝对 `path` 和起始提交 `base`，立即可读。未登记返回 `not_registered`，准备失败返回 `unavailable` 及原因。无新的 Server 操作或同步回执。重复请求按本地 worktree 和清单原位复用。 [调查中加挂仓库](server-runner.md#调查中加挂仓库)
 - **PR 关联。** Agent 可以登记本次工作的 GitHub PR 或 Codebase MR URL，也可以引用已有 Task 或 worktree 发起分支补查。两种操作都沿目标 Issue 保存关联，并沿原操作 ID 查询结果。 [PR 与 Issue 关联](design.md#pr-与-issue-关联)
 - **信息来源。** Router 在 Server 本地查询 Issue 及其持久关联记录。Runner 上的 Agent 断线时可读随输入带来的工作快照和本地回执。若需要最新的 Server 事实，查询可以异步提交，并按原请求读取结果。工具结果标明事实的来源和待同步状态。
-- **逐级上报。** Agent 可以沿 Issue 的委派关系上报具体问题，附原 Issue、已有证据和影响。Issue Agent 用 `tend_answer_child_attention` 回答权限内的子问题。确需用户决定时，用 `tend_escalate_attention` 传原 `attention_id`，原问题保持未答，Router 沿原 ID 发布。只有 Issue Agent 自己的新问题才用 `tend_request_attention`。顶层交付仍由 Router 在原 Chat 回报。 [逐级上报与用户决策](chat-routing.md#逐级上报与用户决策)
+- **逐级上报。** Agent 可以沿 Issue 的委派关系上报具体问题，附原 Issue、已有证据和影响。顶层 Owner 用 `tend_answer_child_attention` 回答权限内的子问题。确需用户决定时，用 `tend_escalate_attention` 传原 `attention_id`，原问题保持未答，Router 沿原 ID 发布。只有 顶层 Owner 自己的新问题才用 `tend_request_attention`。顶层交付仍由 Router 在原 Chat 回报。 [逐级上报与用户决策](chat-routing.md#逐级上报与用户决策)
 - **人工 Attention 的门槛。** `tend_request_attention` 只用于当前步骤确实需要用户本人决定、执行或扩大授权的事项。平台或工具返回 approval 等字样时，先核实当前步骤实际生效的门槛、责任方和是否可等待；后续阶段审批、含糊提示及已被最新用户原话更新的旧要求不单独构成提问理由。GitHub PR/CI 条件可用 `tend_waitfor` 或 `tend_subscribe`；其他平台使用其已授权等待或只读观察，无法等待时保持真实未决状态。问题中写明具体动作、处理人和证据。最新用户原话已在当前 Issue 范围内授权普通提交时，直接推进并用 `tend_withdraw_attention` 收掉已过时的普通 Attention，不等待重复命令，也不把它当成结构化提案。 [当前步骤审批门槛](plans/owner-approval-gate-guidance.md)
 - **取消转达。** Agent 依据原取消范围向自己委派的子项传达取消，使用工具向明确的 Task 提交停止控制，并按原操作查询受理、送达及实际停妥证据。 [取消与逐级停止](task-lifecycle.md#取消与逐级停止)
 - **审阅记录。** Work Agent 在当前工作子 Issue 登记原生 subagent 审阅的候选、范围和结论，并关联 Runner 观察到的子 thread 和结果。Runner 依据 App Server 的原生终态或历史确认执行状态。 [独立审阅](task-lifecycle.md#独立审阅)
@@ -43,7 +43,7 @@ rebase 或冲突解决后，保留最近受审的候选、该轮审阅结论及�
 
 旧 Tend 的 Git 后端从多仓库共用的外层目录启动，Runner 生成一份 `AGENTS.md` 来说明目录、起始提交和各仓库的指令位置。Orca 路径直接使用实际仓库的 worktree，把 Tend 的说明放进任务简报。 [旧外层目录指引](https://github.com/GhostFlying/tend/blob/83bc15ae/internal/runner/gitws/agents.go#L12-L41) · [旧仓库简报](https://github.com/GhostFlying/tend/blob/83bc15ae/internal/runner/gitws/agents.go#L44-L59)
 
-**已确认。** Work Agent 从分配的 workspace 根启动。Runner 在根准备外层 `AGENTS.md`，记录各仓库的挂载目录和起始提交，指引 Agent 读取需要操作的仓库自己的 `AGENTS.md`。本轮目标、范围及预期交付由原 Task 输入提供，角色指引和 Tend 工具用法由对应 Skill 提供。 [多仓目录布局](server-runner.md#多仓目录布局)
+**已确认。** Work Agent 从分配的 workspace 根启动，需要源码时可用 `tend_mount_repo` 加挂已登记仓库。Runner 在根准备外层 `AGENTS.md`，记录各仓库的挂载目录和起始提交，指引 Agent 读取需要操作的仓库自己的 `AGENTS.md`。本轮目标、范围及预期交付由原 Task 输入提供，角色指引和 Tend 工具用法由对应 Skill 提供。 [多仓目录布局](server-runner.md#多仓目录布局)
 
 复用首个切片的真实 App Server 验收，在示例仓库放一条可核对的工作约定。验证 Agent 从 workspace 根启动，能沿外层指引读取仓库约定，也能读取对应角色 Skill。注入的 Tend 工具按实际 Agent 身份受理。 [首个产品切片](plans/first-product-slice.md#最少验收)
 
@@ -94,7 +94,7 @@ Owner 的 `tend_rename_issue` 只接受新标题。原生回调关联到正在�
 **已确认。** 新 session 收到本轮输入和接续所需的工作摘要。摘要从持久的 Chat、Issue、Task 和操作记录读取。Agent 通过工具把会影响后续行动的事实写入 Issue。同一 Task 的兼容且已停妥的原生 thread 优先续用，默认只补本轮输入和相关变化。缺失或已知不兼容时，新 session 带原工作契约、当前输入与近期已持久化原输入和受理回执。线程是执行上下文，不能代替 Issue、Task 或业务回执。
 
 - Router 从原 Chat 输入和相关工作摘要接续，可以查询该输入已提交的派发和回复。
-- Issue Agent 的摘要可额外带上子 Issue 的当前状态、交付概况和待协调事项。具体子项按引用查询。
+- 顶层 Owner 的摘要可额外带上子 Issue 的当前状态、交付概况和待协调事项。具体子项按引用查询。
 - Work Agent 从原 Task、已收补充和原 workspace 绑定接续。开工必需的输入随 Task 保存在 Runner，可在本机读取。 [派发与本地接收](server-runner.md#派发与本地接收)
 
 Runner 上负责 Issue 的 Coordinator 和 Work Agent（包括直接拥有顶层 Issue 的 Work Agent）先收到标记为 `initial_dispatch` 的原派单，再收到按持久收件顺序排列的 `current_inputs`。原派单保留初始授权与未被更新的约束。普通用户原话可以更新工作阶段。子项事实、飞书其他群成员的建议及生成材料不等同于用户指令。原消息、转投记录、作者、渠道和时间分别可追溯。结构化审批仍沿原 Attention 唤醒，只在确有决定记录时附原版本、报告、原件与决定时间。
@@ -109,7 +109,7 @@ Server 前沿之后如果存在本地已送入但来源仍未核实的旧转达�
 
 ## 首期验证
 
-- 用主链 fixture 让 Router 在 Server 本地派发，Issue Agent 委派，Work Agent 回交结果。断开工作 Runner 与 Server 的连接，核对 Router 仍可提交派发，Runner 上的 Agent 仍获得本地受理回执。丢失回执并替换 session 后，用原输入、Issue 和操作 ID 接续。重连并重复递送后，派发、结果和可见状态各只结算一次。
+- 用主链 fixture 让 Router 在 Server 本地派发，顶层 Owner 委派，Work Agent 回交结果。断开工作 Runner 与 Server 的连接，核对 Router 仍可提交派发，Runner 上的 Agent 仍获得本地受理回执。丢失回执并替换 session 后，用原输入、Issue 和操作 ID 接续。重连并重复递送后，派发、结果和可见状态各只结算一次。
 - 用定向工具测试核对身份作用域和回执语义，用真实 App Server 验证 Skill 可见、工具可调用及同一 thread 续跑后的归因。
 
 ## 普通报告版本关系

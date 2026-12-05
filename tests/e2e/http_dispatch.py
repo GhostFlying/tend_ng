@@ -26,7 +26,8 @@ def exercise(root, addr, pid):
 
     def call(method, path, body=None, headers=auth, status=200):
         with closing(HTTPConnection(addr, timeout=2)) as client:
-            client.request(method, path, json.dumps(body) if body is not None else None, headers)
+            payload = json.dumps(body) if isinstance(body, dict) else body
+            client.request(method, path, payload, headers)
             response = client.getresponse()
             data = response.read()
             assert response.status == status, (method, path, response.status, data)
@@ -192,6 +193,36 @@ def exercise(root, addr, pid):
             receipt = duplicate.result()
             assert db.execute("SELECT id FROM chat_messages WHERE operation_id='lock-boundary'").fetchall() == [(receipt["message_id"],)]
     print("PASS reads and issued Runner delivery during BEGIN IMMEDIATE; one committed Chat operation after release")
+
+    # Resume the historical issue-router claim with the current sync protocol.
+    contents = b"The original Coordinator deliverable."
+    observation = {"assignment_id": "claim", "task_id": "task", "run_id": "run",
+                   "thread_id": "thread", "turn_id": "turn"}
+
+    def run_event(event, **phase):
+        return {"kind": "run", "data": {**observation, "event_id": event, "phase": phase}}
+
+    def operation(op, kind, **fields):
+        return {"kind": "operation", "data": {"assignment_id": "claim", "run_id": "run",
+                "operation_id": op, "action": {"kind": kind, **fields}}}
+
+    batch = {"protocol": 2, "profile": profile,
+             "receipts": [{"assignment_id": "claim", "decision": {"status": "accepted"}}],
+             "records": [run_event("started", state="started"),
+                         operation("file", "submit_artifact", name="original.txt", bytes=len(contents)),
+                         operation("report", "report_issue", summary="Attached original", artifact_ids=["file"]),
+                         operation("close", "close_issue", summary="Delivered"),
+                         run_event("stopped", state="stopped", outcome="completed")]}
+    reply = call("POST", sync_path, batch)
+    assert reply["confirmed_receipts"] == ["claim"] and reply["confirmed_runs"] == ["started", "stopped"]
+    assert reply["confirmed_operations"] == ["file", "report", "close"] and reply["uploads"] == ["file"]
+    assert call("PUT", "/api/v1/runners/fixture/artifacts/file", contents) == {"id": "file"}
+    assert (root / "server.artifacts" / "file").read_bytes() == contents
+    with closing(sqlite3.connect(root / "server.sqlite")) as db:
+        assert db.execute("SELECT state FROM issues WHERE id='issue'").fetchone() == ("closed",)
+        assert db.execute("SELECT status FROM tasks WHERE id='task'").fetchone() == ("completed",)
+        assert db.execute("SELECT report_id,artifact_id FROM report_artifacts").fetchall() == [("report", "file")]
+    print("PASS historical Coordinator synced the original artifact, report and Issue closure")
 
 
 def main():

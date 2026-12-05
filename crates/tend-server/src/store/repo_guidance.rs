@@ -62,8 +62,7 @@ pub(super) fn needed_for_replacement(db: &Connection, old: &str) -> Result<bool>
             Some(review) => super::tend_review::work_for_round(db, &review)?.repo_ids,
             None => serde_json::from_str(&row.get::<_, String>(3)?)?,
         };
-        let mountable =
-            protocol::can_mount_registered_repo(category.role, &category.id, row.get(2)?);
+        let mountable = protocol::can_mount_registered_repo(category.role, row.get(2)?);
         if required(db, &task, &repo_ids, mountable)? {
             return Ok(true);
         }

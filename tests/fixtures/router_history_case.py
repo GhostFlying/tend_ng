@@ -19,7 +19,7 @@ def answer(root, text, context, thread, tool, hold):
     assert text == FOLLOW, text
     launch = json.loads((root / f"launch-{thread}.json").read_text())
     assert any(t["name"] == "tend_read_chat_history" for t in launch["dynamicTools"])
-    assert "read the relevant complete originals by message_id" in launch["developerInstructions"]
+    assert "read complete originals by message_id" in launch["developerInstructions"]
     assert CONCLUSION not in context and PLAN_REQUEST not in context
     (root / "lookup-started").touch()
     hold("boundaries.json")

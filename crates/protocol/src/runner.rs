@@ -268,9 +268,8 @@ pub struct InvestigationReceipt {
     pub review_attention_id: Option<String>,
 }
 
-pub fn can_mount_registered_repo(role: AgentRole, category: &str, top_level: bool) -> bool {
-    (top_level && matches!(role, AgentRole::Work | AgentRole::Coordinator))
-        || (role == AgentRole::Work && category == "investigation")
+pub fn can_mount_registered_repo(role: AgentRole, top_level: bool) -> bool {
+    role == AgentRole::Work || (role == AgentRole::Coordinator && top_level)
 }
 
 impl TaskAssignment {

@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from chat import lose_first_response, server, wait_for
+from issue_chat import prepare_repository
 
 ISSUE_APP_SERVER = Path(__file__).resolve().parents[1] / "fixtures" / "issue_app_server.py"
 
@@ -41,12 +42,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="tend-issue-run-") as temporary:
         root = Path(temporary)
         env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": "tend-issue-run-e2e"}
-        subprocess.run(["git", "init", "--quiet", root / "example"], check=True)
+        prepare_repository(root)
         (root / "runner.json").write_text(json.dumps({
             "host_id": "issue-host", "runner_id": "issue-runner", "slot_limit": 1,
             "repos": [{"id": "example", "path": "example"}],
             "agents": [
-                {"id": "coordinator", "category": "issue-router", "revision": "issue-9",
+                {"id": "coordinator", "category": "investigation", "capabilities": ["image_gen"], "revision": "issue-9",
                  "model": "fixture-coordinator", "reasoning_effort": "low"},
                 {"id": "worker", "category": "implementation", "revision": "work-2",
                  "capabilities": ["image_gen"]},
@@ -69,6 +70,7 @@ def main():
             address = f"127.0.0.1:{temporary_socket.getsockname()[1]}"
         with runner(args.runner, root, {**env, "TEND_URL": f"http://{address}"}):
             with server(args.server, root, env, listen=address):
+                wait_for(lambda: cli(address, "runner", "list"), bool)
                 message = cli(address, "chat", "send", "main", "Dispatch from Chat.")
                 page = wait_for(
                     lambda: cli(address, "chat", "read", "main")["messages"],

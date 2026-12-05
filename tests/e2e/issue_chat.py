@@ -31,7 +31,7 @@ def free_port():
         return f"127.0.0.1:{reservation.getsockname()[1]}"
 
 
-def prepare(root, inspect, readme="Fixture quickstart repository.\n"):
+def prepare_repository(root, readme="Fixture quickstart repository.\n"):
     source = root / "source"
     subprocess.run(["git", "init", "--quiet", "-b", "main", source], check=True)
     (source / "README.md").write_text(readme)
@@ -40,12 +40,16 @@ def prepare(root, inspect, readme="Fixture quickstart repository.\n"):
                     "-c", "user.email=fixture@example.invalid", "commit",
                     "--quiet", "-m", "fixture"], check=True)
     subprocess.run(["git", "clone", "--quiet", source, root / "example"], check=True)
+
+
+def prepare(root, inspect, readme="Fixture quickstart repository.\n"):
+    prepare_repository(root, readme)
     (root / "runner.json").write_text(json.dumps({
         "host_id": "demo-host", "runner_id": "demo-runner", "slot_limit": 1,
         "inspect": {"listen": inspect, "url": f"http://{inspect}"},
         "repos": [{"id": "example", "path": "example"}],
         "agents": [
-            {"id": "coordinator", "category": "issue-router", "revision": "one",
+            {"id": "coordinator", "category": "investigation", "capabilities": ["image_gen"], "revision": "one",
              "model": "fixture-coordinator"},
             {"id": "worker", "category": "implementation", "revision": "one",
              "model": "fixture-worker", "capabilities": ["image_gen"]},

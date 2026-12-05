@@ -90,7 +90,7 @@ def router(text):
     tool("tend_dispatch_issue", {
         "title": scenario,
         "objective": text,
-        "category": "issue-router" if scenario.startswith("coordinator") else "investigation",
+        "category": "implementation" if scenario.startswith("coordinator") else "investigation",
         "repo_ids": [],
     })
     return "已安排原 Issue 调查。"
@@ -102,20 +102,20 @@ def git(repo, *args):
 
 def investigate(items, request):
     cwd = Path.cwd()
-    assignment = work_assignment(items)
+    assignment = work_assignment(items, thread)
     task, issue = assignment["task_id"], assignment["issue_id"]
     scenario = assignment["work"]["title"]
     assert "Unused" not in json.dumps(items) and "Other Runner note" not in json.dumps(items)
     if resumed and scenario == "source-needed":
         assert assignment["owner_repo_guidance"] == {"example": "Fixture mount note"}
-        assert assignment["repo_guidance_version"] == (root / "guidance-version").read_text()
+        assert "resumed" in assignment
     else:
         assert "owner_repo_guidance" not in assignment and "Fixture mount note" not in json.dumps(items)
     records = root / f"{issue}.jsonl"
     assert assignment["work"]["repo_ids"] == [] and "parent_issue_id" not in assignment, assignment
     if scenario.startswith("coordinator"):
-        assert assignment["placement"]["agent"]["category"] == "issue-router"
-        assert cwd == root / "workspaces" / "tasks" / task
+        assert assignment["placement"]["agent"]["category"] == "implementation"
+        assert cwd == root / "workspaces" / "workspaces" / issue
     else:
         assert assignment["placement"]["agent"]["category"] == "investigation"
         assert cwd == root / "workspaces" / "workspaces" / issue
@@ -130,7 +130,7 @@ def investigate(items, request):
         raise AssertionError("checkout unexpectedly returned before the Runner was killed")
     if scenario in {"coordinator", "coordinator-guide", "foreign-worktree", "failed-checkout"}:
         if scenario.startswith("coordinator"):
-            assert not (cwd / "repos").exists()
+            assert not list((cwd / "repos").iterdir())
             guide = cwd / "AGENTS.md"
             if scenario == "coordinator-guide":
                 guide.write_text("# Existing coordinator instructions\n\nKeep these notes.\n")
@@ -251,12 +251,7 @@ for request in iter(read, None):
         assert ("tend_mount_repo" in tools) != is_router
         if not is_router:
             instructions = params["developerInstructions"]
-            if params["model"] == "fixture-coordinator":
-                assert "the materials for your current investigation already suffice" in instructions
-                assert "Do not create a child just to read source" in instructions
-            else:
-                assert "skip mounting if the supplied evidence is sufficient" in instructions
-                assert "without creating a child just to read source" in instructions
+            assert "tend_mount_repo" in instructions and "Execute directly" in instructions
             assert Path(params["cwd"]) == Path.cwd()
         respond(request, {"thread": {"id": thread}})
     elif method == "thread/resume":

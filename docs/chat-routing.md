@@ -97,7 +97,7 @@ Router 空闲时按这个顺序选取已到达的输入。一轮可处理多条�
 | 用户的输入 | 建议行为 |
 | --- | --- |
 | 询问已有进展，或提出可以用当前事实回答的问题 | Router 可以直接回答，带上所依据的状态或结果。 |
-| 发起需要调查、操作或产出的新工作 | Router 建立或复用顶层 Issue。一人可交付时由 Work Agent 直接领取，独立交付需协调时由 Issue Agent 委派。 |
+| 发起需要调查、操作或产出的新工作 | Router 建立或复用顶层 Issue。Work Agent 直接领取并按需委派独立交付。 |
 | 要求先调查、出方案或设计稿给用户评审 | Router 立即派发顶层 `investigation` Issue，若已有对应 Issue 则转达给原 Owner。无需仓库也走此路径。Owner 用正式文件和报告交付，通过报告绑定的 Attention 等评审，不开始实施。 |
 | 要求拿到可取回的文件原件 | Router 派发或复用 Issue，由满足能力要求的 Owner 制作或取回，并用 `tend_submit_artifact` 和 `tend_report_result` 回交。只有确需原生生图时才要求 `image_gen`，文件格式本身不决定能力要求。缺少合格配置时向原 Chat 说明拒绝原因；有配置但离线或满槽时返回排队回执。普通讨论和不要求原件的正文仍可直接回答。 |
 | 在主 Chat 回复已关联 Issue 的消息 | Router 接收原话和关联，依据内容答复或沿原 Issue 转达。 |
@@ -117,7 +117,7 @@ Router 空闲时按这个顺序选取已到达的输入。一轮可处理多条�
 
 主 Chat Router 可在全局看板查找 Issue，按 UUID、`#N` 或 `N` 读取详情、转达用户原话及管理已有 Issue。从看板、CLI 或飞书直接创建的 Issue 仍在原 Issue 接收交付。归档 Chat 的 Router 只读写本 Chat 来源的 Issue。Server 在入口解析到原 UUID，保存原消息及 Issue 关联。 [管理工具](agent-tools.md#调用接口)
 
-例如，用户说“调查 A 的崩溃，再整理 B 的发布说明”，Router 可以分别派给两个顶层 Issue。用户在主 Chat 引用 A 的结果补一句“顺便补上这个测试”，Router 带着原话和引用转给 A 的 Issue Agent。用户进入 A 的 Issue Chat 写同一句补充时，可以直接交给 A 的 Owner。
+例如，用户说“调查 A 的崩溃，再整理 B 的发布说明”，Router 可以分别派给两个顶层 Issue。用户在主 Chat 引用 A 的结果补一句“顺便补上这个测试”，Router 带着原话和引用转给 A 的 Issue Owner。用户进入 A 的 Issue Chat 写同一句补充时，可以直接交给 A 的 Owner。
 
 归属未定的待投递 PR / CI 事实进入 Router 的输入队列。Router 可以根据原事实和已有工作确定 Issue 关联，并决定后续行动。 [PR 和 CI 事实的采集与投递](design.md#pr-和-ci-事实的采集与投递)
 
@@ -172,7 +172,7 @@ Telegram Bot 与 Forum 分别验证。仍是成员且能发文字的受限部署
 
 ## 结果怎样回来
 
-Work Agent 将交付、证据和剩余事项保存在来源子 Issue。业务状态改变、Agent 的显式留言及新交付沿委派关系从各级上级的持久队列送达，直到顶层 Issue Agent。普通子项事实立即可读，但父 Task 的调度以首条普通事实后的固定五分钟窗口合并。直接用户输入、Attention、控制和明确阻塞及时处理，并在同一目标先释放此前已受理的窗口，不另行开启 Run。绑定的 Tend 审阅结论按本轮请求直接进入原作者 Task。作者显式请求复审时，候选和结果留在原 Review Issue、Task，不另开对话或改责任链。审阅不能代替原 Chat 的用户确认。各顶层 Owner 对照原承诺，将结果和自己的或子项的交付引用分别上报给 Router。直接 Owner 提交的文件可以和报告在同一回合受理，Router 等原件首次可用后才发布该报告。Server 持久入队并保留来源 Issue 和原话题。 [父子 Issue 的等待与唤醒](task-lifecycle.md#父子-issue-的等待与唤醒)
+Work Agent 将交付、证据和剩余事项保存在来源子 Issue。业务状态改变、Agent 的显式留言及新交付沿委派关系从各级上级的持久队列送达，直到顶层 Issue Owner。普通子项事实立即可读，但父 Task 的调度以首条普通事实后的固定五分钟窗口合并。直接用户输入、Attention、控制和明确阻塞及时处理，并在同一目标先释放此前已受理的窗口，不另行开启 Run。绑定的 Tend 审阅结论按本轮请求直接进入原作者 Task。作者显式请求复审时，候选和结果留在原 Review Issue、Task，不另开对话或改责任链。审阅不能代替原 Chat 的用户确认。各顶层 Owner 对照原承诺，将结果和自己的或子项的交付引用分别上报给 Router。直接 Owner 提交的文件可以和报告在同一回合受理，Router 等原件首次可用后才发布该报告。Server 持久入队并保留来源 Issue 和原话题。 [父子 Issue 的等待与唤醒](task-lifecycle.md#父子-issue-的等待与唤醒)
 
 合入请求的交付以仓库既有合入门禁、定向验证和核对远端 main SHA 为终点。仅当用户明确要求时继续等 CI 绿、出包或部署。需要观察时由一位责任人观察并沿责任链共享对应 SHA 与结果，等待已有子项输入时结束当前回合。
 
@@ -212,13 +212,13 @@ Agent 用原生终答完成普通讨论，按本回合实际消费的留言关�
 
 ## 逐级上报与用户决策
 
-各级 Agent 在自己的责任范围内处理能决定的事项。需要上级判断时，沿委派关系向直接上级上报原问题、已知事实和受影响的工作，保留原 Issue 与证据引用。Issue Agent 在权限内可用 `tend_answer_child_attention` 回答原子 Attention。确需用户决定时，用 `tend_escalate_attention` 传原 `attention_id`，保持原问题未答，不代答也不创建替代问题。只有 Issue Agent 自己的新问题才用 `tend_request_attention`。
+各级 Agent 在自己的责任范围内处理能决定的事项。需要上级判断时，沿委派关系向直接上级上报原问题、已知事实和受影响的工作，保留原 Issue 与证据引用。Issue Owner 在权限内可用 `tend_answer_child_attention` 回答原子 Attention。确需用户决定时，用 `tend_escalate_attention` 传原 `attention_id`，保持原问题未答，不代答也不创建替代问题。只有 Issue Owner 自己的新问题才用 `tend_request_attention`。
 
 用户最新原话和明确交付终点定义当前授权与停点。用户把某阶段指定为交付终点时，Owner 在现有授权内推进到该阶段，不因平台含糊的 approval 字样、后续阶段审批或已被最新原话更新的旧派单评审要求重复提问。遇到审批或类似提示，先核实当前步骤实际生效的门槛、责任方和是否可等待；GitHub PR/CI 条件用已支持的 Tend wait，其他平台使用其已授权等待或只读观察，无法等待时保持真实未决状态。只有当前步骤确需用户本人决定、执行或扩大授权时才开人工 Attention，并写明具体动作、处理人和证据。核实门槛不以先尝试危险或越权操作为前提。
 
 最新用户原话已在当前 Issue 范围内授权普通提交时，Owner 直接完成该提交并用 `tend_withdraw_attention` 收掉已过时的普通 Attention；不等待重复的具体命令，也不把普通 Attention 当成必须按结构化方式批准的提案。被排除的环节及另有证据表明必须由本人执行或批准的门槛继续保留。
 
-顶层 Issue Agent 将需要用户决定的事项提交给 Router，Server 持久记录原话题、责任 Agent、问题、已有证据以及已知的选项和影响。Router 用原 Attention ID 在原 Chat 提问，结合任务优先级、时限和延迟答复的影响安排提醒。用户答复由 Router 沿原决策项送回责任 Agent。Work Agent 只有在输入直接证明用户亲答时才归因给用户，否则只陈述决定。依赖答案的动作等待，其余可做的工作照常推进。
+顶层 Issue Owner 将需要用户决定的事项提交给 Router，Server 持久记录原话题、责任 Agent、问题、已有证据以及已知的选项和影响。Router 用原 Attention ID 在原 Chat 提问，结合任务优先级、时限和延迟答复的影响安排提醒。用户答复由 Router 沿原决策项送回责任 Agent。Work Agent 只有在输入直接证明用户亲答时才归因给用户，否则只陈述决定。依赖答案的动作等待，其余可做的工作照常推进。
 
 新派发缺少配置时，Router 根据同步返回的原因修正自行选择的条件，或向用户说明仍缺少的必要条件。相关问题沿原任务和原 Chat 关联。 [无候选时的处理讨论](agent-selection.md#无候选时的反馈与改选)
 

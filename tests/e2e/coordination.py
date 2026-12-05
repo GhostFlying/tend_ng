@@ -45,7 +45,7 @@ def main():
             "host_id": "coordination-host", "runner_id": "coordination-runner", "slot_limit": 1,
             "repos": [{"id": "example", "path": "example", "default_branch": "main"}],
             "agents": [
-                {"id": "coordinator", "category": "issue-router", "revision": "coordination-1",
+                {"id": "coordinator", "category": "investigation", "capabilities": ["image_gen"], "revision": "coordination-1",
                  "model": "fixture-coordinator", "reasoning_effort": "low"},
                 {"id": "worker", "category": "implementation", "revision": "worker-1",
                  "model": "fixture-worker", "capabilities": ["image_gen"]},
@@ -77,6 +77,7 @@ def main():
             runner = start_runner(address, stderr)
             try:
                 with server(args.server, root, env, listen=address):
+                    wait_for(lambda: cli("runner", "list"), bool)
                     cli("chat", "send", "main", "Dispatch from Chat.")
                     messages = wait_for(lambda: cli("chat", "read", "main")["messages"],
                                         lambda rows: rows and rows[0]["router_state"] == "completed")

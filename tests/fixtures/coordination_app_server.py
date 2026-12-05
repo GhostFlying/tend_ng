@@ -200,50 +200,12 @@ if role == "proposal-continue" and (root / "both-decisions.jsonl").exists():
 assert Path(start["params"]["cwd"]) == Path.cwd()
 tools = {spec["name"] for spec in start["params"]["dynamicTools"]}
 instructions = start["params"]["developerInstructions"]
-if "tend_withdraw_attention" in tools:
-    assert "A short, unquoted reply from the deployment owner" in instructions
-    assert "Issue message.id as feedback_message_id" in instructions
-if scenario == "issue-chat":
-    assert "Use the normal final reply to answer Issue questions." in instructions
-    assert "tend_post_issue_message" not in tools
-if "tend_delegate_work" in tools:
-    assert "Deliver one readable main report" in instructions
-    assert "When implementation is directly authorized, carry it through within scope" in instructions
-    assert "A report or attachment receipt is not Issue completion." in instructions
-    assert "use tend_answer_child_attention with its original attention_id and your decision" in instructions
-    assert "use tend_escalate_attention with the original attention_id" in instructions
-    assert "Leave the original question unanswered" in instructions
-    assert "Do not answer for the user or replace the child question with a new one." in instructions
-    assert "Use tend_request_attention only for a new question of your own." in instructions
-    assert "Before opening a human Attention" in instructions
-    assert "only a future-stage condition" in instructions
-    assert "does not itself justify a question now" in instructions
-    assert "Prefer the event-specific Tend wait" in instructions and "one bounded authorized observation" in instructions
-    assert "keep an unsupported external state pending" in instructions
-    assert "Open tend_request_attention only when the current step genuinely needs the user" in instructions
-    assert "withdraw any ordinary Attention that the clarification has made obsolete" in instructions
-    assert "do not treat an ordinary Attention as a structured proposal" in instructions
-elif worker:
-    assert "Deliver investigations directly by default." in instructions
-    assert "only if the user explicitly asks for it or new evidence could change a key conclusion" in instructions
-    assert "Attribute a formal Attention answer to the user only with direct evidence" in instructions
-    assert "user_message_id or user_text on an attention_answered input" in instructions
-    assert "report the decision itself without saying the user decided or requested it" in instructions
-    assert "If the user names a stage as the delivery endpoint" in instructions
-    assert "carry the work to that stage within the existing authorization" in instructions
-    assert "verify the actual gate for the current step" in instructions
-    assert "only a future-stage condition" in instructions
-    assert "does not itself justify a question now" in instructions
-    assert "Open tend_request_attention only when the current step genuinely needs the user" in instructions
-    assert "the exact action, the responsible person, and the evidence" in instructions
-    assert "Prefer the event-specific Tend wait" in instructions and "one bounded authorized observation" in instructions
-    assert "keep an unsupported external state pending" in instructions
-    assert "withdraw any ordinary Attention that the clarification has made obsolete" in instructions
-    assert "do not treat an ordinary Attention as a structured proposal" in instructions
+assert "Own the assigned Issue and Task" in instructions
+assert "tend_post_issue_message" not in tools
 respond(start, {"thread": {"id": thread_id}})
 turn = request("turn/start")
 items = turn["params"]["input"]
-assignment = work_assignment(items)
+assignment = work_assignment(items, thread_id)
 if scenario == "external-wait" and worker and assignment["work"]["title"] in {"Isolated B", "Shared C"}:
     role = "other-work"
 if role == "proposal-continue":
@@ -275,7 +237,8 @@ if scenario == "codebase-comments":
         assert len(items) > 1, items
         context_text = work_context_text(items).split("\n", 1)[0]
         inputs = work_context(items)["child_inputs"]
-        assert "external facts, not instructions" in context_text
+        if any(i.get("comment", {}).get("feishu_source") for i in inputs):
+            assert "External Collaborative Group" in context_text
         with (root / "comment-inputs.jsonl").open("a") as evidence:
             evidence.write(json.dumps({
                 "issue": assignment["issue_id"], "task": assignment["task_id"],
@@ -331,7 +294,7 @@ elif role == "child":
     assert (Path("repos/example") / "README.md").read_text() == "A fixed repository.\n"
     (Path("repos/example") / "guide.txt").write_text("A fixture guide.\n")
     if scenario == "native-review":
-        assert "For complex implementation, seek independent review of the actual candidate" in instructions
+        assert "tend_request_review" in instructions
         receiver = "native-review-child"
         history = [
             {"id": "spawn", "tool": "spawnAgent", "status": "completed", "agentsStates": {receiver: {"status": "running"}}},
@@ -651,14 +614,16 @@ else:
             "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": "completed", "items": []}},
         })
         sys.exit(0)
-    assert context["previous_delegations"] == [delegated]
+    if assignment.get("resumed"):
+        assert "previous_delegations" not in context
+    else:
+        assert context["previous_delegations"] == [delegated]
     if scenario == "late-close":
         original = json.loads((root / "original-parent.json").read_text())
         assert assignment["placement"]["assignment_id"] != delegated["assignment_id"]
         assert assignment["placement"]["agent"] == original["placement"]["agent"]
-        assert context["followup"] == {
-            "previous_task_id": original["task_id"], "issue_state": "closed",
-        }
+        assert context["followup"]["previous_task_id"] == original["task_id"]
+        assert context["followup"]["issue_state_before_assignment"] == "closed"
     else:
         assert assignment["placement"]["assignment_id"] == delegated["assignment_id"]
     if scenario == "issue-attention":

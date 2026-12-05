@@ -51,7 +51,7 @@ In a second shell, create `.local/runner/config.json`. Replace the example repos
     { "id": "example", "path": "/path/to/local/clone", "default_branch": "main" }
   ],
   "agents": [
-    { "id": "coordinator", "category": "issue-router", "revision": "1", "reasoning_effort": "low" },
+    { "id": "investigator", "category": "investigation", "revision": "1", "reasoning_effort": "low" },
     { "id": "implementation", "category": "implementation", "revision": "1" },
     { "id": "economy", "category": "implementation-economy", "revision": "1", "reasoning_effort": "low" },
     { "id": "investigator", "category": "investigation", "revision": "1" },
@@ -84,8 +84,8 @@ Set a dedicated `CODEX_HOME` for the default Runner. To run selected Agents with
   },
   "agents": [
     {
-      "id": "coordinator",
-      "category": "issue-router",
+      "id": "investigator",
+      "category": "investigation",
       "revision": "1",
       "model": "deepseek-v4.1-flash",
       "reasoning_effort": "max",

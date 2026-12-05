@@ -24,7 +24,7 @@ LARGE_GATE = GATE + "\n" + "原始覆盖记录。" * 4200
 
 def router():
     if app.text == INITIAL:
-        draft = {"title": TITLE, "objective": INITIAL, "repo_ids": ["example"]}
+        draft = {"category": "investigation", "title": TITLE, "objective": INITIAL, "repo_ids": ["example"]}
         if (app.root / "direct").exists():
             draft["category"] = "implementation"
         app.save("dispatch.json", app.call("tend_dispatch_issue", draft))
@@ -107,7 +107,7 @@ def worker():
         app.save("held-legacy-run.json", params["clientUserMessageId"])
         app.wait("submit-legacy-run")
     app.reply(req, {"turn": {"id": app.turn, "status": "inProgress", "items": []}})
-    assignment = work_assignment(params["input"])
+    assignment = work_assignment(params["input"], app.thread)
     title = assignment["work"]["title"]
     if title == CHILD:
         app.wait("emit-child-evidence")

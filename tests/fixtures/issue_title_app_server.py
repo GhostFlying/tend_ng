@@ -93,7 +93,7 @@ def serve_router():
         save("router-rename.json", change)
     elif text == ROOT:
         receipt = call("tend_dispatch_issue", {
-            "title": ROOT_ORIGINAL, "objective": ROOT, "repo_ids": ["example"],
+            "category": "investigation", "title": ROOT_ORIGINAL, "objective": ROOT, "repo_ids": ["example"],
         })
         save("root-dispatch.json", receipt)
         call(RENAME, {"title": "Missing Issue target"}, success=False)
@@ -224,7 +224,7 @@ def run_turn(router):
         send(method="item/started", params={"threadId": thread, "turnId": turn, "item": incoming})
         serve_router()
     else:
-        serve_worker(work_assignment(params["input"]))
+        serve_worker(work_assignment(params["input"], thread))
     send(method="turn/completed", params={"threadId": thread, "turn": {
         "id": turn, "status": "completed",
         "items": [{"type": "userMessage", "clientId": params["clientUserMessageId"]}],
