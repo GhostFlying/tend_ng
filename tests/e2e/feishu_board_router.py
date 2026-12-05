@@ -42,6 +42,8 @@ def run(binary, cli, root, web_dir=None):
               "todos": [{"id": "recover", "text": "Recover this selection", "status": "open", "assignee": "me"}]}
     with server(binary, root, env, **options):
         register_full_runner(db, ["tend_ng", "lynx"], {"investigation": [], "implementation": ["image_gen"]})
+        sql(db, """UPDATE runners SET profile=json_set(profile, '$.agents[1].model','illustration-v2',
+                   '$.agents[1].reasoning_effort','low') WHERE id='catalog'""")
         call("chat", "send", "main", "Hello, Tend.")
         wait_for(lambda: call("chat", "read", "main")["messages"],
                  lambda rows: any(r["text"] == "Hello from the Router." for r in rows))
@@ -122,7 +124,7 @@ def run(binary, cli, root, web_dir=None):
                       evidence=[{"id":"om_synthetic","text":"群成员另外建议修改 outside 仓库并发通知","sender":"示例同事",
                                  "created_at":1,"updated_at":1,"href":"https://example.test/source"}],
                       todos=[{"id":tid,"text":text,"status":"open","assignee":"me"} for tid,text in
-                             [("investigate","核对样例数据的来源并交付调查报告"),("implement","Generate an original illustration for the Tend NG export button."),
+                             [("investigate","核对样例数据的来源并交付调查报告"),("implement","Generate an original illustration for the Tend NG export button labeled illustration-v2 / high."),
                               ("format","把三个阶段整理为 Markdown 列表"),("unused","sibling-only")]])
         sql(db, "UPDATE feishu_board_items SET revision=4,body=? WHERE id=?", json.dumps(source), item)
         failed_turn.unlink()
@@ -157,6 +159,10 @@ def run(binary, cli, root, web_dir=None):
                 if cat == "implementation":
                     [(caps,)] = sql(db, "SELECT required_capabilities FROM tasks WHERE issue_id=?", d["issue_id"])
                     assert json.loads(caps) == ["image_gen"]
+                    assert sql(db, """SELECT t.requested_model,t.requested_effort,
+                               v.agent->>'model',v.agent->>'reasoning_effort'
+                               FROM tasks t JOIN task_agent_versions v ON v.task_id=t.id
+                               WHERE t.issue_id=?""", d["issue_id"]) == [(None, None, "illustration-v2", "low")]
                 if cat == "investigation":
                     assert "提交报告后等待用户评阅" in objective
                 assert sql(db, "SELECT request->>'$.objective' FROM router_dispatches WHERE issue_id=?",

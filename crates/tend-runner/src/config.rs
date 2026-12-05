@@ -192,6 +192,7 @@ impl Config {
             cq_watches: true,
             timer_waits: true,
             dynamic_categories: true,
+            task_model_requirements: true,
             terminal_usage: true,
             repo_guidance: true,
         }
@@ -214,6 +215,15 @@ impl Config {
             || !profile.supports_category(category, top_level)
         {
             return rejected("the assigned Agent role is not supported".to_owned());
+        }
+        if !assignment.work.requirements.matches(agent)
+            || (!assignment.work.requirements.needs_native_default(agent)
+                && assignment.placement.reasoning_effort
+                    != assignment.work.requirements.reasoning_effort)
+        {
+            return rejected(
+                "the frozen Agent does not satisfy the Task model or reasoning effort".to_owned(),
+            );
         }
         if !profile.agents.contains(agent)
             || !assignment
@@ -283,7 +293,6 @@ impl Inventory {
 pub struct InventoryRefresh {
     path: PathBuf,
     root: PathBuf,
-    read: Option<Vec<u8>>,
     last_error: Option<String>,
 }
 
@@ -299,23 +308,17 @@ impl InventoryRefresh {
         Ok(Self {
             path,
             root,
-            read: None,
             last_error: None,
         })
     }
 
     pub fn poll(&mut self, config: &Config) {
         let error = match std::fs::read(&self.path) {
-            Ok(bytes) if self.read.as_ref() == Some(&bytes) => return,
             Ok(bytes) => {
                 let result = config.refresh_inventory(&bytes, &self.root);
-                self.read = Some(bytes);
                 result.err().map(|error| format!("{error:#}"))
             }
-            Err(error) => {
-                self.read = None;
-                Some(error.to_string())
-            }
+            Err(error) => Some(error.to_string()),
         };
         if error != self.last_error {
             if let Some(error) = &error {

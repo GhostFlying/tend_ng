@@ -183,7 +183,13 @@ def exercise(args, root):
             hot_settings = settings("hot", agent("hot-first", "hot-work", model="fixture-first"),
                                     agent("hot-reviewer", "hot-review"),
                                     agent("hot-coord", "hot-coordinator"), owner_agent("new"))
-            hot_settings["app_servers"] = owner_launcher("new")
+            hot_settings["agents"] += [
+                agent("codex", "implementation", model="shared"),
+                agent("ark", "implementation", model="ark-only", app_server="ark", reasoning_effort="low"),
+            ]
+            hot_settings["app_servers"] = {**owner_launcher("new"), "ark": {
+                "program": sys.executable, "args": [str(FIXTURE), str(root), "ark"],
+                "codex_home": str(root / "ark-home")}}
             write(hot_config, hot_settings)
             wait_for(lambda: profile("hot"), lambda row: row["agents"][0]["id"] == "hot-first")
             delayed = read("work-delayed-owner")
@@ -196,6 +202,11 @@ def exercise(args, root):
                 delegated["pid"], delegated["thread"], delegated["turn"])
             assert [item["id"] for item in delegated["candidates"]["candidates"]] == ["hot-first"]
             assert delegated["child"]["admission"]["agent"] == delegated["candidates"]["candidates"][0]
+            assert [a["id"] for a in delegated["ark_candidates"]["candidates"]] == ["ark"]
+            ark_child = read("work-ark-child")
+            assert ark_child["effective"] == ["ark-only", "deep"]
+            assert ark_child["assignment"]["task_id"] == delegated["ark_child"]["action"]["task_id"]
+            assert ark_child["assignment"]["placement"]["agent"]["reasoning_effort"] == "low"
             child = read("work-hot-child")["assignment"]
             reviewer = read("work-child-review")["assignment"]
             for assignment, receipt, role in ((child, delegated["child"], "work"),
@@ -282,6 +293,63 @@ def exercise(args, root):
             assert current["id"] == original["id"] and current["revision"] != original["revision"]
             assert current["model"] == fresh["launcher"]["model"] == "fixture-new"
             assert current["reasoning_effort"] == fresh["launcher"]["effort"] == "high"
+            hot_settings["agents"][-1]["model"] = "shared"
+            write(hot_config, hot_settings)
+            wait_for(lambda: profile("hot"), lambda p: p["agents"][-1]["model"] == "shared")
+
+            def matches(**filters):
+                response = cli("agent", "candidates", "implementation", json.dumps(filters))
+                if not response["candidates"]:
+                    assert response["reason"]
+                return [item["agent"]["id"] for item in response["candidates"]]
+
+            assert matches() == matches(model="shared") == ["codex", "ark"]
+            assert matches(reasoning_effort="deep") == ["ark"]
+            assert matches(model="provider-only") == matches(model="shared", reasoning_effort="unsupported") == []
+            assert matches(agent_id="codex", reasoning_effort="deep") == []
+            assert matches(agent_id="ark", model="shared", reasoning_effort="deep") == ["ark"]
+            default_issue = send("model-default")["dispatch"]["issue_id"]
+            default = read("default-wait")
+            assert default["assignment"]["placement"]["agent"]["id"] == "codex"
+            assert default["effective"] == ["shared", "low"]
+            default_view = wait_for(lambda: cli("issue", "read", default_issue), lambda r: r["status"] == "waiting")
+            assert default_view["placement"]["reasoning_effort"] == "low"
+            assert default_view["placement"]["agent"]["reasoning_effort"] is None
+            (root / "changed-default").touch()
+            default_attention = default["attention"]["operation_id"]
+            wait_for(lambda: sql("server", "SELECT question_seq FROM attentions WHERE id=?", default_attention),
+                     lambda rows: rows and rows[0][0] is not None)
+            cli("issue", "answer", default_issue, default_attention, "Resume")
+            resumed_default = read("default-resumed")
+            assert resumed_default["assignment"]["task_id"] == default_view["task_id"]
+            assert resumed_default["effective"] == ["shared", "low"]
+            routed = send("model-root")
+            assert [item["agent"]["id"] for item in routed["candidates"]["candidates"]] == ["ark"]
+            assert read("work-model-root")["effective"] == ["shared", "deep"]
+            saved = send("record-model")["record"]["issue_id"]
+            start = ("issue", "start", saved, "explicit-start", "--model", "shared", "--reasoning-effort", "medium")
+            assert cli(*start) == cli(*start)
+            assert read("work-record-model")["effective"] == ["shared", "medium"]
+            create = ("issue", "create", "direct-model", "direct-model-op", "--category", "implementation",
+                      "--model", "shared", "--reasoning-effort", "deep")
+            direct = cli(*create)
+            assert cli(*create) == direct
+            actual = read("work-direct-model")
+            assert actual["effective"] == ["shared", "deep"]
+            assert actual["assignment"]["task_id"] == direct["task_id"]
+            assert actual["assignment"]["placement"]["agent"]["id"] == "ark"
+            recorded = cli("issue", "create", "direct-unavailable", "direct-record-op", "--backlog",
+                           "--category", "implementation", "--model", "provider-only")
+            assert recorded["recorded"] and not recorded.get("task_id")
+            rejected = subprocess.run([args.cli, "issue", "create", "unavailable", "reject-model-op",
+                                       "--category", "implementation", "--model", "provider-only"],
+                                      env={**env, "TEND_URL": f"http://{address}"}, capture_output=True, text=True)
+            assert rejected.returncode and "provider-only" in rejected.stderr, rejected
+            assert sql("server", "SELECT count(*) FROM direct_issue_admissions WHERE operation_id='reject-model-op'") == [(0,)]
+            rejected = subprocess.run([args.cli, "issue", "start", recorded["issue_id"], "direct-start"],
+                                      env={**env, "TEND_URL": f"http://{address}"}, capture_output=True, text=True)
+            assert rejected.returncode and "provider-only" in rejected.stderr, rejected
+            assert sql("server", "SELECT count(*) FROM tasks WHERE issue_id=?", recorded["issue_id"]) == [(0,)]
             scope = send("scope")
             assert "Server" in scope["local"] and "does not allow top-level" in scope["review"]
             send("coordinator")
@@ -311,11 +379,53 @@ def exercise(args, root):
                 process.wait(timeout=5)
 
 
+def legacy_server(args, root):
+    env = {**os.environ, "TEND_TOKEN": "legacy-server-fixture", "CODEX_HOME": str(root / "router-home")}
+    settings = root / "runner.json"
+    settings.write_text(json.dumps({"runner_id": "mixed", "host_id": "mixed-host", "repos": [],
+        "workspace_root": str(root / "workspace"), "slot_limit": 2,
+        "agents": [agent("named", "implementation", model="shared", reasoning_effort="low")]}))
+    with server(args.legacy_server, root, env, router_fixture=FIXTURE, legacy_server=True) as address:
+        env["TEND_URL"] = f"http://{address}"
+        def cli(*words, check=True):
+            return subprocess.run([args.cli, *words], env=env, capture_output=True, check=check, timeout=8)
+
+        def output(name):
+            file = root / f"{name}.json"
+            wait_for(file.exists, bool)
+            return json.loads(file.read_text())
+
+        runner = subprocess.Popen([args.runner, "--config", settings, "--db", root / "runner.sqlite",
+            "--app-server", sys.executable, FIXTURE, root], env={**env, "CODEX_HOME": str(root / "runner-home")})
+        try:
+            wait_for(lambda: json.loads(cli("agent", "candidates", "implementation").stdout)["candidates"], bool)
+            cli("chat", "send", "main", "category fixture legacy-parent")
+            parent = output("work-legacy-parent")
+            child = output("work-legacy-child")
+            assert child["assignment"]["task_id"] == parent["child"]["action"]["task_id"]
+            assert child["effective"] == parent["effective"] == ["shared", "low"]
+            cli("chat", "send", "main", "category fixture record-model")
+            saved = output("route-record-model")["record"]["issue_id"]
+            assert cli("issue", "start", saved, "--model", "shared", check=False).returncode
+            assert cli("agent", "candidates", "implementation", '{"model":"missing"}', check=False).returncode
+            assert cli("issue", "create", "direct-model", "must-not-create", "--model", "shared", check=False).returncode
+            with closing(sqlite3.connect(root / "server.sqlite")) as db:
+                assert db.execute("SELECT count(*) FROM tasks WHERE issue_id=?", (saved,)).fetchone() == (0,)
+        finally:
+            runner.terminate()
+            runner.wait(timeout=5)
+    print("PASS new Runner with N-1 Server: original launcher claim and child receipt; constrained CLI rejected before Task creation")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("server", "cli", "runner", "--legacy-runner"):
+    for name in ("server", "cli", "runner", "--legacy-runner", "--legacy-server"):
         parser.add_argument(name, type=lambda path: Path(path).resolve())
     args = parser.parse_args()
+    if args.legacy_server:
+        with tempfile.TemporaryDirectory(prefix="tend-model-legacy-") as temporary:
+            legacy_server(args, Path(temporary))
+        return
     with tempfile.TemporaryDirectory(prefix="tend-hot-categories-") as temporary:
         exercise(args, Path(temporary))
     print("PASS hot category/Agent updates, delayed claim and resumed Task keep original launcher, "

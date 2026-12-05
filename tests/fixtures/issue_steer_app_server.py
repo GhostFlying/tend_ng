@@ -43,6 +43,12 @@ def history(frame):
 respond(read(), {})
 assert read()["method"] == "initialized"
 start = read()
+if start["method"] == "model/list":
+    respond(start, {"data": [], "nextCursor": None})
+    sys.exit(0)
+if mode == "stop-fence":
+    (root / "unexpected-native-request").write_text(json.dumps(start))
+    sys.exit(1)
 if start["method"] == "thread/turns/list":
     history(start)
     sys.exit(0)

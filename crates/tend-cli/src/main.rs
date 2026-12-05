@@ -11,7 +11,7 @@ use protocol::{
 };
 use std::{env, io, time::Duration};
 
-const USAGE: &str = "Usage:\n  tend chat send <chat-id> <text> [operation-id] [--reply-to <message-id>] [--attachment <upload-id>]...\n  tend chat upload main <file> [upload-operation-id]\n  tend chat read <chat-id> [before]\n  tend chat channels main [delivery-id retry|received <provider-message-id>...]\n  tend chat list --archived\n  tend maintenance-suggestions --help\n  tend feishu-suggestions --help\n  tend attention list <chat-id>\n  tend attention read <chat-id> <attention-id>\n  tend attention approve <chat-id> <attention-id> <version> [--from-issue]\n  tend notification list <chat-id> [before]\n  tend issue create <prompt> [operation-id] [--title <title>] [--category <category>] [--repo <repo-id>]... [--backlog] [--feishu-group] [--telegram-topic]\n  tend issue list\n  tend issue list --scope=all|--scope=roots [board-cursor]\n  tend issue list <chat-id> [board-cursor]\n  tend schedule list\n  tend issue schedules <issue-id|#number>\n  tend issue schedule-history <issue-id|#number> <schedule-id> [before]\n  tend issue read <issue-id|#number>\n  tend issue feishu-group <issue-id|#number> [create|bind <oc_chat_id>|stop] [operation-id]\n  tend issue telegram-topic <issue-id|#number> [create|stop] [operation-id]\n  tend issue rename <issue-id|#number> <title> [operation-id]\n  tend issue title-history <issue-id|#number> [before]\n  tend report backfill <old-report-id> <new-report-id> [operation-id] [--old-message <message-id>] [--new-message <message-id>]\n  tend issue start <issue-id|#number> [operation-id]\n  tend issue backlog <issue-id|#number> [operation-id]\n  tend issue answer <issue-id|#number> <attention-id> <text> [operation-id]\n  tend issue attention-replies <issue-id|#number> [before]\n  tend issue reviews <issue-id|#number>\n  tend issue token-usage <issue-id|#number>\n  tend token-usage --help\n  tend issue cancel <issue-id|#number> <reason> [operation-id]\n  tend issue reopen <issue-id|#number> <reason> [operation-id]\n  tend pr link <issue-id|#number> <url> [operation-id]\n  tend pr list <issue-id|#number>\n  tend pr watches <issue-id|#number>\n  tend pr require <message-id> <condition-json> [operation-id]\n  tend pr find <issue-id|#number> <task-id> [operation-id]\n  tend pr discoveries <issue-id|#number> [operation-id]\n  tend issue activity <issue-id|#number> [before]\n  tend issue messages <issue-id|#number> [before]\n  tend issue message <issue-id|#number> <text> [operation-id] [--reply-to <message-id>]\n  tend agent list\n  tend agent categories\n  tend agent implementation-usage --help\n  tend agent candidates <category> [requirements-json]\n  tend runner list\n  tend runner activity\n  tend runner replace <predecessor-id> <successor-id> [--predecessor-workspace-root <absolute-path>]\n  tend runner retire <runner-id>\n  tend runner retirement <runner-id>\n  tend server upgrade-check <target-protocol>\n  tend workspace reclaim <issue-id|#number> [operation-id]\n  tend workspace status <operation-id>\n  tend workspace preview <issue-id|#number>\n  tend workspace stats\n  tend task stop <task-id> [operation-id]\n  tend run steer <run-id> <text> [operation-id]\n  tend control read <operation-id>\n  tend control queue <operation-id>\n  tend run rollout <run-id>\n  tend artifact download <file-id>\n\nTEND_URL sets the Server address. TEND_TOKEN authenticates the request.";
+const USAGE: &str = "Usage:\n  tend chat send <chat-id> <text> [operation-id] [--reply-to <message-id>] [--attachment <upload-id>]...\n  tend chat upload main <file> [upload-operation-id]\n  tend chat read <chat-id> [before]\n  tend chat channels main [delivery-id retry|received <provider-message-id>...]\n  tend chat list --archived\n  tend maintenance-suggestions --help\n  tend feishu-suggestions --help\n  tend attention list <chat-id>\n  tend attention read <chat-id> <attention-id>\n  tend attention approve <chat-id> <attention-id> <version> [--from-issue]\n  tend notification list <chat-id> [before]\n  tend issue create <prompt> [operation-id] [--title <title>] [--category <category>] [--repo <repo-id>]... [--model MODEL] [--reasoning-effort EFFORT] [--backlog] [--feishu-group] [--telegram-topic]\n  tend issue list\n  tend issue list --scope=all|--scope=roots [board-cursor]\n  tend issue list <chat-id> [board-cursor]\n  tend schedule list\n  tend issue schedules <issue-id|#number>\n  tend issue schedule-history <issue-id|#number> <schedule-id> [before]\n  tend issue read <issue-id|#number>\n  tend issue feishu-group <issue-id|#number> [create|bind <oc_chat_id>|stop] [operation-id]\n  tend issue telegram-topic <issue-id|#number> [create|stop] [operation-id]\n  tend issue rename <issue-id|#number> <title> [operation-id]\n  tend issue title-history <issue-id|#number> [before]\n  tend report backfill <old-report-id> <new-report-id> [operation-id] [--old-message <message-id>] [--new-message <message-id>]\n  tend issue start <issue-id|#number> [operation-id] [--model MODEL] [--reasoning-effort EFFORT]\n  tend issue backlog <issue-id|#number> [operation-id]\n  tend issue answer <issue-id|#number> <attention-id> <text> [operation-id]\n  tend issue attention-replies <issue-id|#number> [before]\n  tend issue reviews <issue-id|#number>\n  tend issue token-usage <issue-id|#number>\n  tend token-usage --help\n  tend issue cancel <issue-id|#number> <reason> [operation-id]\n  tend issue reopen <issue-id|#number> <reason> [operation-id]\n  tend pr link <issue-id|#number> <url> [operation-id]\n  tend pr list <issue-id|#number>\n  tend pr watches <issue-id|#number>\n  tend pr require <message-id> <condition-json> [operation-id]\n  tend pr find <issue-id|#number> <task-id> [operation-id]\n  tend pr discoveries <issue-id|#number> [operation-id]\n  tend issue activity <issue-id|#number> [before]\n  tend issue messages <issue-id|#number> [before]\n  tend issue message <issue-id|#number> <text> [operation-id] [--reply-to <message-id>]\n  tend agent list\n  tend agent categories\n  tend agent implementation-usage --help\n  tend agent candidates <category> [requirements-json]\n  tend runner list\n  tend runner activity\n  tend runner replace <predecessor-id> <successor-id> [--predecessor-workspace-root <absolute-path>]\n  tend runner retire <runner-id>\n  tend runner retirement <runner-id>\n  tend server upgrade-check <target-protocol>\n  tend workspace reclaim <issue-id|#number> [operation-id]\n  tend workspace status <operation-id>\n  tend workspace preview <issue-id|#number>\n  tend workspace stats\n  tend task stop <task-id> [operation-id]\n  tend run steer <run-id> <text> [operation-id]\n  tend control read <operation-id>\n  tend control queue <operation-id>\n  tend run rollout <run-id>\n  tend artifact download <file-id>\n\nTEND_URL sets the Server address. TEND_TOKEN authenticates the request.";
 
 fn main() -> Result<()> {
     let mut args: Vec<_> = env::args().skip(1).collect();
@@ -460,6 +460,14 @@ fn main() -> Result<()> {
                 requirements.is_object(),
                 "requirements must be a JSON object"
             );
+            let path = if ["model", "reasoning_effort", "agent_id"]
+                .iter()
+                .any(|key| requirements.get(key).is_some())
+            {
+                format!("{path}/with-requirements")
+            } else {
+                path
+            };
             requirements["category"] = serde_json::json!(id);
             let mut response = send(&http, &path, &auth, &requirements)?.into_reader();
             io::copy(&mut response, &mut io::stdout().lock())?;
@@ -567,10 +575,43 @@ fn main() -> Result<()> {
                     .into_json()?;
             println!("{}", serde_json::to_string(&receipt)?);
         }
-        ("issue", "start" | "backlog", operation) if operation.len() <= 1 => {
-            let id = operation.first().cloned().unwrap_or_else(protocol::new_id);
+        ("issue", "start" | "backlog", options) => {
+            let mut operation = None;
+            let mut requirements = protocol::ModelRequirements::default();
+            let mut args = options.iter();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--model" if command == "start" && requirements.model.is_none() => {
+                        requirements.model =
+                            Some(args.next().context("--model requires a value")?.clone())
+                    }
+                    "--reasoning-effort"
+                        if command == "start" && requirements.reasoning_effort.is_none() =>
+                    {
+                        requirements.reasoning_effort = Some(
+                            args.next()
+                                .context("--reasoning-effort requires a value")?
+                                .clone(),
+                        )
+                    }
+                    id if !id.starts_with("--") && operation.is_none() => {
+                        operation = Some(id.to_owned())
+                    }
+                    _ => bail!("{USAGE}"),
+                }
+            }
+            ensure!(requirements.valid(), "invalid model or reasoning effort");
+            let id = operation.unwrap_or_else(protocol::new_id);
             ensure!(protocol::valid_id(&id), "invalid operation ID");
-            let body = serde_json::json!({"operation_id": id});
+            let path = if requirements.requested() {
+                format!("{path}-with-requirements")
+            } else {
+                path
+            };
+            let body = serde_json::to_value(protocol::IssueAdmission {
+                operation_id: Some(id.clone()),
+                requirements,
+            })?;
             let receipt: serde_json::Value = send(&http, &path, &auth, &body)
                 .with_context(|| format!("Issue admission operation {id}"))?
                 .into_json()?;
@@ -640,10 +681,23 @@ fn create_issue(prompt: &str, args: &[String]) -> Result<()> {
         repo_ids: Vec::new(),
         record_only: false,
         create_feishu_group: false,
+        requirements: Default::default(),
         create_telegram_topic: false,
     };
     while let Some(flag) = flags.next() {
         match flag.as_str() {
+            "--model" if request.requirements.model.is_none() => {
+                request.requirements.model =
+                    Some(flags.next().context("--model requires a value")?.clone());
+            }
+            "--reasoning-effort" if request.requirements.reasoning_effort.is_none() => {
+                request.requirements.reasoning_effort = Some(
+                    flags
+                        .next()
+                        .context("--reasoning-effort requires a value")?
+                        .clone(),
+                );
+            }
             "--backlog" if !request.record_only => request.record_only = true,
             "--telegram-topic" if !request.create_telegram_topic => {
                 request.create_telegram_topic = true
@@ -673,7 +727,7 @@ fn create_issue(prompt: &str, args: &[String]) -> Result<()> {
         &format!(
             "{}{}",
             base.trim_end_matches('/'),
-            protocol::CREATE_ISSUE_PATH
+            if request.requirements.requested() { protocol::CREATE_ISSUE_WITH_REQUIREMENTS_PATH } else { protocol::CREATE_ISSUE_PATH }
         ),
         &format!("Bearer {token}"),
         &serde_json::to_value(&request)?,

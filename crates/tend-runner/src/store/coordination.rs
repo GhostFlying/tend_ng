@@ -786,36 +786,35 @@ impl Store {
                 "Additional work must be delegated to a Work category"
             );
         }
-        let target = match &action {
-            WorkAction::Delegate { category, work, .. } => Some((category.as_str(), work)),
-            WorkAction::RequestReview {
-                rereview: false,
-                work,
-                ..
-            } => Some(("review", work)),
+        // Repository availability can require running git. Sample it before taking
+        // the SQLite writer, then select against this snapshot only after saving intent.
+        let admission_context = match &action {
+            WorkAction::Delegate { .. }
+            | WorkAction::RequestReview {
+                rereview: false, ..
+            } => {
+                let directory = self.capabilities()?;
+                let profile = config.registered_profile(0, &directory)?;
+                Some((
+                    self.saved_agent_categories()?,
+                    self.server_feature("task_model_requirements")?,
+                    profile,
+                    directory,
+                ))
+            }
             _ => None,
         };
-        let tx = rusqlite::Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
-        let admission = if let Some((id, work)) = target {
-            let catalogue = self.agent_categories()?;
-            let directory = self.capabilities()?;
-            let profile = config.registered_profile(0, &directory)?;
-            let agent = protocol::admit_child_agent(&profile, &catalogue, &directory, id, work)?;
-            self.saved_agent_categories()?
-                .map(|_| protocol::ChildTaskAdmission {
-                    agent: Some(agent.clone()),
-                })
-        } else {
-            None
-        };
-        let operation = WorkOperation {
-            admission,
+        let mut operation = WorkOperation {
+            admission: None,
             operation_id,
             assignment_id: run.assignment.placement.assignment_id.clone(),
             run_id: run.id.clone(),
             action,
         };
-        let serialized = serde_json::to_string(&operation)?;
+        let mut serialized = serde_json::to_string(&operation)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // A replacement native turn can rephrase the review or supply a new call ID.
         // Keep this identity local to admission: the Server already reconciles the
         // returned operation ID and publishes it after the referenced report.
@@ -966,6 +965,43 @@ impl Store {
                 serialized
             ],
         )?;
+        // The intent and its original tool arguments already exist in the ledger.
+        // Resolve the version and enqueue the final receipt in this same transaction.
+        let target = match &operation.action {
+            WorkAction::Delegate { category, work, .. } => Some((category.as_str(), work)),
+            WorkAction::RequestReview {
+                rereview: false,
+                work,
+                ..
+            } => Some(("review", work)),
+            _ => None,
+        };
+        if let (Some((id, work)), Some((catalog, supports_requirements, profile, directory))) =
+            (target, admission_context)
+        {
+            ensure!(
+                !work.requirements.requested() || supports_requirements,
+                "The Server must support Task model and reasoning effort requirements"
+            );
+            let catalogue = match &catalog {
+                Some(raw) => serde_json::from_str(raw)?,
+                None => protocol::default_agent_categories(),
+            };
+            let agent = protocol::admit_child_agent(&profile, &catalogue, &directory, id, work)?;
+            if catalog.is_some() {
+                let mut agent = agent.clone();
+                if !supports_requirements {
+                    // Keep the N-1 Server's durable operation identical on replay.
+                    agent.native_model = None;
+                }
+                operation.admission = Some(protocol::ChildTaskAdmission { agent: Some(agent) });
+                serialized = serde_json::to_string(&operation)?;
+                tx.execute(
+                    "UPDATE local_work_operations SET operation=?2 WHERE id=?1",
+                    params![operation.operation_id, serialized],
+                )?;
+            }
+        }
         if matches!(
             operation.action,
             WorkAction::ClearExternalWaits | WorkAction::CloseIssue { .. }
@@ -1728,6 +1764,7 @@ mod delivery_tests {
                 false,
                 false,
                 enabled,
+                false,
                 false,
                 false,
                 false,

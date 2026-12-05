@@ -56,6 +56,7 @@ impl TendReviewConclusion {
 pub fn valid_tend_review(candidate: &str, scope: &str, work: &crate::DispatchIssue) -> bool {
     !candidate.trim().is_empty()
         && !scope.trim().is_empty()
+        && !work.requirements.requested()
         && !work.title.trim().is_empty()
         && !work.objective.trim().is_empty()
         && work

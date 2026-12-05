@@ -13,12 +13,79 @@ pub struct AgentProfile {
     pub revision: String,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// Native model/list evidence for this Agent's selected launcher and model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_model: Option<NativeModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_server: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NativeModel {
+    pub model: String,
+    pub supported_efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ModelRequirements {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+impl ModelRequirements {
+    pub fn needs_native_default(&self, agent: &AgentProfile) -> bool {
+        self.model.is_some() && self.reasoning_effort.is_none() && agent.reasoning_effort.is_none()
+    }
+
+    pub fn requested(&self) -> bool {
+        self.model.is_some() || self.reasoning_effort.is_some()
+    }
+
+    pub fn valid(&self) -> bool {
+        [&self.model, &self.reasoning_effort]
+            .into_iter()
+            .flatten()
+            .all(|v| !v.is_empty() && v.trim() == v && !v.chars().any(char::is_control))
+    }
+
+    pub fn matches(&self, agent: &AgentProfile) -> bool {
+        self.model
+            .as_ref()
+            .is_none_or(|model| Some(model) == agent.model.as_ref())
+            && self.reasoning_effort.as_ref().is_none_or(|effort| {
+                agent.native_model.as_ref().is_some_and(|native| {
+                    agent
+                        .model
+                        .as_ref()
+                        .is_some_and(|model| model == &native.model)
+                        && native.supported_efforts.contains(effort)
+                })
+            })
+    }
+
+    pub fn selection_error(&self, category: &str) -> crate::SelectionError {
+        let mut error = crate::SelectionError::no_match(category);
+        if self.requested() {
+            error.error = format!("{}: {}", error.error, self.no_match());
+        }
+        error
+    }
+
+    pub fn no_match(&self) -> String {
+        format!(
+            "No eligible registered Agent matches these requirements (model: {}, reasoning effort: {}). Check the named Agent's configured model, its launcher's supported efforts, repositories and capabilities.",
+            self.model.as_deref().unwrap_or("any"),
+            self.reasoning_effort
+                .as_deref()
+                .unwrap_or("configured default")
+        )
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -36,6 +103,10 @@ impl AgentPin {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AgentQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(flatten)]
+    pub requirements: ModelRequirements,
     pub category: String,
     #[serde(default)]
     pub repo_ids: Vec<String>,
@@ -45,7 +116,9 @@ pub struct AgentQuery {
 
 impl AgentQuery {
     pub fn valid(&self) -> bool {
-        crate::valid_category_id(&self.category)
+        self.requirements.valid()
+            && self.agent_id.as_deref().is_none_or(crate::valid_id)
+            && crate::valid_category_id(&self.category)
             && self
                 .repo_ids
                 .iter()
@@ -96,6 +169,8 @@ pub struct RunnerProfile {
     pub terminal_usage: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub repo_guidance: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub task_model_requirements: bool,
 }
 
 impl RunnerProfile {
@@ -119,8 +194,20 @@ impl RunnerProfile {
     }
 }
 
+impl Placement {
+    pub fn execution_agent(&self) -> AgentProfile {
+        let mut agent = self.agent.clone();
+        if let Some(effort) = &self.reasoning_effort {
+            agent.reasoning_effort = Some(effort.clone());
+        }
+        agent
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Placement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub assignment_id: String,
     pub runner_id: String,
     pub host_id: String,
@@ -348,6 +435,8 @@ pub struct RunnerSyncReply {
     pub inline_investigations: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub github_attempts: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub task_model_requirements: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cq_watches: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -644,6 +733,9 @@ pub struct Artifact {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RunObservation {
+    /// Native workspace default bound before turn submission for a model-only Task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_effort: Option<String>,
     pub event_id: String,
     pub assignment_id: String,
     pub task_id: String,
@@ -755,7 +847,7 @@ pub fn admit_child_agent<'a>(
     {
         return Ok(agent);
     }
-    Err(crate::SelectionError::no_match(id))
+    Err(work.requirements.selection_error(id))
 }
 
 pub fn matching_task_agent<'a>(
@@ -771,8 +863,10 @@ pub fn matching_task_agent<'a>(
         categories,
         &work.repo_ids,
         &work.required_capabilities,
+        &work.requirements,
+        named,
     )
-    .find(|agent| named.is_none_or(|id| agent.id == id))
+    .next()
 }
 
 pub fn matching_agents<'profile, 'filters>(
@@ -781,6 +875,8 @@ pub fn matching_agents<'profile, 'filters>(
     categories: &[AgentCategory],
     repos: &[String],
     capabilities: &'filters [String],
+    requirements: &'filters ModelRequirements,
+    named: Option<&'filters str>,
 ) -> impl Iterator<Item = &'profile AgentProfile> + use<'profile, 'filters> {
     let satisfies = move |agent: &AgentProfile| {
         capabilities
@@ -804,6 +900,11 @@ pub fn matching_agents<'profile, 'filters>(
                 }) && satisfies(agent)
             }));
     profile.agents.iter().filter(move |agent| {
-        eligible && agent.category == category.id && (coordinator || satisfies(agent))
+        eligible
+            && (!requirements.requested() || profile.task_model_requirements)
+            && named.is_none_or(|id| agent.id == id)
+            && requirements.matches(agent)
+            && agent.category == category.id
+            && (coordinator || satisfies(agent))
     })
 }

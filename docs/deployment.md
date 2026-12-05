@@ -193,6 +193,8 @@ Server 的 `--agent-categories` 沿用原文件和热加载周期，接受原分
 - `agents` 每项必填字符串 `id`（同一 Runner 内唯一，且遵循上述 ID 字符范围）、`category`（有效分类 ID）、`revision`（非空字符串）。`model`、`reasoning_effort`、`description` 和 `app_server` 是可空字符串，未设模型和 effort 时不作覆盖。`capabilities` 是字符串数组，默认 `[]`，可填已验证能力（如 `image_gen`）。`app_servers` 是 launcher 对象表，默认 `{}`。不选 `app_server` 时用命令行默认 launcher；选择时须为表中已定义的 ID。所选 launcher 没有 `codex_home` 时回退到 Runner 进程的 `CODEX_HOME`。
 - `inspect` 是可空对象。设置后须同时提供可解析为 Runner 本机监听 socket 的 `listen` 字符串和 Server 可达的 `http://` 基地址 `url` 字符串。示例要求 Server 同机；异机时改为可信网络可达的转发地址。inspect 供 Server 读原 Run 记录，不用于 Runner 向 Server 的同步。
 
+已登记模型的具名 Agent 可接受新 Task 的精确模型要求。Runner 按每个 launcher 的原生 `model/list` 上报该模型支持的 effort。部署者可用只读命令 `tend agent candidates implementation '{"model":"shared","reasoning_effort":"high"}'` 核对实际候选及无匹配原因。升级 Server 时 SQLite 迁移在既有 Task 上保留空条件。带条件的首次派发需要支持该功能的 Server 和 Runner。创建 Issue 及首次开工可选 `--model` 和 `--reasoning-effort`，例如 `tend issue create "核对样例" op-1 --category implementation --model shared --reasoning-effort high`。覆盖只用于本次新 Task。 [派发契约](agent-selection.md#按-model-和-reasoning_effort-派发新-task)
+
 **Codex home**：Router、各 Runner 及单独的研判/转交角色使用明确配置的持久独立 home。最终路径必须为绝对路径，不可与服务用户个人 `~/.codex` 或其链接目标重叠，`sessions` / `archived_sessions` 不可是软链接。按实际 launcher 在对应 home 预先登录或放置供应商配置。标准 Codex 登录方案可先在同一服务用户和 home 下运行 `CODEX_HOME=/srv/tend/runner/codex codex login status`，用 API 凭据或 wrapper 时按该 launcher 验证。Tend 不改用 ephemeral，不从个人目录回退读取。换代可沿原绑定使用同 Host 的原 home，保留它供续跑与历史读取。 [Runner 参数](../crates/tend-runner/src/main.rs) · [Runner 配置](../crates/tend-runner/src/config.rs) · [原生会话契约](codex-rollouts.md)
 
 ## 主 Chat 私聊与 Telegram

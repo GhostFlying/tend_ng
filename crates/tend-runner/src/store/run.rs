@@ -741,6 +741,33 @@ impl Store {
         Ok(())
     }
 
+    pub fn native_task_default(&self, task: &str) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT reasoning_effort FROM local_task_defaults WHERE task_id=?1",
+                [task],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn freeze_native_default(&self, task: &str, effort: &str) -> Result<()> {
+        ensure!(
+            !effort.trim().is_empty(),
+            "native reasoning effort is empty"
+        );
+        self.0.execute(
+            "INSERT OR IGNORE INTO local_task_defaults VALUES (?1,?2)",
+            params![task, effort],
+        )?;
+        ensure!(
+            self.native_task_default(task)?.as_deref() == Some(effort),
+            "conflicting Task default reasoning effort"
+        );
+        Ok(())
+    }
+
     /// A process with no thread recorded may only allocate an empty thread.
     /// Recording it before the RPC fences a retry even across Runner restart.
     pub fn begin_empty_thread(&self, run_id: &str, process: &ProcessIdentity) -> Result<()> {
@@ -1078,7 +1105,24 @@ fn save_event(
     } else {
         None
     };
+    let resolved_effort = if turn_id.is_some()
+        && run
+            .assignment
+            .work
+            .requirements
+            .needs_native_default(&run.assignment.placement.agent)
+    {
+        db.query_row(
+            "SELECT reasoning_effort FROM local_task_defaults WHERE task_id=?1",
+            [&run.assignment.task_id],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
     let event = RunObservation {
+        resolved_effort,
         startup_retry,
         event_id: protocol::new_id(),
         assignment_id: run.assignment.placement.assignment_id.clone(),

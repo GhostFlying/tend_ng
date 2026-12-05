@@ -115,10 +115,10 @@ def issued_pair(server_bin, runner_bin):
             name, assignment = task(db, "lost", "reserved", "root")
         config = root / "runner.json"
         config.write_text(json.dumps({"runner_id": RUNNER, "host_id": HOST, "slot_limit": 1, "repos": [], "agents": [AGENT, CHILD_AGENT]}))
-        probe = root / "unexpected-app-server"
+        probe = root / "unexpected-native-request"
+        app = Path(__file__).resolve().parents[1] / "fixtures" / "issue_steer_app_server.py"
         command = [runner_bin, "--config", config, "--db", root / "runner.sqlite",
-                   "--app-server", sys.executable, "-c",
-                   f"from pathlib import Path; Path({str(probe)!r}).touch()"]
+                   "--app-server", sys.executable, "-B", app, root, "stop-fence"]
 
         def once(uri, check=True):
             return subprocess.run([command[0], "--once", *command[1:]],
@@ -147,7 +147,8 @@ def issued_pair(server_bin, runner_bin):
             process = subprocess.Popen(command, env={**env, "TEND_URL": "http://127.0.0.1:0"}, stderr=stderr)
             try:
                 wait_for(lambda: disconnected.read_text().count(f"Runner {RUNNER} sync:"), lambda count: count >= 2)
-                assert process.poll() is None and not probe.exists()
+                assert process.poll() is None
+                assert not probe.exists(), probe.read_text()
                 with closing(sqlite3.connect(root / "runner.sqlite")) as local:
                     assert local.execute("SELECT count(*) FROM local_runs").fetchone() == (0,)
             finally:

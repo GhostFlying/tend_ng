@@ -36,6 +36,7 @@ const MIGRATIONS: &[Migration] = &[
         Ok(())
     },
     super::activity::migrate_dialogue,
+    task_model_requirements,
 ];
 
 fn migrate_group_discussion(tx: &Transaction<'_>) -> Result<()> {
@@ -101,6 +102,16 @@ fn activity_order(tx: &Transaction<'_>) -> Result<()> {
     let enqueue = include_str!("activity/enqueued.sql").replace("$row", "1");
     tx.execute_batch(&format!("INSERT INTO activity_intake {enqueue}"))?;
     tx.execute_batch("DROP VIEW activity_write; DROP VIEW activity_intake;")?;
+    Ok(())
+}
+
+fn task_model_requirements(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE tasks ADD COLUMN requested_model TEXT;
+                      ALTER TABLE tasks ADD COLUMN requested_effort TEXT;
+                      ALTER TABLE tasks ADD COLUMN resolved_effort TEXT;
+                      ALTER TABLE issue_admission_operations ADD COLUMN requirements TEXT;",
+    )?;
     Ok(())
 }
 

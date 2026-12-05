@@ -101,8 +101,9 @@ fn queue_task(db: &Connection, task: &str, issue: &str) -> Result<()> {
 fn admit(db: &Connection, task: &str, issue: &str) -> Result<()> {
     let previous = super::super::coordination::latest_task(db, issue)?;
     if let Some(previous) = previous {
+        // A queued occurrence can become a follow-up after another Task takes first admission.
         db.execute(
-            "UPDATE tasks SET (category,repo_ids,required_capabilities,pinned_runner_id,pinned_agent_id,
+            "UPDATE tasks SET requested_model=NULL, requested_effort=NULL, (category,repo_ids,required_capabilities,pinned_runner_id,pinned_agent_id,
                 previous_task_id,workspace_key,base_refs,requested_agent) = (
               SELECT prior.category,prior.repo_ids,prior.required_capabilities,
                 coalesce(a.runner_id,prior.pinned_runner_id),coalesce(a.contract->>'$.placement.agent.id',prior.pinned_agent_id),

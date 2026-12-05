@@ -134,7 +134,9 @@ impl<'a> User<'a> {
             }
         };
         let fixed = match path {
-            protocol::CREATE_ISSUE_PATH if post => return web(CreateIssue, true),
+            protocol::CREATE_ISSUE_PATH | protocol::CREATE_ISSUE_WITH_REQUIREMENTS_PATH if post => {
+                return web(CreateIssue, true);
+            }
             "/api/v1/schedules" => Some(Schedules),
             protocol::ISSUE_BOARD_VIEW_PATH => Some(BoardView),
             protocol::TOP_LEVEL_BOARD_PATH | protocol::ISSUE_BOARD_PATH => Some(Board {
@@ -208,7 +210,7 @@ impl<'a> User<'a> {
                     ["token-usage"] => (I::Usage, get),
                     ["attention-replies"] => (I::Replies, get),
                     ["attentions", att, "answer"] if valid_id(att) => (I::Answer(att), post),
-                    ["start" | "backlog"] => (
+                    ["start" | "start-with-requirements" | "backlog"] => (
                         I::Admission {
                             backlog: tail[0] == "backlog",
                         },

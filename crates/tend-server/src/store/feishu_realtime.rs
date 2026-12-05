@@ -106,6 +106,7 @@ pub(super) fn create_entry(
             repo_ids: vec![],
             record_only: blank,
             create_feishu_group: true,
+            requirements: Default::default(),
             create_telegram_topic: false,
         },
     )?;

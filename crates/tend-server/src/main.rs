@@ -621,7 +621,14 @@ impl Foreground {
                 let Ok(input) = serde_json::from_slice::<protocol::CreateIssue>(&bytes) else {
                     return Ok(api_error(400, "expected an Issue creation request"));
                 };
-                Ok(match store.create_issue(input)? {
+                let admission = match store.create_issue(input) {
+                    Ok(result) => result,
+                    Err(error) if error.is::<protocol::SelectionError>() => {
+                        return Ok((409, json!(error.downcast_ref::<protocol::SelectionError>())));
+                    }
+                    Err(error) => return Err(error),
+                };
+                Ok(match admission {
                     Admission::Created(receipt) => (200, serde_json::to_value(receipt)?),
                     Admission::Invalid(reason) => api_error(400, &reason),
                     Admission::Conflict => {
@@ -905,13 +912,24 @@ impl Foreground {
                 {
                     return Ok(api_error(400, "invalid operation ID"));
                 }
+                if !input.requirements.valid() || backlog && input.requirements.requested() {
+                    return Ok(api_error(
+                        400,
+                        "model and reasoning_effort must be nonempty first-start requirements",
+                    ));
+                }
                 let result = if backlog {
                     let Some(operation) = &input.operation_id else {
                         return Ok(api_error(400, "a valid operation ID is required"));
                     };
                     store.return_to_backlog(&issue_id, None, operation)?
                 } else {
-                    match store.start_issue(&issue_id, None, input.operation_id.as_deref()) {
+                    match store.start_issue(
+                        &issue_id,
+                        None,
+                        input.operation_id.as_deref(),
+                        &input.requirements,
+                    ) {
                         Ok(result) => result,
                         Err(error) if error.is::<protocol::SelectionError>() => {
                             return Ok((
@@ -1268,7 +1286,7 @@ fn admin(
             json!({"categories": categories, "capabilities": capabilities}),
         ));
     }
-    if path == "/api/v1/agent-candidates" {
+    if path == "/api/v1/agent-candidates" || path == "/api/v1/agent-candidates/with-requirements" {
         if request.method() != &Method::Post {
             return Ok(api_error(405, "method not allowed"));
         }

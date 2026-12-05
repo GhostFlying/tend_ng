@@ -328,6 +328,7 @@ mod tests {
 
     fn run_to_stop(db: &Connection, input_ids: Vec<String>) -> Result<RunObservation> {
         let mut observation = RunObservation {
+            resolved_effort: None,
             startup_retry: None,
             event_id: "start".into(),
             assignment_id: "assign".into(),
@@ -377,6 +378,7 @@ mod tests {
     fn verify_failed_start_replay(db: &Connection, expected_notifications: i64) -> Result<()> {
         db.execute("UPDATE tasks SET issue_id='root' WHERE id='task'", [])?;
         let mut observation = RunObservation {
+            resolved_effort: None,
             event_id: "failed-event".into(),
             assignment_id: "assign".into(),
             task_id: "task".into(),

@@ -105,7 +105,18 @@ def route(name):
         else:
             result["dispatch"] = tool("tend_dispatch_issue", work(name, category))
     elif name in ("owner", "delayed-owner", "new-owner"):
-        result["dispatch"] = tool("tend_dispatch_issue", work(name, "early-work"))
+        filters = {} if name == "new-owner" else {"model": "fixture-original", "reasoning_effort": "medium"}
+        result["dispatch"] = tool("tend_dispatch_issue", work(name, "early-work", **filters))
+    elif name == "record-model":
+        result["record"] = tool("tend_record_issue", work(name, "implementation"))
+    elif name == "legacy-parent":
+        result["dispatch"] = tool("tend_dispatch_issue", work(name, "implementation"))
+    elif name == "model-default":
+        result["dispatch"] = tool("tend_dispatch_issue", work(name, "implementation", model="shared"))
+    elif name == "model-root":
+        filters = {"category": "implementation", "model": "shared", "reasoning_effort": "deep"}
+        result["candidates"] = tool("tend_agent_candidates", filters)
+        result["dispatch"] = tool("tend_dispatch_issue", {"title": name, "objective": name, **filters})
     elif name == "disabled":
         result["error"] = tool("tend_dispatch_issue", work(name, "hot-work"), False)["error"]
         record = tool("tend_record_issue", work("future", "hot-work"))
@@ -122,7 +133,18 @@ def route(name):
 
 def execute(assignment, items):
     name = assignment["work"]["title"]
-    result = {**info(), "assignment": assignment, "tools": sorted(tools)}
+    result = {**info(), "assignment": assignment, "tools": sorted(tools), "effective": [model, effort]}
+    if name == "model-default":
+        if not (root / "default-wait.json").exists():
+            result["attention"] = tool("tend_request_attention", {"question": "Resume with the frozen default?"})
+            write("default-wait.json", result)
+        else:
+            write("default-resumed.json", result)
+        return
+    if name == "legacy-parent":
+        assert "reasoning_effort" not in tools["tend_delegate_work"]["properties"]
+        result["child"] = tool("tend_delegate_work", work("legacy-child", "implementation", isolated_workspace=True))
+        assert "native_model" not in result["child"]["admission"]["agent"]
     if name in ("owner", "delayed-owner", "new-owner"):
         version = "new" if name == "new-owner" else "original"
         result["launcher"] = {
@@ -135,12 +157,17 @@ def execute(assignment, items):
             "argument": version,
             "home": str(root / f"{version}-home"),
             "model": f"fixture-{version}",
-            "effort": "high" if version == "new" else "low",
+            "effort": "high" if version == "new" else "medium",
         }, result["launcher"]
     if name == "owner" and len(items) == 1:
         result["before"] = tool("tend_agent_candidates", {})["categories"]
         write("owner-before.json", result)
         gate("delegate.release")
+        limits = {"category": "implementation", "model": "ark-only", "reasoning_effort": "deep"}
+        result["ark_candidates"] = tool("tend_agent_candidates", limits)
+        args = {"title": "ark-child", "objective": "ark-child", "isolated_workspace": True, **limits}
+        result["ark_child"] = tool("tend_delegate_work", args, call_id="ark-delegation")
+        assert tool("tend_delegate_work", args, call_id="ark-delegation") == result["ark_child"]
         result["after"] = tool("tend_agent_candidates", {})["categories"]
         result["candidates"] = tool("tend_agent_candidates", {"category": "hot-work"})
         delegation = work("hot-child", "hot-work", isolated_workspace=True)
@@ -193,6 +220,13 @@ for raw in sys.stdin:
             reply(request, {})
         case "initialized":
             continue
+        case "model/list":
+            ark = len(sys.argv) > 2 and sys.argv[2] == "ark"
+            options = ["low", "deep"] if ark else ["low", "medium", "high"]
+            rows = [{"model": slug, "defaultReasoningEffort": "low",
+                     "supportedReasoningEfforts": [{"reasoningEffort": e} for e in options]}
+                    for slug in ("ark-only", "shared", "fixture-original", "fixture-new", "provider-only")]
+            reply(request, {"data": rows, "nextCursor": None})
         case "config/read":
             reply(request, {"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
         case "thread/start":
@@ -200,12 +234,12 @@ for raw in sys.stdin:
             model = params.get("model")
             tools = {tool["name"]: tool["inputSchema"] for tool in params["dynamicTools"]}
             write(f"tools-{thread}.json", tools)
-            reply(request, {"thread": {"id": thread}})
+            reply(request, {"model": model, "reasoningEffort": "high" if (root / "changed-default").exists() else "low", "thread": {"id": thread}})
         case "thread/resume":
             thread = params["threadId"]
             model = params.get("model")
             tools = json.loads((root / f"tools-{thread}.json").read_text())
-            reply(request, {"thread": {"id": thread, "status": {"type": "idle"}}})
+            reply(request, {"model": model, "reasoningEffort": "high" if (root / "changed-default").exists() else "low", "thread": {"id": thread, "status": {"type": "idle"}}})
         case "turn/start":
             turn = str(uuid.uuid4())
             client_id = params["clientUserMessageId"]

@@ -73,6 +73,8 @@ pub struct IssueTransition {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct IssueAdmission {
+    #[serde(flatten)]
+    pub requirements: crate::ModelRequirements,
     // Optional only for the original first-start API.
     pub operation_id: Option<String>,
 }

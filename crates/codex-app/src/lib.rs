@@ -90,6 +90,7 @@ pub struct Client {
     notifications: VecDeque<Value>,
     request_id: u64,
     work_rollout: Option<(String, PathBuf)>,
+    work_settings: Option<(String, Option<String>)>,
     rollout_fresh: bool,
     routing_cwd: Option<PathBuf>,
 }
@@ -474,6 +475,7 @@ impl Client {
             notifications: VecDeque::new(),
             request_id: 0,
             work_rollout: None,
+            work_settings: None,
             rollout_fresh: false,
             routing_cwd: None,
         };
@@ -610,6 +612,7 @@ impl Client {
             .as_str()
             .context("thread/start missing thread ID")?
             .to_owned();
+        self.remember_work_settings(&response);
         self.remember_work_rollout(&response["thread"], &id);
         self.rollout_fresh = true;
         let selected = response["model"]
@@ -617,6 +620,15 @@ impl Client {
             .filter(|model| protocol::TokenModel::valid_id(model))
             .map(str::to_owned);
         Ok((id, selected))
+    }
+
+    fn remember_work_settings(&mut self, response: &Value) {
+        self.work_settings = response["model"].as_str().map(|model| {
+            (
+                model.to_owned(),
+                response["reasoningEffort"].as_str().map(str::to_owned),
+            )
+        });
     }
 
     fn remember_work_rollout(&mut self, thread: &Value, id: &str) {
@@ -791,6 +803,7 @@ impl Client {
                     .is_none_or(|model| model == expected)
             })
         {
+            self.remember_work_settings(&response);
             self.remember_work_rollout(&response["thread"], thread_id);
             Ok(WorkThreadResume::Ready)
         } else if confirmed_unavailable_only {

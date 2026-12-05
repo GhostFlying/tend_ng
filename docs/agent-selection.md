@@ -14,6 +14,27 @@
 
 已接收的任务在本地保存所选配置版本、实际启动参数和可核对的执行身份。对账和恢复沿这次执行的记录查证。新 Issue 按目标选择 Agent，已有 Issue 持续沿用当前 Owner，换人走 Issue 交接。Session 的复用是成本优化，Issue 的责任和工作事实由持久记录接续。
 
+## 按 model 和 reasoning_effort 派发新 Task
+
+主 Router 的派发与待安排记录、顶层 Owner 的子委派及两端候选查询均接受可选字符串 `model`、`reasoning_effort`。Server 按具名 Agent 登记的 `model` 精确匹配，大小写有别。两个字段同时出现时取交集。显式 Agent、角色、仓库、能力、树归属和 workspace 条件继续生效。通过这些条件后仍按原 Host 负载和配置顺序选择。
+
+| 新 Task 要求 | 选择及启动 |
+| --- | --- |
+| 均省略 | 沿用原资格、排序和具名配置默认值 |
+| 仅 model | 选择登记该模型的具名 Agent，使用其默认 effort |
+| 仅 reasoning_effort | 选择自身 launcher 和实际模型支持该档位的候选，本 Task 用指定 effort 启动 |
+| 同时提供 | 在精确模型的候选中检查指定档位 |
+
+飞书看板的「现在处理」使用默认模型和档位。所选待办正文、引用及群历史用于描述工作内容。
+
+已记录但尚未开工的 Issue 由定时任务首次开工时，使用该 Issue 记录的模型条件。后续独立定时 Task 沿用已有 Owner 路由，一次性 effort 仅适用于首次开工的 Task。
+
+Runner 使用配置的程序、参数和专用 home 调用原生 `model/list`，读取对应模型的 `supportedReasoningEfforts`。每轮清单刷新按 launcher 去重查询，能力探测只读取目录与配置。原生目录无法证实某档位时，该 Agent 仍可承接使用默认 effort 的工作。目录中其他可用模型不进入具名配置的 model 候选。具名配置省略模型时，具体模型可能随 workspace 变化；该配置可以继续接默认任务，管理员可登记明确模型以参与按档位筛选。仅指定模型且具名配置没有显式 effort 时，Runner 从实际工作目录的原生线程响应解析默认档位，在发送首个 turn 前写入本地 Task 绑定。原生响应没有值时核实该目录的有效配置与确切模型的默认档位。Run 回执把确认值同步给 Server，供历史展示、后续 Task 接续和同 Host 接替使用。后续 workspace 默认值变化时仍发送首次冻结的档位。
+
+Server 在首次选择前将原要求写入 Task。Runner 离线受理的委派把要求和当时匹配的版本放在同一份持久操作里。分配契约中的 `placement.agent` 保存登记版本，`placement.reasoning_effort` 保存本次生效的覆盖值。重投、原 Task 接续和同 Host 接替读取该绑定，历史署名与启动参数均采用生效值。新字段受 Server/Runner 特性协商保护。新派发缺少匹配时返回具体原因，有合格配置但缺少 slot 时继续排队。
+
+CLI 的 `tend agent candidates implementation '{"model":"shared","reasoning_effort":"high"}'` 使用 `POST /api/v1/agent-candidates/with-requirements`。带新条件的 CLI 调用走专用路径，旧 Server 会在创建 Task 前拒绝。直接创建可用 `tend issue create "核对样例" op-1 --category implementation --model shared --reasoning-effort high`，CLI 在携带条件时使用 `POST /api/v1/issues/with-requirements`。首次启动待安排 Issue 可使用 `tend issue start '#42' op-1 --model shared --reasoning-effort high`，对应 `POST /api/v1/issues/{id}/start-with-requirements` 的同名 JSON 字段。首次开工可以补充已存要求，冲突条件及对既有绑定的覆盖请求返回冲突。同一操作 ID 重试沿原回执。
+
 ## 顶层 Issue 首次选 Runner
 
 **已确认。** Router 在顶层派发时带上已经明确必需的 repo 和 capability。Server 筛选能访问全部所需 repo、支持所选顶层 category 的 Runner。直接 Owner 的必需 capability 匹配实际工作的具名配置。对 `issue-router`，则核对同一 Runner 是否有满足工作能力的 Work Agent。`image_gen` 等工作能力按该 Runner 上符合用途的具名 Agent 配置核对。例如工作需要 repo X 和 Y，Runner B 能同时访问两仓并有合适的配置，就可以成为候选。
@@ -50,7 +71,7 @@ Server 和 Runner 在启动时加载本机配置，默认每 60 秒复读。Runn
 | `investigation` | Work Agent | 独立交付调查结论、复现结果、证据，或先给用户评审的方案和设计稿。 |
 | `review` | Review Agent | 通过子 Issue 委派独立审阅，交付指定候选和范围的审阅结果。 |
 
-`investigation` 和 `review` 按实际需要派发。新派发缺少合格配置时，调用方收到拒绝原因。派发方决定是否改选。模型和 effort 只取自实际具名配置，顶层或子项角色不覆盖该配置。
+`investigation` 和 `review` 按实际需要派发。新派发缺少合格配置时，调用方收到拒绝原因。派发方决定是否改选。模型取自实际具名配置，effort 可由本次 Task 指定，顶层或子项角色不覆盖该配置。
 
 旧 Tend 用跨 Runner 的 category 表达工作分类，Runner 本机定义具名 Agent、runtime、模型和 effort。后来普通派发用 `category_id` 和 `required_capabilities` 说明要求，由调度器解析为具体执行配置。共享 PR 审阅出现过真实执行已选出 Agent、报告也已持久保存，登记入口仍因创建时缺少 `spec.agent_id` 无法使用的回归。修复沿实际执行的冻结配置登记原报告。 [旧 Agent 定义](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/agent-definitions.md#L3-L25) · [旧工作要求](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/plans/task-work-requirements.md#L3-L21) · [审阅身份绑定回归](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/plans/category-shared-review-binding.md#L3-L14)
 
