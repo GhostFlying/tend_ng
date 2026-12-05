@@ -87,6 +87,7 @@ impl Store {
                     root: m.root.as_deref(),
                     thread: m.thread.as_deref(),
                 },
+                Some((&group.app, &group.owner, &group.bot)),
             )?;
             tx.commit()?;
             crate::feishu::wake_issue_groups();
@@ -139,9 +140,20 @@ impl Store {
                 let binding = protocol::new_id();
                 let since = m.created_ms / 1000;
                 tx.execute(
-                    "INSERT INTO issue_group_bindings(id,issue_id,chat_id,state,cursor,since_time)
-             VALUES(?1,?2,?3,'active',?4,?4)",
-                    params![binding, issue_id, group.chat, since],
+                    "INSERT INTO issue_group_bindings(id,issue_id,chat_id,state,cursor,since_time,
+                        activated_at_ms,activated_by_message_id,source_app,source_owner,source_bot)
+                     VALUES(?1,?2,?3,'active',?4,?4,?5,?6,?7,?8,?9)",
+                    params![
+                        binding,
+                        issue_id,
+                        group.chat,
+                        since,
+                        m.created_ms,
+                        m.id,
+                        group.app,
+                        group.owner,
+                        group.bot
+                    ],
                 )?;
                 tx.execute(
             "INSERT INTO issue_group_origins(binding,app,owner,bot,first_ms) VALUES(?,?,?,?,?)",
@@ -167,8 +179,8 @@ impl Store {
                     receipt.task_id.as_deref(),
                 )?;
                 tx.execute(
-            "INSERT INTO issue_group_outbox(binding,kind,source,reply_id) VALUES(?,'issue_opened',?,?)",
-            params![binding, issue_id, m.id],
+            "INSERT INTO issue_group_outbox(binding,kind,source) VALUES(?,'issue_opened',?)",
+            params![binding, issue_id],
         )?;
                 Ok(())
             },
@@ -350,7 +362,9 @@ pub(super) fn profile_matches(
     bot: Option<&str>,
 ) -> Result<bool> {
     Ok(!db.prepare_cached(
-        "SELECT 1 FROM issue_group_origins WHERE binding=? AND (app IS NOT ? OR owner!=? OR (?4 IS NOT NULL AND bot!=?4))",
+        "SELECT 1 FROM issue_group_origins WHERE binding=?1 AND (app IS NOT ?2 OR owner!=?3 OR (?4 IS NOT NULL AND bot!=?4))
+         UNION ALL SELECT 1 FROM issue_group_bindings WHERE id=?1 AND source_app IS NOT NULL
+           AND (source_app IS NOT ?2 OR source_owner!=?3 OR (?4 IS NOT NULL AND source_bot!=?4))",
     )?.exists(params![binding, app, owner, bot])?)
 }
 

@@ -482,7 +482,7 @@ fn read_progress(db: &Connection, roots: &str) -> Result<HashMap<String, Progres
                          AND holder.workspace = w.workspace AND holder.status = 'waiting' AND holder.external
                     ) THEN CASE WHEN w.status != 'waiting' OR w.queued THEN 0 ELSE (
                         SELECT COALESCE(wake_at, 0) FROM issue_inputs
-                        WHERE task_id = w.id AND run_id IS NULL ORDER BY wake_at LIMIT 1
+                        WHERE task_id = w.id AND run_id IS NULL AND NOT withheld ORDER BY wake_at LIMIT 1
                     ) END END),
                 MAX(w.status = 'waiting' AND NOT w.parked),
                 MAX(w.external AND NOT w.parked), MAX(w.reply AND NOT w.parked), MAX(w.children AND NOT w.parked),

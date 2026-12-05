@@ -76,14 +76,19 @@ def run(args, root, pass_fds):
                 assert sql(db, f"SELECT count(*) FROM {table}") == [(0,)], table
             assert not sql(provider, "SELECT * FROM attempts")
 
+            # The admitted mention is newer than the pre-activation originals.
+            ask = message("om_question", "@_user_1 Read group history and mount the fixture repository")
+            with sqlite3.connect(provider) as ledger:
+                ledger.execute("UPDATE messages SET created=? WHERE id='om_question'",
+                               (int(ask["event"]["message"]["create_time"]),))
             with ThreadPoolExecutor(max_workers=5) as pool:
                 assert list(pool.map(post, [ask] * 5)) == [{}] * 5
             wait_for((root / "owner-read-original").exists, bool, timeout=45)
             [(answer,)] = wait_for(lambda: sql(provider, "SELECT id FROM messages WHERE text LIKE '%OWNER-FIRST-ANSWER%'"),
                                    bool, timeout=45)
-            assert reply_placement(provider, answer) == [("om_question", 0, None)]
+            assert reply_placement(provider, answer) == []
             [(notice,)] = wait_for(lambda: sql(provider, "SELECT id FROM messages WHERE text LIKE '已建立 Issue #%'"), bool)
-            assert reply_placement(provider, notice) == [("om_question", 0, None)]
+            assert reply_placement(provider, notice) == []
             [(issue, title, objective)] = sql(db, "SELECT id,title,objective FROM issues")
             assert title == "Read group history and mount the fixture repository"
             assert "om_question" in objective and "reference" in objective and "@_user_1" not in objective
@@ -110,10 +115,10 @@ def run(args, root, pass_fds):
                 assert list(pool.map(post, [followup] * 5)) == [{}] * 5
             [(answer,)] = wait_for(lambda: sql(provider, "SELECT id FROM messages WHERE text LIKE '%OWNER-NEXT-ANSWER%'"),
                                    bool, timeout=45)
-            assert reply_placement(provider, answer) == [("om_followup", 0, None)]
+            assert reply_placement(provider, answer) == []
             assert sql(db, "SELECT id FROM issues") == [(issue,)]
-            assert sql(db, "SELECT provider_id, is_owner FROM issue_group_inbox ORDER BY sent_ms") == [
-                ("om_question", 1), ("om_followup", 1)]
+            assert dict(sql(db, "SELECT provider_id, is_owner FROM issue_group_inbox")) == {
+                "om_question": 1, "om_followup": 1, "om_unmentioned": 1, "om_untrusted": 0}
             assert not sql(db, "SELECT id FROM chat_messages WHERE chat_id='main'")
             assert not sql(db, "SELECT id FROM token_agent_attempts WHERE source='discussion'")
             # A separate new group can reach a concrete pre-turn Runner failure.
@@ -142,7 +147,7 @@ def run(args, root, pass_fds):
             assert not sql(provider, "SELECT id FROM messages WHERE chat='oc_group3' AND author_type='app'")
             assert sql(db, "SELECT count(*) FROM issues") == [(3,)]
     print("PASS a verified callback cannot activate a pending manual public-room bind rejected by the provider")
-    print("PASS verified owner callback, atomic direct Issue, idempotent replay, live group/thread paging, repo mount and quoted replies")
+    print("PASS verified owner callback, atomic direct Issue, idempotent replay, live group/thread paging, repo mount, continuous intake and main-timeline replies")
 
 
 if __name__ == "__main__":

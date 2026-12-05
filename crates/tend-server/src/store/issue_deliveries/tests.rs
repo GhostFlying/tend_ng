@@ -4,7 +4,7 @@ use protocol::{IssueInput, IssueInputCause, SendMessage};
 use std::path::Path;
 
 fn reply_clock(db: &Connection) -> Result<i64> {
-    Ok(db.query_row("SELECT unixepoch()+120", [], |row| row.get(0))?)
+    Ok(db.query_row("SELECT unixepoch()+86400", [], |row| row.get(0))?)
 }
 
 fn lifecycle_burst(db: &Connection, issue: &str, count: i64, clock: i64) -> Result<()> {

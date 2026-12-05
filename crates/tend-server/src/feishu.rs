@@ -10,6 +10,7 @@ mod board_reads;
 pub(crate) mod event_hub;
 pub(crate) mod group_intake;
 pub(crate) use issue_groups::wake as wake_issue_groups;
+pub(crate) use issue_groups::wake_history as wake_issue_group_history;
 
 static ENTRY_CALLBACK_PROFILE: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
 
@@ -116,7 +117,7 @@ pub fn serve(
     spawn_retention(db)?;
     let (group_reader, group_app, cq_cli, gateway) = if let Some(path) = groups_config {
         let (reader, app, cli, gateway) = issue_groups::load(path)?;
-        (Some(reader), Some(app), Some(cli), gateway)
+        (Some(reader), Some(app), Some(cli), Some(gateway))
     } else {
         (config.as_ref().map(|c| c.reader(&gate)), None, None, None)
     };
@@ -127,8 +128,10 @@ pub fn serve(
     if let Some(gateway) = &gateway
         && let (Some(app), Some(reader)) = (&group_app, &group_reader)
     {
-        let _ = ENTRY_CALLBACK_PROFILE.set((app.clone(), reader.owner_open_id.clone()));
-        if !gateway.webhook() {
+        if gateway.webhook() || gateway.long_connection() {
+            let _ = ENTRY_CALLBACK_PROFILE.set((app.clone(), reader.owner_open_id.clone()));
+        }
+        if gateway.long_connection() {
             events.groups(reader, app, gateway.clone(), db)?;
         }
     }

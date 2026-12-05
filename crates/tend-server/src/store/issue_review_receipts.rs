@@ -18,7 +18,7 @@ pub(super) fn release_window(db: &Connection, task: &str) -> Result<()> {
                  THEN {BATCH_KEY}
                  ELSE i.review_comment_batch_key END,
                  wake_at = NULL
-             WHERE i.task_id=?1 AND i.run_id IS NULL AND (i.wake_at IS NOT NULL OR
+             WHERE i.task_id=?1 AND i.run_id IS NULL AND NOT i.withheld AND (i.wake_at IS NOT NULL OR
                  (i.review_comment_batch_key IS NULL AND i.payload->>'kind'='codebase_review_comment'))"
         ),
         [task],

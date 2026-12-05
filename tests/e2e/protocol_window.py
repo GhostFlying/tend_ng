@@ -71,6 +71,78 @@ def exercise(args, root, address, env):
                 assert body.get("run_commentary") is True and "confirmed_commentary" not in body
     print("PASS current Server sync accepts protocols 1 and 2 and rejects 0 and 3")
 
+    # Simulate an older Runner with a claimed Run and an unacknowledged
+    # quoted or unquoted reply. Both replay in one verified room, but an
+    # unquoted write with mixed private context must not reach that room.
+    with sqlite3.connect(root / "server.sqlite") as ledger:
+        ledger.executescript("""
+            INSERT INTO chat_messages(id,chat_id,text) VALUES('legacy-request','main','Fixture');
+            INSERT INTO issues(id,source_seq,title,objective)
+                SELECT 'legacy-issue',seq,'Fixture','Fixture' FROM chat_messages WHERE id='legacy-request';
+            INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+                VALUES('legacy-task','legacy-issue','implementation','running','[]','[]');
+            INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+                VALUES('legacy-claim','legacy-task','runner-v1',
+                   '{"placement":{"agent":{"id":"Legacy"}}}','accepted',0);
+            UPDATE tasks SET current_assignment='legacy-claim' WHERE id='legacy-task';
+            INSERT INTO task_runs(id,assignment_id,task_id,observation)
+                VALUES('legacy-run','legacy-claim','legacy-task',
+                   '{"turn_id":"turn","phase":{"state":"started"},"input_ids":["legacy-question"]}');
+            INSERT INTO issue_messages(id,issue_id,kind,author,text)
+                VALUES('legacy-question','legacy-issue','user','user','Fixture question?');
+            INSERT INTO issue_group_bindings(id,issue_id,chat_id,state,activated_at_ms)
+                VALUES('legacy-room','legacy-issue','oc_legacy','active',1);
+            INSERT INTO issue_group_inbox(chat,provider_id,binding,local_id,author_id,is_owner)
+                VALUES('oc_legacy','om_legacy','legacy-room','legacy-question','ou_owner',1);
+            INSERT INTO issue_review_routes(source,local_id)
+                VALUES('legacy-question','legacy-question');
+            INSERT INTO issue_inputs(id,task_id,run_id,payload)
+                VALUES('legacy-question','legacy-task','legacy-run','{"kind":"issue_message","message":{"id":"legacy-question"}}');
+        """)
+    def post(operation_id, message, **fields):
+        return {"kind": "operation", "data": {
+            "operation_id": operation_id, "assignment_id": "legacy-claim", "run_id": "legacy-run",
+            "action": {"kind": "post_issue_message", "text": message, "independent": True, **fields}}}
+
+    def replay(*records):
+        payload = {"protocol": 1, "profile": registration["profile"], "receipts": [],
+                   "records": records}
+        with closing(HTTPConnection(address, timeout=5)) as connection:
+            connection.request("POST", f"/api/v1/runners/{v1}/sync", json.dumps(payload), {
+                "Authorization": f"Bearer {env['TEND_TOKEN']}", "Content-Type": "application/json",
+            })
+            response = connection.getresponse()
+            body = json.load(response)
+            assert response.status == 200, body
+            assert set(body["confirmed_operations"]) == {record["data"]["operation_id"] for record in records}, body
+
+    quoted = post("legacy-post", "An in-flight legacy reply.", reply_to="legacy-question")
+    unquoted = post("legacy-unquoted", "An unquoted in-flight legacy reply.")
+    for _ in range(2):
+        replay(quoted, unquoted)
+    with sqlite3.connect(root / "server.sqlite") as ledger:
+        ledger.executescript("""
+            INSERT INTO issue_messages(id,issue_id,kind,author,text)
+                VALUES('legacy-private','legacy-issue','user','user','Private context');
+            INSERT INTO issue_inputs(id,task_id,run_id,payload)
+                VALUES('legacy-private','legacy-task','legacy-run','{"kind":"issue_message","message":{"id":"legacy-private"}}');
+            UPDATE task_runs SET observation=json_insert(observation,'$.input_ids[#]','legacy-private') WHERE id='legacy-run';
+        """)
+    replay(post("legacy-mixed", "Mixed context stays in the Issue."))
+    with sqlite3.connect(root / "server.sqlite") as ledger:
+        assert ledger.execute("""SELECT text,reply_to FROM issue_messages WHERE id IN
+             ('legacy-post','legacy-unquoted','legacy-mixed') ORDER BY id""").fetchall() == [
+            ("Mixed context stays in the Issue.", None),
+            ("An in-flight legacy reply.", "legacy-question"),
+            ("An unquoted in-flight legacy reply.", None)]
+        assert ledger.execute("""SELECT operation->'action'->>'independent' FROM runner_operations
+                              WHERE id='legacy-post'""").fetchall() == [(1,)]
+        assert ledger.execute("""SELECT source,binding,reply_id FROM issue_group_outbox WHERE source IN
+             ('legacy-post','legacy-unquoted','legacy-mixed') ORDER BY source""").fetchall() == [
+            ("legacy-post", "legacy-room", None), ("legacy-unquoted", "legacy-room", None)]
+        ledger.execute("UPDATE tasks SET status='completed' WHERE id='legacy-task'")
+    print("PASS older quoted and unquoted replies replay once in their verified room without publishing mixed context")
+
     # Register valid records with the v2 binary. Only the temporary Server database
     # supplies the simulated v2 and v3 declarations used by upgrade preflight.
     register(v2, host_id)

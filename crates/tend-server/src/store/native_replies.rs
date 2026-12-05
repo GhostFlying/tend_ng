@@ -96,12 +96,16 @@ pub(super) fn reconcile_stop(
 }
 
 pub(super) fn record(db: &Connection, run: &RunObservation) -> Result<()> {
-    let Some(text) = run.final_reply.as_ref().filter(|s| !s.trim().is_empty()) else {
-        return Ok(());
-    };
     if !completed(run) {
         return Ok(());
     }
+    let Some(text) = run
+        .final_reply
+        .as_ref()
+        .filter(|s| !matches!(s.trim(), "" | "<silent/>"))
+    else {
+        return super::feishu_groups::collaborative::settle(db, run, None);
+    };
     // A later Run (including a replacement Runner) may quote a saved
     // conclusion without replaying the publication tool.
     let mut history = db.prepare_cached(
@@ -115,53 +119,116 @@ pub(super) fn record(db: &Connection, run: &RunObservation) -> Result<()> {
         protocol::remove_conclusion_echo(&mut text, &body?);
     }
     if text.trim().is_empty() {
-        return Ok(());
+        return super::feishu_groups::collaborative::settle(db, run, None);
     }
     super::feishu_groups::review::capture(db, "", &run.event_id, &run.run_id, None, false)?;
     // Use the exact consumed inputs; several questions may be batched in a turn.
-    let user_messages: String = db.query_row(
-        &format!("WITH consumed AS ({}) SELECT json_group_array(m.id ORDER BY ids.phase,ids.seq) FROM consumed ids
-         JOIN issue_inputs input ON input.id = ids.id
-         JOIN issue_messages m ON m.id = json_extract(input.payload, '$.message.id')
-         JOIN tasks t ON t.id = input.task_id AND t.issue_id = m.issue_id
-         WHERE input.run_id = :run AND json_extract(input.payload, '$.kind') = 'issue_message'
-           AND m.kind = 'user'",super::coordination::CONSUMED_INPUTS),
-        rusqlite::named_params! {":run": run.run_id},
-        |row| row.get(0),
+    let mut messages = Vec::new();
+    let mut unanswered = Vec::new();
+    let mut chat_source = None;
+    let issue: String = db.query_row(
+        "SELECT issue_id FROM tasks WHERE id=?",
+        [&run.task_id],
+        |r| r.get(0),
     )?;
-    let user_messages: String = if user_messages == "[]" {
+    let mut inputs = db.prepare_cached(&format!(
+        "WITH consumed AS ({}) SELECT input.id,input.payload->>'kind',m.id,c.id
+         FROM consumed ids JOIN issue_inputs input ON input.id=ids.id AND input.run_id=:run
+         LEFT JOIN issue_messages m ON m.id=input.payload->'message'->>'id'
+            AND m.issue_id=:issue AND m.kind IN ('user','relay')
+         LEFT JOIN issues owner ON owner.id=:issue AND owner.parent_issue_id IS NULL
+         LEFT JOIN chat_messages c ON c.id=m.source_message_id AND m.kind='relay' AND owner.id IS NOT NULL
+         ORDER BY ids.phase,ids.seq",
+        super::coordination::CONSUMED_INPUTS
+    ))?;
+    for input in inputs.query_map(
+        rusqlite::named_params! {":run":run.run_id,":issue":issue},
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        },
+    )? {
+        let (id, kind, mut message, mut chat) = input?;
+        if kind == "attention_answered"
+            && let Some(origin) = super::attention::answer_origin(db, &issue, &id)?
+        {
+            message = origin.issue_message;
+            chat = origin.chat_message;
+        }
+        if let Some(message) = message
+            && !messages.contains(&message)
+        {
+            let already_answered=db.prepare_cached(
+                "SELECT 1 FROM issue_messages a JOIN runner_operations op ON op.id=a.id
+                 WHERE a.run_id=?1 AND a.reply_to=?2 AND op.operation->'action'->>'kind'='post_issue_message'",
+            )?.exists(params![run.run_id,message])?;
+            if !already_answered {
+                unanswered.push(message.clone());
+            }
+            messages.push(message);
+        }
+        if let Some(chat) = chat
+            && chat_source.is_none()
+        {
+            let already_mirrored = db
+                .prepare_cached(
+                    "SELECT 1 FROM chat_messages c JOIN issue_messages a ON a.id=c.id
+                 WHERE c.reply_to=?1 AND a.run_id=?2",
+                )?
+                .exists(params![chat, run.run_id])?;
+            if !already_mirrored {
+                chat_source = Some(chat);
+            }
+        }
+    }
+    if messages.is_empty() {
         // The first turn consumes the Issue objective, rather than an Issue
         // input. Its native answer still belongs to the original Feishu mention.
-        db.query_row(
-            "SELECT json_array(f.local_id) FROM tasks t JOIN direct_issue_admissions d
+        if let Some(message) = db
+            .query_row(
+                "SELECT f.local_id FROM tasks t JOIN direct_issue_admissions d
              ON d.issue_id=t.issue_id AND d.task_id=t.id JOIN chat_messages c ON c.seq=d.source_seq
              JOIN issue_group_inbox f ON f.local_id=c.id
-             WHERE t.id=?1 AND NOT EXISTS(SELECT 1 FROM issue_native_replies n
-                 JOIN task_runs r ON r.id=n.run_id WHERE r.task_id=t.id)",
-            [&run.task_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(user_messages)
-    } else {
-        user_messages
+             WHERE t.id=?1 AND ?2=(SELECT id FROM task_runs WHERE task_id=t.id
+                 AND observation->>'turn_id' IS NOT NULL ORDER BY rowid LIMIT 1)",
+                params![run.task_id, run.run_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        {
+            messages.push(message);
+        }
+    }
+    let parent = match (messages.as_slice(), unanswered.as_slice()) {
+        ([single], _) | (_, [single]) => Some(single.as_str()),
+        _ => None,
     };
+    let user_messages = serde_json::to_string(&messages)?;
     db.execute(
         "INSERT INTO issue_messages(id, issue_id, kind, author, text, reply_to, run_id)
          SELECT ?1, t.issue_id, 'agent', json_extract(a.contract, '$.placement.agent.id'), ?3,
-                CASE WHEN json_array_length(?4) = 1 THEN json_extract(?4,'$[0]') END, r.id
+                ?4, r.id
          FROM task_runs r JOIN runner_assignments a ON a.id = r.assignment_id
          JOIN tasks t ON t.id = r.task_id WHERE r.id = ?2",
-        params![run.event_id, run.run_id, text, user_messages],
+        params![run.event_id, run.run_id, text, parent],
     )?;
-    if let [parent] = serde_json::from_str::<Vec<String>>(&user_messages)?.as_slice() {
-        super::feishu_groups::quote_work_group_reply(db, &run.event_id, parent, true)?;
+    if let Some(source) = chat_source {
+        db.execute(
+            "INSERT INTO chat_messages(id,chat_id,text,reply_to)
+             SELECT ?1,chat_id,?2,id FROM chat_messages WHERE id=?3 ON CONFLICT(id) DO NOTHING",
+            params![run.event_id, text, source],
+        )?;
     }
     db.execute(
         "INSERT INTO issue_native_replies(run_id,message_id,user_message_ids) VALUES(?1,?2,?3)",
         params![run.run_id, run.event_id, user_messages],
     )?;
-    refresh_primary(db, &run.run_id)
+    refresh_primary(db, &run.run_id)?;
+    super::feishu_groups::collaborative::settle(db, run, Some(&run.event_id))
 }
 
 // The stop receipt and publishing operations can arrive in either order.
@@ -174,6 +241,7 @@ pub(super) fn refresh_primary(db: &Connection, run: &str) -> Result<()> {
             WHERE m.run_id = f.run_id AND m.kind = 'agent' AND m.id <> f.message_id
               AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.withdrawal_operation_id = m.id)
               AND m.reply_to IN (SELECT value FROM json_each(f.user_message_ids))
+              AND NOT EXISTS(SELECT 1 FROM issue_messages q WHERE q.id=m.reply_to AND q.kind='relay')
               AND NOT EXISTS (
                   SELECT 1 FROM json_each(f.user_message_ids) question WHERE NOT EXISTS (
                       SELECT 1 FROM issue_messages answer
@@ -356,6 +424,64 @@ mod tests {
             waiting_for_external: false,
         };
         Ok(observation)
+    }
+
+    #[test]
+    fn silent_turn_has_a_stop_receipt_but_no_public_message() -> Result<()> {
+        for final_reply in [" \n ", "  <silent/> \n"] {
+            let store = fixture()?;
+            let db = &store.db;
+            let mut stopped = run_to_stop(db, vec![])?;
+            stopped.final_reply = Some(final_reply.into());
+            assert!(run::apply(db, "runner", &stopped)?);
+            assert!(
+                db.prepare("SELECT 1 FROM runner_run_events WHERE id='stop'")?
+                    .exists([])?
+            );
+            assert!(
+                !db.prepare("SELECT 1 FROM issue_messages WHERE id='stop'")?
+                    .exists([])?
+            );
+            assert!(
+                !db.prepare("SELECT 1 FROM issue_group_outbox WHERE source='stop'")?
+                    .exists([])?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attention_followup_uses_the_original_chat_answer_without_a_post_operation() -> Result<()> {
+        let store = fixture()?;
+        let db = &store.db;
+        db.execute_batch(
+            r#"INSERT INTO chat_messages(id,chat_id,text) VALUES('answer','main','Yes. What changed?');
+               INSERT INTO issue_inputs(id,task_id,payload)
+                 VALUES('input','task','{"kind":"attention_answered","attention_id":"question"}');
+               INSERT INTO runner_operations(id,runner_id,operation) VALUES('question','runner','{}');
+               INSERT INTO attentions(id,issue_id,task_id,source_seq,request,answer_input_id,answer_seq)
+                 SELECT 'question','child','task',1,'{}','input',seq FROM chat_messages WHERE id='answer';"#,
+        )?;
+        let mut stopped = run_to_stop(db, vec!["input".into()])?;
+        stopped.final_reply = Some("The fixture changed.".into());
+        assert!(run::apply(db, "runner", &stopped)?);
+        assert_eq!(
+            db.query_row(
+                "SELECT chat_id,reply_to,text FROM chat_messages WHERE id='stop'",
+                [],
+                |r| Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?
+                )),
+            )?,
+            (
+                "main".into(),
+                "answer".into(),
+                "The fixture changed.".into()
+            )
+        );
+        Ok(())
     }
 
     #[test]

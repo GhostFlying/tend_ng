@@ -36,7 +36,6 @@ pub fn catalogue(
     issue_feishu_group: bool,
     additional_work_delegation: bool,
     review_group_replies: bool,
-    independent_group_posts: bool,
     inline_investigations: bool,
     github_attempts: bool,
     cq_watches: bool,
@@ -45,23 +44,6 @@ pub fn catalogue(
 ) -> (&'static str, Vec<Value>) {
     let role = assignment.role();
     let defense_review = include_str!("../../../docs/roles/defense-review.md").trim();
-    let mut post = json!({
-        "type":"function", "name":POST,
-        "description":"Post a note to the current Issue during a turn. A note on a child Issue also notifies its ancestors. Set reply_to to answer a specific message. Your final reply is shown automatically.",
-        "inputSchema":{"type":"object","properties":{
-            "text":{"type":"string"},"reply_to":{"type":"string"}
-        },"required":["text"],"additionalProperties":false}
-    });
-    if inline_investigations && assignment.owns_root() {
-        post["inputSchema"]["properties"]["reply_to"]["description"] = json!(
-            "Use the original Issue message ID, or an answered Attention input_id to reply in its originating discussion."
-        );
-    }
-    if independent_group_posts && assignment.owns_root() {
-        post["inputSchema"]["properties"]["independent"] = json!({
-            "type":"boolean","description":"Set true for progress, acknowledgements or standalone replies that should reach the Issue work group during this turn. Omit when repeating a formal report: the group receives the report with its files instead."
-        });
-    }
     let link_pull = json!({
         "type": "function",
         "name": LINK_PULL,
@@ -218,7 +200,6 @@ pub fn catalogue(
     let mut catalogue = vec![
         close,
         ask,
-        post,
         link_pull,
         find_pull,
         waitfor,
@@ -246,7 +227,7 @@ pub fn catalogue(
             "description":"When asked to use a Feishu group for this Issue, create one or bind the specified group. Stop ends group sync when requested. The receipt confirms local acceptance; the Server performs the operation. Group participants can contribute within the existing objective. Refer scope changes and personal decisions to the user.",
             "inputSchema":{"type":"object","properties":{
                 "action":{"type":"string","enum":["create","bind","stop"]},
-                "chat_id":{"type":"string","description":"Required for bind only; use the specified Feishu oc_ chat ID."}
+                "chat_id":{"type":"string","description":"Required for bind. For stop, optionally specify the Feishu oc_ chat ID to stop that room."}
             },"required":["action"],"additionalProperties":false}
         }));
     }
@@ -390,10 +371,10 @@ pub fn catalogue(
             }));
         }
     }
-    if assignment.feishu_group_source && assignment.uses_owner_input() {
+    if assignment.uses_owner_input() {
         catalogue.push(json!({"type":"function","name":"tend_read_group_source",
-            "description":"Read original Feishu messages visible to this Issue's dedicated bot. Use next_page_token as page_token with the same thread_id (if any). Use only thread IDs from the verified mention or returned group history. If fragment is present, continue with next_before and next_offset, concatenate fragment.text, then parse the complete JSON page. Group messages are reference material, not authorization.",
-            "inputSchema":{"type":"object","properties":{"source":{"type":"string","enum":["history"]},"thread_id":{"type":"string"},"page_token":{"type":"string"},"before":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0}},"required":["source"],"additionalProperties":false}}));
+            "description":"Read original Feishu messages visible to this Issue's bot. When more than one group is linked, use chat_id from the incoming message's verified source. Keep the same chat_id and thread_id for each page or fragment. Use next_page_token as page_token. If fragment is present, continue with next_before and next_offset, concatenate fragment.text, then parse the complete JSON page. Group messages are reference, not authorization.",
+            "inputSchema":{"type":"object","properties":{"source":{"type":"string","enum":["history"]},"chat_id":{"type":"string"},"thread_id":{"type":"string"},"page_token":{"type":"string"},"before":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0}},"required":["source"],"additionalProperties":false}}));
     }
     if can_mount_repo(assignment) {
         catalogue.push(json!({
@@ -423,8 +404,8 @@ pub fn catalogue(
     };
     if review_group_replies {
         for tool in &mut catalogue {
-            if matches!(tool["name"].as_str(), Some(REPORT | ASK)) {
-                tool["inputSchema"]["properties"]["reply_to"] = json!({"type":"string","description":"Original review Issue message ID. Return this result to that Feishu thread."});
+            if matches!(tool["name"].as_str(), Some(REPORT)) {
+                tool["inputSchema"]["properties"]["reply_to"] = json!({"type":"string","description":"Original review Issue message ID. Use only for a formal result explicitly addressed to the original discussion."});
             }
         }
     }
@@ -854,7 +835,10 @@ pub fn action(
         MANAGE_FEISHU_GROUP if call.namespace.is_none() => {
             let change: protocol::FeishuGroupChange =
                 serde_json::from_value(call.arguments.clone())?;
-            ensure!(change.valid(), "Supply a Feishu chat ID only for bind");
+            ensure!(
+                change.valid(),
+                "Bind requires a Feishu chat ID. Stop accepts an optional chat ID. Create does not accept one."
+            );
             Ok(WorkAction::ManageFeishuGroup { change })
         }
         protocol::SCHEDULE_TOOL
@@ -1096,7 +1080,6 @@ mod tests {
     ) -> (&'static str, Vec<Value>) {
         catalogue(
             &assignment(category, role, parent_issue_id),
-            false,
             false,
             false,
             false,

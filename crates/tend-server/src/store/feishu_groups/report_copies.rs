@@ -36,6 +36,7 @@ pub(super) fn classify(
          CROSS JOIN issue_group_outbox delivery ON delivery.binding=post.binding
              AND delivery.kind='report_parts' AND delivery.source=r.id
          WHERE post.seq=?1 AND post.reply_id IS delivery.reply_id
+           AND m.reply_to IS op.operation->'action'->>'reply_to'
            AND (NOT ?3 OR NOT EXISTS (
                SELECT 1 FROM issue_group_bindings old
                LEFT JOIN issue_group_outbox p ON p.binding=old.id AND p.kind='message_post' AND p.source=m.id

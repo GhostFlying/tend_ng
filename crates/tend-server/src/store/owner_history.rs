@@ -8,6 +8,7 @@ impl Store {
         &self,
         runner: &str,
         assignment: &str,
+        chat: Option<&str>,
     ) -> Result<Option<super::group_source::Group>> {
         let Some((issue, _)) = scope(&self.db, runner, assignment)? else {
             return Ok(None);
@@ -15,10 +16,18 @@ impl Store {
         Ok(self
             .db
             .query_row(
-                "SELECT b.id,b.chat_id,g.app,g.owner,g.bot FROM issue_group_origins g
-             JOIN issue_group_bindings b ON b.id=g.binding
-             WHERE b.issue_id=? AND b.state='active'",
-                [&issue],
+                "SELECT b.id,b.chat_id,coalesce(g.app,b.source_app),
+                    coalesce(g.owner,b.source_owner),coalesce(g.bot,b.source_bot)
+                 FROM issue_group_bindings b LEFT JOIN issue_group_origins g ON g.binding=b.id
+                 WHERE b.issue_id=?1 AND b.state='active' AND (?3 IS NULL OR b.chat_id=?3)
+                   AND (g.binding IS NOT NULL OR b.source_app IS NOT NULL)
+                 ORDER BY g.binding IS NOT NULL DESC, (
+                    SELECT max(r.rowid) FROM task_runs r JOIN issue_inputs p ON p.run_id=r.id
+                    JOIN issue_group_inbox f ON f.local_id=coalesce(p.payload->'message'->>'id',
+                        (SELECT attention_source_message FROM issue_delivery_inputs WHERE input_id=p.id))
+                    WHERE r.assignment_id=?2 AND f.binding=b.id
+                 ) DESC, b.rowid LIMIT 1",
+                params![issue,assignment,chat],
                 |r| {
                     Ok(super::group_source::Group {
                         binding: r.get(0)?,

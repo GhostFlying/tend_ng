@@ -100,7 +100,7 @@ def exercise(args, root):
                 assert categories["research-lab"]["enabled"] and not categories["investigation"]["enabled"]
             source = f.send(case.REQUEST)
             issue = f.read(case.REQUEST + ".json")["issue_id"]
-            f.cli("issue", "feishu-group", issue, "bind", "oc_group", "fixture-bind")
+            f.cli("issue", "feishu-group", issue, "create", "fixture-dedicated")
             state(issue, "running")
             assert f.read("initial-ready.json")["issue"] == issue
             early = f.send(case.EARLY)
@@ -203,13 +203,15 @@ def exercise(args, root):
             assert f.sql("SELECT id FROM attentions WHERE issue_id IN (?,?)", parent, child) == []
             wait_for(lambda: f.sql("SELECT provider_id FROM issue_group_outbox WHERE source=? AND kind='report_parts'",
                                    first["report"]), lambda r: r and r[0][0], timeout=90)
-            assert f.sql("SELECT count(*) FROM messages WHERE instr(text,?)>0 AND chat='oc_group'",
+            assert f.sql("SELECT count(*) FROM messages WHERE instr(text,?)>0 AND chat='oc_group2'",
                          "旋转后尺寸晚了一帧", database="provider") == [(1,)]
             assert f.sql("SELECT count(*),count(DISTINCT key) FROM attempts WHERE instr(text,?)>0",
                          "旋转后尺寸晚了一帧", database="provider") == [(2, 1)]
             f.send(case.GROUP)
             group_issue = f.read(case.GROUP + ".json")["issue_id"]
-            f.cli("issue", "feishu-group", group_issue, "bind", "oc_group2", "bind-second")
+            f.cli("issue", "feishu-group", group_issue, "create", "create-second")
+            chat = wait_for(lambda: f.cli("issue", "feishu-group", group_issue),
+                            lambda row: row["state"]=="active")["chat_id"]
             f.gate("group-bound")
             group_review = f.read("group-review.json")["id"]
             # The local tool receipt precedes sync of the native turn. Wait
@@ -226,11 +228,11 @@ def exercise(args, root):
                 group_review), bool, timeout=90)
             incoming = "om_formal_followup"
             with sqlite3.connect(root / "provider.sqlite") as db:
-                db.execute("INSERT INTO messages VALUES(?,?,'user','ou_owner','Owner',?,?,'oc_group2')",
-                           (incoming, int(time.time() * 1000), case.GROUP_QUERY, card_id))
+                db.execute("INSERT INTO messages VALUES(?,?,'user','ou_owner','Owner',?,?,?)",
+                           (incoming, int(time.time() * 1000), case.GROUP_QUERY, card_id, chat))
             delivered = wait_for(lambda: f.sql("SELECT parent,chat FROM messages WHERE author_type='app' AND instr(text,?)>0",
                                               case.GROUP_ANSWER, database="provider"), bool, timeout=90)
-            assert delivered == [(incoming, "oc_group2")]
+            assert delivered == [(None, chat)]
             assert f.sql("SELECT f.provider_id FROM issue_messages m JOIN issue_group_inbox f ON f.local_id=m.reply_to "
                          "WHERE m.text=?", case.GROUP_ANSWER) == [(incoming,)]
             assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", group_issue)) == 1

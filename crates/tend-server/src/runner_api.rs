@@ -154,7 +154,10 @@ fn handle(
         if request.method() != &Method::Get {
             return Ok(api_error(405, "method not allowed"));
         }
-        let Some(group) = store.owner_source_group(runner_id, assignment)? else {
+        let query: std::collections::HashMap<_, _> =
+            url::form_urlencoded::parse(request.query().as_bytes()).collect();
+        let chat = query.get("chat_id").map(|s| s.as_ref());
+        let Some(group) = store.owner_source_group(runner_id, assignment, chat)? else {
             return Ok(api_error(
                 404,
                 "No active source group under this Owner assignment",
@@ -188,8 +191,6 @@ fn handle(
                     |page| (200, page),
                 ));
         }
-        let query: std::collections::HashMap<_, _> =
-            url::form_urlencoded::parse(request.query().as_bytes()).collect();
         let mut thread = query.get("thread_id").map(|s| s.as_ref());
         let mut token = query.get("page_token").map(|s| s.as_ref());
         let cursor;
