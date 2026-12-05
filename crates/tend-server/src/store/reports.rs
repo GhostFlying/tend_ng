@@ -430,12 +430,35 @@ pub(super) fn delivery_reports(db: &Connection, issue: &str) -> Result<Vec<Issue
     Ok(reports.into_iter().map(|(_, report)| report).collect())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ReportPart {
+    Text(usize),
+    Artifacts(usize),
+}
+
+impl ReportPart {
+    pub(crate) fn parse(cursor: &str) -> Option<(&str, Self)> {
+        let (part, cursor) = cursor.split_once(':')?;
+        let (message, offset) = cursor.split_once(':')?;
+        let offset = offset.parse::<usize>().ok()?;
+        if !protocol::valid_id(message) {
+            return None;
+        }
+        match part {
+            "text" => Some((message, Self::Text(offset))),
+            "artifacts" => Some((message, Self::Artifacts(offset))),
+            _ => None,
+        }
+    }
+}
+
 impl super::Store {
     pub(crate) fn authored_issue_reports(
         &self,
         issue: &str,
         before: i64,
         limit: usize,
+        part: Option<(&str, ReportPart)>,
     ) -> Result<Option<Value>> {
         let tx = self.db.unchecked_transaction()?;
         let Some(short_number) = tx
@@ -462,15 +485,18 @@ impl super::Store {
             Authored(RevisionMember),
             Legacy(IssueDeliveryReport),
         }
+        let selected = |seq, message: &str| part.map_or(seq < before, |(id, _)| id == message);
         let mut rows: Vec<_> = members
             .into_iter()
-            .filter(|(_, member)| member.seq < before)
+            .filter(|(_, member)| selected(member.seq, &member.version.message_id))
             .map(|(_, member)| (member.seq, Row::Authored(member)))
             .collect();
         rows.extend(
             legacy_reports(&tx, issue)?
                 .into_iter()
-                .filter_map(|(seq, report)| (seq < before).then_some((seq, Row::Legacy(report)))),
+                .filter_map(|(seq, report)| {
+                    selected(seq, &report.message_id).then_some((seq, Row::Legacy(report)))
+                }),
         );
         tx.commit()?;
         rows.sort_unstable_by_key(|(seq, _)| std::cmp::Reverse(*seq));
@@ -484,7 +510,8 @@ impl super::Store {
         let mut results = Vec::new();
         let mut last = None;
         let mut more = false;
-        for (seq, row) in rows {
+        let mut rows = rows.into_iter().peekable();
+        while let Some((seq, row)) = rows.next() {
             if results.len() == limit {
                 more = true;
                 break;
@@ -505,24 +532,89 @@ impl super::Store {
                 Row::Legacy(report) => serde_json::to_value(report)?,
             };
             let size = serde_json::to_vec(&report)?.len() + usize::from(!results.is_empty());
-            if bytes + size > protocol::MAX_OWNER_READ_BYTES {
+            let budget = protocol::MAX_OWNER_READ_BYTES - bytes;
+            if part.is_some() || size > budget {
                 if results.is_empty() {
-                    return Ok(Some(
-                        json!({"error":"A single report version exceeds the Runner Issue read byte limit",
-                        "issue_id":issue,"message_id":report["message_id"]}),
-                    ));
+                    let Some(fragment) = split_report(report, part.map(|(_, p)| p), budget)? else {
+                        return Ok(None);
+                    };
+                    results.push(fragment);
+                    last = Some(seq);
+                    more = rows.peek().is_some();
+                } else {
+                    more = true;
                 }
-                more = true;
                 break;
             }
             bytes += size;
             results.push(report);
             last = Some(seq);
         }
-        page["reports"] = json!(results);
+        if part.is_some() && results.is_empty() {
+            return Ok(None);
+        }
+        page["reports"] = Value::Array(results);
         page["next_before"] = json!(last.filter(|_| more));
         Ok(Some(page))
     }
+}
+
+// In the exceptional single-version overflow, never make the rest of the
+// timeline depend on completing this version. Continuations identify the
+// immutable publication, then a byte offset in its text or an index in the
+// saved artifact order. Neither depends on mutable availability or titles.
+fn split_report(mut row: Value, part: Option<ReportPart>, budget: usize) -> Result<Option<Value>> {
+    let id = row["message_id"].as_str().unwrap_or_default().to_owned();
+    let report = row.as_object_mut().expect("serialized report is an object");
+    let attachments = report.remove("artifacts").unwrap_or_else(|| json!([]));
+    let (text_offset, artifact_offset) = match part {
+        Some(ReportPart::Text(offset)) => (Some(offset), None),
+        Some(ReportPart::Artifacts(offset)) => (None, Some(offset)),
+        None => (Some(0), Some(0)),
+    };
+
+    // Reserve room for the two continuation fields, each with one publication
+    // ID and one numeric offset. The caller already reserved the page envelope.
+    let budget = budget - 2 * (id.len() + 80);
+    let text = report.remove("text");
+    if let Some(start) = text_offset {
+        let text = text.as_ref().and_then(Value::as_str).unwrap_or_default();
+        let Some(tail) = text.get(start..) else {
+            return Ok(None);
+        };
+        row["text"] = json!(tail);
+        if serde_json::to_vec(&row)?.len() > budget {
+            // Leave headroom even for JSON's worst-case six-byte escape and
+            // end only at a UTF-8 boundary.
+            let end = tail.floor_char_boundary((budget / 8).min(tail.len()));
+            row["text"] = json!(&tail[..end]);
+            row["next_text_part"] = json!(format!("text:{id}:{}", start + end));
+        }
+    }
+
+    if let Some(start) = artifact_offset {
+        let artifacts = match attachments {
+            Value::Array(array) => array,
+            _ => unreachable!("serialized artifacts are an array"),
+        };
+        if start > artifacts.len() {
+            return Ok(None);
+        }
+        row["artifacts"] = json!([]);
+        let mut bytes = serde_json::to_vec(&row)?.len();
+        let mut items = Vec::new();
+        for (index, artifact) in artifacts.into_iter().enumerate().skip(start) {
+            let size = serde_json::to_vec(&artifact)?.len() + usize::from(!items.is_empty());
+            if bytes + size > budget {
+                row["next_artifact_part"] = json!(format!("artifacts:{id}:{index}"));
+                break;
+            }
+            bytes += size;
+            items.push(artifact);
+        }
+        row["artifacts"] = Value::Array(items);
+    }
+    Ok(Some(row))
 }
 
 fn revision_members(
@@ -625,6 +717,32 @@ mod tests {
     use crate::store::Store;
     use codex_app::Answer;
     use std::path::Path;
+
+    #[test]
+    fn report_text_parts_reassemble_multibyte_and_escaped_content() -> Result<()> {
+        let original = "\0雪".repeat(150_000);
+        let publication = json!({"message_id":"published","report_id":"report",
+            "text":original,"artifacts":[]});
+        let mut part = None;
+        let mut seen = String::new();
+        loop {
+            let result = split_report(publication.clone(), part, protocol::MAX_OWNER_READ_BYTES)?
+                .expect("part exists");
+            assert!(serde_json::to_vec(&result)?.len() <= protocol::MAX_OWNER_READ_BYTES);
+            seen.push_str(result["text"].as_str().unwrap());
+            let Some(cursor) = result["next_text_part"].as_str() else {
+                break;
+            };
+            let Some(("published", ReportPart::Text(next))) = ReportPart::parse(cursor) else {
+                panic!("expected a valid text continuation");
+            };
+            assert_eq!(next, seen.len());
+            assert!(next < original.len() && original.is_char_boundary(next));
+            part = Some(ReportPart::Text(next));
+        }
+        assert_eq!(seen, original);
+        Ok(())
+    }
 
     #[test]
     fn direct_report_waits_for_its_original_without_blocking_chat() -> Result<()> {

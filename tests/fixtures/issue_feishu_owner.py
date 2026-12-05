@@ -318,6 +318,41 @@ def read_existing_issue_fixture(target):
     wait_file("finish-cross-issue-read")
 
 
+def read_large_publication(target):
+    assert "TEND_TOKEN" not in os.environ
+    request = {"issue_id":target["ref"], "section":"reports"}
+    deadline = time.monotonic() + 12
+    while not (page := call("tend_read_issue", request, allow_unavailable=True)):
+        assert time.monotonic() < deadline, "Server did not serve the latest publication"
+        time.sleep(.15)
+    assert call("tend_read_issue", {**request, "limit":1}) == page
+    [latest] = page["reports"]
+    assert latest["report_id"] == target["latest"]
+    assert latest["text"] == existing_issue_case.LARGE_REPORT
+    assert "next_text_part" not in latest and page["next_before"] is not None
+    assert 0 < len(latest["artifacts"]) < len(target["artifacts"])
+
+    # The earlier history stays reachable before finishing the latest version.
+    older = call("tend_read_issue", {**request, "before":page["next_before"]})
+    [previous] = older["reports"]
+    assert previous["report_id"] == target["older"] and previous["text"] == existing_issue_case.SMALL_REPORT
+    assert older["next_before"] is None
+
+    ids = [file["id"] for file in latest["artifacts"]]
+    assert all(file["available"] for file in latest["artifacts"])
+    assert not call("tend_read_issue", {**request, "issue_id":target["reader"],
+                                      "report_part":latest["next_artifact_part"]}, allow_unavailable=True)
+    while cursor := latest.get("next_artifact_part"):
+        assert len(ids) < len(target["artifacts"])
+        continuation = call("tend_read_issue", {**request, "report_part":cursor})
+        [latest] = continuation["reports"]
+        assert latest["report_id"] == target["latest"] and "text" not in latest
+        assert all(file["available"] for file in latest["artifacts"])
+        ids.extend(file["id"] for file in latest["artifacts"])
+    assert ids == target["artifacts"]
+    (root / "runner-read-large-passed").touch()
+
+
 respond(read(), {})
 assert read()["method"] == "initialized"
 start = read()
@@ -407,6 +442,17 @@ elif assignment["work"]["objective"] == existing_issue_case.READER:
     target = json.loads((root / "runner-read-target.json").read_text())
     assert assignment["issue_id"] != target["id"]
     read_existing_issue_fixture(target)
+elif assignment["work"]["objective"] == existing_issue_case.ATTACHMENT_SOURCE:
+    call("tend_report_result", {"summary":existing_issue_case.SMALL_REPORT})
+    files = []
+    for i in range(existing_issue_case.ATTACHMENT_COUNT):
+        evidence = Path(f"evidence-{i:04d}-" + "x" * 90 + ".txt")
+        evidence.write_text("Isolated evidence file.\n")
+        files.append(call("tend_submit_artifact", {"path":str(evidence)})["operation_id"])
+    call("tend_report_result", {"summary":existing_issue_case.LARGE_REPORT, "artifact_ids":files})
+elif assignment["work"]["objective"] == existing_issue_case.ATTACHMENT_READER:
+    target = json.loads((root / "runner-read-large-target.json").read_text())
+    read_large_publication({**target, "reader":assignment["issue_id"]})
 elif (root / "telegram-issue-mode").exists() or (
     (root / "long-group-attention").exists() and assignment["work"]["objective"] == "TG attention live connection"
 ):
