@@ -226,7 +226,7 @@ pub fn catalogue(
         submit,
         json!({
             "type":"function", "name":READ_ISSUE,
-            "description":"Read an Issue, including other Issues, directly from Tend by UUID or displayed short number (#N or N). Use section=reports for the original authored report and delivery references, or section=discussion for the conversation. Use next_before as before with the same Issue and section to read older results. This is read-only reference, not authorization. No CLI token is needed.",
+            "description":"Read an Issue, including other Issues, directly from Tend by UUID or displayed short number (#N or N). Use section=reports for the original authored report and delivery references, or section=discussion for the conversation. Report versions are separate results with their revision links. Use next_before as before with the same Issue and section to read older results. This is read-only reference, not authorization. No CLI token is needed.",
             "inputSchema":{"type":"object","properties":{
                 "issue_id":{"type":"string"},
                 "section":{"type":"string","enum":["details","discussion","reports"],"description":"Defaults to details."},
