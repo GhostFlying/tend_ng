@@ -132,6 +132,15 @@ pub struct CodebaseCommentDiff {
     pub raw_patch: Option<String>,
 }
 
+impl ExternalFact {
+    pub fn has_terminal_conclusion(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "success" | "failure" | "cancelled" | "skipped"
+        )
+    }
+}
+
 impl ExternalCondition {
     pub fn normalize(&mut self) -> bool {
         let Some(pull) = crate::GitHubPull::parse(&self.url) else {
@@ -217,11 +226,7 @@ impl ExternalCondition {
                 .as_ref()
                 .is_none_or(|id| fact.run_id.as_ref() == Some(id))
             && (self.state == fact.state
-                || self.state == "terminal"
-                    && matches!(
-                        fact.state.as_str(),
-                        "success" | "failure" | "cancelled" | "skipped"
-                    ))
+                || self.state == "terminal" && fact.has_terminal_conclusion())
     }
 }
 

@@ -251,10 +251,10 @@ impl Store {
         let mut statement = self.db.prepare(
             "SELECT DISTINCT condition->>'head_sha', condition->>'run_id', condition->>'run_attempt'
              FROM (
-                 SELECT condition, mode FROM external_watches WHERE url=?1 AND state='active' AND rowid<=?2
-                 UNION ALL SELECT condition, mode FROM external_routes WHERE url=?1
+                 SELECT condition FROM external_watches WHERE url=?1 AND state='active' AND rowid<=?2
+                 UNION ALL SELECT condition FROM external_routes WHERE url=?1
              ) WHERE condition->>'event'='ci' AND condition->>'head_sha' IS NOT NULL
-               AND (mode='wait' OR condition->>'run_attempt' IS NULL OR NOT EXISTS (
+               AND (condition->>'run_attempt' IS NULL OR NOT EXISTS (
                  SELECT 1 FROM external_latest l JOIN external_facts f ON f.id=l.fact_id
                  WHERE l.url=?1 AND l.stream=printf('workflow:%s:%s:%d',condition->>'head_sha',
                          condition->>'run_id',condition->>'run_attempt')

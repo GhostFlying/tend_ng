@@ -247,34 +247,60 @@ pub fn observe(
         )?;
     }
     for check in checks {
-        let stream = match (&check.head_sha, &check.check, check.run_attempt) {
-            (Some(sha), None, Some(attempt)) => format!(
-                "workflow:{sha}:{}:{attempt}",
-                check.run_id.as_deref().unwrap_or_default()
-            ),
-            (Some(sha), None, None) => format!("ci:{sha}"),
-            _ => serde_json::to_string(&(&check.head_sha, &check.check, &check.run_id))?,
-        };
-        let (stream, error) = match check.state.as_str() {
-            // Keep one diagnostic fact per candidate/attempt even if later reads
-            // alternate between missing association and confirmed pending state.
-            "pr_association_unknown" => (
-                format!("{stream}:association"),
-                Some("pr_association_unknown"),
-            ),
-            "unavailable" => (stream, Some("not_accessible")),
-            _ => (stream, None),
-        };
-        save_fact(
-            db,
-            &stream,
-            check,
-            error,
-            check.head_sha.as_deref() != Some(&summary.head_sha),
-            watch_frontier,
-        )?;
+        let pinned_only = check.head_sha.as_deref() != Some(&summary.head_sha);
+        if let (Some(sha), Some(run), Some(attempt)) =
+            (&check.head_sha, &check.run_id, check.run_attempt)
+        {
+            let stream = format!("workflow:{sha}:{run}:{attempt}");
+            observe_workflow_attempt(db, &stream, check, pinned_only, watch_frontier)?;
+        } else {
+            let stream = match (&check.head_sha, &check.check) {
+                (Some(sha), None) => format!("ci:{sha}"),
+                _ => serde_json::to_string(&(&check.head_sha, &check.check, &check.run_id))?,
+            };
+            save_fact(db, &stream, check, None, pinned_only, watch_frontier)?;
+        }
     }
     Ok(())
+}
+
+/// Once this immutable attempt completes, its original fact ID stays current.
+fn observe_workflow_attempt(
+    db: &Connection,
+    workflow: &str,
+    fact: &ExternalFact,
+    pinned_only: bool,
+    watch_frontier: i64,
+) -> Result<()> {
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM external_latest l JOIN external_facts f ON f.id=l.fact_id
+        WHERE l.url=?1 AND l.stream=?2 AND f.error IS NULL AND f.fact->>'state' IN ('success','failure','cancelled','skipped'))",
+        params![fact.url,workflow], |r| r.get::<_,bool>(0))? {
+        return Ok(());
+    }
+    if fact.has_terminal_conclusion() {
+        // This result remains valid for its exact identity, including waits
+        // registered after the poll began and before this transaction.
+        return save_fact(db, workflow, fact, None, pinned_only, i64::MAX);
+    }
+    let error = match fact.state.as_str() {
+        "pr_association_unknown" => "pr_association_unknown",
+        "unavailable" => "not_accessible",
+        _ => return save_fact(db, workflow, fact, None, pinned_only, watch_frontier),
+    };
+    // A read error invalidates the previous pending snapshot. Keep each
+    // diagnostic under its own identity across retries and intervening reads.
+    db.execute(
+        "DELETE FROM external_latest WHERE url=?1 AND stream=?2",
+        params![fact.url, workflow],
+    )?;
+    save_fact(
+        db,
+        &format!("{workflow}:{error}"),
+        fact,
+        Some(error),
+        pinned_only,
+        watch_frontier,
+    )
 }
 
 fn save_fact(
