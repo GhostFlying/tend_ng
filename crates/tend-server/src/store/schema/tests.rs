@@ -676,3 +676,59 @@ fn group_history_upgrade_does_not_seed_existing_bindings_or_replace_pending_uuid
     assert!(db.prepare("SELECT 1 FROM issue_group_outbox WHERE source='inflight' AND send_key=? AND legacy_preview")?.exists([key])?);
     Ok(())
 }
+
+#[test]
+fn dialogue_upgrade_117_preserves_closed_positions_and_indexes_only_current_dialogue() -> Result<()>
+{
+    let seed = |db: &Connection| -> Result<(i64, i64)> {
+        super::super::issue_deliveries::initialize(db)?;
+        super::super::activity::initialize(db)?;
+        db.execute_batch(
+            "INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Original');
+             INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Original','Check the timeline');
+             INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at)
+                VALUES('reply','issue','agent','Rowan','Latest report',100);
+             INSERT INTO activity_positions(issue,entry,pinned,at_ms)
+                SELECT issue_id,entry_seq,0,101000 FROM issue_delivery_messages WHERE message_id='reply';",
+        )?;
+        Ok(db.query_row(
+            "SELECT min(p.version),max(p.version) FROM issue_delivery_messages l
+             JOIN activity_positions p ON p.issue=l.issue_id AND p.entry=l.entry_seq
+             WHERE l.message_id='reply'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    };
+    let mut upgraded = Connection::open_in_memory()?;
+    migrate(&mut upgraded, &MIGRATIONS[..(116 - BASELINE) as usize])?;
+    assert_eq!(version(&upgraded)?, 116);
+    let cursors = seed(&upgraded)?;
+    migrate(&mut upgraded, MIGRATIONS)?;
+    assert_eq!(version(&upgraded)?, 117);
+
+    let mut fresh = Connection::open_in_memory()?;
+    migrate(&mut fresh, MIGRATIONS)?;
+    assert_eq!(seed(&fresh)?, cursors);
+    let inspect = |db: &Connection| -> Result<Vec<(i64, bool)>> {
+        let rows = db
+            .prepare(
+                "SELECT DISTINCT b.version,b.dialogue FROM activity_snapshot_blocks b
+             JOIN issue_delivery_messages l ON l.issue_id=b.issue AND l.entry_seq=b.entry
+             WHERE l.message_id='reply' ORDER BY b.version",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    };
+    assert_eq!(inspect(&upgraded)?, [(cursors.0, false), (cursors.1, true)]);
+    assert_eq!(inspect(&upgraded)?, inspect(&fresh)?);
+    let history = upgraded
+        .prepare(&super::super::activity::entry_query(false))?
+        .query_map(rusqlite::params!["issue", i64::MAX, 5, cursors.0], |r| {
+            r.get::<_, i64>(7)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert!(history.contains(&-cursors.0));
+    assert!(!history.contains(&-cursors.1));
+    Ok(())
+}

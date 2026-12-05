@@ -221,6 +221,9 @@ pub struct IssueMessagePage {
     /// Self-contained CLI continuation, preserving the same history snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_cursor: Option<String>,
+    /// Two disjoint slices, oldest first, from the same activity snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_gap: Option<IssueActivityGap>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_entries: Vec<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -230,6 +233,12 @@ pub struct IssueMessagePage {
     /// rename into a chat message or another Agent input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_history: Option<crate::IssueTitleHistory>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct IssueActivityGap {
+    pub older_count: usize,
+    pub before: i64,
 }
 
 /// Outstanding delayed Issue messages in the selected timeline, independent of
@@ -314,6 +323,12 @@ pub struct ActivityRunClock {
 /// paging by the original issue_messages sequence.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct IssueDeliveryEntry {
+    /// Opaque position in the activity snapshot, usable as an exclusive bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_cursor: Option<i64>,
+    /// The original question and its existing user decision destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<IssueActivityPrompt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,6 +344,15 @@ pub struct IssueDeliveryEntry {
     pub approval: Option<IssueApprovalEvent>,
     pub event: Option<IssueDeliveryOriginal>,
     pub receipts: IssueDeliveryEvidencePage,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct IssueActivityPrompt {
+    pub attention_id: String,
+    pub question_id: String,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_version: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

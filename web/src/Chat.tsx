@@ -1,6 +1,22 @@
 import { AgentPreviewName } from "./AgentPreviewName";
-import { addActivityRange } from "./activityRanges";
-import { IssueActivityRow, routineActivity } from "./IssueActivityRow";
+import {
+  activityGapRows,
+  addActivityGapPage,
+  addActivityRange,
+  limitActivityGap,
+  seekHistoryAnchor,
+  type ActivityGap,
+} from "./activityRanges";
+import { IssueActivityRow } from "./IssueActivityRow";
+import {
+  IssueTimelineRows,
+  approvalBlockedText,
+  issueDisplayUnit,
+  markTimelineMirrors,
+  messageAnchorId,
+  revealTimelineAnchor,
+  TimelineAliases,
+} from "./IssueTimelineRows";
 import { RunProgress } from "./RunProgress";
 import { markdownPreview } from "./markdownPreview";
 import type { ActivityRunClock, RunTurn } from "./api";
@@ -276,7 +292,7 @@ function errorText(error: unknown) {
 }
 
 function messageAnchor() {
-  return /^#message-([a-zA-Z0-9_-]+)$/.exec(window.location.hash)?.[1] ?? "";
+  return messageAnchorId(window.location.hash);
 }
 
 function LiveCommentary({ text }: { text: string }) {
@@ -1491,7 +1507,9 @@ export function Chat({
             setMainQueue(page.main_queue);
             mainChatEtag.current = result.etag;
           } else {
-            page = await readMessages(undefined, signal, issue, chatId);
+            page = await readMessages(undefined, signal, issue, chatId, {
+              dialogue: !!issue && !issueLoaded.current,
+            });
           }
           if (signal.aborted) return;
           if (issue && page.title_history)
@@ -1677,15 +1695,8 @@ export function Chat({
         setAnchorError("");
         follow.current = false;
         preserve.current = null;
-        for (
-          let parent = target.parentElement;
-          parent;
-          parent = parent.parentElement
-        ) {
-          if (parent instanceof HTMLDetailsElement) parent.open = true;
-        }
         beforePosition(true);
-        target.scrollIntoView({ block: "center" });
+        revealTimelineAnchor(target);
         return;
       }
     }
@@ -1708,74 +1719,69 @@ export function Chat({
   }, [messages, readyForAnchor, anchor, timeline, beforePosition, mainChat]);
 
   const loadHistory = useCallback(
-    async (before: number | null, target?: string, middle = false) => {
+    async (before: number | null, target?: string, gap?: ActivityGap) => {
       // Manual loads and anchor searches exclusively own the same cursor.
       if (historyRequest.current) return;
       const controller = new AbortController();
       const { signal } = controller;
+      const snapshot = activitySnapshot.current;
       historyRequest.current = controller;
       setHistoryMode(target ? "anchor" : "manual");
       if (!target) setHistoryError("");
-      let cursor: number | null = before;
       const history: Message[][] = [];
-      let anchorCursor: number | null = null;
-      let jumped = false;
+      let nextBefore = before;
+      async function read(cursor: number) {
+        const page = await readMessages(cursor, signal, issue, chatId, {
+          snapshot,
+          after: gap?.after,
+        });
+        if (signal.aborted) return undefined;
+        return gap ? limitActivityGap(page, gap) : page;
+      }
+      function accept(page: Page, requested: number) {
+        history.push(page.messages);
+        nextBefore = page.next_before;
+        if (issue)
+          setActivityRanges((prior) =>
+            gap
+              ? addActivityGapPage(prior, page, gap)
+              : addActivityRange(prior, page, requested),
+          );
+      }
       try {
-        if (target && issue) {
-          const location = await readIssueDeliveryAnchor(issue, target, signal);
-          const resolved = location?.message_id;
-          anchorCursor = location?.before ?? null;
-          if (signal.aborted) return;
-          if (resolved && resolved !== target) {
-            // Keep the externally bookmarked hash. Resolve its exact local
-            // representative before the shared history cursor advances.
-            target = resolved;
-            setAnchor(resolved);
-          }
-          if (document.getElementById(`message-${target}`)) return;
-        }
-        const wanted = target;
-        let found = false;
-        if (cursor === null && anchorCursor != null) {
-          cursor = anchorCursor;
-          jumped = true;
-        }
-        while (cursor !== null) {
-          if (
-            wanted &&
-            anchorCursor != null &&
-            !jumped &&
-            history.length >= 2
-          ) {
-            cursor = anchorCursor;
-            jumped = true;
-          }
-          const requested = cursor;
-          const page = await readMessages(cursor, signal, issue, chatId, {
-            snapshot: activitySnapshot.current,
-          });
-          if (signal.aborted) return;
-          history.push(page.messages);
-          if (issue)
-            setActivityRanges((prior) =>
-              addActivityRange(prior, page, requested),
+        if (target) {
+          let snapshotAnchor: number | null = null;
+          if (issue) {
+            const location = await readIssueDeliveryAnchor(
+              issue,
+              target,
+              signal,
+              snapshot,
             );
-          cursor = page.next_before;
-          if (
-            !wanted ||
-            handledAnchor.current === wanted ||
-            page.messages.some(
-              (message) =>
-                message.id === wanted ||
-                message.delivery?.aliases?.includes(wanted),
-            )
-          ) {
-            found = true;
-            break;
+            if (signal.aborted) return;
+            snapshotAnchor = location?.before ?? null;
+            if (location?.message_id && location.message_id !== target) {
+              // Keep the external permalink but focus the original representative.
+              target = location.message_id;
+              setAnchor(target);
+            }
           }
-        }
-        if (target && !found && handledAnchor.current !== target) {
-          setAnchorError("没有找到链接指向的原消息。");
+          const wanted = target;
+          const found = await seekHistoryAnchor(
+            before,
+            snapshotAnchor,
+            wanted,
+            read,
+            () =>
+              handledAnchor.current === wanted ||
+              document.getElementById(`message-${wanted}`) !== null,
+            accept,
+          );
+          if (!found && !signal.aborted)
+            setAnchorError("没有找到链接指向的原消息。");
+        } else if (before !== null) {
+          const page = await read(before);
+          if (page) accept(page, before);
         }
       } catch (error) {
         if (!signal.aborted) {
@@ -1788,7 +1794,7 @@ export function Chat({
       } finally {
         if (historyRequest.current === controller) {
           if (history.length > 0) {
-            if (!target && timeline.current) {
+            if (!target && !gap && timeline.current) {
               preserve.current = {
                 top: timeline.current.scrollTop,
                 height: timeline.current.scrollHeight,
@@ -1798,7 +1804,7 @@ export function Chat({
             setMessages((current) =>
               mergeMessages(current, visibleHistory(earlier), true),
             );
-            if (!middle) setBefore(cursor);
+            if (!gap) setBefore(nextBefore);
           }
           historyRequest.current = null;
           setHistoryMode(null);
@@ -1858,8 +1864,12 @@ export function Chat({
       linkedReplies.set(message.reply_to, linked);
     }
   }
-  const timelineMessages = titleTimelineMessages(messages, titleChanges);
-  const imageGrouping = groupImageMessages(timelineMessages, byId);
+  const orderedMessages = titleTimelineMessages(messages, titleChanges);
+  const timelineMessages = issue
+    ? markTimelineMirrors(orderedMessages)
+    : orderedMessages;
+  const gapRows = activityGapRows(activityRanges, timelineMessages);
+  const imageGrouping = groupImageMessages(timelineMessages, byId, gapRows);
   const groupsByFirst = new Map(
     imageGrouping.groups.map((group) => [group.messages[0]?.id, group]),
   );
@@ -1878,9 +1888,7 @@ export function Chat({
     const openedIssue = canonicalIssue ?? issue;
     return (
       <>
-        {message.delivery?.aliases?.map((alias) => (
-          <span key={alias} id={`message-${alias}`} />
-        ))}
+        <TimelineAliases message={message} />
         {message.delivery?.event?.fact.type === "review_round" && (
           <details className="issue-delivery-original">
             <summary>审阅候选与范围</summary>
@@ -1904,7 +1912,9 @@ export function Chat({
           change={message.title_change}
           source={message.delivery?.event?.source_issue}
           current={canonicalIssue ?? issue}
-        />
+        >
+          {allReceipts(message)}
+        </IssueTitleChangeEvent>
       );
     }
     const reply =
@@ -1932,6 +1942,7 @@ export function Chat({
     if (imageGrouping.groupedIds.has(message.id)) return null;
     if (message.approval) {
       const { decision, issue_id, report_title } = message.approval;
+      const blocked = approvalBlockedText(message);
       return (
         <li
           className="approval-event"
@@ -1942,6 +1953,7 @@ export function Chat({
             ✓
           </span>
           <strong>你批准了 v{decision.version}</strong>
+          {blocked && <span className="approval-blocked">{blocked}</span>}
           <span className="detail-muted">{report_title}</span>
           <DecisionTime time={decision.decided_at} />
           {message.issue && (
@@ -1957,7 +1969,11 @@ export function Chat({
       );
     }
     const openedIssue = canonicalIssue ?? issue;
-    if (!message.issue && message.delivery?.run_clock && openedIssue) {
+    if (
+      message.issue?.kind !== "run" &&
+      message.delivery?.run_clock &&
+      openedIssue
+    ) {
       const { run_clock: clock, event } = message.delivery;
       return (
         <RunRow
@@ -1976,9 +1992,7 @@ export function Chat({
             />
           }
         >
-          {message.delivery.aliases?.map((alias) => (
-            <span key={alias} id={`message-${alias}`} />
-          ))}
+          <TimelineAliases message={message} />
         </RunRow>
       );
     }
@@ -1993,6 +2007,8 @@ export function Chat({
           delivery={message.delivery}
           issue={openedIssue}
           id={message.id}
+          aliases={message.delivery.aliases}
+          substantive={issueDisplayUnit(message) === "dialogue"}
         />
       );
     }
@@ -2003,6 +2019,7 @@ export function Chat({
           delivery={message.delivery}
           issue={openedIssue}
           id={message.id}
+          aliases={message.delivery.aliases}
         />
       );
     }
@@ -2015,7 +2032,9 @@ export function Chat({
           key={message.id}
           message={detail}
           descendant={descendant}
-        />
+        >
+          {allReceipts(message)}
+        </IssueTakeoverEvent>
       );
     }
     if (detail?.kind === "run" && detail.run_id) {
@@ -2042,6 +2061,7 @@ export function Chat({
               : undefined
           }
         >
+          <TimelineAliases message={message} />
           <IssueReviewReceipts run={detail} />
         </RunRow>
       );
@@ -2082,49 +2102,6 @@ export function Chat({
     );
   });
 
-  const gapRows = new Map(
-    activityRanges.slice(1).map((r) => [r.first, r.cursor]),
-  );
-  const activityRows: ReactNode[] = [];
-  for (let index = 0; index < rows.length; index++) {
-    const message = timelineMessages[index];
-    const cursor = gapRows.get(message.id);
-    if (cursor != null)
-      activityRows.push(
-        <li key={`gap-${message.id}`}>
-          <button
-            type="button"
-            className="text-button"
-            disabled={historyMode !== null}
-            onClick={() => void loadHistory(cursor, undefined, true)}
-          >
-            读取中间动态
-          </button>
-        </li>,
-      );
-    const group = routineActivity(message.delivery);
-    let end = index + 1;
-    if (group)
-      while (
-        end < rows.length &&
-        !gapRows.has(timelineMessages[end].id) &&
-        routineActivity(timelineMessages[end].delivery)?.key === group.key
-      )
-        end++;
-    if (group && end - index >= 3) {
-      activityRows.push(
-        <li key={`activity-group-${message.id}`} className="activity-group">
-          <details>
-            <summary>
-              {end - index} 条执行记录 <span>{group.label}</span>
-            </summary>
-            <ol>{rows.slice(index, end)}</ol>
-          </details>
-        </li>,
-      );
-      index = end - 1;
-    } else activityRows.push(rows[index]);
-  }
   const discussion = (
     <>
       {detail && (
@@ -2160,12 +2137,24 @@ export function Chat({
         </p>
       )}
       <ol aria-label="对话记录" className="messages">
-        {activityRows}
+        {issue ? (
+          <IssueTimelineRows
+            messages={timelineMessages}
+            rows={rows}
+            gaps={gapRows}
+            anchor={anchor}
+            loading={historyMode !== null}
+            onLoadGap={(gap) => void loadHistory(gap.before, undefined, gap)}
+          />
+        ) : (
+          rows
+        )}
         {activeCommentary &&
           !timelineMessages.some(
             (message) =>
-              message.issue?.kind === "run" &&
-              message.issue.run_id === activeCommentary.run_id,
+              message.delivery?.run_clock?.run === activeCommentary.run_id ||
+              (message.issue?.kind === "run" &&
+                message.issue.run_id === activeCommentary.run_id),
           ) && (
             <li className="run-row">
               <LiveCommentary text={activeCommentary.text} />

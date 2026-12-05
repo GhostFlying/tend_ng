@@ -509,6 +509,13 @@ export type ActivityRunClock = {
 };
 
 export type IssueDeliveryEntry = {
+  position_cursor?: number;
+  prompt?: {
+    attention_id: string;
+    question_id: string;
+    question: string;
+    proposal_version?: number;
+  };
   run_clock?: ActivityRunClock;
   sort_ms?: number;
   activity_seq?: number;
@@ -526,14 +533,28 @@ export async function readIssueDeliveryAnchor(
   issue: string,
   message: string,
   signal: AbortSignal,
+  snapshot?: number,
 ) {
   const prefix = `/api/v1/issues/${encodeURIComponent(issue)}/deliveries/message/${encodeURIComponent(message)}`;
-  try {
-    const response = await request(prefix, { signal });
+  async function lookup(path: string) {
+    const response = await request(path, { signal });
     return (await response.json()) as {
       message_id: string | null;
       before?: number | null;
     };
+  }
+  try {
+    if (snapshot == null) return await lookup(prefix);
+    try {
+      return await lookup(`${prefix}?snapshot=${snapshot}`);
+    } catch (error) {
+      if (!(error instanceof ApiRequestError) || error.status !== 400)
+        throw error;
+    }
+    const anchor = await lookup(prefix);
+    // v115 can resolve an alias, but its current position may differ from
+    // the frozen snapshot. Only use the resolved identity in that case.
+    return { message_id: anchor.message_id, before: null };
   } catch (error) {
     // Compatibility with a Server which has only the original messages API.
     if (error instanceof ApiRequestError && error.status === 404) return null;
@@ -582,6 +603,7 @@ export type MainQueue = {
 export type Page = {
   active_commentary?: RunCommentary;
   activity_version?: number;
+  activity_gap?: { older_count: number; before: number };
   removed_entries?: number[];
   more_changes?: boolean;
   main_queue?: MainQueue;
@@ -749,7 +771,12 @@ export async function readMessages(
   signal?: AbortSignal,
   issue?: string,
   chat?: string,
-  activity?: { snapshot?: number; since?: number },
+  activity?: {
+    snapshot?: number;
+    since?: number;
+    dialogue?: boolean;
+    after?: number;
+  },
 ): Promise<Page> {
   const messages = messagePath(issue, chat);
   const params = new URLSearchParams();
@@ -757,9 +784,25 @@ export async function readMessages(
   if (activity?.snapshot != null)
     params.set("snapshot", String(activity.snapshot));
   if (activity?.since != null) params.set("since", String(activity.since));
+  if (activity?.after != null) params.set("after", String(activity.after));
   if (before !== undefined) params.set("before", String(before));
-  const path = params.size ? `${messages}?${params}` : messages;
-  const response = await request(path, { signal });
+  let response: Response;
+  if (issue && activity?.dialogue) {
+    params.set("dialogue", "1");
+    try {
+      response = await request(`${messages}?${params}`, { signal });
+    } catch (error) {
+      // Older activity Servers reject query options they do not recognize.
+      if (!(error instanceof ApiRequestError) || error.status !== 400)
+        throw error;
+      params.delete("dialogue");
+      response = await request(`${messages}?${params}`, { signal });
+    }
+  } else {
+    response = await request(params.size ? `${messages}?${params}` : messages, {
+      signal,
+    });
+  }
   if (!issue) return response.json() as Promise<Page>;
   const page: {
     title: string;
@@ -772,6 +815,7 @@ export async function readMessages(
     messages: IssueMessage[];
     commentary?: RunCommentary[];
     active_commentary?: RunCommentary;
+    activity_gap?: Page["activity_gap"];
     approvals?: IssueApprovalEvent[];
     delivery_entries?: IssueDeliveryEntry[];
     receipts?: IssueInputReceipts;

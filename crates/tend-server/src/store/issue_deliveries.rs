@@ -1,7 +1,8 @@
 use anyhow::Result;
 use protocol::{
-    IssueDeliveryEntry, IssueDeliveryEvidence, IssueDeliveryEvidencePage,
-    IssueDeliveryEvidenceState as State, IssueDeliveryIssue, IssueDeliveryOriginal,
+    IssueActivityGap, IssueActivityPrompt, IssueDeliveryEntry, IssueDeliveryEvidence,
+    IssueDeliveryEvidencePage, IssueDeliveryEvidenceState as State, IssueDeliveryIssue,
+    IssueDeliveryOriginal,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
@@ -10,6 +11,8 @@ use std::collections::HashMap;
 const TREE: &str = super::issue_chat::TREE;
 const PREVIEW: usize = 3;
 const DETAILS: usize = 30;
+const MAX_BRIDGE: usize = 150;
+const ANCHOR_CONTEXT: usize = 3;
 
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("issue_deliveries/keys.sql"))?;
@@ -94,7 +97,7 @@ fn entry_query() -> String {
              ORDER BY seq DESC LIMIT ?3
          )
          SELECT e.seq,e.kind,e.source_key,e.recorded_ms,
-                EXISTS(SELECT 1 FROM issue_delivery_reviews v WHERE v.entry_seq=e.seq),NULL,e.seq,e.seq,NULL
+                EXISTS(SELECT 1 FROM issue_delivery_reviews v WHERE v.entry_seq=e.seq),NULL,e.seq,e.seq,NULL,0
          FROM candidates c CROSS JOIN issue_delivery_entries e ON e.seq=c.seq
          ORDER BY c.seq DESC"
     )
@@ -110,6 +113,7 @@ struct PageKey {
     review: bool,
     sort_ms: Option<i64>,
     delivery: i64,
+    dialogue: bool,
 }
 
 pub(super) fn page(
@@ -118,33 +122,32 @@ pub(super) fn page(
     before: i64,
     limit: usize,
 ) -> Result<(Vec<IssueDeliveryEntry>, Option<i64>)> {
-    read_page(db, issue, before, limit, None, false)
+    let (entries, next, _) = read_page(db, issue, before, limit, None, false, false, None)?;
+    Ok((entries, next))
 }
 
-pub(super) fn read_page(
+fn page_keys(
     db: &Connection,
+    query: &str,
     issue: &str,
     before: i64,
     limit: usize,
     version: Option<i64>,
-    delta: bool,
-) -> Result<(Vec<IssueDeliveryEntry>, Option<i64>)> {
-    let activity = version.is_some();
-    let query = if activity {
-        super::activity::entry_query(delta)
-    } else {
-        entry_query()
-    };
+    after: Option<i64>,
+) -> Result<Vec<PageKey>> {
     let mut args = vec![
         rusqlite::types::Value::from(issue.to_owned()),
         before.into(),
-        ((limit + 1) as i64).into(),
+        (limit as i64).into(),
     ];
     if let Some(version) = version {
         args.push(version.into());
     }
-    let mut entries = db
-        .prepare_cached(&query)?
+    if let Some(after) = after {
+        args.push(after.into());
+    }
+    Ok(db
+        .prepare_cached(query)?
         .query_map(rusqlite::params_from_iter(args), |r| {
             Ok(PageKey {
                 entry: r.get(0)?,
@@ -156,31 +159,109 @@ pub(super) fn read_page(
                 delivery: r.get(6)?,
                 cursor: r.get(7)?,
                 run_clock: r.get(8)?,
+                dialogue: r.get(9)?,
             })
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let next_before = if entries.len() > limit {
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn truncate_page(entries: &mut Vec<PageKey>, limit: usize) -> Option<i64> {
+    if entries.len() > limit {
         entries.pop();
         entries.last().map(|entry| entry.cursor)
     } else {
         None
+    }
+}
+
+pub(super) fn read_page(
+    db: &Connection,
+    issue: &str,
+    before: i64,
+    limit: usize,
+    version: Option<i64>,
+    delta: bool,
+    dialogue: bool,
+    after: Option<i64>,
+) -> Result<(
+    Vec<IssueDeliveryEntry>,
+    Option<i64>,
+    Option<IssueActivityGap>,
+)> {
+    let activity = version.is_some();
+    let query = if after.is_some() {
+        super::activity::gap_query()
+    } else if activity {
+        super::activity::entry_query(delta)
+    } else {
+        entry_query()
     };
+    let mut entries = page_keys(db, &query, issue, before, limit + 1, version, after)?;
+    let mut next_before = truncate_page(&mut entries, limit);
+    let mut gap_before = None;
+    let latest_count = entries.len();
+    if dialogue
+        && !delta
+        && before == i64::MAX
+        && !entries.iter().any(|key| key.dialogue)
+        && let Some(tail) = next_before
+        && let Some(anchor) = page_keys(
+            db,
+            &super::activity::dialogue_query(),
+            issue,
+            tail,
+            1,
+            version,
+            None,
+        )?
+        .pop()
+    {
+        let mut bridge = page_keys(db, &query, issue, tail, MAX_BRIDGE + 1, version, None)?;
+        let anchor_cursor =
+            if let Some(offset) = bridge.iter().position(|key| key.entry == anchor.entry) {
+                let cursor = bridge[offset].cursor;
+                bridge.truncate(offset + 1);
+                entries.extend(bridge);
+                cursor
+            } else {
+                gap_before = Some(tail);
+                let cursor = anchor.cursor;
+                entries.push(anchor);
+                cursor
+            };
+        let mut context = page_keys(
+            db,
+            &query,
+            issue,
+            anchor_cursor,
+            ANCHOR_CONTEXT + 1,
+            version,
+            None,
+        )?;
+        next_before = truncate_page(&mut context, ANCHOR_CONTEXT);
+        entries.extend(context);
+    }
     let now = super::coordination::input_cutoff(db)?;
     let selected = serde_json::to_string(&entries.iter().map(|e| e.delivery).collect::<Vec<_>>())?;
     let mut message_index = messages(db, issue, &selected)?;
     let mut previews = previews(db, issue, &selected, now)?;
     let mut result = Vec::with_capacity(entries.len());
-    for PageKey {
-        entry: original_seq,
-        cursor: _,
-        run_clock,
-        kind,
-        source_key: key,
-        mut recorded_ms,
-        review,
-        sort_ms,
-        delivery: seq,
-    } in entries.into_iter().rev()
+    let mut older_count = 0;
+    for (
+        index,
+        PageKey {
+            entry: original_seq,
+            cursor,
+            run_clock,
+            kind,
+            source_key: key,
+            mut recorded_ms,
+            review,
+            sort_ms,
+            delivery: seq,
+            dialogue: _,
+        },
+    ) in entries.into_iter().enumerate().rev()
     {
         let mut message_ids = message_index.remove(&seq).unwrap_or_default().into_iter();
         let (message_id, message_in_scope) = match message_ids.next() {
@@ -305,7 +386,21 @@ pub(super) fn read_page(
             }
             event = original;
         }
+        let prompt = if activity && approval.is_none() {
+            event
+                .as_ref()
+                .map(|event| activity_prompt(db, event))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        if gap_before.is_some() && index >= latest_count {
+            older_count += 1;
+        }
         result.push(IssueDeliveryEntry {
+            position_cursor: (activity && !delta).then_some(cursor),
+            prompt,
             seq,
             run_clock: run_clock.map(|s| serde_json::from_str(&s)).transpose()?,
             activity_seq: (seq != original_seq).then_some(original_seq),
@@ -319,7 +414,45 @@ pub(super) fn read_page(
             receipts,
         });
     }
-    Ok((result, next_before))
+    Ok((
+        result,
+        next_before,
+        gap_before.map(|before| IssueActivityGap {
+            older_count,
+            before,
+        }),
+    ))
+}
+
+fn activity_prompt(
+    db: &Connection,
+    event: &IssueDeliveryOriginal,
+) -> Result<Option<IssueActivityPrompt>> {
+    // A forwarded question shares its originating activity row. Only the
+    // original published question supplies an action, never a routing receipt.
+    let id = match event.kind.as_str() {
+        "activity" if event.fact["type"] == "attention" => event.fact["attention"].as_str(),
+        "attention_requested" => event.fact["attention_id"].as_str(),
+        _ => None,
+    };
+    let Some(id) = id else { return Ok(None) };
+    Ok(db
+        .prepare_cached(
+            "SELECT a.id,q.id,coalesce(v.question,q.text),v.version
+         FROM attentions a JOIN chat_messages q ON q.seq=a.question_seq
+         LEFT JOIN proposal_versions v ON v.attention_id=a.id
+         WHERE a.id=?1 AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
+         ORDER BY v.version DESC LIMIT 1",
+        )?
+        .query_row([id], |r| {
+            Ok(IssueActivityPrompt {
+                attention_id: r.get(0)?,
+                question_id: r.get(1)?,
+                question: r.get(2)?,
+                proposal_version: r.get(3)?,
+            })
+        })
+        .optional()?)
 }
 
 struct OriginalMessage {

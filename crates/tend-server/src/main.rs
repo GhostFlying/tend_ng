@@ -959,6 +959,27 @@ impl Foreground {
                 None => api_error(404, "Attention not found in this Chat"),
             }),
             Issue(issue, I::Delivery(delivery)) => {
+                if let routes::Delivery::Anchor(id) = delivery {
+                    let snapshot = if query.is_empty() {
+                        None
+                    } else if let Some(version) = query
+                        .strip_prefix("snapshot=")
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .filter(|n| *n >= 0)
+                    {
+                        Some(version)
+                    } else {
+                        return Ok(api_error(400, "invalid message anchor snapshot"));
+                    };
+                    let id = id.replace("%3A", ":");
+                    let resolved = store.issue_delivery_anchor(issue, &id)?;
+                    let before = store.activity_anchor_cursor(
+                        issue,
+                        resolved.as_deref().unwrap_or(&id),
+                        snapshot,
+                    )?;
+                    return Ok((200, json!({"message_id":resolved,"before":before})));
+                }
                 let after = if query.is_empty() {
                     Some(0)
                 } else {
@@ -970,16 +991,6 @@ impl Foreground {
                 let Some(after) = after else {
                     return Ok(api_error(400, "invalid delivery evidence cursor"));
                 };
-                if let routes::Delivery::Anchor(id) = delivery {
-                    if !query.is_empty() {
-                        return Ok(api_error(400, "invalid message anchor"));
-                    }
-                    let id = id.replace("%3A", ":");
-                    let resolved = store.issue_delivery_anchor(issue, &id)?;
-                    let before =
-                        store.activity_anchor_cursor(issue, resolved.as_deref().unwrap_or(&id))?;
-                    return Ok((200, json!({"message_id":resolved,"before":before})));
-                }
                 let evidence = match delivery {
                     routes::Delivery::Cohort(seed, flush) => {
                         store.issue_delivery_batch(issue, seed, after, flush)?
@@ -1012,7 +1023,8 @@ impl Foreground {
                         }
                     })
                     .flatten();
-                let (mut snapshot, mut since) = (None, None);
+                let (mut snapshot, mut since, mut after) = (None, None, None);
+                let mut dialogue = false;
                 let before = if activity {
                     let mut before = None;
                     for field in query.split('&').skip(1) {
@@ -1030,10 +1042,21 @@ impl Foreground {
                                 snapshot = Some(value)
                             }
                             "since" if since.is_none() && value >= 0 => since = Some(value),
+                            "after" if after.is_none() && value < 0 && value != i64::MIN => {
+                                after = Some(value)
+                            }
+                            "dialogue" if !dialogue && value == 1 => dialogue = true,
                             _ => return Ok(api_error(400, "invalid activity cursor")),
                         }
                     }
                     if since.is_some() && (before.is_some() || snapshot.is_some()) {
+                        None
+                    } else if after.is_some()
+                        && (since.is_some()
+                            || snapshot.is_none()
+                            || dialogue
+                            || before.is_none_or(|value| value == i64::MAX))
+                    {
                         None
                     } else {
                         Some(before.unwrap_or(i64::MAX))
@@ -1045,7 +1068,16 @@ impl Foreground {
                     return Ok(api_error(400, "invalid message cursor"));
                 };
                 if issue {
-                    let page = if activity {
+                    let page = if activity
+                        && dialogue
+                        && before == i64::MAX
+                        && snapshot.is_none()
+                        && since.is_none()
+                    {
+                        store.activity_dialogue_page(id)?
+                    } else if let Some((after, snapshot)) = after.zip(snapshot) {
+                        store.activity_gap_page(id, before, after, snapshot)?
+                    } else if activity {
                         store.activity_page(id, before, snapshot, since)?
                     } else if delivery_cursor.is_some() {
                         store.issue_delivery_page(id, before)?

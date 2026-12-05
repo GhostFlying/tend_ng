@@ -9,7 +9,7 @@ import {
   type IssueDeliveryIssue,
   type IssueDeliveryReceipt,
 } from "./api";
-import { markdownLink } from "./Markdown";
+import { Markdown, markdownLink } from "./Markdown";
 import "./issue-delivery.css";
 
 const stateLabels = {
@@ -362,18 +362,61 @@ const titles: Record<string, string> = {
   steer: "送入当前回合",
 };
 
+export function issueDeliveryHeading(kind?: string) {
+  if (kind === "codebase_review_comment") return "Codebase MR 评审评论";
+  return kind ? (titles[kind] ?? "业务投递") : undefined;
+}
+
+export function TimelinePrompt({
+  prompt,
+  source,
+  issue,
+}: {
+  prompt: NonNullable<IssueDeliveryEntry["prompt"]>;
+  source: IssueDeliveryIssue;
+  issue: string;
+}) {
+  const base = source.id === issue ? "" : issueLink(source.id, source.number);
+  const decision = prompt.proposal_version
+    ? `issue-proposal-${encodeURIComponent(prompt.attention_id)}`
+    : `issue-attention-${encodeURIComponent(prompt.question_id)}`;
+  return (
+    <div className="issue-activity-substantive">
+      <strong>待你决定</strong>
+      <Markdown text={prompt.question} />
+      <a href={`${base}#${decision}`}>
+        {prompt.proposal_version
+          ? `查看 v${prompt.proposal_version} 方案并决定`
+          : "查看原问题并答复"}
+      </a>
+    </div>
+  );
+}
+
 export function IssueDeliveryRow({
   delivery,
   issue,
   id,
+  aliases,
 }: {
   delivery: IssueDeliveryEntry;
   issue: string;
   id: string;
+  aliases?: string[];
 }) {
   const [downloadError, setDownloadError] = useState("");
   const event = delivery.event;
-  if (!event) return null;
+  const anchors = aliases
+    ?.filter((alias) => alias !== id)
+    .map((alias) => <span key={alias} id={`message-${alias}`} hidden />);
+  if (!event)
+    return (
+      <li id={`message-${id}`} className="issue-delivery-row">
+        {anchors}
+        <strong>业务投递</strong>
+        <DeliveryReceipts delivery={delivery} issue={issue} />
+      </li>
+    );
   const { fact, source_issue, kind } = event;
   const observation = record(fact.fact);
   const comment = record(fact.comment);
@@ -413,25 +456,29 @@ export function IssueDeliveryRow({
         ? `Codebase CQ #${text(observation.run_id)} · ${cqState[state] ?? state}`
         : external
           ? `GitHub ${observation.event === "ci" ? "CI" : "PR"} · ${fact.error ? "观察失败" : state}`
-          : (titles[kind] ?? "业务投递");
-  const body = mr
-    ? text(comment.body)
-    : cq
-      ? [text(record(observation.cq_node).workflow), text(observation.check)]
-          .filter(Boolean)
-          .join(" · ")
-      : external
-        ? text(fact.error) ||
-          [text(observation.check), state].filter(Boolean).join(" · ")
-        : text(fact.user_text) ||
-          text(fact.answer) ||
-          text(fact.text) ||
-          text(fact.summary);
+          : issueDeliveryHeading(kind);
+  const body =
+    kind === "review_finished" && text(record(fact.result).conclusion)
+      ? text(record(fact.result).conclusion)
+      : mr
+        ? text(comment.body)
+        : cq
+          ? [
+              text(record(observation.cq_node).workflow),
+              text(observation.check),
+            ]
+              .filter(Boolean)
+              .join(" · ")
+          : external
+            ? text(fact.error) ||
+              [text(observation.check), state].filter(Boolean).join(" · ")
+            : text(fact.user_text) ||
+              text(fact.answer) ||
+              text(fact.text) ||
+              text(fact.summary);
   return (
     <li id={`message-${id}`} className="issue-delivery-row">
-      {delivery.activity_seq != null && (
-        <span id={`message-delivery-${delivery.seq}`} />
-      )}
+      {anchors}
       <div className="issue-delivery-heading">
         <strong>{title}</strong>
         <span>
@@ -492,9 +539,15 @@ export function IssueDeliveryRow({
               {cq || linkedMr ? "打开原 MR" : "打开原 PR"}
             </a>
           )}
-          {body && kind !== "artifact_available" && (
+          {delivery.prompt ? (
+            <TimelinePrompt
+              prompt={delivery.prompt}
+              source={source_issue}
+              issue={issue}
+            />
+          ) : body && (kind !== "artifact_available" || text(fact.text)) ? (
             <div className="issue-delivery-body">{body}</div>
-          )}
+          ) : null}
           {kind === "artifact_available" &&
             (artifact.available ? (
               <button

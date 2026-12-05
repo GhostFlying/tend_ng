@@ -485,7 +485,10 @@ function IssueSummary({
           <p>这里有多个尚未处理的决定。请在原对话逐项选择。</p>
           <ul>
             {pending.map((proposal) => (
-              <li key={proposal.attention_id}>
+              <li
+                key={proposal.attention_id}
+                id={`issue-proposal-${proposal.attention_id}`}
+              >
                 <a
                   href={chatLink(
                     data.chat_id,

@@ -2,6 +2,14 @@
 use anyhow::Result;
 use rusqlite::Connection;
 
+pub(super) fn migrate_dialogue(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    // Replace the v102 trigger before extending its target table.
+    tx.execute_batch("DROP TRIGGER activity_cover_lifetime;")?;
+    tx.execute_batch(include_str!("activity/snapshot_cover.sql"))?;
+    tx.execute_batch(include_str!("activity/dialogue.sql"))?;
+    Ok(())
+}
+
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("activity/intake.sql"))?;
     db.execute_batch(include_str!("activity/track.sql"))?;
@@ -43,6 +51,24 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn entry_query(delta: bool) -> String {
+    position_query(delta, false, false)
+}
+
+pub(super) fn dialogue_query() -> String {
+    position_query(false, true, false)
+}
+
+pub(super) fn gap_query() -> String {
+    position_query(false, false, true)
+}
+
+const SNAPSHOT_BLOCKS: &str = "path(level,node) AS (
+    SELECT 0,?4 WHERE ?4>0 UNION ALL SELECT level+1,node>>1 FROM path WHERE node>1
+), blocks(level,block) AS (
+    SELECT level,node FROM path UNION ALL SELECT level,0 FROM path
+)";
+
+fn position_query(delta: bool, dialogue: bool, bounded: bool) -> String {
     let tree = super::issue_chat::TREE;
     // Each matching snapshot block supplies at most one page per subtree member.
     // History positions survive moves; published positive cursors from v97 still resolve.
@@ -51,33 +77,44 @@ pub(super) fn entry_query(delta: bool) -> String {
             SELECT DISTINCT k.value FROM tree CROSS JOIN json_each((
                 SELECT json_group_array(entry) FROM activity_positions
                 WHERE issue=tree.id AND version>?2 AND version<=?4)) k
-        ) SELECT p.version FROM touched CROSS JOIN tree CROSS JOIN activity_positions p
+        ) SELECT p.version,0 AS dialogue FROM touched CROSS JOIN tree CROSS JOIN activity_positions p
           WHERE p.version=(SELECT version FROM activity_positions
             WHERE issue=tree.id AND entry=touched.entry AND version<=?4 ORDER BY version DESC LIMIT 1)
           AND p.visible"
+        .to_owned()
     } else {
-        "SELECT local.value AS version FROM tree CROSS JOIN boundary b CROSS JOIN blocks CROSS JOIN json_each((
-            SELECT json_group_array(version) FROM (
-                SELECT version FROM activity_snapshot_blocks WHERE issue=tree.id
-                AND level=blocks.level AND block=blocks.block
-                AND (pinned,at_ms,received,entry)<(b.pin,b.ms,b.received,b.id)
-                ORDER BY pinned DESC,at_ms DESC,received DESC,entry DESC LIMIT ?3))) local"
+        let filter = if dialogue { "AND dialogue" } else { "" };
+        let (floor_join, floor_bound) = if bounded {
+            (
+                "CROSS JOIN activity_positions floor ON floor.version=-?5",
+                "AND (pinned,at_ms,received,entry)>(floor.pinned,floor.at_ms,floor.received,floor.entry)",
+            )
+        } else {
+            ("", "")
+        };
+        // Restrict inside each index seek, not after taking a raw page.
+        format!(
+            "SELECT key.value->>0 AS version,key.value->>1 AS dialogue
+            FROM tree CROSS JOIN boundary b CROSS JOIN blocks {floor_join} CROSS JOIN json_each((
+            SELECT json_group_array(json_array(version,dialogue)) FROM (
+                SELECT version,dialogue FROM activity_snapshot_blocks WHERE issue=tree.id
+                AND level=blocks.level AND block=blocks.block {filter}
+                AND (pinned,at_ms,received,entry)<(b.pin,b.ms,b.received,b.id) {floor_bound}
+                ORDER BY pinned DESC,at_ms DESC,received DESC,entry DESC LIMIT ?3))) key"
+        )
     };
-    format!("{tree}, path(level,node) AS (
-        SELECT 0,?4 WHERE ?4>0 UNION ALL SELECT level+1,node>>1 FROM path WHERE node>1
-    ), blocks(level,block) AS (
-        SELECT level,node FROM path UNION ALL SELECT level,0 FROM path
-    ), boundary(pin,ms,received,id) AS (
+    format!("{tree}, {SNAPSHOT_BLOCKS}, boundary(pin,ms,received,id) AS (
         SELECT pinned,at_ms,received,entry FROM activity_positions WHERE version=-?2
         UNION ALL SELECT 0,sort_ms,0,entry FROM activity_clock WHERE entry=?2
         UNION ALL SELECT 2,0,0,0 WHERE ?2=9223372036854775807
     ), candidates AS MATERIALIZED ({candidates}), positions AS (
-        SELECT p.entry,p.pinned,p.at_ms,p.received,p.run_clock,max(p.version) AS version FROM candidates k
+        SELECT p.entry,p.pinned,p.at_ms,p.received,p.run_clock,max(p.version) AS version,
+               sum(k.dialogue)>0 AS dialogue FROM candidates k
         CROSS JOIN activity_positions p ON p.version=k.version GROUP BY p.entry
     )
     SELECT e.seq,e.kind,e.source_key,e.recorded_ms,
         EXISTS(SELECT 1 FROM issue_delivery_reviews r WHERE r.entry_seq=e.seq),
-        p.at_ms,coalesce(d.seq,e.seq),-p.version,p.run_clock
+        p.at_ms,coalesce(d.seq,e.seq),-p.version,p.run_clock,p.dialogue
     FROM positions p JOIN issue_delivery_entries e ON e.seq=p.entry
     LEFT JOIN issue_delivery_entries d ON e.kind='activity_input' AND d.kind='input' AND d.source_key=e.source_key
     ORDER BY p.pinned DESC,p.at_ms DESC,p.received DESC,e.seq DESC LIMIT ?3")
@@ -231,7 +268,12 @@ pub(super) fn original(
 
 impl super::Store {
     /// Exclusive upper cursor for the page ending at a bookmarked row.
-    pub fn activity_anchor_cursor(&self, issue: &str, id: &str) -> Result<Option<i64>> {
+    pub fn activity_anchor_cursor(
+        &self,
+        issue: &str,
+        id: &str,
+        snapshot: Option<i64>,
+    ) -> Result<Option<i64>> {
         use rusqlite::{OptionalExtension, params};
         let db = &self.db;
         let entry: Option<i64> = if let Some(n) = id
@@ -269,7 +311,8 @@ impl super::Store {
         };
         let Some(entry) = entry else { return Ok(None) };
         let tree = super::issue_chat::TREE;
-        Ok(db
+        let Some(snapshot) = snapshot else {
+            return Ok(db
             .prepare_cached(&format!(
                 "{tree}, target AS (
             SELECT p.pinned,p.at_ms,p.received,p.entry FROM tree JOIN activity_positions p ON p.issue=tree.id
@@ -282,6 +325,25 @@ impl super::Store {
         ORDER BY p.pinned,p.at_ms,p.received,p.entry LIMIT 1"
             ))?
             .query_row(params![issue, entry], |r| r.get(0))
+            .optional()?);
+        };
+        // Seek the next row within the selected historical snapshot. Both
+        // bookmarked Runs and their neighbors can move after that snapshot.
+        Ok(db.prepare_cached(&format!("{tree}, {SNAPSHOT_BLOCKS}, target AS (
+            SELECT p.pinned,p.at_ms,p.received,p.entry FROM tree
+            CROSS JOIN activity_positions p ON p.version=(
+                SELECT version FROM activity_positions
+                WHERE issue=tree.id AND entry=?2 AND version<=?4 ORDER BY version DESC LIMIT 1)
+            WHERE p.visible ORDER BY p.version DESC LIMIT 1
+        ), neighbors AS MATERIALIZED (
+            SELECT (SELECT version FROM activity_snapshot_blocks
+                WHERE issue=tree.id AND level=blocks.level AND block=blocks.block
+                AND (pinned,at_ms,received,entry)>(target.pinned,target.at_ms,target.received,target.entry)
+                ORDER BY pinned,at_ms,received,entry LIMIT 1) AS version
+            FROM tree CROSS JOIN target CROSS JOIN blocks
+        ) SELECT -p.version FROM neighbors JOIN activity_positions p USING(version)
+        ORDER BY p.pinned,p.at_ms,p.received,p.entry LIMIT 1"))?
+            .query_row(params![issue, entry, rusqlite::types::Null, snapshot], |r| r.get(0))
             .optional()?)
     }
 }

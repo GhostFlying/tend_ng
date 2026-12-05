@@ -408,7 +408,7 @@ fn project_agent_attribution(db: &Connection, page: &mut [(i64, IssueMessage)]) 
 
 impl Store {
     pub fn issue_messages(&self, issue: &str, before: i64) -> Result<Option<IssueMessagePage>> {
-        self.issue_message_page(issue, before, false, false, None, None)
+        self.issue_message_page(issue, before, false, false, None, None, false, None)
     }
 
     pub fn issue_delivery_page(
@@ -416,7 +416,7 @@ impl Store {
         issue: &str,
         before: i64,
     ) -> Result<Option<IssueMessagePage>> {
-        self.issue_message_page(issue, before, true, false, None, None)
+        self.issue_message_page(issue, before, true, false, None, None, false, None)
     }
 
     pub fn activity_page(
@@ -426,7 +426,30 @@ impl Store {
         snapshot: Option<i64>,
         since: Option<i64>,
     ) -> Result<Option<IssueMessagePage>> {
-        self.issue_message_page(issue, before, true, true, snapshot, since)
+        self.issue_message_page(issue, before, true, true, snapshot, since, false, None)
+    }
+
+    pub fn activity_dialogue_page(&self, issue: &str) -> Result<Option<IssueMessagePage>> {
+        self.issue_message_page(issue, i64::MAX, true, true, None, None, true, None)
+    }
+
+    pub fn activity_gap_page(
+        &self,
+        issue: &str,
+        before: i64,
+        after: i64,
+        snapshot: i64,
+    ) -> Result<Option<IssueMessagePage>> {
+        self.issue_message_page(
+            issue,
+            before,
+            true,
+            true,
+            Some(snapshot),
+            None,
+            false,
+            Some(after),
+        )
     }
 
     fn issue_message_page(
@@ -437,6 +460,8 @@ impl Store {
         activity: bool,
         snapshot: Option<i64>,
         since: Option<i64>,
+        dialogue: bool,
+        after: Option<i64>,
     ) -> Result<Option<IssueMessagePage>> {
         let header = self
             .db
@@ -503,8 +528,8 @@ impl Store {
                 (before, version)
             }
         };
-        let (mut page, next_before, delivery_entries) = if delivery {
-            let (entries, next_before) = if activity {
+        let (mut page, next_before, delivery_entries, activity_gap) = if delivery {
+            let (entries, next_before, gap) = if activity {
                 super::issue_deliveries::read_page(
                     &tx,
                     issue,
@@ -512,9 +537,12 @@ impl Store {
                     PAGE_SIZE,
                     activity_version,
                     since.is_some(),
+                    dialogue,
+                    after,
                 )?
             } else {
-                super::issue_deliveries::page(&tx, issue, before, PAGE_SIZE)?
+                let (entries, next) = super::issue_deliveries::page(&tx, issue, before, PAGE_SIZE)?;
+                (entries, next, None)
             };
             removed_entries.retain(|id| {
                 !entries
@@ -539,7 +567,7 @@ impl Store {
                     Ok((row.get::<_, i64>(0)?, read_message(row, 1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            (page, next_before, Some(entries))
+            (page, next_before, Some(entries), gap)
         } else {
             let (seq, order_join) = if order_version.is_some() {
                 (
@@ -580,7 +608,7 @@ impl Store {
             } else {
                 None
             };
-            (page, next_before, None)
+            (page, next_before, None, None)
         };
         super::native_replies::enrich_page(&tx, &mut page)?;
         project_agent_attribution(&tx, &mut page)?;
@@ -688,6 +716,7 @@ impl Store {
             receipts,
             delivery_entries,
             activity_version,
+            activity_gap,
             activity_cursor: activity_version
                 .zip(next_before)
                 .map(|(snapshot, before)| format!("{before}@{snapshot}")),

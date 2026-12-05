@@ -1,4 +1,5 @@
 import { AgentName } from "./AgentName";
+import type { ReactNode } from "react";
 import { issueLink, issueTitle } from "./api";
 import type { IssueDeliveryIssue, IssueMessage, IssueTitleChange } from "./api";
 import { ChatLineTime, useTimeRow } from "./chatTime";
@@ -46,9 +47,11 @@ export function DispatchAuthor({
 export function IssueTakeoverEvent({
   message,
   descendant,
+  children,
 }: {
   message: IssueMessage;
   descendant: boolean;
+  children?: ReactNode;
 }) {
   const timeRow = useTimeRow(`takeover:${message.id}`);
   return (
@@ -79,6 +82,7 @@ export function IssueTakeoverEvent({
         timestamp={message.created_at}
         row={`takeover:${message.id}`}
       />
+      {children}
     </li>
   );
 }
@@ -87,10 +91,12 @@ export function IssueTitleChangeEvent({
   change,
   source,
   current,
+  children,
 }: {
   change: IssueTitleChange;
   source?: IssueDeliveryIssue;
   current?: string;
+  children?: ReactNode;
 }) {
   const timeRowId = `title-change:${titleChangeKey(change)}`;
   const timeRow = useTimeRow(timeRowId);
@@ -128,6 +134,7 @@ export function IssueTitleChangeEvent({
         </a>
       )}
       <ChatLineTime timestamp={change.changed_at} row={timeRowId} />
+      {children}
     </li>
   );
 }

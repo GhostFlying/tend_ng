@@ -144,24 +144,6 @@
   }
 }
 
-.activity-group {
-  font-size: 0.85rem;
-  color: var(--muted);
-}
-.activity-group > details > summary {
-  cursor: pointer;
-  padding: 0.5rem 0.75rem;
-  background: var(--panel);
-  border-block: 1px solid var(--border);
-}
-.activity-group summary > span {
-  margin-inline-start: 0.6rem;
-  font-size: 0.76rem;
-}
-.activity-group ol {
-  list-style: none;
-  padding-inline-start: 0.8rem;
-}
 .issue-discussion .messages > .activity-row + .activity-row {
   margin-block-start: -0.65rem;
 }
