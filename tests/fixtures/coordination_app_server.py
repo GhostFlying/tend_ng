@@ -70,7 +70,7 @@ def issue_chat_control(call, history):
 
 
 def issue_chat(turn, assignment, items, tools):
-    assert "tend_post_issue_message" in tools
+    assert "tend_post_issue_message" not in tools
     context = work_context(items) if len(items) > 1 else None
     final_reply = None
     if not worker:
@@ -204,8 +204,8 @@ if "tend_withdraw_attention" in tools:
     assert "A short, unquoted reply from the deployment owner" in instructions
     assert "Issue message.id as feedback_message_id" in instructions
 if scenario == "issue-chat":
-    assert "Your final reply appears in this Issue automatically." in instructions
-    assert "tend_post_issue_message" in tools
+    assert "Use the normal final reply to answer Issue questions." in instructions
+    assert "tend_post_issue_message" not in tools
 if "tend_delegate_work" in tools:
     assert "Deliver one readable main report" in instructions
     assert "When implementation is directly authorized, carry it through within scope" in instructions

@@ -604,7 +604,6 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         store.server_feature("issue_feishu_group")?,
         additional_work_delegation,
         store.server_feature("review_group_replies")?,
-        store.server_feature("independent_group_posts")?,
         store.server_feature("inline_investigations")?,
         store.server_feature("github_attempts")?,
         store.server_feature("cq_watches")?,
@@ -875,7 +874,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
                 });
             } else {
                 input["additional_work_guidance"] = json!(
-                    "Keep small same-outcome additions on this Task and native session. If genuinely new work raises a concrete correctness difficulty that this tier cannot appropriately handle, report the difficulty and its separate acceptance boundary to the parent Owner using tend_post_issue_message. The parent decides whether to delegate it."
+                    "Keep small same-outcome additions on this Task and native session. If genuinely new work raises a concrete correctness difficulty that this tier cannot appropriately handle, use tend_request_attention to ask the parent Owner for a decision on the higher tier or separate scope. When completing the child, use tend_close_issue with an explicit summary. A final reply stays on the child Issue."
                 );
             }
         }
@@ -1312,13 +1311,12 @@ impl TurnHandler for Handler<'_> {
                 .get("before")
                 .map_or(Some(i64::MAX), Value::as_i64);
             let offset = call.arguments.get("offset").map_or(Some(0), Value::as_u64);
-            let page = if self.run.assignment.feishu_group_source
-                && self.run.assignment.uses_owner_input()
+            let page = if self.run.assignment.uses_owner_input()
                 && matches!(source, "discussion" | "history")
                 && let Some(before) = before.filter(|n| *n > 0)
                 && let Some(offset) = offset
             {
-                let query: Vec<_> = ["thread_id", "page_token"]
+                let query: Vec<_> = ["chat_id", "thread_id", "page_token"]
                     .into_iter()
                     .filter_map(|key| call.arguments[key].as_str().map(|value| (key, value)))
                     .collect();

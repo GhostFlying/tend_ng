@@ -199,23 +199,20 @@ fn remember_for_issue(
         } else {
             false
         };
-        let input = (eligible && !received && !fact.body.trim().is_empty()).then(protocol::new_id);
+        // A Feishu-backed Lynx comment gets its group and verified author from
+        // Feishu intake. The native mirror must not wake a dormant review room
+        // (including while its binding is still being discovered).
+        let feishu_mirror = fact.feishu_source.is_some()
+            && fact.repository.starts_with("lynx/")
+            && super::feishu_groups::enabled(db)?;
+        let input = (eligible && !received && !feishu_mirror && !fact.body.trim().is_empty())
+            .then(protocol::new_id);
         db.execute(
             "INSERT INTO codebase_comment_sightings(issue_id, url, comment_key, input_id) VALUES (?1,?2,?3,?4)",
             params![issue, url, key, input],
         )?;
         if let Some(input) = &input {
             coordination::record_intake(db, input)?;
-            if let Some(origin) = &fact.feishu_source
-                && fact.repository.starts_with("lynx/")
-            {
-                db.execute("INSERT INTO issue_review_native(input_id,issue_id,url,chat,provider_id) VALUES(?,?,?,?,?)",
-                    params![input,issue,url,origin.chat_id,origin.message_id])?;
-                db.execute(
-                    "INSERT INTO issue_review_routes(source,native_input) VALUES(?1,?1)",
-                    [input],
-                )?;
-            }
         }
         inserted |= input.is_some();
     }
@@ -252,7 +249,7 @@ pub(super) fn queue_window(db: &Connection, issue: &str) -> Result<()> {
              UNION ALL SELECT due_at * 1000, NULL, task_id FROM external_batches
                WHERE task_id IN current_task AND due_at * 1000 > ?4
              UNION ALL SELECT wake_at, task_id, NULL FROM issue_inputs
-               WHERE task_id IN current_task AND run_id IS NULL AND wake_at > ?4
+               WHERE task_id IN current_task AND run_id IS NULL AND NOT withheld AND wake_at > ?4
          )
          SELECT ?1, at, at, ordinary, github, ?3 FROM windows
          WHERE NOT EXISTS(SELECT 1 FROM codebase_comment_batches WHERE issue_id=?1 AND due_at>?4)
@@ -606,7 +603,7 @@ pub(super) fn reattach_stopped(db: &Connection, target: &str) -> Result<()> {
     // move a consumed input, and don't infer ownership from a reservation.
     db.execute(
         "UPDATE issue_inputs SET task_id=?1
-         WHERE run_id IS NULL AND id IN (
+         WHERE run_id IS NULL AND NOT withheld AND id IN (
            SELECT s.input_id FROM tasks target
            JOIN issues i ON i.id=target.issue_id AND i.state != 'cancelled'
            JOIN (

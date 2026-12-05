@@ -1,12 +1,14 @@
 use super::{Incoming, Store};
 use anyhow::Result;
-use protocol::PullRef;
+use protocol::{PullProvider, PullRef};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub(super) fn status(db: &Connection, issue: &str) -> Result<Value> {
-    let mut stmt = db.prepare("SELECT w.url,b.chat_id,b.state,coalesce(b.last_error,w.error),b.id
+    let mut stmt = db.prepare("SELECT w.url,b.chat_id,
+        CASE WHEN b.state='active' AND b.activated_at_ms IS NULL THEN 'dormant' ELSE b.state END,
+        coalesce(b.last_error,w.error),b.id,b.activated_by_message_id,b.activated_at_ms
         FROM review_group_watches w LEFT JOIN issue_group_bindings b
         ON b.issue_id=w.issue_id AND b.review_url=w.url WHERE w.issue_id=? ORDER BY w.url,b.chat_id")?;
     let rows = stmt
@@ -16,7 +18,9 @@ pub(super) fn status(db: &Connection, issue: &str) -> Result<Value> {
                 "mr_url":r.get::<_,String>(0)?, "chat_id":chat,
                 "group_url":chat.as_deref().map(super::group_url),
                 "state":r.get::<_,Option<String>>(2)?, "last_error":r.get::<_,Option<String>>(3)?,
-                "binding_id":r.get::<_,Option<String>>(4)?
+                "binding_id":r.get::<_,Option<String>>(4)?,
+                "activated_by_message_id":r.get::<_,Option<String>>(5)?,
+                "activated_at_ms":r.get::<_,Option<i64>>(6)?
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -162,12 +166,13 @@ impl Store {
             WHERE l.url=? AND i.state='open'",
             [url],
         )?;
+        let mut linked = false;
         if let Ok(groups) = groups {
             for chat in groups {
-                tx.execute("INSERT OR IGNORE INTO issue_group_bindings(id,issue_id,review_url,chat_id,state)
+                linked |= tx.execute("INSERT OR IGNORE INTO issue_group_bindings(id,issue_id,review_url,chat_id,state)
                     SELECT lower(hex(randomblob(16))),w.issue_id,w.url,?2,'pending'
                     FROM review_group_watches w JOIN issues i ON i.id=w.issue_id
-                    WHERE w.url=?1 AND (i.state='open' OR (i.state='closed' AND w.follow_closed=1))",params![url,chat])?;
+                    WHERE w.url=?1 AND (i.state='open' OR (i.state='closed' AND w.follow_closed=1))",params![url,chat])? != 0;
             }
         }
         tx.execute(
@@ -175,6 +180,9 @@ impl Store {
             params![groups.err(), url],
         )?;
         tx.commit()?;
+        if linked {
+            crate::feishu::wake_issue_group_history();
+        }
         Ok(())
     }
 }
@@ -183,6 +191,7 @@ pub(super) struct Recipient {
     pub(super) id: String,
     pub(super) issue: String,
     pub(super) review_url: Option<String>,
+    pub(super) dedicated: bool,
 }
 
 // Resolve once per provider message, independently of which live cursor read
@@ -194,7 +203,9 @@ pub(super) fn recipient(
     m: &Incoming<'_>,
 ) -> Result<Option<Recipient>> {
     let mut stmt = db.prepare_cached(
-        "SELECT id,issue_id,review_url,state='active',since_time FROM issue_group_bindings WHERE chat_id=? AND state!='stopped'",
+        "SELECT id,issue_id,review_url,state='active',since_time,
+         creation_key IS NOT NULL AND review_url IS NULL
+         FROM issue_group_bindings WHERE chat_id=? AND state!='stopped'",
     )?;
     let bindings = stmt
         .query_map([chat], |r| {
@@ -203,6 +214,7 @@ pub(super) fn recipient(
                     id: r.get(0)?,
                     issue: r.get(1)?,
                     review_url: r.get(2)?,
+                    dedicated: r.get(5)?,
                 },
                 r.get::<_, bool>(3)?,
                 r.get::<_, i64>(4)?,
@@ -212,7 +224,7 @@ pub(super) fn recipient(
     if bindings.iter().all(|(b, _, _)| b.review_url.is_none()) {
         return Ok(bindings
             .into_iter()
-            .find(|(_, active, _)| *active)
+            .find(|(b, active, since)| *active && (b.dedicated || m.time >= *since))
             .map(|(b, _, _)| b));
     }
     let words = m
@@ -222,6 +234,7 @@ pub(super) fn recipient(
     let urls: BTreeSet<_> = words
         .clone()
         .filter_map(PullRef::parse)
+        .filter(|p| p.provider == PullProvider::Codebase)
         .map(|p| p.url())
         .collect();
     let numbers: BTreeSet<i64> = words
@@ -287,9 +300,10 @@ pub(crate) fn capture(
         // A specific ordinary reply, report or Attention has its own destination.
         return Ok(());
     }
-    // Mixed threads or ordinary and review inputs have no implicit addressee.
+    // Legacy writes still preserve source scope. New final replies and reports
+    // also use the Run's external destinations, independent of parent IDs.
     db.execute(&format!("WITH consumed AS ({}) INSERT OR IGNORE INTO issue_review_routes(source,local_id,native_input)
-        SELECT :source,CASE WHEN count(*)=count(f.local_id) AND count(DISTINCT json_array(f.binding,coalesce(f.thread_id,f.provider_id)))=1
+        SELECT :source,CASE WHEN count(DISTINCT f.binding)=1
             THEN min(f.local_id) END,CASE WHEN count(r.native_input)=count(*) AND count(DISTINCT r.native_input)=1 THEN min(r.native_input) END
         FROM consumed ids JOIN issue_inputs i ON i.id=ids.id AND i.run_id=:run
         LEFT JOIN issue_review_routes r ON r.source=coalesce(i.payload->'message'->>'id',i.id)

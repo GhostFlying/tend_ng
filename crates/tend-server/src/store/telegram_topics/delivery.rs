@@ -112,7 +112,10 @@ impl Store {
                 } else {
                     target
                 };
-                ((!suppress).then_some(text), target)
+                (
+                    (!suppress && text.trim() != "<silent/>").then_some(text),
+                    target,
+                )
             }
             "report_parts" => {
                 let text: String = tx.query_row(
@@ -205,8 +208,10 @@ impl Store {
 
     pub fn telegram_deliveries_pending(&self, topic: &Topic) -> Result<bool> {
         Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM telegram_issue_outbox o WHERE o.issue=?1 AND (NOT o.prepared OR EXISTS(
-                SELECT 1 FROM telegram_issue_parts p WHERE p.seq=o.seq AND p.state='pending')))
+            "SELECT EXISTS(SELECT 1 FROM telegram_issue_outbox o WHERE o.issue=?1
+                AND NOT EXISTS(SELECT 1 FROM telegram_issue_silent_deliveries s WHERE s.seq=o.seq)
+                AND (NOT o.prepared OR EXISTS(
+                    SELECT 1 FROM telegram_issue_parts p WHERE p.seq=o.seq AND p.state='pending')))
               OR EXISTS(SELECT 1 FROM telegram_issue_progress p WHERE p.issue=?1 AND NOT p.finished)",
             [&topic.issue],
             |r| r.get(0),
@@ -230,6 +235,7 @@ impl Store {
                LEFT JOIN issue_native_replies n ON o.source=coalesce(n.explicit_message_id,
                     CASE WHEN n.result_id IS NULL THEN n.message_id END)
                WHERE o.issue=? AND p.state='pending' AND p.retry_at<=unixepoch()
+                 AND NOT EXISTS(SELECT 1 FROM telegram_issue_silent_deliveries s WHERE s.seq=o.seq)
                  AND (p.artifact IS NULL OR EXISTS(
                      SELECT 1 FROM artifacts a WHERE a.id=p.artifact AND a.available))
                  AND NOT EXISTS(SELECT 1 FROM telegram_issue_parts prior

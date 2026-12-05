@@ -23,6 +23,21 @@ describe("inline run progress", () => {
     expect(steps[1].at).toBe(Date.parse("2026-12-02T08:10:40Z"));
     expect(steps.map((s) => s.calls.length)).toEqual([1, 1]);
   });
+  it("ignores an exact silent final without hiding earlier commentary", () => {
+    const silent = { type: "agentMessage", text: " \n<silent/>\t " };
+    expect(traceSteps([silent])).toEqual([]);
+    const steps = traceSteps([
+      { type: "agentMessage", text: "Checking the result" },
+      silent,
+      read(2),
+      { type: "agentMessage", text: "Not silent: <silent/>" },
+    ]);
+    expect(steps.map((step) => step.body)).toEqual([
+      "Checking the result",
+      "Not silent: <silent/>",
+    ]);
+    expect(steps[0].calls).toHaveLength(1);
+  });
   it("groups pure reads of one process and keeps failures separate", () => {
     const steps = traceSteps([
       read(1),

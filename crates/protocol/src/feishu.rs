@@ -32,7 +32,8 @@ impl FeishuGroupChange {
     pub fn valid(&self) -> bool {
         match self.action {
             FeishuGroupAction::Bind => self.chat_id.as_deref().is_some_and(valid_feishu_chat_id),
-            FeishuGroupAction::Create | FeishuGroupAction::Stop => self.chat_id.is_none(),
+            FeishuGroupAction::Create => self.chat_id.is_none(),
+            FeishuGroupAction::Stop => self.chat_id.as_deref().is_none_or(valid_feishu_chat_id),
         }
     }
 }

@@ -360,7 +360,10 @@ function RunRow({
     );
   }, [open, run, retry, clock?.outcome, hasTrace]);
   const latest = turn?.items.findLast(
-    (item) => item.type === "agentMessage" && typeof item.text === "string",
+    (item) =>
+      item.type === "agentMessage" &&
+      typeof item.text === "string" &&
+      item.text.trim() !== "<silent/>",
   )?.text;
   const preview = typeof latest === "string" ? latest : summary;
   const running = clock != null && clock.outcome == null;

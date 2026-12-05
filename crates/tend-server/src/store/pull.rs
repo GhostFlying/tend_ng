@@ -41,7 +41,7 @@ pub(super) fn bind(
         // Existing links reach a new group in its initial navigation message.
         db.execute(
             "INSERT INTO issue_group_outbox(binding,kind,source)
-             SELECT id,'pull_link',?2 FROM issue_group_bindings WHERE issue_id=?1 AND state='active' AND review_url IS NULL",
+             SELECT id,'pull_link',?2 FROM issue_group_bindings WHERE issue_id=?1 AND state='active' AND review_url IS NULL AND creation_key IS NOT NULL",
             params![issue, url],
         )?;
     }

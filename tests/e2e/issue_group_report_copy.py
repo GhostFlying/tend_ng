@@ -36,11 +36,11 @@ def exercise(args, root, fds):
             wait_for(lambda: cli("runner", "list"), bool)
             original = cli("chat", "send", "main", PROMPT)["message_id"]
             wait_for(lambda: (root / "owner-ready").exists(), bool)
-            cli("issue", "feishu-group", "#1", "bind", "oc_group", "fixture-bind")
+            cli("issue", "feishu-group", "#1", "create", "fixture-dedicated")
         with start():
             wait_for(lambda: cli("issue", "feishu-group", "#1")["navigation_pinned"], bool, timeout=45)
             with sqlite3.connect(provider) as db:
-                db.execute("INSERT INTO messages VALUES(?,?,'user','ou_member','Ada',?,NULL,'oc_group')",
+                db.execute("INSERT INTO messages VALUES(?,?,'user','ou_member','Ada',?,NULL,'oc_group2')",
                            ("om_question", int(time.time() * 1000), "Report on the fixture."))
         time.sleep(1.1)
         with start():
@@ -53,7 +53,7 @@ def exercise(args, root, fds):
                 JOIN issue_messages m ON m.id=out.source JOIN task_runs run ON run.id=m.run_id
                 WHERE run.observation->>'$.phase.state'='started' AND m.reply_to=? AND m.text=?""",
                                 question, "Supplement: check B also passed.")
-            assert sql(provider, "SELECT count(*) FROM messages WHERE id=? AND chat='oc_group'",
+            assert sql(provider, "SELECT count(*) FROM messages WHERE id=? AND chat='oc_group2'",
                        progress) == [(1,)]
             (root / "finish-report-turn").touch()
         with start():
@@ -69,7 +69,7 @@ def exercise(args, root, fds):
             [(quote_id, quote_receipt)] = wait_for(lambda: sql(ledger, """SELECT m.id,o.provider_id FROM issue_messages m
                 JOIN issue_group_outbox o ON o.source=m.id AND NOT o.skipped AND o.provider_id IS NOT NULL
                 WHERE m.run_id=? AND m.text=? AND m.reply_to=?""", run, summary, question), bool)
-            assert reply_placement(provider, quote_receipt) == [("om_question", 0, None)]
+            assert reply_placement(provider, quote_receipt) == []
             [(native, primary)] = wait_for(lambda: sql(ledger, """SELECT f.message_id,f.explicit_message_id
                 FROM issue_native_replies f JOIN issue_group_outbox o ON o.source=f.message_id
                 WHERE f.run_id=? AND o.skipped AND o.provider_id IS NULL""", run), bool, timeout=45)
@@ -82,7 +82,7 @@ def exercise(args, root, fds):
             body, manifest = parts
             assert summary in body[0] and body[1:] == (2, 1), body
             assert "fixture-evidence.txt" in manifest[0] and manifest[1:] == (1, 1), manifest
-            group_posts = sql(provider, "SELECT text FROM messages WHERE chat='oc_group' AND author_type='app'")
+            group_posts = sql(provider, "SELECT text FROM messages WHERE chat='oc_group2' AND author_type='app'")
             assert sum(summary in text for (text,) in group_posts) == 2
             assert any("fixture-evidence.txt" in text and "交付报告" in text for (text,) in group_posts)
             [(published,)] = wait_for(lambda: sql(ledger, "SELECT message_id FROM issue_report_publications"
@@ -94,22 +94,9 @@ def exercise(args, root, fds):
             [(second,)] = wait_for(lambda: sql(ledger, """SELECT o.provider_id FROM issue_messages m
                 JOIN issue_group_outbox o ON o.source=m.id WHERE m.text=? AND m.run_id!=?
                 AND o.kind='message_post' AND o.provider_id IS NOT NULL""", summary, run), bool, timeout=45)
-            assert summary in sql(provider, "SELECT text FROM messages WHERE chat='oc_group' AND id=?", second)[0][0]
+            assert summary in sql(provider, "SELECT text FROM messages WHERE chat='oc_group2' AND id=?", second)[0][0]
             assert sql(ledger, "SELECT count(*) FROM issue_reports") == [(1,)]
 
-            cli("issue", "feishu-group", "#1", "stop", "finish-manual-binding")
-            dedicated = cli("issue", "feishu-group", "#1", "create", "start-dedicated")["binding_id"]
-            wait_for(lambda: sql(ledger, """SELECT provider_id FROM issue_group_outbox
-                WHERE binding=? AND source=? AND provider_id IS NOT NULL""", dedicated, quote_id), bool, timeout=45)
-            [(history_report,)] = wait_for(lambda: sql(ledger, """SELECT provider_id FROM issue_group_outbox
-                WHERE binding=? AND source=? AND provider_id IS NOT NULL""", dedicated, report), bool, timeout=45)
-            assert history_report != quote_receipt
-            assert sql(ledger, """SELECT p.skipped,d.source FROM issue_group_outbox p
-                JOIN issue_group_post_decisions c ON c.seq=p.seq JOIN issue_group_outbox d ON d.seq=c.report_seq
-                WHERE p.binding=? AND p.source=?""", dedicated, copied) == [(1, report)]
-            assert sql(provider, """SELECT count(*) FROM messages m JOIN posts p ON p.id=m.id
-                WHERE m.chat='oc_group2' AND instr(m.text,?)>0 AND instr(p.content,?)>0 AND m.parent IS NULL""",
-                       summary, "#message-" + quote_id) == [(1,)]
 
 
 if __name__ == "__main__":

@@ -602,8 +602,9 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
         } else {
             Vec::new()
         };
-        let feishu_group_source = dispatch.chat_id != "main" && db.prepare_cached(
-            "SELECT 1 FROM issue_group_origins g JOIN issue_group_bindings b ON b.id=g.binding WHERE b.issue_id=? AND b.state='active'"
+        let feishu_group_source = db.prepare_cached(
+            "SELECT 1 FROM issue_group_bindings b WHERE b.issue_id=? AND b.state='active'
+             AND (b.source_app IS NOT NULL OR EXISTS(SELECT 1 FROM issue_group_origins g WHERE g.binding=b.id))"
         )?.exists([&dispatch.issue_id])?;
         let scheduled = if let Some((name, planned, objective)) = db
             .query_row(

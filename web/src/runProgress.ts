@@ -118,7 +118,7 @@ export function traceSteps(items: RolloutItem[]) {
   for (const { index, item } of ordered) {
     if (item.type === "agentMessage") {
       const body = display(item.text).trim();
-      if (!body) continue;
+      if (!body || body === "<silent/>") continue;
       current = {
         index,
         title: markdownPreview(body).slice(0, 100) || "Agent 进展",

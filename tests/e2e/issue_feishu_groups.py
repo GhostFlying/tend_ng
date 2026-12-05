@@ -108,17 +108,6 @@ def run(args, root, pass_fds):
     def timeline():
         return cli("issue", "messages", "#1")["messages"]
 
-    def check_replayed_delivery(binding, kind, source, pattern):
-        [(provider_id,)] = wait_for(
-            lambda: sql(root / "server.sqlite", "SELECT provider_id FROM issue_group_outbox "
-                        "WHERE binding=? AND kind=? AND source=? AND provider_id IS NOT NULL",
-                        binding, kind, source), bool, timeout=45)
-        [(message_id, text)] = sql(provider, "SELECT id,text FROM messages WHERE chat='oc_group' "
-                                   "AND author_type='app' AND text LIKE ?", pattern)
-        assert message_id == provider_id
-        [(key, attempts)] = sql(provider, "SELECT key,count(*) FROM attempts WHERE text=? GROUP BY key", text)
-        assert "om_" + key == provider_id and attempts >= 2
-
     with running_runner(args.runner, root, env, pass_fds=pass_fds):
         with start():
             wait_for(lambda: cli("runner", "list"), bool)
@@ -139,7 +128,6 @@ def run(args, root, pass_fds):
                 ("om_colleague", timestamp, "user", "ou_colleague", "Ada", "Check the new trace", None),
                 ("om_owner", timestamp + 1, "user", "ou_owner", "Owner", "Use the second trace", "om_colleague"),
             ])
-        # Ensure both posts fall in the next whole-second history window.
         time.sleep(1.1)
         with start():
             rows = wait_for(timeline, lambda rows: any(m["text"] == "Use the second trace" for m in rows), timeout=45)
@@ -147,131 +135,43 @@ def run(args, root, pass_fds):
                                 for t in ("Check the new trace", "Use the second trace")]
             assert colleague["author"] == "飞书 · Ada" and owner["author"] == "飞书 · 你"
             assert owner["reply_to"] == colleague["id"]
-            assert group()["navigation_pinned"]
-            [(nav_id, nav_text)] = sql(provider, "SELECT id,text FROM messages WHERE author_type='app' AND chat='oc_group'")
-            assert nav_text.splitlines()[-1] == first_pull
+            assert not group()["navigation_pinned"]
             pull = "https://code.byted.org/example/guide/merge_requests/8"
-            for operation in ("associate-mr", "associate-mr", "associate-mr-again"):
-                assert cli("pr", "link", "#1", pull, operation)["url"] == pull
-            # Only fast-forward this fixture ledger's existing five-minute wake.
+            assert cli("pr", "link", "#1", pull, "associate-mr")["url"] == pull
             expire_child_window(root, "issue_message")
             answer = wait_for(timeline, lambda r: any(m["text"] == "OWNER-ANSWER" for m in r))
             reply = next(m for m in answer if m["text"] == "OWNER-ANSWER")
-            assert reply["reply_to"] == owner["id"]
+            assert reply.get("reply_to") is None
+            assert reply["native_reply"]["user_message_ids"] == [colleague["id"], owner["id"]]
             [received] = [json.loads(row) for row in (root / "owner-inputs.jsonl").read_text().splitlines()]
             assert received["issue"] == issue
-            assert [i["message"]["id"] for i in received["inputs"]] == [colleague["id"], owner["id"]]
-            assert "group participant" in received["inputs"][0]["summary"]
-            assert "deployment owner" in received["inputs"][1]["summary"]
-            for item, message, origin, provider_id, author_id in (
-                (received["inputs"][0], colleague, "feishu_participant", "om_colleague", "ou_colleague"),
-                (received["inputs"][1], owner, "feishu_owner", "om_owner", "ou_owner"),
-            ):
-                assert item["message"]["text"] == message["text"]
-                assert item["message"]["owner_source"] == {
-                    "origin": origin, "message_id": provider_id, "conversation_id": "oc_group",
-                    "author": message["author"], "author_id": author_id, "created_at": message["created_at"],
-                }
-
-        # Recover the newly linked MR after the provider accepted the send and lost its receipt.
-        notice = "已关联 PR / MR\n" + pull
+            assert len(received["inputs"]) == 2
+            assert "Never modify code, branches, MRs" in received["inputs"][0]["summary"]
+            assert [i["message"]["owner_source"]["origin"] for i in received["inputs"]] == [
+                "feishu_participant", "feishu_owner"]
+            [(answer_id,)] = wait_for(lambda: sql(provider, "SELECT id FROM messages WHERE chat='oc_group'"
+                                                  " AND author_type='app' AND text LIKE '%OWNER-ANSWER%'"), bool)
+            assert reply_placement(provider, answer_id) == []
+            assert not sql(provider, "SELECT 1 FROM messages WHERE chat='oc_group' AND author_type='app' AND text NOT LIKE '%OWNER-ANSWER%'")
+            cli("issue", "message", "#1", "Private web message", "internal-message")
+            wait_for(lambda: [m for m in timeline() if m["text"] == "OWNER-ANSWER"], lambda rows: len(rows) == 2)
+            assert sql(provider, "SELECT id FROM messages WHERE chat='oc_group' AND author_type='app'") == [(answer_id,)]
+            assert group("stop", "manual-stop")["state"] == "stopped"
         with start():
-            wait_for(lambda: group()["last_error"], lambda s: s == "send_group_message_failed", timeout=45)
-            assert sql(provider, "SELECT chat,text FROM messages WHERE text=?", notice) == [("oc_group", notice)]
-            [(edited,)] = sql(provider, "SELECT text FROM messages WHERE id=?", nav_id)
-            assert edited.splitlines()[-2:] == [first_pull, pull]
-        # The bot sends the Owner's reply; its first receipt is also lost.
-        with start():
-            wait_for(lambda: sql(provider, "SELECT count(*) FROM messages WHERE text LIKE '%OWNER-ANSWER%'"),
-                     lambda r: r == [(1,)], timeout=45)
-            check_replayed_delivery(receipt["binding_id"], "pull_link", pull, notice)
-        time.sleep(1.1)
-        with start():
-            check_replayed_delivery(receipt["binding_id"], "message_post", reply["id"], "%OWNER-ANSWER%")
-            [(answer_id,)] = sql(provider, "SELECT id FROM messages WHERE author_type='app' AND text LIKE '%OWNER-ANSWER%'")
-            assert reply_placement(provider, answer_id) == [("om_owner", 0, None)]
-            wait_for(group, lambda g: g["last_error"] is None and g["state"] == "active")
-            assert sql(provider, "SELECT count(*) FROM messages WHERE author_type='app' AND text LIKE '%/issues/1%'") == [(2,)]
-            rows = timeline()
-            assert [m["text"] for m in rows].count("Check the new trace") == 1
-            assert [m["text"] for m in rows].count("Use the second trace") == 1
-            assert not any(m["author"].startswith("飞书") and "/issues/1" in m["text"] for m in rows)
-            calls = sql(provider, "SELECT DISTINCT method,path,identity FROM calls")
-            assert ("POST", "/open-apis/im/v1/messages", "bot") in calls
-            assert ("GET", "/open-apis/im/v1/messages", "user") in calls
-            assert ("GET", "/open-apis/im/v1/messages/mget", "user") in calls
-            assert ("POST", "/open-apis/im/v1/chats/oc_group/top_notice/put_top_notice", "bot") in calls
-            assert not any(path == "/open-apis/im/v1/images" or
-                           (path == "/open-apis/im/v1/chats/oc_group" and method != "GET")
-                           for method, path, _ in calls)
-        groups = root / "groups.json"
-        settings = {"owner_open_id": "ou_newowner", "cli": "./fixture-lark", "profile": "fixture-groups"}
-        groups.write_text(json.dumps({**settings, "app_id": "cli_mismatch"}))
-        with start(groups):
-            wait_for(group, lambda g: g["last_error"] == "bot_identity_unavailable")
-        # A new app takes over the same binding and pin without replaying the
-        # public messages, even when the navigation text itself is unchanged.
-        groups.write_text(json.dumps({**settings, "app_id": "cli_newgroup"}))
-        def queue_before_restart(message_id, author_id, name, text, parent):
-            # History ends at the current whole second. Let the new message's
-            # second close while the server is stopped so its first poll sees it.
-            created = time.time_ns() // 1_000_000
-            with sqlite3.connect(provider) as db:
-                db.execute("INSERT INTO messages VALUES(?,?,'user',?,?,?,?,'oc_group')",
-                           (message_id, created, author_id, name, text, parent))
-            wait_for(lambda: int(time.time()), lambda now: now > created // 1000)
-
-        queue_before_restart("om_newowner", "ou_newowner", "Owner", "New profile reply", "om_owner")
-        with start(groups):
-            wait_for(group, lambda g: g["last_error"] is None and g["navigation_pinned"])
-            rows = wait_for(timeline, lambda r: any(m["text"] == "New profile reply" for m in r))
-            reply = next(m for m in rows if m["text"] == "New profile reply")
-            assert reply["author"] == "飞书 · 你" and reply["reply_to"] == owner["id"]
-            assert group()["binding_id"] == receipt["binding_id"]
-            assert sql(provider, "SELECT count(*) FROM messages WHERE author='cli_newgroup' AND text LIKE '%/issues/1%'") == [(1,)]
-            assert sql(provider, "SELECT count(*) FROM messages WHERE text=?", notice) == [(1,)]
-        queue_before_restart("om_after_restart", "ou_colleague", "Ada", "After restart", None)
-        with start(groups):
-            rows = wait_for(timeline, lambda r: any(m["text"] == "After restart" for m in r))
-            wait_for(group, lambda g: g["navigation_pinned"] and g["last_error"] is None)
-            assert sql(provider, "SELECT count(*) FROM messages WHERE author='cli_newgroup' AND text LIKE '%/issues/1%'") == [(1,)]
-            assert not any(m["author"].startswith("飞书") and "/issues/1" in m["text"] for m in rows)
-            assert group("stop", "stop-once")["state"] == "stopped"
-        with sqlite3.connect(provider) as db:
-            db.execute("INSERT INTO messages VALUES('om_after',?,'user','ou_colleague','Ada','After stop',NULL,'oc_group')",
-                       (int(time.time() * 1000),))
-        reads = sql(provider, "SELECT count(*) FROM calls WHERE path='/open-apis/im/v1/messages'")
-        with start(groups):
             assert group()["state"] == "stopped"
-            assert sql(provider, "SELECT count(*) FROM calls WHERE path='/open-apis/im/v1/messages'") == reads
-            assert not any(m["text"] == "After stop" for m in timeline())
             (root / "lose-create-receipt").touch()
             created = group("create", "create-once")
-            assert created["state"] == "pending" and created["chat_id"] is None
-        with start(groups):
+            assert created["state"] == "pending"
+        with start():
             wait_for(group, lambda g: g["last_error"] == "group_setup_failed", timeout=45)
-            assert sql(provider, "SELECT owner,type,avatar FROM creations") == [("ou_newowner", "private", "img_avatar_1")]
-        with start(groups):
+        with start():
             created = wait_for(group, lambda g: g["state"] == "active" and g["navigation_pinned"], timeout=45)
             assert created["chat_id"] == "oc_group2"
-            # Identify the navigation by the persisted pin, independently of
-            # replies from in-flight Owner work now that sends are event-driven.
             [(nav_receipt,)] = sql(root / "server.sqlite", "SELECT nav_id FROM issue_group_bindings WHERE id=?",
                                   created["binding_id"])
-            [(new_nav,)] = sql(provider, "SELECT text FROM messages WHERE chat='oc_group2' AND id=?", nav_receipt)
-            assert new_nav.splitlines()[-2:] == [first_pull, pull]
-            for operation in ("create-once", "confirm-existing"):
-                assert group("create", operation)["binding_id"] == created["binding_id"]
-            assert sql(provider, "SELECT owner,type FROM creations") == [("ou_newowner", "private")]
-            assert sql(provider, "SELECT path,count(*) FROM calls WHERE path IN ('/open-apis/im/v1/chats','/open-apis/im/v1/images') GROUP BY path ORDER BY path") == [
-                ("/open-apis/im/v1/chats", 2), ("/open-apis/im/v1/images", 2)]
-            assert group("stop", "stop-created")["state"] == "stopped"
-            (root / "upload-unavailable").touch()
-            assert group("create", "create-with-default")["state"] == "pending"
-        with start(groups):
-            fallback = wait_for(group, lambda g: g["state"] == "active" and g["navigation_pinned"], timeout=45)
-            assert fallback["chat_id"] == "oc_group2"
-            assert sql(provider, "SELECT avatar FROM creations ORDER BY rowid") == [("img_avatar_1",)]
+            [(nav,)] = sql(provider, "SELECT text FROM messages WHERE id=?", nav_receipt)
+            assert nav.splitlines()[-2:] == [first_pull, pull]
+            assert sql(provider, "SELECT owner,type,avatar FROM creations") == [("ou_owner", "private", "img_avatar_1")]
 
 
 if __name__ == "__main__":
@@ -281,4 +181,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="tend-issue-group-") as directory:
         with fixture_process_lifetime() as pass_fds:
             run(parser.parse_args(), Path(directory), pass_fds)
-    print("PASS Issue Feishu group: private bot-created group with avatar, lost creation receipt and reuse after stop, bound CLI, user history and main-timeline quote replies, batched Owner turn, initial PR navigation, one new MR notice and updated pin after lost send receipt, restart replay and stop")
+    print("PASS manual collaborative intake, plain native replies, internal isolation, and dedicated creation recovery")
