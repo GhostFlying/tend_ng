@@ -154,6 +154,7 @@ impl Server {
             section: Option<String>,
             before: Option<i64>,
             limit: Option<usize>,
+            report_part: Option<String>,
         }
         let fail = |message: &str| ToolOutput {
             success: false,
@@ -173,6 +174,9 @@ impl Server {
         let limit = args.limit.map(|n| n.to_string());
         if let Some(limit) = limit.as_deref() {
             query.push(("limit", limit));
+        }
+        if let Some(part) = args.report_part.as_deref() {
+            query.push(("report_part", part));
         }
         let path = format!(
             "/api/v1/runners/{}/issue-read/{}",

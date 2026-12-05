@@ -377,6 +377,9 @@ for line in sys.stdin:
                     if report["summary"] in {"The example plan is ready.", "The original compatibility report."}:
                         # Both native report attempts disappear, forcing terminal failure.
                         case["drop_before_start"] = 2
+                elif report["original_request"] == existing_issue_case.ATTACHMENT_SOURCE:
+                    assert report["summary"] in {existing_issue_case.SMALL_REPORT, existing_issue_case.LARGE_REPORT}
+                    case = {"answer": existing_issue_case.RELAY}
                 elif report["original_request"] == existing_issue_case.SOURCE:
                     assert report["summary"] in existing_issue_case.ORIGINALS
                     case = {"answer": existing_issue_case.RELAY, "topic_background": report["issue_id"]}
