@@ -131,6 +131,8 @@ Router 根必填 `router` 和 `app_servers` 对象，`router.app_server` 是必�
 
 普通服务用 `tend-runner --config /srv/tend/runner/runner.json --db /srv/tend/runner/runner.sqlite`。Runner 服务环境需有 `TEND_TOKEN`，`TEND_URL` 可省略并使用本机默认地址。实际执行或恢复时，若所选 launcher 未给独立 `codex_home`，必须有进程环境的独立 `CODEX_HOME` 作为回退。仅启动、注册 Runner 不代表 launch 已通过 home 校验。一个 Runner 用一个 DB，配置及 DB 路径在本代生命周期保持稳定。首次起动后 `tend runner list` 应显示正确的 Host、Runner、在线状态、repo、候选和 slot。配了 inspect 后，用已有 Run 的历史读取来验证 Server 到 Runner 的反向通道。
 
+跨 Issue 查阅不新增凭据、配置或第三方权限。Server 与 Runner 均更新后，在隔离 Task 里让 Agent 用 `tend_read_issue` 查询另一个隔离 Issue 的原报告，检查结果与原报告一致且 Agent 环境不含 `TEND_TOKEN`。部署者可用原 CLI 环境执行 `tend issue read '#123'`、`tend issue messages '#123'` 只读核对公开的报告投影和讨论。旧 Server 不影响普通 Task 执行，但不支持新 Runner 的跨 Issue 只读请求。
+
 | Runner 参数 | 用法 |
 | --- | --- |
 | `--config <json-file>`、`--db <sqlite-file>` | 正常运行及下面的专用模式均需指定，计算默认 workspace 和查看帮助除外。 |

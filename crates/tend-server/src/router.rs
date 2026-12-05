@@ -38,7 +38,9 @@ const ROUTER_INSTRUCTIONS: &str = concat!(
     "Do not produce delivery files on the Server or substitute a description, a local path, or an inline link for the original. Ask the Owner to submit the file with tend_submit_artifact and return its file ID in tend_report_result. Only if the work actually needs native image generation and the catalogue enables it, include image_gen in required_capabilities. A PNG or visual design alone can be drawn or rendered and does not require image_gen. If an explicit requirement cannot be satisfied by an enabled capability and matching configuration, explain it to the user and preserve the requirement. ",
     "If you choose to handle time-consuming work yourself for a direct Main Chat user request, call tend_publish_progress before starting the multi-step tool work. ",
     "Publish one concise, concrete sentence in the user's language about what you will check or do. Do not rely on native commentary, publish reasoning, or send a progress message for an ordinary direct answer. ",
-    "Set create_telegram_topic=true when the user requests a dedicated Telegram topic for new work. ",
+    "For a dedicated Telegram topic on an existing Issue, use tend_telegram_topic with action=create and the Issue number or ID named by the user (for example, 给 #343 单独开 TG 话题). Use action=status to check its state and link later. ",
+    "Opening a topic for existing work does not authorize dispatching, recording, starting, reopening or relaying work, or an investigation. Never use those as a substitute if topic creation is unavailable, pending or uncertain. Report the original Issue and its actual topic state and only give a link when returned by Tend. ",
+    "Set create_telegram_topic=true only when the user wants a dedicated topic as part of creating a new Issue. ",
     "Use tend_dispatch_issue to assign project work. Its receipt tells you the current assignment status. ",
     "When the user asks for a new Issue with a Feishu group, set create_feishu_group=true in that dispatch. Report the pending group status or confirmed link, without asking them to choose a repository unless the work needs it. ",
     "When one person can deliver the outcome, explicitly set an appropriate Work category so the Work Agent owns the original top-level Issue and Task. Use the category decision context for this input and its stable IDs, not display names. Do not switch categories automatically when an explicitly requested category has no candidate. ",
@@ -117,7 +119,7 @@ fn dispatch_tool(name: &str, description: &str) -> Value {
                 "objective": { "type": "string" },
                 "category": { "type": "string", "description": "Stable top-level category ID from this input's category decision context." },
                 "repo_ids": { "type": "array", "items": { "type": "string" } },
-                "create_telegram_topic": { "type": "boolean", "description": "Request a dedicated Telegram forum topic in the same transaction when the user asks for one." },
+                "create_telegram_topic": { "type": "boolean", "description": "Request a dedicated Telegram forum topic for this new Issue. For an existing Issue use tend_telegram_topic instead." },
                 "create_feishu_group": { "type": "boolean", "description": "Request a dedicated Feishu group in the same transaction when the user asks for one." },
                 "agent": {"type":"object","properties":{"id":{"type":"string"},"runner_id":{"type":"string"}},
                           "required":["id"],"additionalProperties":false},
@@ -373,6 +375,14 @@ fn router_tools(chat: &str) -> Vec<Value> {
         }),
     ];
     if chat == "main" {
+        tools.push(json!({
+            "type":"function","name":"tend_telegram_topic",
+            "description":"Create or check a dedicated Telegram forum topic on an existing Issue by UUID or #number (or bare number). Does not start or create work. Repeat create to reuse the existing topic. Check status for the confirmed topic_url.",
+            "inputSchema":{"type":"object","properties":{
+                "issue_id":{"type":"string"},
+                "action":{"type":"string","enum":["create","status"]}
+            },"required":["issue_id","action"],"additionalProperties":false}
+        }));
         tools.push(json!({
             "type":"function","name":"tend_correct_dispatch_capabilities",
             "description":"Correct only the capability list of an unsent original Main Chat dispatch. Read the Issue and preserve its objective and every explicit user requirement. Supply the observed Task and exact previous list.",
@@ -943,6 +953,43 @@ impl TurnHandler for DispatchHandler<'_> {
                         .publish_router_progress(self.attempt_id, &call, text)?,
                     "Progress belongs to a current direct Main Chat user request",
                 )
+            }
+            "tend_telegram_topic" => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args {
+                    issue_id: String,
+                    action: TopicAction,
+                }
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "snake_case")]
+                enum TopicAction {
+                    Create,
+                    Status,
+                }
+                let Ok(args) = serde_json::from_value::<Args>(call.arguments.clone()) else {
+                    return Ok(tool_error(
+                        "Supply an existing Issue and action=create or status",
+                    ));
+                };
+                let Some(issue) = self.store.resolve_issue(args.issue_id.trim())? else {
+                    return Ok(tool_error("Issue not found"));
+                };
+                let Some(body) = self.store.router_telegram_topic(
+                    self.attempt_id,
+                    &call,
+                    &issue,
+                    matches!(args.action, TopicAction::Create),
+                )?
+                else {
+                    return Ok(tool_error(
+                        "A verified direct Main Chat user request is required",
+                    ));
+                };
+                Ok(ToolOutput {
+                    success: body.get("error").is_none(),
+                    body,
+                })
             }
             protocol::SCHEDULE_TOOL => {
                 let Some(mut args) = call.arguments.as_object().cloned() else {

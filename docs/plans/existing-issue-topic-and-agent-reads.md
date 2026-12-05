@@ -1,0 +1,13 @@
+# Existing Issue topics and cross-Issue Agent reads
+
+## Goal and boundary
+
+- An explicit Main Chat request to open a dedicated Telegram topic for an existing Issue targets that record by its short number or ID. Reuse the CLI/API topic transaction, saved topic state and provider worker. Do not dispatch, start, reopen, or relay work as a substitute, including when forum creation is unavailable.
+- Runner-hosted Agents can read another Issue's details, discussion and delivered reports on demand. Use a read-only dynamic tool and a GET under the calling Runner's current accepted assignment. Reuse the existing detail, message and published-report projections, but read the authored report body where its publication is linked to the original. Keep historical publications labeled when the original cannot be identified.
+- Tend NG is a trusted single-user deployment. The source assignment verifies the execution requesting the read, not ownership of the target. The Runner service keeps its existing Bearer and proxies only these specific reads. Do not give the Agent the deployment credential, a general HTTP proxy, or a write scope on the target.
+
+## Implementation and acceptance
+
+- Register a Main Chat topic tool and route it directly to the existing topic store operation under the verified native turn of an ordinary user input. Key retries to that original input and the canonical Issue ID and read back the real state. Preserve existing external group bindings and normal new-Issue creation behavior.
+- Register the Runner read tool with explicit sections and bounded pages. Keep the target selector separate from the calling assignment and leave all existing ownership checks for writes unchanged.
+- Use real Server and Runner binaries with isolated databases, fixture App Server and mock Telegram Bot API. Verify unavailable, pending and active topic results, duplicate requests, and unchanged Issue/Task counts and prior discussion. Verify the Runner tool reads originals across two independent Issues by number and ID, the Agent process has no deployment token, and the read grants no target write capability. Document both results separately in the PR. Do not touch live #343/#344 or deploy.

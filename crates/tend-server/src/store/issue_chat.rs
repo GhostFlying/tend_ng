@@ -408,7 +408,25 @@ fn project_agent_attribution(db: &Connection, page: &mut [(i64, IssueMessage)]) 
 
 impl Store {
     pub fn issue_messages(&self, issue: &str, before: i64) -> Result<Option<IssueMessagePage>> {
-        self.issue_message_page(issue, before, false, false, None, None, false, None)
+        self.read_issue_messages(issue, before, PAGE_SIZE)
+    }
+
+    pub(crate) fn read_issue_messages(
+        &self,
+        issue: &str,
+        before: i64,
+        limit: usize,
+    ) -> Result<Option<IssueMessagePage>> {
+        self.issue_message_page(
+            issue,
+            (before, limit),
+            false,
+            false,
+            None,
+            None,
+            false,
+            None,
+        )
     }
 
     pub fn issue_delivery_page(
@@ -416,7 +434,16 @@ impl Store {
         issue: &str,
         before: i64,
     ) -> Result<Option<IssueMessagePage>> {
-        self.issue_message_page(issue, before, true, false, None, None, false, None)
+        self.issue_message_page(
+            issue,
+            (before, PAGE_SIZE),
+            true,
+            false,
+            None,
+            None,
+            false,
+            None,
+        )
     }
 
     pub fn activity_page(
@@ -426,11 +453,29 @@ impl Store {
         snapshot: Option<i64>,
         since: Option<i64>,
     ) -> Result<Option<IssueMessagePage>> {
-        self.issue_message_page(issue, before, true, true, snapshot, since, false, None)
+        self.issue_message_page(
+            issue,
+            (before, PAGE_SIZE),
+            true,
+            true,
+            snapshot,
+            since,
+            false,
+            None,
+        )
     }
 
     pub fn activity_dialogue_page(&self, issue: &str) -> Result<Option<IssueMessagePage>> {
-        self.issue_message_page(issue, i64::MAX, true, true, None, None, true, None)
+        self.issue_message_page(
+            issue,
+            (i64::MAX, PAGE_SIZE),
+            true,
+            true,
+            None,
+            None,
+            true,
+            None,
+        )
     }
 
     pub fn activity_gap_page(
@@ -442,7 +487,7 @@ impl Store {
     ) -> Result<Option<IssueMessagePage>> {
         self.issue_message_page(
             issue,
-            before,
+            (before, PAGE_SIZE),
             true,
             true,
             Some(snapshot),
@@ -455,7 +500,7 @@ impl Store {
     fn issue_message_page(
         &self,
         issue: &str,
-        before: i64,
+        (before, page_size): (i64, usize),
         delivery: bool,
         activity: bool,
         snapshot: Option<i64>,
@@ -589,7 +634,7 @@ impl Store {
                 WHERE f.message_id = m.id AND f.explicit_message_id IS NOT NULL
             ) ORDER BY {seq} DESC LIMIT ?3"
             ))?;
-            let limit = PAGE_SIZE + 1;
+            let limit = page_size + 1;
             let bindings = [
                 &issue as &dyn rusqlite::ToSql,
                 &message_before,
@@ -602,7 +647,7 @@ impl Store {
                     Ok((row.get::<_, i64>(0)?, read_message(row, 1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let next_before = if page.len() > PAGE_SIZE {
+            let next_before = if page.len() > page_size {
                 page.pop();
                 page.last().map(|(seq, _)| *seq)
             } else {
