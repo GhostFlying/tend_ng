@@ -278,7 +278,7 @@ fn fast_cycle(
         };
         let desired = dedicated.then(|| status.as_ref().unwrap().title(60));
         let nav_text = if let Some(status) = &status {
-            let mut text = status.navigation(origin);
+            let mut text = status.navigation_entry(origin);
             for pull in store.issue_pulls(&g.issue)?.unwrap_or_default() {
                 text.push('\n');
                 text.push_str(&pull.url);

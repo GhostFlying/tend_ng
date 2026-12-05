@@ -607,7 +607,7 @@ impl Telegram {
             if let Some(origin) = origin
                 && store.telegram_topic_live(topic)?
             {
-                let mut text = status.navigation(origin);
+                let mut text = status.telegram_navigation(origin);
                 for pull in store.issue_pulls(&topic.issue)?.unwrap_or_default() {
                     text.push('\n');
                     text.push_str(&pull.url);
