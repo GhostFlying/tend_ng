@@ -34,7 +34,10 @@ def main():
         (root / "delegate-now").touch()
         if backlog:
             (root / "backlog-fixture").touch()
-        if "--attempt" in sys.argv[4:]:
+        association = "--association" in sys.argv[4:]
+        if association:
+            (root / "association-fixture").touch()
+        if association or "--attempt" in sys.argv[4:]:
             (root / "attempt-fixture").touch()
         env = {**os.environ, "CODEX_HOME": str(root / "fixture-codex"), "TEND_TOKEN": "wait-fixture", "TEND_URL": f"http://{addr}"}
         server_env = {**env, "GH_TOKEN": "fixture-read-token", "TEND_GITHUB_FIXTURE_DIR": str(root)}
@@ -97,6 +100,25 @@ def main():
                 reschedule("stale")
                 assert {watch["state"] for watch in cli("pr", "watches", issue)} == {"active"}
                 assert sql("server", "SELECT count(*) FROM external_deliveries") == [(1,)]
+                if association:
+                    reschedule("association-missing")
+                    reschedule("association-missing")
+                    sql("server", "UPDATE external_batches SET due_at=0 WHERE task_id=?", task)
+                    wait_for(lambda: (root / "association-diagnostic.json").is_file(), bool)
+                    wait_for(lambda: cli("issue", "read", issue), lambda row:
+                             row["status"] == "waiting" and row["run"]["run_id"] != waiting["run"]["run_id"]
+                             and row["run"]["phase"]["waiting_for_external"])
+                    assert all(w["state"] == "active" for w in cli("pr", "watches", issue))
+                    reschedule("matching")
+                    sql("server", "UPDATE external_batches SET due_at=0 WHERE task_id=?", task)
+                    wait_for(lambda: (root / "resumed-wait.json").is_file(), bool)
+                    ended = wait_for(lambda: cli("issue", "read", issue), lambda row: row["status"] == "completed")
+                    assert ended["task_id"] == task
+                    assert sql("server", "SELECT count(*) FROM issue_inputs WHERE task_id=? AND payload->>'mode'='wait'", task) == [(2,)]
+                    sibling = json.loads((root / "siblings.json").read_text())["shared"]["action"]["issue_id"]
+                    wait_for(lambda: cli("issue", "read", sibling), lambda row: row["status"] == "completed")
+                    print("PASS original Task receives one missing-association diagnostic and the verified attempt outcome")
+                    return
                 reschedule("matching")
                 [matched] = cli("issue", "list", "--scope=roots")["issues"]
                 assert not matched.get("waiting_ci_urls"), matched

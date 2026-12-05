@@ -14,6 +14,11 @@ struct Watch {
     mode: WatchMode,
 }
 
+// PR readability gates mutable observations. A confirmed workflow attempt
+// terminal stays valid for its exact identity even while the PR read fails.
+pub(super) const REPLAYABLE: &str = "(p.observation_error IS NULL OR
+    (f.fact->>'run_attempt'=?3 AND f.fact->>'state' IN ('success','failure','cancelled','skipped')))";
+
 pub fn register(
     db: &Connection,
     id: &str,
@@ -47,20 +52,23 @@ pub fn register(
         condition: condition.clone(),
         mode,
     };
-    let mut statement = db.prepare(
+    let mut statement = db.prepare(&format!(
         "SELECT f.id, f.fact, f.error FROM external_latest l JOIN external_facts f ON f.id = l.fact_id
          JOIN pulls p ON p.url = l.url AND l.url = ?1
-         WHERE f.error IS NOT NULL OR (p.observation_error IS NULL
+         WHERE f.error IS NOT NULL OR ({REPLAYABLE}
            AND (?2 IS NOT NULL OR json_extract(f.fact, '$.head_sha') = json_extract(p.facts, '$.head_sha')))
          ORDER BY f.rowid DESC",
-    )?;
-    for saved in statement.query_map(params![condition.url, condition.head_sha], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-        ))
-    })? {
+    ))?;
+    for saved in statement.query_map(
+        params![condition.url, condition.head_sha, condition.run_attempt],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        },
+    )? {
         let (fact_id, data, error) = saved?;
         let fact: ExternalFact = serde_json::from_str(&data)?;
         // Mutable CI state and PR conflicts must be observed for this registration.
@@ -247,11 +255,21 @@ pub fn observe(
             (Some(sha), None, None) => format!("ci:{sha}"),
             _ => serde_json::to_string(&(&check.head_sha, &check.check, &check.run_id))?,
         };
+        let (stream, error) = match check.state.as_str() {
+            // Keep one diagnostic fact per candidate/attempt even if later reads
+            // alternate between missing association and confirmed pending state.
+            "pr_association_unknown" => (
+                format!("{stream}:association"),
+                Some("pr_association_unknown"),
+            ),
+            "unavailable" => (stream, Some("not_accessible")),
+            _ => (stream, None),
+        };
         save_fact(
             db,
             &stream,
             check,
-            (check.state == "unavailable").then_some("not_accessible"),
+            error,
             check.head_sha.as_deref() != Some(&summary.head_sha),
             watch_frontier,
         )?;
@@ -313,7 +331,11 @@ fn save_fact(
             mode: watch_mode(&mode),
         };
         if matches(&watch, fact, error, pinned_only) {
-            queue(db, &watch, &id)?;
+            if error == Some("pr_association_unknown") {
+                queue_delivery(db, &watch.id, &watch.task, &id, 300)?;
+            } else {
+                queue(db, &watch, &id)?;
+            }
         }
     }
     if changed && error.is_none() {
@@ -528,6 +550,14 @@ pub(super) fn release_task_deliveries(
                         .as_ref()
                         .map(|name| format!(" ({name})"))
                         .unwrap_or_default(),
+                    fact.url
+                )
+            } else if error.as_deref() == Some("pr_association_unknown") {
+                format!(
+                    "GitHub could not confirm the PR association for run {} attempt {} at {} on {}. The CI wait is still active.",
+                    fact.run_id.as_deref().unwrap_or_default(),
+                    fact.run_attempt.unwrap_or_default(),
+                    fact.head_sha.as_deref().unwrap_or_default(),
                     fact.url
                 )
             } else if let Some(error) = &error {

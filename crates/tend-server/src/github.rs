@@ -141,37 +141,7 @@ fn workflow_attempt(
     );
     let result = read_json(program, &["api", "--hostname", "github.com", &endpoint]);
     let state = match result {
-        Ok(value) => {
-            if value["id"].as_u64()?.to_string() != run
-                || value["run_attempt"].as_u64()? != u64::from(attempt)
-                || value["head_sha"] != sha
-            {
-                return None;
-            }
-            let repo_url = format!("https://api.github.com/repos/{}", pull.repository);
-            let associated = value["pull_requests"].as_array()?.iter().any(|pr| {
-                pr["number"].as_i64() == Some(pull.number)
-                    && pr["base"]["repo"]["url"]
-                        .as_str()
-                        .is_some_and(|url| repo_url.eq_ignore_ascii_case(url))
-            });
-            if !associated {
-                return None;
-            }
-            match value["status"].as_str()? {
-                "completed" => match value["conclusion"].as_str()? {
-                    "success" => "success",
-                    "cancelled" => "cancelled",
-                    "skipped" | "neutral" => "skipped",
-                    "failure" | "timed_out" | "action_required" | "startup_failure" | "stale" => {
-                        "failure"
-                    }
-                    _ => return None,
-                },
-                "queued" | "in_progress" | "pending" | "requested" | "waiting" => "pending",
-                _ => return None,
-            }
-        }
+        Ok(value) => workflow_attempt_state(&value, pull, sha, run, attempt)?,
         Err("not_accessible") => "unavailable",
         Err(_) => return None,
     };
@@ -184,6 +154,48 @@ fn workflow_attempt(
         run_id: Some(run.into()),
         run_attempt: Some(attempt),
         cq_node: None,
+    })
+}
+
+fn workflow_attempt_state(
+    value: &Value,
+    pull: &GitHubPull,
+    sha: &str,
+    run: &str,
+    attempt: u32,
+) -> Option<&'static str> {
+    if value["id"].as_u64()?.to_string() != run
+        || value["run_attempt"].as_u64()? != u64::from(attempt)
+        || value["head_sha"] != sha
+    {
+        return None;
+    }
+    let Some(prs) = value["pull_requests"]
+        .as_array()
+        .filter(|prs| !prs.is_empty())
+    else {
+        return Some("pr_association_unknown");
+    };
+    let repo_url = format!("https://api.github.com/repos/{}", pull.repository);
+    let associated = prs.iter().any(|pr| {
+        pr["number"].as_i64() == Some(pull.number)
+            && pr["base"]["repo"]["url"]
+                .as_str()
+                .is_some_and(|url| repo_url.eq_ignore_ascii_case(url))
+    });
+    if !associated {
+        return None;
+    }
+    Some(match value["status"].as_str()? {
+        "completed" => match value["conclusion"].as_str()? {
+            "success" => "success",
+            "cancelled" => "cancelled",
+            "skipped" | "neutral" => "skipped",
+            "failure" | "timed_out" | "action_required" | "startup_failure" | "stale" => "failure",
+            _ => return None,
+        },
+        "queued" | "in_progress" | "pending" | "requested" | "waiting" => "pending",
+        _ => return None,
     })
 }
 

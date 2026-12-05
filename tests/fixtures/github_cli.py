@@ -30,7 +30,7 @@ if sys.argv[1:] == ["api", "--hostname", "github.com", "repos/example/guide/acti
     print(json.dumps({"id": 51, "run_attempt": 1 if mode == "stale" else 2, "head_sha": "a" * 40,
                       "status": "queued" if mode == "pending" else "completed",
                       "conclusion": None if mode == "pending" else "failure",
-                      "pull_requests": [{"number": 82, "base": {"repo": {"url": "https://api.github.com/repos/Example/Guide"}}}]}))
+                      "pull_requests": [] if mode == "association-missing" else [{"number": 82, "base": {"repo": {"url": "https://api.github.com/repos/Example/Guide"}}}]}))
     sys.exit(0)
 
 assert sys.argv[1:5] == ["api", "graphql", "--hostname", "github.com"], sys.argv
@@ -100,10 +100,10 @@ if number == 82:
         "headRefOid": head, "headRefName": "fixture-branch",
         "headRepository": {"nameWithOwner": "Example/Guide"},
         "commits": {"nodes": [{"commit": {"oid": "b" * 40 if mode == "stale" else head,
-            "statusCheckRollup": {"state": "PENDING" if mode in {"pending", "advanced"} else "SUCCESS",
+            "statusCheckRollup": {"state": "PENDING" if mode in {"pending", "advanced", "association-missing"} else "SUCCESS",
                 "contexts": {"nodes": [{"name": "build-linux", "databaseId": 7,
-                    "status": "IN_PROGRESS" if mode in {"pending", "advanced"} else "COMPLETED",
-                    "conclusion": None if mode in {"pending", "advanced"} else "SUCCESS"}]}}
+                    "status": "IN_PROGRESS" if mode in {"pending", "advanced", "association-missing"} else "COMPLETED",
+                    "conclusion": None if mode in {"pending", "advanced", "association-missing"} else "SUCCESS"}]}}
         }}]},
     }}}}))
     sys.exit(0)

@@ -127,7 +127,9 @@ SELECT 'activity',json_array('match',s.id),w.issue_id,'external_deliveries',
     json_object('type',CASE WHEN f.fact->>'cq_node' IS NULL THEN 'match' ELSE 'cq_progress' END,'input',s.id,'watch',s.watch_id,'task',w.task_id,'fact',s.fact_id,'sha',f.fact->>'head_sha','url',w.url)
 FROM external_deliveries s
 JOIN external_watches w ON w.id=s.watch_id JOIN external_facts f ON f.id=s.fact_id
-WHERE $row;
+-- The association diagnostic leaves the wait active; its fact and Task input
+-- already record receipt. Only a subsequent matching result records a hit.
+WHERE $row AND f.error IS NOT 'pr_association_unknown';
 
 -- source owner_timers timer
 SELECT 'activity',json_array('timer',s.id),t.issue_id,'owner_timers',
