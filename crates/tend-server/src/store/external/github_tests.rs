@@ -29,7 +29,9 @@ cd "$(dirname "$0")"
 case "$*" in
     *graphql*mergeable*) cat pr.json ;;
     *graphql*sha=*) echo '{"data":{"repository":{"object":null}}}' ;;
-    *repos/example/repo/actions/runs/51/attempts/*) cat "attempt-${4##*/}.json" ;;
+    *repos/example/repo/actions/runs/51/attempts/*)
+        if test -f actions-forbidden; then echo '{"status":"403"}'; exit 1; fi
+        cat "attempt-${4##*/}.json" ;;
     *) exit 1 ;;
 esac
 "#,
@@ -302,5 +304,43 @@ fn missing_pr_association_is_one_diagnostic_until_verified_result() -> Result<()
             .collect::<Vec<_>>(),
         ["pr_association_unknown", "success"]
     );
+    Ok(())
+}
+
+#[test]
+fn verified_attempt_spans_registration_frontier_and_survives_late_actions_errors() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.pr("MERGEABLE", None)?;
+    f.watch("first-sub", SHA, Some(2), WatchMode::Required)?;
+    f.attempt(2, 2, 8, SHA, "success")?;
+    let scope = f.store.github_watch_scope(&f.pull)?;
+    let cli = f.dir.0.join("gh").into_os_string();
+    let success = github::observe(&cli, &f.pull, &scope);
+    f.watch("inflight-wait", SHA, Some(2), WatchMode::Wait)?;
+    f.store
+        .finish_pull(&(&f.pull).into(), success, Some(scope.frontier))?;
+    assert_eq!(f.deliveries("inflight-wait")?[0].state, "success");
+
+    // A normal refresh has no reason to read this attempt again. Apply even
+    // an outstanding read of the old scope with PR readable and Actions denied.
+    fs::write(f.dir.0.join("actions-forbidden"), "")?;
+    assert!(f.store.github_watch_scope(&f.pull)?.attempts.is_empty());
+    let denied = github::observe(&cli, &f.pull, &scope);
+    assert_eq!(
+        denied.as_ref().unwrap().1.last().unwrap().state,
+        "unavailable"
+    );
+    f.store
+        .finish_pull(&(&f.pull).into(), denied, Some(scope.frontier))?;
+    f.watch("late-sub", SHA, Some(2), WatchMode::Required)?;
+    assert_eq!(f.deliveries("late-sub")?[0].state, "success");
+    f.reopen()?;
+    fs::remove_file(f.dir.0.join("actions-forbidden"))?;
+    let repeated = github::observe(&cli, &f.pull, &scope);
+    f.store
+        .finish_pull(&(&f.pull).into(), repeated, Some(scope.frontier))?;
+    assert_eq!(f.store.db.query_row(
+        "SELECT count(*),count(DISTINCT watch_id),count(DISTINCT fact_id) FROM external_deliveries",
+        [], |r| Ok((r.get::<_,u32>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?)))?, (3,3,1));
     Ok(())
 }
