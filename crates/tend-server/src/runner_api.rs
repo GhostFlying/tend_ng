@@ -372,6 +372,7 @@ fn read_issue(
         _ => return Ok(api_error(400, "invalid Issue read section")),
     };
     Ok(match result {
+        Some(body) if body.get("error").is_some() => (413, body),
         Some(body) => (200, body),
         None => api_error(404, "Issue not found"),
     })

@@ -333,10 +333,42 @@ struct RevisionMember {
 }
 
 pub(super) fn delivery_reports(db: &Connection, issue: &str) -> Result<Vec<IssueDeliveryReport>> {
-    Ok(delivery_report_rows(db, issue, false)?
-        .into_iter()
-        .map(|(_, report)| report)
-        .collect())
+    let mut reports = legacy_reports(db, issue)?;
+    let mut members = revision_members(db, issue, false)?;
+    // If a member later becomes a structured proposal candidate, exclude it
+    // from the ordinary projection and split the chain there.
+    let historical: HashSet<_> = members
+        .values()
+        .filter_map(|m| m.previous.clone())
+        .collect();
+    let heads: Vec<_> = members
+        .keys()
+        .filter(|id| !historical.contains(*id))
+        .cloned()
+        .collect();
+    for head in heads {
+        let current = members.remove(&head).unwrap();
+        let mut history = Vec::new();
+        let mut previous = current.previous;
+        while let Some(member) = previous.and_then(|id| members.remove(&id)) {
+            history.push(member.version);
+            previous = member.previous;
+        }
+        let v = current.version;
+        reports.push((
+            current.seq,
+            IssueDeliveryReport {
+                report_id: Some(v.report_id),
+                message_id: v.message_id,
+                created_at: v.created_at,
+                text: v.text,
+                artifacts: v.artifacts,
+                history,
+            },
+        ));
+    }
+    reports.sort_unstable_by_key(|(seq, _)| *seq);
+    Ok(reports.into_iter().map(|(_, report)| report).collect())
 }
 
 impl super::Store {
@@ -357,33 +389,88 @@ impl super::Store {
         else {
             return Ok(None);
         };
-        let mut rows: Vec<_> = delivery_report_rows(&tx, issue, true)?
-            .into_iter()
-            .rev()
-            .filter(|(seq, _)| *seq < before)
-            .take(limit + 1)
+        let members = revision_members(&tx, issue, true)?;
+        let successors: HashMap<_, _> = members
+            .values()
+            .filter_map(|member| {
+                let previous = member.previous.as_ref()?;
+                members
+                    .contains_key(previous)
+                    .then(|| (previous.clone(), member.version.report_id.clone()))
+            })
             .collect();
-        let next_before = if rows.len() > limit {
-            rows.pop();
-            rows.last().map(|(seq, _)| *seq)
-        } else {
-            None
-        };
-        let reports: Vec<_> = rows.into_iter().map(|(_, report)| report).collect();
+        enum Row {
+            Authored(RevisionMember),
+            Legacy(IssueDeliveryReport),
+        }
+        let mut rows: Vec<_> = members
+            .into_iter()
+            .filter(|(_, member)| member.seq < before)
+            .map(|(_, member)| (member.seq, Row::Authored(member)))
+            .collect();
+        rows.extend(
+            legacy_reports(&tx, issue)?
+                .into_iter()
+                .filter_map(|(seq, report)| (seq < before).then_some((seq, Row::Legacy(report)))),
+        );
         tx.commit()?;
-        Ok(Some(
-            json!({"issue_id":issue,"short_number":short_number,"reports":reports,
-            "next_before":next_before}),
-        ))
+        rows.sort_unstable_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+
+        // Do not embed a report's whole chain under its current version. Page
+        // on the publication positions of individual versions and fit complete
+        // rows in the same byte budget as the Runner's response decoder.
+        let mut page = json!({"issue_id":issue,"short_number":short_number,
+            "reports":[],"next_before":i64::MAX});
+        let mut bytes = serde_json::to_vec(&page)?.len();
+        let mut results = Vec::new();
+        let mut last = None;
+        let mut more = false;
+        for (seq, row) in rows {
+            if results.len() == limit {
+                more = true;
+                break;
+            }
+            let report = match row {
+                Row::Authored(member) => {
+                    let successor = successors.get(&member.version.report_id);
+                    let mut report = serde_json::to_value(member.version)?;
+                    if let Some(previous) = member.previous.filter(|id| successors.contains_key(id))
+                    {
+                        report["previous_report_id"] = json!(previous);
+                    }
+                    if let Some(successor) = successor {
+                        report["superseded_by_report_id"] = json!(successor);
+                    }
+                    report
+                }
+                Row::Legacy(report) => serde_json::to_value(report)?,
+            };
+            let size = serde_json::to_vec(&report)?.len() + usize::from(!results.is_empty());
+            if bytes + size > protocol::MAX_OWNER_READ_BYTES {
+                if results.is_empty() {
+                    return Ok(Some(
+                        json!({"error":"A single report version exceeds the Runner Issue read byte limit",
+                        "issue_id":issue,"message_id":report["message_id"]}),
+                    ));
+                }
+                more = true;
+                break;
+            }
+            bytes += size;
+            results.push(report);
+            last = Some(seq);
+        }
+        page["reports"] = json!(results);
+        page["next_before"] = json!(last.filter(|_| more));
+        Ok(Some(page))
     }
 }
 
-fn delivery_report_rows(
+fn revision_members(
     db: &Connection,
     issue: &str,
     authored: bool,
-) -> Result<Vec<(i64, IssueDeliveryReport)>> {
-    let mut reports = legacy_reports(db, issue)?;
+) -> Result<HashMap<String, RevisionMember>> {
     // Exact publications do not need attachments or an edge. Use the pinned
     // messages for revision members and the latest exact message otherwise.
     let mut statement = db.prepare(
@@ -435,40 +522,7 @@ fn delivery_report_rows(
         }
     }
 
-    // If a member later becomes a structured proposal candidate, exclude it
-    // from the ordinary projection and split the chain there.
-    let historical: HashSet<_> = members
-        .values()
-        .filter_map(|m| m.previous.clone())
-        .collect();
-    let heads: Vec<_> = members
-        .keys()
-        .filter(|id| !historical.contains(*id))
-        .cloned()
-        .collect();
-    for head in heads {
-        let current = members.remove(&head).unwrap();
-        let mut history = Vec::new();
-        let mut previous = current.previous;
-        while let Some(member) = previous.and_then(|id| members.remove(&id)) {
-            history.push(member.version);
-            previous = member.previous;
-        }
-        let v = current.version;
-        reports.push((
-            current.seq,
-            IssueDeliveryReport {
-                report_id: Some(v.report_id),
-                message_id: v.message_id,
-                created_at: v.created_at,
-                text: v.text,
-                artifacts: v.artifacts,
-                history,
-            },
-        ));
-    }
-    reports.sort_unstable_by_key(|(seq, _)| *seq);
-    Ok(reports)
+    Ok(members)
 }
 
 pub fn chat_artifacts(
