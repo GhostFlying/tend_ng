@@ -7,26 +7,33 @@ use std::collections::{HashMap, HashSet};
 pub(super) fn assignment(db: &Connection, id: &str) -> Result<Option<Placement>> {
     let evidence = db
         .prepare_cached(
-            "SELECT runner_id, json_extract(contract, '$.placement')
-             FROM runner_assignments WHERE id = ?1 AND state = 'accepted'",
+            "SELECT runner_id, json_extract(contract, '$.placement'), (SELECT r.observation->>'resolved_effort' FROM task_runs r
+                WHERE r.task_id=a.task_id AND r.assignment_id=a.id AND r.observation->>'resolved_effort' IS NOT NULL LIMIT 1)
+             FROM runner_assignments a WHERE a.id = ?1 AND state = 'accepted'",
         )?
         .query_row([id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,row.get::<_, Option<String>>(2)?))
         })
         .optional()?;
-    let Some((runner, Some(raw))) = evidence else {
+    let Some((runner, Some(raw), resolved)) = evidence else {
         return Ok(None);
     };
     // Older records may retain an author without a full original placement.
-    Ok(serde_json::from_str::<Placement>(&raw).ok().filter(|p| {
-        p.assignment_id == id
-            && p.runner_id == runner
-            && valid_id(&p.runner_id)
-            && valid_id(&p.host_id)
-            && valid_id(&p.agent.id)
-            && !p.agent.category.is_empty()
-            && !p.agent.revision.is_empty()
-    }))
+    Ok(serde_json::from_str::<Placement>(&raw)
+        .ok()
+        .map(|mut p| {
+            p.reasoning_effort = p.reasoning_effort.or(resolved);
+            p
+        })
+        .filter(|p| {
+            p.assignment_id == id
+                && p.runner_id == runner
+                && valid_id(&p.runner_id)
+                && valid_id(&p.host_id)
+                && valid_id(&p.agent.id)
+                && !p.agent.category.is_empty()
+                && !p.agent.revision.is_empty()
+        }))
 }
 
 #[derive(Serialize)]
@@ -133,12 +140,12 @@ impl<'a> Definitions<'a> {
             let attribution = match assignment(self.db, id)? {
                 Some(p) => {
                     let current = self.definition(&p)?.cloned();
+                    let source = AgentPreviewConfig::from(&p.execution_agent());
                     let link = current.as_ref().map(|_| AgentDefinitionLink::Runner {
                         runner_id: p.runner_id.clone(),
                         agent_id: p.agent.id.clone(),
                         assignment_id: p.assignment_id,
                     });
-                    let source = AgentPreviewConfig::from(&p.agent);
                     Attribution {
                         link,
                         preview: Some(Box::new(AgentNamePreview::Runner {

@@ -1,5 +1,7 @@
 # Server 与 Runner 的执行和同步契约
 
+新 Task 的 model 与 reasoning_effort 要求、原生能力上报和冻结字段见 [具名 Agent 与派发](agent-selection.md#按-model-和-reasoning_effort-派发新-task)。
+
 Server 和 Runner 是两个独立运行的实例，各自持久化、启动、重启和恢复。两端定期交换任务、控制消息、接收回执、进展和结果。Runner 通过心跳上报联系新鲜度和可用性，供新任务分配参考。本机执行和本机恢复从各自持久记录开始。
 
 ## Host 与 Runner 身份

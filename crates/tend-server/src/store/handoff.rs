@@ -543,8 +543,9 @@ impl Store {
             "router": router, "runners": runners, "activity": activity, "categories": categories
         });
         if let Some(id) = assignment
-            && let Some(source) = super::agent_links::assignment(&tx, id)?
+            && let Some(mut source) = super::agent_links::assignment(&tx, id)?
         {
+            source.agent = source.execution_agent();
             directory["source_assignment"] = serde_json::to_value(source)?;
         }
         tx.commit()?;
@@ -659,6 +660,7 @@ mod budget_tests {
             cq_watches: false,
             timer_waits: false,
             dynamic_categories: false,
+            task_model_requirements: false,
             terminal_usage: false,
             repo_guidance: false,
         };

@@ -163,6 +163,16 @@ fn direct_turn_authorization_and_idempotence() -> Result<()> {
 fn reschedule_and_notification_preferences_apply_to_future_occurrences() -> Result<()> {
     let mut s = Store::test_fixture(std::path::Path::new(":memory:"))?;
     seed(&s)?;
+    s.db.execute(
+        r#"UPDATE runners SET profile=json_set(profile,'$.task_model_requirements',json('true'),
+           '$.agents[0].model','shared','$.agents[0].native_model',
+           json('{"model":"shared","supported_efforts":["low"]}')) WHERE id='fixture-full-implementation'"#,
+        [],
+    )?;
+    s.db.execute(
+        "UPDATE router_dispatches SET request=json_set(request,'$.model','shared','$.reasoning_effort','low') WHERE issue_id='ci'",
+        [],
+    )?;
     let start = ms("2026-12-04T07:00:00Z");
     let mut each = create("each", "daily");
     if let ScheduleChange::Create { notify, .. } = &mut each {
@@ -201,6 +211,18 @@ fn reschedule_and_notification_preferences_apply_to_future_occurrences() -> Resu
         let row = &s.schedule_history("ci", name, i64::MAX)?["items"][0];
         assert_eq!(row["planned_ms"], due);
         assert_eq!(row["result"], "awaiting_assignment");
+        let requirements: (Option<String>, Option<String>) = s.db.query_row(
+            "SELECT requested_model, requested_effort FROM tasks WHERE id=?",
+            [row["task_id"].as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        // Both occurrences queued before first admission. Only the first starts the recorded work.
+        let expected = if name == "each" {
+            (Some("shared".to_owned()), Some("low".to_owned()))
+        } else {
+            (None, None)
+        };
+        assert_eq!(requirements, expected);
         s.db.execute(
             "UPDATE tasks SET status='completed' WHERE id=?",
             [row["task_id"].as_str()],

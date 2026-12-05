@@ -466,6 +466,39 @@ impl Client {
         Ok(thread)
     }
 
+    /// Read the launcher-specific catalogue without opening a thread or running a turn.
+    pub fn work_model_catalog(command: &mut Command) -> Result<Vec<Value>> {
+        let mut client = Self::connect_inner(command, Some(Duration::from_secs(5)))?;
+        client.router_catalog("model/list", json!({"limit":100,"includeHidden":true}))
+    }
+
+    pub fn confirmed_work_effort(&self, model: &str) -> Result<Option<&str>> {
+        let (actual, effort) = self
+            .work_settings
+            .as_ref()
+            .context("native thread did not confirm the Task model")?;
+        ensure!(
+            actual == model,
+            "native thread selected {actual}, expected registered model {model}"
+        );
+        Ok(effort.as_deref())
+    }
+
+    /// Resolve a missing named default only on the actual work process and workspace.
+    pub fn work_default_effort(&mut self, cwd: &Path, model: &str) -> Result<String> {
+        if let Some(effort) = self.confirmed_work_effort(model)? {
+            return Ok(effort.to_owned());
+        }
+        let response = self.call("config/read", json!({"includeLayers":false,"cwd":cwd}))?;
+        if let Some(effort) = response["config"]["model_reasoning_effort"].as_str() {
+            return Ok(effort.to_owned());
+        }
+        self.router_catalog("model/list", json!({"limit":100,"includeHidden":true}))?.iter()
+            .find(|row| row["model"] == model)
+            .and_then(|row| row["defaultReasoningEffort"].as_str()).map(str::to_owned)
+            .context("cannot confirm this model's default reasoning effort in the Task workspace; configure the named Agent's effort")
+    }
+
     fn router_catalog(&mut self, method: &str, mut params: Value) -> Result<Vec<Value>> {
         let mut all = Vec::new();
         let mut seen = BTreeSet::new();

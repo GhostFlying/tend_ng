@@ -241,6 +241,15 @@ fn main() -> Result<()> {
     }
     let mut inventory_refresh = config::InventoryRefresh::new(config_path)?;
     let mut inventory_clock = protocol::AgentConfigReload::from_env()?;
+    // Native model discovery may wait on a launcher. Keep heartbeats and control
+    // acknowledgements independent of refresh, with at most one refresh in flight.
+    let (refresh_tx, refresh_rx) = std::sync::mpsc::sync_channel(0);
+    let refresh_config = Arc::clone(&config);
+    std::thread::spawn(move || {
+        while refresh_rx.recv().is_ok() {
+            inventory_refresh.poll(&refresh_config);
+        }
+    });
     let uploads = transfer.clone().start();
     let reconciliation = reconcile::start(
         Arc::clone(&config),
@@ -296,7 +305,7 @@ fn main() -> Result<()> {
     let mut reconnecting = true;
     loop {
         if inventory_clock.due(std::time::Instant::now()) {
-            inventory_refresh.poll(&config);
+            let _ = refresh_tx.try_send(());
         }
         backfill.poll();
         match sync(&config, &mut store, &server, Some(&mut backfill)) {

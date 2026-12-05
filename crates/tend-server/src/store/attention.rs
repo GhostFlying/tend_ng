@@ -773,6 +773,7 @@ mod tests {
         )?;
         tx.execute("UPDATE attentions SET question_seq = 2", [])?;
         let mut run = RunObservation {
+            resolved_effort: None,
             startup_retry: None,
             event_id: "started".into(),
             assignment_id: "assignment".into(),

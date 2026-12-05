@@ -487,7 +487,8 @@ for line in sys.stdin:
                     if todo["id"] == "implement":
                         decision_tool("tend_dispatch_issue", {**args, "repo_ids":["fixture"]}, thread_id,
                                       turn_id, token, success=False)
-                        args.update(repo_ids=["tend_ng"], required_capabilities=["image_gen"])
+                        args.update(repo_ids=["tend_ng"], required_capabilities=["image_gen"],
+                                    model="illustration-v2", reasoning_effort="high")
                     if todo["id"] == "preview":
                         invoke = lambda name, arg, **kw: decision_tool(name, arg, thread_id, turn_id, token, **kw)
                         directory = invoke("tend_query_repositories", {"intent":todo["text"]})

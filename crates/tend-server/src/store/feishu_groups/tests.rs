@@ -2230,6 +2230,7 @@ fn backlog_restores_provider_order_without_extending_the_fixed_batch_window() ->
         repo_ids: vec![],
         record_only: true,
         create_feishu_group: true,
+        requirements: Default::default(),
         create_telegram_topic: false,
     })?
     else {

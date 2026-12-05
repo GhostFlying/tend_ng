@@ -74,7 +74,9 @@ pub(super) const DISPATCH_QUERY: &str =
             i.state,
             (SELECT json_remove(run.observation, '$.stopped_execution') FROM task_runs run
               WHERE run.task_id = t.id ORDER BY run.rowid DESC LIMIT 1),
-            i.parent_issue_id, t.base_refs, t.requested_agent, n.number
+            i.parent_issue_id, t.base_refs, t.requested_agent, n.number, t.requested_model, t.requested_effort,
+            CASE WHEN t.status='awaiting_assignment' AND (t.requested_model IS NOT NULL OR t.requested_effort IS NOT NULL)
+                 THEN EXISTS(SELECT 1 FROM task_agent_versions v WHERE v.task_id=t.id) END, t.resolved_effort
        FROM tasks t
        JOIN issues i ON i.id = t.issue_id
        JOIN issue_short_numbers n ON n.issue_id = i.id
@@ -342,7 +344,7 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = start_first_recorded(&tx, id, chat)?;
+        let result = start_first_recorded(&tx, id, chat, &Default::default())?;
         super::board::commit(tx)?;
         Ok(result)
     }
@@ -426,6 +428,7 @@ pub(super) fn start_first_recorded(
     db: &Connection,
     id: &str,
     chat: Option<&str>,
+    requirements: &protocol::ModelRequirements,
 ) -> Result<Option<IssueDetail>> {
     let record = db
         .query_row(
@@ -447,11 +450,28 @@ pub(super) fn start_first_recorded(
     let Some((operation, task, raw, state)) = record else {
         return Ok(None);
     };
+    if task.is_some() && requirements.requested() {
+        return Ok(None);
+    }
     if task.is_none() {
         if state != "open" {
             return Ok(None);
         }
-        let dispatch = DispatchRequest::parse(serde_json::from_str(&raw)?)?;
+        let mut dispatch = DispatchRequest::parse(serde_json::from_str(&raw)?)?;
+        for (original, explicit) in [
+            (&mut dispatch.work.requirements.model, &requirements.model),
+            (
+                &mut dispatch.work.requirements.reasoning_effort,
+                &requirements.reasoning_effort,
+            ),
+        ] {
+            if let Some(value) = explicit {
+                if original.as_ref().is_some_and(|saved| saved != value) {
+                    return Ok(None);
+                }
+                *original = Some(value.clone());
+            }
+        }
         dispatch.check_new_work(db)?;
         start_first_task(db, id, &dispatch, &protocol::new_id())?;
     }
@@ -514,8 +534,8 @@ pub(super) fn insert_first_task(
     .then_some(issue);
     db.execute(
         "INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities, base_refs,
-                            requested_agent, pinned_runner_id, pinned_agent_id, workspace_key)
-         VALUES (?1, ?2, ?9, ?11, ?3, ?4, ?5, ?6, ?7, ?8, ?10)",
+                            requested_agent, pinned_runner_id, pinned_agent_id, workspace_key, requested_model, requested_effort)
+         VALUES (?1, ?2, ?9, ?11, ?3, ?4, ?5, ?6, ?7, ?8, ?10, ?12, ?13)",
         params![
             task, issue,
             serde_json::to_string(&work.repo_ids)?,
@@ -527,6 +547,7 @@ pub(super) fn insert_first_task(
             dispatch.category(),
             workspace,
             if queued {"schedule_queued"} else {"awaiting_assignment"},
+            work.requirements.model, work.requirements.reasoning_effort,
         ],
     )?;
     Ok(())
@@ -599,8 +620,14 @@ fn read_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecordedIssue> {
     })
 }
 
+fn waiting_for_capacity(category: &str) -> String {
+    format!(
+        "A matching Agent is registered in category {category}. Waiting for an eligible Runner and available workspace or slot."
+    )
+}
+
 pub(super) fn read_dispatch(row: &rusqlite::Row<'_>) -> rusqlite::Result<IssueDispatch> {
-    let placement = row
+    let mut placement = row
         .get::<_, Option<String>>(12)?
         .map(|contract| serde_json::from_str::<TaskAssignment>(&contract))
         .transpose()
@@ -612,6 +639,11 @@ pub(super) fn read_dispatch(row: &rusqlite::Row<'_>) -> rusqlite::Result<IssueDi
             )
         })?
         .map(|assignment| assignment.placement);
+    if let Some(placement) = &mut placement
+        && placement.reasoning_effort.is_none()
+    {
+        placement.reasoning_effort = row.get(22)?;
+    }
     let run = row
         .get::<_, Option<String>>(14)?
         .map(|value| serde_json::from_str::<RunObservation>(&value))
@@ -625,7 +657,17 @@ pub(super) fn read_dispatch(row: &rusqlite::Row<'_>) -> rusqlite::Result<IssueDi
         })?;
     let category: String = row.get(5)?;
     let status: String = row.get(6)?;
+    let requirements = protocol::ModelRequirements {
+        model: row.get(19)?,
+        reasoning_effort: row.get(20)?,
+    };
+    let known_match: Option<bool> = row.get(21)?;
     let assignment_reason = (status == "awaiting_assignment").then(|| {
+        if let Some(known) = known_match {
+            return if known {
+                waiting_for_capacity(&category)
+            } else { requirements.no_match() };
+        }
         format!("Waiting for assignment in category {category}. Check eligible Runners, available slots, required repositories and capabilities, and any pinned Agent.")
     });
     Ok(IssueDispatch {
@@ -644,6 +686,7 @@ pub(super) fn read_dispatch(row: &rusqlite::Row<'_>) -> rusqlite::Result<IssueDi
         run,
         artifacts: Vec::new(),
         work: DispatchIssue {
+            requirements,
             title: row.get(7)?,
             objective: row.get(8)?,
             repo_ids: read_list(row, 9)?,

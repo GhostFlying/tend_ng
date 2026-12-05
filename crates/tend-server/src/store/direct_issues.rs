@@ -116,7 +116,13 @@ impl Store {
             ));
         }
         let catalogue = super::categories::read(tx)?;
+        if !input.requirements.valid() {
+            return Ok(Admission::Invalid(
+                "invalid model or reasoning effort".into(),
+            ));
+        }
         let work = DispatchIssue {
+            requirements: input.requirements.clone(),
             title: title.clone(),
             objective: input.prompt.clone(),
             repo_ids: input.repo_ids.clone(),
@@ -171,6 +177,9 @@ impl Store {
             }
         }
 
+        if work.requirements.requested() && !input.record_only {
+            super::runner::check_new_work(tx, &category.id, true, &work, None, None, None)?;
+        }
         let issue_id = protocol::new_id();
         let dispatch_id = protocol::new_id();
         let source_id = protocol::new_id();
@@ -352,6 +361,7 @@ mod tests {
             repo_ids: vec![],
             record_only: true,
             create_feishu_group: false,
+            requirements: Default::default(),
             create_telegram_topic: false,
         };
         let Admission::Created(recorded) =
@@ -418,6 +428,7 @@ mod tests {
                 repo_ids: vec![],
                 record_only: true,
                 create_feishu_group: false,
+                requirements: Default::default(),
                 create_telegram_topic: false,
             })?
             else {

@@ -544,8 +544,9 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
     // Native continuity checks need their original evidence before changing threads.
     let has_resume_candidate = handoff.is_some() || !followup.is_empty();
     let incoming = handoff.is_some() || run.assignment.followup.is_some();
+    let execution_agent = run.assignment.placement.execution_agent();
     let started = (|| {
-        let agent = &run.assignment.placement.agent;
+        let agent = &execution_agent;
         let app_server = run.app_server.as_ref();
         anyhow::ensure!(run.assignment.role().is_some(), "unknown frozen Agent role");
         anyhow::ensure!(
@@ -608,15 +609,34 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         store.server_feature("github_attempts")?,
         store.server_feature("cq_watches")?,
         store.server_feature("timer_waits")?,
+        store.server_feature("task_model_requirements")?,
     );
     if run.assignment.uses_owner_input() && store.server_feature("issue_schedules")? {
         tools.push(protocol::schedule_tool(false));
     }
-    let native_context =
-        native_context(runtime, run, agent, app_server, &cwd, instructions, &tools)?;
+    let native_default = run
+        .assignment
+        .work
+        .requirements
+        .needs_native_default(&run.assignment.placement.agent);
+    // Learning a previously implicit default does not change the original launcher identity.
+    let context_agent = if native_default {
+        &run.assignment.placement.agent
+    } else {
+        agent
+    };
+    let native_context = native_context(
+        runtime,
+        run,
+        context_agent,
+        app_server,
+        &cwd,
+        instructions,
+        &tools,
+    )?;
     let local = store.reusable_thread(run, &native_context)?;
     let launch = frozen_launch(runtime, app_server, &cwd).and_then(|launch| {
-        let execution = execution_stamp(run, agent, &launch, &cwd, instructions, &tools)?;
+        let execution = execution_stamp(run, context_agent, &launch, &cwd, instructions, &tools)?;
         Ok((launch, execution))
     });
     let (launch, execution) = match launch {
@@ -788,6 +808,22 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         } else {
             app.start_thread(&cwd, instructions, &tools, agent.model.as_deref())?
         };
+        if run.assignment.work.requirements.requested() {
+            app.confirmed_work_effort(agent.model.as_deref().context("missing registered model")?)?;
+        }
+        let mut effort = agent.reasoning_effort.clone();
+        if native_default {
+            let task = &run.assignment.task_id;
+            let resolved = match effort.or(store.native_task_default(task)?) {
+                Some(frozen) => frozen,
+                None => app.work_default_effort(
+                    &cwd,
+                    agent.model.as_deref().context("missing requested model")?,
+                )?,
+            };
+            store.freeze_native_default(task, &resolved)?;
+            effort = Some(resolved);
+        }
         let mut input = serde_json::to_value(&run.assignment)?;
         if let Some(version) = run.assignment.repo_guidance_version.as_deref() {
             let guidance = config.guidance().for_turn(&run.assignment, &cwd, version)?;
@@ -800,6 +836,9 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
                 input["owner_repo_guidance"] = json!(guidance);
                 input["guidance_scope"] = json!(crate::repo_guidance::SCOPE);
             }
+        }
+        if native_default {
+            input["placement"]["reasoning_effort"] = json!(&effort);
         }
         if let Some(property) = crate::retention::background(&runtime.root, &config.host_id, &cwd) {
             input["last_workspace_cache_cleanup"] = property;
@@ -892,7 +931,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         // Persist the exact process and thread before sending a turn/start.
         // Subsequent failures are reconciled by Run ID, never resubmitted.
         anyhow::ensure!(
-            execution_stamp(run, agent, &launch, &cwd, instructions, &tools)? == execution,
+            execution_stamp(run, context_agent, &launch, &cwd, instructions, &tools)? == execution,
             "native execution context changed before turn submission"
         );
         if store.has_stop(&run.assignment.placement.assignment_id)? {
@@ -928,7 +967,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
                 client_id: &run.id,
                 text,
                 context,
-                effort: agent.reasoning_effort.as_deref(),
+                effort: effort.as_deref(),
             },
             &mut handler,
         );
@@ -1348,11 +1387,11 @@ impl TurnHandler for Handler<'_> {
                             &catalogue,
                             repos,
                             &query.required_capabilities,
+                            &query.requirements,
+                            query.agent_id.as_deref(),
                         )
                         .collect();
-                        let reason = candidates.is_empty().then_some(
-                            "This Runner has no configuration matching the category, repositories and capabilities"
-                        );
+                        let reason = candidates.is_empty().then(|| query.requirements.no_match());
                         return Ok(ToolOutput {
                             success: true,
                             body: json!({

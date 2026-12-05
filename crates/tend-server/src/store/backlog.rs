@@ -46,14 +46,17 @@ fn original(
     operation: &str,
     issue: &str,
     action: &str,
+    requirements: Option<&str>,
 ) -> Result<Option<ResultState<Value>>> {
     let previous = db.query_row(
-        "SELECT issue_id, action, receipt FROM issue_admission_operations WHERE actor = ?1 AND id = ?2",
+        "SELECT issue_id, action, receipt, requirements FROM issue_admission_operations WHERE actor = ?1 AND id = ?2",
         params![actor, operation],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)),
     ).optional()?;
     Ok(match previous {
-        Some((target, kind, saved)) if target == issue && kind == action => {
+        Some((target, kind, saved, prior))
+            if target == issue && kind == action && prior.as_deref() == requirements =>
+        {
             Some(ResultState::Found(serde_json::from_str(&saved)?))
         }
         Some(_) => Some(ResultState::Conflict),
@@ -67,16 +70,17 @@ fn save(
     operation: &str,
     issue: &str,
     action: &str,
+    requirements: Option<&str>,
     receipt: &Value,
 ) -> Result<()> {
     db.execute(
-        "INSERT INTO issue_admission_operations VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO issue_admission_operations(actor,id,issue_id,action,receipt,requirements) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             actor,
             operation,
             issue,
             action,
-            serde_json::to_string(receipt)?
+            serde_json::to_string(receipt)?, requirements
         ],
     )?;
     Ok(())
@@ -107,7 +111,7 @@ impl Store {
             return Ok(ResultState::Missing);
         };
         let actor = if chat.is_some() { "router" } else { "user" };
-        if let Some(result) = original(&tx, actor, operation, issue, "backlog")? {
+        if let Some(result) = original(&tx, actor, operation, issue, "backlog", None)? {
             return Ok(result);
         }
         if state != "open" || super::coordination::latest_task(&tx, issue)?.is_none() {
@@ -160,7 +164,7 @@ impl Store {
             }
         }
         let receipt = json!({"issue_id": issue, "operation_id": operation, "state": "backlog", "stop_control_ids": controls});
-        save(&tx, actor, operation, issue, "backlog", &receipt)?;
+        save(&tx, actor, operation, issue, "backlog", None, &receipt)?;
         super::board::commit(tx)?;
         Ok(ResultState::Found(receipt))
     }
@@ -170,7 +174,12 @@ impl Store {
         issue: &str,
         chat: Option<&str>,
         operation: Option<&str>,
+        requirements: &protocol::ModelRequirements,
     ) -> Result<ResultState<Value>> {
+        let requested = requirements
+            .requested()
+            .then(|| serde_json::to_string(requirements))
+            .transpose()?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -179,12 +188,13 @@ impl Store {
         };
         let actor = if chat.is_some() { "router" } else { "user" };
         if let Some(operation) = operation
-            && let Some(result) = original(&tx, actor, operation, issue, "start")?
+            && let Some(result) =
+                original(&tx, actor, operation, issue, "start", requested.as_deref())?
         {
             return Ok(result);
         }
         let detail = if parked(&tx, issue)? {
-            if operation.is_none() || state != "open" || tx.query_row(
+            if requested.is_some() || operation.is_none() || state != "open" || tx.query_row(
                 "WITH RECURSIVE parents(id) AS (
                    SELECT parent_issue_id FROM issues WHERE id = ?1
                    UNION ALL SELECT i.parent_issue_id FROM issues i JOIN parents p ON p.id = i.id
@@ -220,11 +230,11 @@ impl Store {
             let task = protocol::new_id();
             tx.execute(
                 "INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities,
-                   pinned_runner_id, pinned_agent_id, previous_task_id, workspace_key, base_refs, requested_agent)
+                   pinned_runner_id, pinned_agent_id, previous_task_id, workspace_key, base_refs, requested_agent, requested_model, requested_effort, resolved_effort)
                  SELECT ?1, t.issue_id, t.category, 'awaiting_assignment', t.repo_ids, t.required_capabilities,
                    coalesce(a.runner_id, t.pinned_runner_id),
                    coalesce(json_extract(a.contract, '$.placement.agent.id'), t.pinned_agent_id),
-                   t.id, t.workspace_key, t.base_refs, t.requested_agent
+                   t.id, t.workspace_key, t.base_refs, t.requested_agent, t.requested_model, t.requested_effort, t.resolved_effort
                  FROM tasks t LEFT JOIN runner_assignments a ON a.id = t.current_assignment AND a.state = 'accepted'
                  WHERE t.id = ?2",
                 params![task, previous],
@@ -240,14 +250,22 @@ impl Store {
                 work::read_dispatch,
             )?))
         } else {
-            let Some(detail) = work::start_first_recorded(&tx, issue, chat)? else {
+            let Some(detail) = work::start_first_recorded(&tx, issue, chat, requirements)? else {
                 return Ok(ResultState::Conflict);
             };
             detail
         };
         let receipt = serde_json::to_value(detail)?;
         if let Some(operation) = operation {
-            save(&tx, actor, operation, issue, "start", &receipt)?;
+            save(
+                &tx,
+                actor,
+                operation,
+                issue,
+                "start",
+                requested.as_deref(),
+                &receipt,
+            )?;
         }
         super::board::commit(tx)?;
         Ok(ResultState::Found(receipt))
@@ -311,15 +329,15 @@ mod tests {
             2
         );
         assert!(matches!(
-            store.start_issue("child", None, Some("child-start"))?,
+            store.start_issue("child", None, Some("child-start"), &Default::default())?,
             ResultState::Conflict
         ));
         assert!(matches!(
-            store.start_issue("root", None, None)?,
+            store.start_issue("root", None, None, &Default::default())?,
             ResultState::Conflict
         ));
         assert!(matches!(
-            store.start_issue("root", None, Some("park"))?,
+            store.start_issue("root", None, Some("park"), &Default::default())?,
             ResultState::Conflict
         ));
         let mut catalogue = protocol::default_agent_categories();
@@ -334,7 +352,7 @@ mod tests {
         )?;
         assert!(
             store
-                .start_issue("root", None, Some("start"))
+                .start_issue("root", None, Some("start"), &Default::default())
                 .err()
                 .expect("disabled category")
                 .to_string()
@@ -345,7 +363,9 @@ mod tests {
             .db
             .execute("DELETE FROM agent_category_snapshot", [])?;
         store.register_full_fixture_runner("issue-router")?;
-        let ResultState::Found(continued) = store.start_issue("root", None, Some("start"))? else {
+        let ResultState::Found(continued) =
+            store.start_issue("root", None, Some("start"), &Default::default())?
+        else {
             panic!("expected restart")
         };
         assert_eq!(continued["issue_id"], "root");
@@ -357,7 +377,7 @@ mod tests {
         assert!(!parked(&store.db, "root")?);
         store.return_to_backlog("root", None, "park-again")?;
         assert!(
-            matches!(store.start_issue("root", None, Some("start"))?, ResultState::Found(value) if value == continued)
+            matches!(store.start_issue("root", None, Some("start"), &Default::default())?, ResultState::Found(value) if value == continued)
         );
         assert!(parked(&store.db, "root")?);
         Ok(())

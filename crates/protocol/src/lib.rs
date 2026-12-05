@@ -149,10 +149,13 @@ pub struct ApiError {
     pub error: String,
 }
 
+pub const CREATE_ISSUE_WITH_REQUIREMENTS_PATH: &str = "/api/v1/issues/with-requirements";
 pub const CREATE_ISSUE_PATH: &str = "/api/v1/issues";
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CreateIssue {
+    #[serde(flatten)]
+    pub requirements: ModelRequirements,
     pub operation_id: String,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,6 +191,8 @@ pub struct CreateIssueReceipt {
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DispatchIssue {
+    #[serde(flatten)]
+    pub requirements: ModelRequirements,
     pub title: String,
     pub objective: String,
     #[serde(default)]

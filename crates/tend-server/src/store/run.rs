@@ -141,7 +141,8 @@ pub(super) fn apply_receipt(
         _ => return Ok(false),
     };
     let updated = db.execute(
-        "UPDATE tasks SET status = ?2 WHERE id = ?1 AND (
+        "UPDATE tasks SET status = ?2, resolved_effort=coalesce(resolved_effort,?5) WHERE id = ?1
+         AND (?5 IS NULL OR (requested_model IS NOT NULL AND requested_effort IS NULL AND (resolved_effort IS NULL OR resolved_effort=?5))) AND (
             (?3 AND status = 'running') OR
             (NOT ?3 AND (status = 'accepted' OR (?4 AND status = 'waiting')))
          )",
@@ -149,7 +150,7 @@ pub(super) fn apply_receipt(
             observation.task_id,
             status,
             previous.is_some(),
-            !observation.input_ids.is_empty()
+            !observation.input_ids.is_empty(), observation.resolved_effort
         ],
     )?;
     if updated == 0 {
@@ -286,6 +287,7 @@ mod tests {
     #[test]
     fn optional_start_clock_does_not_change_an_existing_receipt_identity() -> Result<()> {
         let mut run = RunObservation {
+            resolved_effort: None,
             startup_retry: None,
             event_id: "event".to_owned(),
             assignment_id: "assignment".to_owned(),

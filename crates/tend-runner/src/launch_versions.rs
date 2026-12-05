@@ -64,6 +64,46 @@ impl LaunchVersions {
     }
 
     pub fn publish(&self, inventory: &mut Inventory) -> Result<()> {
+        // Read each distinct launcher's native evidence once, outside the ledger transaction.
+        let mut catalogs = std::collections::HashMap::new();
+        for agent in &mut inventory.agents {
+            agent.native_model = None;
+            let Some(model) = &agent.model else { continue };
+            let app = self.effective(
+                agent
+                    .app_server
+                    .as_ref()
+                    .and_then(|id| inventory.app_servers.get(id)),
+            );
+            let catalog = catalogs
+                .entry(serde_json::to_string(&app)?)
+                .or_insert_with(|| {
+                    let home = codex_app::prepare_home(app.codex_home.as_deref()?).ok()?;
+                    let mut cmd = std::process::Command::new(&app.program);
+                    cmd.args(&app.args)
+                        .current_dir(&home)
+                        .env("CODEX_HOME", &home)
+                        .env_remove(protocol::TOKEN_ENV);
+                    codex_app::Client::work_model_catalog(&mut cmd).ok()
+                });
+            // Always replace input metadata. Only this launcher can attest support.
+            agent.native_model = catalog.as_ref().and_then(|models| {
+                let row = models
+                    .iter()
+                    .find(|row| row["model"].as_str() == Some(model.as_str()))?;
+                let mut efforts: Vec<_> = row["supportedReasoningEfforts"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|option| option["reasoningEffort"].as_str().map(str::to_owned))
+                    .collect();
+                efforts.sort();
+                efforts.dedup();
+                Some(protocol::NativeModel {
+                    model: row["model"].as_str()?.to_owned(),
+                    supported_efforts: efforts,
+                })
+            });
+        }
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for profile in &mut inventory.agents {
@@ -88,6 +128,13 @@ impl LaunchVersions {
                     key = serde_json::to_string(&profile)?;
                 }
                 save(&tx, profile, &key, &launcher)?;
+            }
+            // N-1 Servers project this same advertised revision without native metadata.
+            // The alias retains the exact launcher even after a same-name configuration edit.
+            if profile.native_model.is_some() {
+                let mut legacy = profile.clone();
+                legacy.native_model = None;
+                save(&tx, &legacy, &serde_json::to_string(&legacy)?, &launcher)?;
             }
         }
         tx.commit()?;

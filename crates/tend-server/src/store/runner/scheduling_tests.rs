@@ -27,6 +27,7 @@ fn runner(id: &str, limit: u32, available: u32) -> RunnerProfile {
         ]
         .into_iter()
         .map(|(id, category, capabilities)| AgentProfile {
+            native_model: None,
             id: id.into(),
             category: category.into(),
             revision: "1".into(),
@@ -52,6 +53,7 @@ fn runner(id: &str, limit: u32, available: u32) -> RunnerProfile {
         cq_watches: true,
         timer_waits: true,
         dynamic_categories: false,
+        task_model_requirements: false,
         terminal_usage: false,
         repo_guidance: false,
     }
@@ -86,6 +88,7 @@ fn direct_defaults_use_registered_repo_eligibility_even_when_offline_and_full() 
             repo_ids: vec![repo.into()],
             record_only: true,
             create_feishu_group: false,
+            requirements: Default::default(),
             create_telegram_topic: false,
         })
     };
@@ -139,6 +142,7 @@ fn beat(
 
 fn work() -> DispatchIssue {
     DispatchIssue {
+        requirements: Default::default(),
         title: "Test issue".into(),
         objective: "Test objective".into(),
         repo_ids: vec![],
@@ -589,10 +593,16 @@ fn direct_root_keeps_recorded_intent_and_requires_a_compatible_named_profile() -
     let assignment: TaskAssignment = serde_json::from_str(&contract)?;
     assert_eq!(assignment.placement.runner_id, "selected");
     assert!(
-        assignments_to_send(&store.db, "selected", true, 2, true, false, false, false)?.is_empty()
+        assignments_to_send(
+            &store.db, "selected", true, 2, true, false, false, false, false
+        )?
+        .is_empty()
     );
     assert_eq!(
-        assignments_to_send(&store.db, "selected", true, 2, true, true, false, false)?.as_slice(),
+        assignments_to_send(
+            &store.db, "selected", true, 2, true, true, false, false, false
+        )?
+        .as_slice(),
         std::slice::from_ref(&assignment),
     );
     assert_eq!(
@@ -653,6 +663,8 @@ fn category_disable_preserves_reserved_issued_and_same_host_handoff() -> Result<
     publish(&store, &catalogue)?;
     let mut old = runner("old", 4, 4);
     old.agents[1].category = TIER.into();
+    let mut requirements = work();
+    requirements.requirements.reasoning_effort = Some("deep".into());
     assert!(
         beat(&mut store, old.clone(), 2, vec![])?
             .agent_categories
@@ -662,10 +674,16 @@ fn category_disable_preserves_reserved_issued_and_same_host_handoff() -> Result<
     let mut current = old;
     current.runner_id = "new".into();
     current.dynamic_categories = true;
+    current.task_model_requirements = true;
+    current.agents[1].model = Some("original".into());
+    current.agents[1].native_model = Some(protocol::NativeModel {
+        model: "original".into(),
+        supported_efforts: vec!["deep".into()],
+    });
     current.available_for_assignment = 0;
     announce(&mut store, current.clone(), 2)?;
     let IssueDetail::Dispatched(pending) =
-        dispatch_category(&mut store, "variant", &work(), false, Some(TIER))?
+        dispatch_category(&mut store, "variant", &requirements, false, Some(TIER))?
     else {
         panic!("expected a dispatched Issue");
     };
@@ -748,6 +766,15 @@ fn category_disable_preserves_reserved_issued_and_same_host_handoff() -> Result<
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].task_id, pending.task_id);
     assert_eq!(next[0].placement.agent, original);
+    assert_eq!(next[0].work.requirements, requirements.requirements);
+    assert_eq!(
+        next[0]
+            .placement
+            .execution_agent()
+            .reasoning_effort
+            .as_deref(),
+        Some("deep")
+    );
     assert!(next[0].handoff.is_some());
     Ok(())
 }
@@ -1268,5 +1295,85 @@ fn correcting_and_issuing_a_reservation_serialize() -> Result<()> {
     );
     drop(store);
     std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn model_requirements_survive_no_match_restart_busy_hosts_and_redelivery() -> Result<()> {
+    let directory = std::env::temp_dir().join(protocol::new_id());
+    std::fs::create_dir(&directory)?;
+    let path = directory.join("server.sqlite");
+    let mut store = fixture(&path)?;
+    let mut profile = runner("host-runner", 3, 3);
+    profile.dynamic_categories = true;
+    profile.task_model_requirements = true;
+    let mut requested = work();
+    requested.requirements =
+        serde_json::from_value(json!({"model":"shared","reasoning_effort":"deep"}))?;
+    requested.agent = Some(AgentPin {
+        id: "ark".into(),
+        runner_id: None,
+    });
+    let mut native = profile.agents[1].clone();
+    native.model = Some("shared".into());
+    native.native_model = Some(protocol::NativeModel {
+        model: "shared".into(),
+        supported_efforts: vec!["deep".into()],
+    });
+    profile.agents = vec![native.clone()];
+    announce(&mut store, profile.clone(), 2)?;
+    let reject = |store: &mut Store| -> Result<()> {
+        let error =
+            dispatch_category(store, "new", &requested, false, Some("implementation")).unwrap_err();
+        assert_eq!(selection_code(&error), "no_matching_configuration");
+        assert!(error.to_string().contains("deep"));
+        Ok(())
+    };
+    reject(&mut store)?;
+    let mut ark = native.clone();
+    ark.id = "ark".into();
+    ark.app_server = Some("ark".into());
+    ark.native_model.as_mut().unwrap().supported_efforts = vec!["low".into()];
+    profile.agents.push(ark);
+    announce(&mut store, profile.clone(), 2)?;
+    reject(&mut store)?;
+    profile.agents[1].native_model = native.native_model;
+    profile.available_for_assignment = 0;
+    announce(&mut store, profile.clone(), 2)?;
+    let IssueDetail::Dispatched(pending) =
+        dispatch_category(&mut store, "new", &requested, false, Some("implementation"))?
+    else {
+        panic!()
+    };
+    drop(store);
+    let mut store = Store::initialize(&path)?;
+    store.schedule_assignments(&mut 0)?;
+    assert!(placement(&store, &pending.task_id)?.is_none());
+    let Some(IssueDetail::Dispatched(queued)) = store.issue(&pending.issue_id)? else {
+        panic!()
+    };
+    assert!(queued.assignment_reason.unwrap().contains("slot"));
+    profile.available_for_assignment = 3;
+    announce(&mut store, profile.clone(), 2)?;
+    store.schedule_assignments(&mut 0)?;
+    let issued = beat(&mut store, profile.clone(), 2, vec![])?.assignments;
+    assert_eq!(issued.len(), 1);
+    let contract = &issued[0];
+    assert_eq!(contract.work.requirements, requested.requirements);
+    assert_eq!(contract.placement.agent, profile.agents[1]);
+    assert_eq!(
+        contract
+            .placement
+            .execution_agent()
+            .reasoning_effort
+            .as_deref(),
+        Some("deep")
+    );
+    drop(store);
+    let mut store = Store::initialize(&path)?;
+    profile.agents.clear();
+    assert_eq!(beat(&mut store, profile, 2, vec![])?.assignments, issued);
+    drop(store);
+    std::fs::remove_dir_all(directory)?;
     Ok(())
 }

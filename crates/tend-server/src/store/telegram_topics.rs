@@ -467,6 +467,7 @@ fn create_issue(
             repo_ids: vec![],
             record_only: blank,
             create_feishu_group: false,
+            requirements: Default::default(),
             create_telegram_topic: dedicated,
         },
         bind,

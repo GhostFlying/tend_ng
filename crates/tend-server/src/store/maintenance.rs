@@ -673,6 +673,7 @@ impl Store {
                     repo_ids: vec![],
                     record_only: false,
                     create_feishu_group: false,
+                    requirements: Default::default(),
                     create_telegram_topic: false,
                 },
             )? {

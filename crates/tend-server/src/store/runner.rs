@@ -37,6 +37,8 @@ struct Requirements<'a> {
     catalogue: &'a [protocol::AgentCategory],
     repos: &'a [String],
     capabilities: &'a [String],
+    placement: &'a protocol::ModelRequirements,
+    named: Option<&'a str>,
     top_level: bool,
     guidance: bool,
 }
@@ -59,6 +61,8 @@ impl Requirements<'_> {
             self.catalogue,
             self.repos,
             self.capabilities,
+            self.placement,
+            self.named,
         )
         .collect()
     }
@@ -88,20 +92,19 @@ pub(super) fn check_new_work(
         catalogue: &catalogue,
         repos: &work.repo_ids,
         capabilities: &work.required_capabilities,
+        placement: &work.requirements,
+        named,
         top_level,
         guidance,
     };
     for (profile, version) in registered_profiles(db, Some(id))? {
         if pinned_runner.is_none_or(|id| id == profile.runner_id)
-            && required
-                .matches(&profile, version)
-                .iter()
-                .any(|agent| named.is_none_or(|id| id == agent.id))
+            && !required.matches(&profile, version).is_empty()
         {
             return Ok(());
         }
     }
-    Err(protocol::SelectionError::no_match(id).into())
+    Err(work.requirements.selection_error(id).into())
 }
 
 // Use the same profile/Agent matching as first-Task binding, but no live
@@ -252,6 +255,8 @@ pub(super) fn freeze_task_agents(db: &Connection, task: &str) -> Result<()> {
         catalogue: &catalogue,
         repos: &dispatch.work.repo_ids,
         capabilities: &dispatch.work.required_capabilities,
+        placement: &dispatch.work.requirements,
+        named: named.as_deref(),
         top_level,
         guidance: super::repo_guidance::required(
             db,
@@ -264,10 +269,7 @@ pub(super) fn freeze_task_agents(db: &Connection, task: &str) -> Result<()> {
         if pinned_runner
             .as_ref()
             .is_none_or(|id| id == &profile.runner_id)
-            && let Some(agent) = required
-                .matches(&profile, version)
-                .into_iter()
-                .find(|a| named.as_ref().is_none_or(|id| id == &a.id))
+            && let Some(agent) = required.matches(&profile, version).into_iter().next()
         {
             db.execute(
                 "INSERT OR IGNORE INTO task_agent_versions VALUES (?1, ?2, ?3, ?4)",
@@ -311,6 +313,9 @@ fn task_agent(
     dispatch: &IssueDispatch,
     named: Option<&str>,
 ) -> Result<Option<protocol::AgentProfile>> {
+    if dispatch.work.requirements.requested() && !profile.task_model_requirements {
+        return Ok(None);
+    }
     if !dispatch
         .work
         .repo_ids
@@ -361,7 +366,8 @@ fn task_agent(
     };
     if let Some(raw) = frozen {
         let agent: protocol::AgentProfile = serde_json::from_str(&raw)?;
-        return Ok((agent.category == category.id
+        return Ok((dispatch.work.requirements.matches(&agent)
+            && agent.category == category.id
             && named.is_none_or(|id| id == agent.id)
             && (profile.dynamic_categories || profile.agents.contains(&agent)))
         .then_some(agent));
@@ -376,10 +382,10 @@ fn task_agent(
         catalogue,
         &dispatch.work.repo_ids,
         &dispatch.work.required_capabilities,
+        &dispatch.work.requirements,
+        named,
     ) {
-        if named.is_none_or(|id| agent.id == id)
-            && (known.is_empty() || known.contains(&serde_json::to_string(agent)?))
-        {
+        if known.is_empty() || known.contains(&serde_json::to_string(agent)?) {
             return Ok(Some(agent.clone()));
         }
     }
@@ -541,7 +547,17 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
     if let Some((available, agent)) = selected {
         let profile = available.profile;
         freeze_task_agent_for_runner(db, &dispatch.task_id, &profile, &agent)?;
+        let effort = if dispatch.work.requirements.needs_native_default(&agent) {
+            db.query_row(
+                "SELECT resolved_effort FROM tasks WHERE id=?1",
+                [&dispatch.task_id],
+                |r| r.get(0),
+            )?
+        } else {
+            dispatch.work.requirements.reasoning_effort.clone()
+        };
         let placement = Placement {
+            reasoning_effort: effort,
             assignment_id: protocol::new_id(),
             runner_id: profile.runner_id,
             host_id: profile.host_id,
@@ -720,6 +736,8 @@ impl Store {
             catalogue: &catalogue,
             repos: &query.repo_ids,
             capabilities: &query.required_capabilities,
+            placement: &query.requirements,
+            named: query.agent_id.as_deref(),
             top_level,
             guidance,
         };
@@ -738,10 +756,9 @@ impl Store {
                 });
             }
         }
+        let no_match = query.requirements.no_match();
         let reason = if candidates.is_empty() {
-            Some(
-                "No Runner can offer this category with the requested repositories and capabilities",
-            )
+            Some(no_match.as_str())
         } else if candidates.iter().all(|candidate| !candidate.available) {
             Some("Matching Runners are offline, draining, or have no available slot")
         } else {
@@ -963,6 +980,7 @@ impl Store {
                     profile.direct_issue_owners,
                     profile.dynamic_categories,
                     profile.repo_guidance,
+                    profile.task_model_requirements,
                 )?
             } else {
                 Vec::new()
@@ -987,6 +1005,7 @@ impl Store {
                 issue_feishu_group,
                 review_group_replies: true,
                 independent_group_posts: true,
+                task_model_requirements: true,
                 inline_investigations: true,
                 github_attempts: profile.github_attempts,
                 cq_watches: profile.cq_watches,
@@ -1250,6 +1269,7 @@ impl Store {
                 profile.direct_issue_owners,
                 profile.dynamic_categories,
                 profile.repo_guidance,
+                profile.task_model_requirements,
             )?
         } else {
             Vec::new()
@@ -1265,6 +1285,9 @@ impl Store {
                     protocol::admitted_agent_category(catalogue, &agent.category, Some(top_level))
                         .is_ok_and(|category| {
                             profile.supports_category(category, top_level)
+                                && (!assignment.work.requirements.requested()
+                                    || profile.task_model_requirements)
+                                && assignment.work.requirements.matches(agent)
                                 && Some(category.role) == assignment.role()
                                 && assignment
                                     .work
@@ -1362,6 +1385,7 @@ impl Store {
             issue_feishu_group,
             review_group_replies: true,
             independent_group_posts: true,
+            task_model_requirements: true,
             inline_investigations: true,
             github_attempts: profile.github_attempts,
             cq_watches: profile.cq_watches,
@@ -1432,6 +1456,7 @@ fn assignments_to_send(
     direct_issue_owners: bool,
     dynamic_categories: bool,
     repo_guidance: bool,
+    task_model_requirements: bool,
 ) -> Result<Vec<TaskAssignment>> {
     let mut statement = db.prepare(
         "SELECT contract FROM runner_assignments WHERE runner_id = ?1 AND
@@ -1439,6 +1464,7 @@ fn assignments_to_send(
          AND (?4 >= 2 OR (json_extract(contract, '$.placement.agent.category') != 'review'
                               AND coalesce(json_extract(contract, '$.agent_role'), '') != 'review'))
          AND (?8 OR json_extract(contract,'$.repo_guidance_version') IS NULL)
+         AND (?9 OR (json_extract(contract, '$.work.model') IS NULL AND json_extract(contract, '$.work.reasoning_effort') IS NULL))
          AND (?7 OR json_extract(contract, '$.placement.agent.category') IN
                     ('issue-router', 'implementation', 'implementation-economy', 'investigation', 'review'))
          AND (?5 OR json_extract(contract, '$.review.author_workspace') IS NULL)
@@ -1459,6 +1485,7 @@ fn assignments_to_send(
                 direct_issue_owners,
                 dynamic_categories,
                 repo_guidance,
+                task_model_requirements,
             ],
             |row| row.get::<_, String>(0),
         )?
@@ -1523,6 +1550,7 @@ mod tests {
                 cq_watches: false,
                 timer_waits: false,
                 dynamic_categories: false,
+                task_model_requirements: false,
                 terminal_usage: false,
                 repo_guidance: false,
             },
@@ -1626,12 +1654,12 @@ mod tests {
             )?;
         }
         let ids = |protocol, shared| -> Result<Vec<String>> {
-            Ok(
-                assignments_to_send(&db, "runner", true, protocol, shared, false, false, false)?
-                    .into_iter()
-                    .map(|task| task.task_id)
-                    .collect(),
-            )
+            Ok(assignments_to_send(
+                &db, "runner", true, protocol, shared, false, false, false, false,
+            )?
+            .into_iter()
+            .map(|task| task.task_id)
+            .collect())
         };
         assert_eq!(ids(1, false)?, ["work"]);
         assert_eq!(ids(2, false)?, ["work", "legacy"]);

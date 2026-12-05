@@ -41,6 +41,7 @@ pub fn catalogue(
     github_attempts: bool,
     cq_watches: bool,
     timer_waits: bool,
+    task_model_requirements: bool,
 ) -> (&'static str, Vec<Value>) {
     let role = assignment.role();
     let defense_review = include_str!("../../../docs/roles/defense-review.md").trim();
@@ -285,6 +286,8 @@ pub fn catalogue(
                     "category": { "type": "string", "description": "Stable delegated Work category ID from this Run's delegation_decision." },
                     "agent_id": { "type": "string" },
                     "repo_ids": { "type": "array", "items": { "type": "string" } },
+                    "model": {"type":"string","description":"Exact registered model; preserve category and normal Agent selection."},
+                    "reasoning_effort": {"type":"string","description":"Override for this Task only. The selected launcher and model must support it."},
                     "required_capabilities": { "type": "array", "items": { "type": "string" } },
                     "isolated_workspace": { "type": "boolean" },
                     "base_refs": { "type":"object", "additionalProperties": {"type":"string"} }
@@ -324,15 +327,25 @@ pub fn catalogue(
                 "additionalProperties": false
             }
         });
-        let candidates = json!({
+        let mut candidates = json!({
             "type":"function", "name":"tend_agent_candidates",
             "description":"With a category ID from this Run's delegation_decision, match configurations on this Runner. With no arguments, inspect live delegated categories only for deployment changes, availability, or a named configuration; do not use it to replace this Run's selection snapshot. Omitted repositories use the current Issue requirements.",
             "inputSchema":{"type":"object","properties":{
                 "category":{"type":"string","description":"A category ID from this Run's delegation_decision; supply it only to check availability or a named configuration."},
+                "agent_id":{"type":"string"},
                 "repo_ids":{"type":"array","items":{"type":"string"}},
+                "model": {"type":"string","description":"Exact registered model; preserve category and normal Agent selection."},
+                "reasoning_effort": {"type":"string","description":"Override for this Task only. The selected launcher and model must support it."},
                 "required_capabilities":{"type":"array","items":{"type":"string"}}
             },"additionalProperties":false}
         });
+        if !task_model_requirements {
+            for tool in [&mut delegate, &mut candidates] {
+                let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+                properties.remove("model");
+                properties.remove("reasoning_effort");
+            }
+        }
         let escalate = json!({
             "type": "function",
             "name": ESCALATE,
@@ -526,6 +539,8 @@ struct Delegation {
     objective: String,
     category: String,
     additional_work_reason: Option<String>,
+    #[serde(flatten)]
+    requirements: protocol::ModelRequirements,
     agent_id: Option<String>,
     repo_ids: Option<Vec<String>>,
     #[serde(default)]
@@ -603,6 +618,7 @@ pub fn action(
                 "Use the original review_task_id without a new agent_id for re-review"
             );
             let work = DispatchIssue {
+                requirements: Default::default(),
                 title: format!("Independent review of {}", run.assignment.work.title),
                 objective: format!(
                     "Independently review this immutable candidate: {}. Scope: {}. Deliver findings to the author Task with tend_deliver_review.",
@@ -789,6 +805,7 @@ pub fn action(
             ensure!(
                 !args.title.trim().is_empty()
                     && !args.objective.trim().is_empty()
+                    && args.requirements.valid()
                     && args.agent_id.as_deref().is_none_or(protocol::valid_id),
                 "Specify the title and work objective, with a valid Agent ID when naming one"
             );
@@ -811,6 +828,7 @@ pub fn action(
                 isolated_workspace: args.isolated_workspace,
                 additional_work_reason: args.additional_work_reason,
                 work: DispatchIssue {
+                    requirements: args.requirements,
                     title: args.title,
                     objective: args.objective,
                     repo_ids,
@@ -1029,10 +1047,12 @@ mod tests {
             feishu_group_source: false,
             scheduled: None,
             placement: Placement {
+                reasoning_effort: None,
                 assignment_id: "assignment".into(),
                 runner_id: "runner".into(),
                 host_id: "host".into(),
                 agent: AgentProfile {
+                    native_model: None,
                     id: "agent".into(),
                     category: category.into(),
                     revision: "one".into(),
@@ -1058,6 +1078,7 @@ mod tests {
             review_history: Vec::new(),
             owner_message_history: Vec::new(),
             work: DispatchIssue {
+                requirements: Default::default(),
                 title: "Test issue".into(),
                 objective: "Test objective".into(),
                 repo_ids: Vec::new(),
@@ -1075,6 +1096,7 @@ mod tests {
     ) -> (&'static str, Vec<Value>) {
         catalogue(
             &assignment(category, role, parent_issue_id),
+            false,
             false,
             false,
             false,

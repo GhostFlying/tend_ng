@@ -83,6 +83,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS local_execution_limit (
                  singleton INTEGER PRIMARY KEY CHECK(singleton = 1), slots INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS local_task_defaults (
+                 task_id TEXT PRIMARY KEY, reasoning_effort TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS local_server_features (name TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS local_attention_withdrawals (
                  attention_id TEXT PRIMARY KEY,
@@ -252,6 +255,7 @@ impl Store {
                 ("issue_feishu_group", reply.issue_feishu_group),
                 ("review_group_replies", reply.review_group_replies),
                 ("independent_group_posts", reply.independent_group_posts),
+                ("task_model_requirements", reply.task_model_requirements),
                 ("inline_investigations", reply.inline_investigations),
                 ("github_attempts", reply.github_attempts),
                 ("cq_watches", reply.cq_watches),

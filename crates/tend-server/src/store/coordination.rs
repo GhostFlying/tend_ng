@@ -137,6 +137,7 @@ pub fn apply(
     } = &operation.action
     {
         if !owns_root
+            || !work.requirements.valid()
             || !super::categories::read(db)?.iter().any(|entry| {
                 entry.id == *requested
                     && entry.delegated
@@ -879,12 +880,12 @@ fn delegate(
     )?;
     db.execute(
         "INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities,
-                            pinned_runner_id, workspace_key, base_refs, requested_agent, pinned_agent_id)
-         VALUES (?1, ?2, ?3, 'awaiting_assignment', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                            pinned_runner_id, workspace_key, base_refs, requested_agent, pinned_agent_id, requested_model, requested_effort)
+         VALUES (?1, ?2, ?3, 'awaiting_assignment', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![task_id, issue_id, requested, serde_json::to_string(&work.repo_ids)?,
                 serde_json::to_string(&work.required_capabilities)?, runner_id, workspace_key,
                 serde_json::to_string(&work.base_refs)?, work.agent.as_ref().map(serde_json::to_string).transpose()?,
-                work.agent.as_ref().map(|agent| &agent.id)],
+                work.agent.as_ref().map(|agent| &agent.id), work.requirements.model, work.requirements.reasoning_effort],
     )?;
     db.execute(
         "INSERT INTO child_dispatches (task_id, operation_id) VALUES (?1, ?2)",
@@ -943,6 +944,12 @@ fn delegate(
         .as_ref()
         .and_then(|admission| admission.agent.as_ref())
     {
+        anyhow::ensure!(
+            agent.category == requested
+                && work.requirements.matches(agent)
+                && work.agent.as_ref().is_none_or(|pin| pin.id == agent.id),
+            "offline admission does not match requested Agent"
+        );
         super::runner::freeze_task_agent_for_runner(db, task_id, runner, agent)?;
         return Ok(None);
     }
@@ -966,7 +973,8 @@ fn delegate(
             .is_none() =>
         {
             Some(format!(
-                "Runner {runner_id} currently has no matching configuration"
+                "Runner {runner_id}: {}",
+                work.requirements.no_match()
             ))
         }
         _ => None,
@@ -1184,10 +1192,10 @@ fn find_target_task(db: &Connection, issue: &str, barrier: bool) -> Result<Optio
     let task = protocol::new_id();
     db.execute(
         "INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities,
-                            pinned_runner_id, pinned_agent_id, previous_task_id, workspace_key, base_refs, requested_agent)
+                            pinned_runner_id, pinned_agent_id, previous_task_id, workspace_key, base_refs, requested_agent, requested_model, requested_effort, resolved_effort)
          SELECT ?1, issue_id, category, 'awaiting_assignment', repo_ids,
                 CASE WHEN ?5 THEN '[]' ELSE required_capabilities END,
-                coalesce(?3,pinned_runner_id), coalesce(?4,pinned_agent_id), id, workspace_key, base_refs, requested_agent
+                coalesce(?3,pinned_runner_id), coalesce(?4,pinned_agent_id), id, workspace_key, base_refs, requested_agent, requested_model, requested_effort, resolved_effort
          FROM tasks WHERE id = ?2",
         params![
             task,
