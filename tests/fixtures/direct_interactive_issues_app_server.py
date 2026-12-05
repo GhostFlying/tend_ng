@@ -45,7 +45,7 @@ def run_turn(request):
     params = request["params"]
     assert params["threadId"] == app.thread, params
     app.turn = uuid.uuid4().hex
-    assignment = work_assignment(params["input"])
+    assignment = work_assignment(params["input"], app.thread)
     objective = assignment["work"]["objective"]
     issue = assignment["issue_id"]
     folder = app.root / issue

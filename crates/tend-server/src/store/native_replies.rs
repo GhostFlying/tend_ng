@@ -792,6 +792,7 @@ mod tests {
             owner_source: None,
             feishu_report_quote: None,
             feishu_review_source: None,
+            external_feishu_group: None,
             agent_link: None,
             agent_preview: None,
             artifacts: Vec::new(),

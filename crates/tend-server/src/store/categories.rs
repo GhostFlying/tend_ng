@@ -140,10 +140,7 @@ impl Store {
         Ok((read(&snapshot)?, capabilities(&snapshot)?))
     }
 
-    pub fn capabilities(&self) -> Result<Vec<protocol::Capability>> {
-        capabilities(&self.db)
-    }
-
+    #[cfg(test)]
     pub fn agent_categories(&self) -> Result<Vec<AgentCategory>> {
         read(&self.db)
     }
@@ -167,8 +164,7 @@ impl Store {
             return Ok(choices);
         }
         let choices =
-            protocol::selection_choices(&self.agent_categories()?, self.capabilities()?, true)
-                .to_string();
+            protocol::selection_choices(&read(&tx)?, capabilities(&tx)?, true).to_string();
         let saved = tx.query_row(
             "INSERT INTO router_category_choices VALUES (?1, ?2)
              ON CONFLICT(input_seq) DO UPDATE SET choices = router_category_choices.choices

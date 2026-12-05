@@ -17,6 +17,7 @@ use std::{
 #[derive(Default)]
 pub(crate) struct History {
     pub messages: Vec<OwnerMessageHistory>,
+    pub external_handoff: bool,
     pub coverage: Option<&'static str>,
     pub unverified: Vec<UnverifiedHistoryReference>,
     original: Option<(String, Option<PathBuf>)>,
@@ -94,6 +95,13 @@ impl History {
                 None
             };
         Ok(Self {
+            external_handoff: snapshot.as_ref().is_some_and(|s| {
+                !run.inputs.is_empty()
+                    && run
+                        .inputs
+                        .iter()
+                        .all(|i| s.external_handoff_inputs.contains(&i.input_id))
+            }),
             messages,
             coverage: Some(if !unverified.is_empty() {
                 "unverified_local_tail"
@@ -105,6 +113,23 @@ impl History {
             unverified,
             original,
         })
+    }
+
+    pub(crate) fn guidance(&self) -> [Option<&'static str>; 2] {
+        let original = self.original.as_ref().map(|(_, file)| match file {
+            Some(_) => "Read the oversized original at original_owner_message.read_only_file during this turn.",
+            None => "original_unavailable means the latest original could not be retrieved. Earlier wording may be out of date.",
+        });
+        let coverage = match self.coverage {
+            Some("local_only") => Some(
+                "local_only history may omit earlier relays whose source is unverified locally.",
+            ),
+            Some("unverified_local_tail") => Some(
+                "unverified_local_tail references identify local inputs with unconfirmed provenance. Earlier verified wording may be out of date.",
+            ),
+            _ => None,
+        };
+        [original, coverage]
     }
 
     pub(crate) fn original_reference(&self) -> Option<Value> {
@@ -285,5 +310,33 @@ fn private_directory(path: &Path, create: bool) -> io::Result<bool> {
         )),
         Err(error) if !create && error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn original_guidance_matches_the_file_receipt() {
+        let mut history = History::default();
+        assert_eq!(history.guidance(), [None, None]);
+        for file in [None, Some(PathBuf::from("original.txt"))] {
+            let key = if file.is_some() {
+                "read_only_file"
+            } else {
+                "original_unavailable"
+            };
+            history.original = Some(("input".into(), file));
+            assert!(
+                history
+                    .original_reference()
+                    .unwrap()
+                    .to_string()
+                    .contains(key)
+            );
+            assert!(history.guidance()[0].unwrap().contains(key));
+            assert!(history.guidance()[1].is_none());
+        }
     }
 }

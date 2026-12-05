@@ -112,6 +112,21 @@ const INPUT_WORK: &str = "
         AND child.id=input.payload->>'child_issue_id' AND child.parent_issue_id=t.issue_id
     WHERE input.task_id=:task AND NOT input.withheld";
 
+pub(in crate::store) fn pending_handoff_inputs(
+    db: &Connection,
+    task: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut stmt = db.prepare_cached(&format!(
+        "WITH work AS ({INPUT_WORK} AND input.run_id IS NULL)
+         SELECT w.id FROM issue_external_handoffs h CROSS JOIN work w
+         WHERE h.task_id=:task AND EXISTS(SELECT 1 FROM issue_external_handoff_sources s
+             WHERE s.task_id=h.task_id AND s.kind=w.kind AND s.source_id=w.source_id)"
+    ))?;
+    Ok(stmt
+        .query_map(named_params! {":task": task}, |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 fn consumed_scope(
     db: &Connection,
     run: &str,

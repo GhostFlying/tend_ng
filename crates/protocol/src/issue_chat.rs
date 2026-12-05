@@ -133,6 +133,8 @@ pub struct IssueMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feishu_review_source: Option<FeishuReviewSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_feishu_group: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_link: Option<AgentDefinitionLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_preview: Option<Box<AgentNamePreview>>,

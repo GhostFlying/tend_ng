@@ -380,16 +380,6 @@ mod tests {
             store.start_issue("root", None, Some("park"), &Default::default())?,
             ResultState::Conflict
         ));
-        let mut catalogue = protocol::default_agent_categories();
-        catalogue
-            .iter_mut()
-            .find(|entry| entry.id == "issue-router")
-            .unwrap()
-            .enabled = false;
-        store.db.execute(
-            "INSERT INTO agent_category_snapshot VALUES (1, ?1)",
-            [serde_json::to_string(&catalogue)?],
-        )?;
         assert!(
             store
                 .start_issue("root", None, Some("start"), &Default::default())
@@ -399,9 +389,17 @@ mod tests {
                 .contains("disabled")
         );
         assert!(parked(&store.db, "root")?);
-        store
-            .db
-            .execute("DELETE FROM agent_category_snapshot", [])?;
+        // The operator explicitly re-enables coordination for this historical Issue.
+        let mut catalogue = protocol::default_agent_categories();
+        catalogue
+            .iter_mut()
+            .find(|entry| entry.id == "issue-router")
+            .unwrap()
+            .enabled = true;
+        store.db.execute(
+            "INSERT INTO agent_category_snapshot VALUES (1, ?1)",
+            [serde_json::to_string(&catalogue)?],
+        )?;
         store.register_full_fixture_runner("issue-router")?;
         let ResultState::Found(continued) =
             store.start_issue("root", None, Some("start"), &Default::default())?

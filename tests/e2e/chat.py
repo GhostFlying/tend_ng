@@ -339,7 +339,7 @@ def main():
             )
 
             from fixture_sql import register_full_runner
-            register_full_runner(root/"server.sqlite", ["example"], {"issue-router": [], "implementation": ["image_gen"]})
+            register_full_runner(root/"server.sqlite", ["example"], {"investigation": ["image_gen"], "implementation": ["image_gen"]})
             for text in ("Dispatch from Chat.", "Recover dispatched work."):
                 receipt = seed_archived_input(root, "dispatch", text)
                 dispatched = wait_for(
@@ -356,7 +356,7 @@ def main():
                 assert readback["short_number"] == numbers[0]
                 assert cli(address, "read", f"#{numbers[0]}", namespace="issue") == readback
                 assert readback["status"] == "awaiting_assignment"
-                assert readback["category"] == "issue-router"
+                assert readback["category"] == "investigation"
                 assert readback["repo_ids"] == ["example"]
                 assert readback["required_capabilities"] == ["image_gen"]
                 if text == "Recover dispatched work.":

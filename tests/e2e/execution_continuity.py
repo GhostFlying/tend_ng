@@ -348,7 +348,7 @@ def exercise(args, root):
                 print("PASS fallback: single slot, original tasks/<author_task_id>, immutable artifact and handoff in both directions")
                 return
             grouped = delayed()
-            assert len(grouped) == (6 if args.mode == "probe" else 5), grouped
+            assert len(grouped) == 4 + rounds + int(args.mode == "probe"), grouped
             assert all(task == parent_task and due == deadline for _, task, due in grouped)
             assert len(parent_runs()) == 1
             assert sql("server", "SELECT count(*) FROM issue_inputs WHERE task_id = ? "

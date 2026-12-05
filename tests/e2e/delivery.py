@@ -98,7 +98,7 @@ def main():
             "host_id": "delivery-host", "runner_id": "delivery-runner", "slot_limit": 1,
             "repos": [{"id": "example", "path": "example"}],
             "agents": [
-                {"id": "coordinator", "category": "issue-router", "revision": "one",
+                {"id": "coordinator", "category": "investigation", "capabilities": ["image_gen"], "revision": "one",
                  "model": "fixture-coordinator", "reasoning_effort": "low"},
                 {"id": "worker", "category": "implementation", "revision": "one",
                  "model": "fixture-worker", "capabilities": ["image_gen"]},
@@ -154,6 +154,7 @@ def main():
         recovered.mkdir()
         with runner(address):
             with server(args.server, root, env, listen=address, web_dir=web_dir):
+                wait_for(lambda: read("runner", "list"), bool)
                 origin = json.loads(browser("send")) if args.web else read("chat", "send", "main", "Dispatch from Chat.")
                 messages = wait_for(lambda: read("chat", "read", "main")["messages"],
                                     lambda rows: rows and rows[0]["router_state"] == "completed")

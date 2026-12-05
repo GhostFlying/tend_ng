@@ -1,6 +1,6 @@
 use super::{Store, work};
 use anyhow::Result;
-use protocol::{AgentRole, CreateIssue, CreateIssueReceipt, DispatchIssue};
+use protocol::{CreateIssue, CreateIssueReceipt, DispatchIssue};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::HashSet;
 
@@ -130,37 +130,15 @@ impl Store {
             base_refs: Default::default(),
             agent: None,
         };
-        let category = if let Some(id) = &input.category {
-            let admitted = if input.record_only {
-                protocol::admitted_agent_category(&catalogue, id, Some(true))
-            } else {
-                protocol::check_agent_category(&catalogue, id, Some(true))
-            };
-            match admitted {
-                Ok(entry) => entry,
-                Err(reason) => return Ok(Admission::Invalid(reason)),
-            }
-        } else {
-            let enabled = || catalogue.iter().filter(|c| c.enabled && c.top_level);
-            let mut preferred: Vec<_> = enabled()
-                .filter(|c| matches!(c.role, AgentRole::Work | AgentRole::Coordinator))
-                .collect();
-            preferred.sort_by_key(|c| {
-                if c.id == "investigation" {
-                    0
-                } else if c.role == AgentRole::Work {
-                    1
-                } else {
-                    2
-                }
-            });
-            let Some(fallback) = preferred.first().copied() else {
-                return Ok(Admission::Invalid(
-                    "no enabled top-level Agent category".into(),
-                ));
-            };
-            super::runner::preferred_registered_category(tx, &catalogue, &preferred, &work)?
-                .unwrap_or(fallback)
+        let category = match work::new_category(
+            tx,
+            &catalogue,
+            input.category.as_deref(),
+            input.record_only,
+            &work,
+        )? {
+            Ok(entry) => entry,
+            Err(reason) => return Ok(Admission::Invalid(reason)),
         };
         input.category = Some(category.id.clone());
         for id in &input.repo_ids {
@@ -201,7 +179,7 @@ impl Store {
         let dispatch = work::DispatchRequest {
             create_feishu_group: input.create_feishu_group,
             create_telegram_topic: input.create_telegram_topic,
-            category: input.category.clone().filter(|id| id != "issue-router"),
+            category: input.category.clone(),
             work,
         };
         let task_id = (!input.record_only).then(protocol::new_id);
@@ -350,6 +328,41 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn direct_admission_replays_a_saved_coordinator_after_retirement() -> Result<()> {
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
+        let input = || {
+            serde_json::from_value::<CreateIssue>(serde_json::json!({
+                "operation_id":"record", "prompt":"Original request", "record_only":true
+            }))
+        };
+        let Admission::Created(_) = store.create_issue(input()?)? else {
+            panic!("expected recorded Issue");
+        };
+        // v119 normalized an omitted category to the selected ID in the receipt and request.
+        store.db.execute(
+            "UPDATE direct_issue_admissions SET
+            normalized=json_set(normalized,'$.category','issue-router'),
+            request=json_set(request,'$.category','issue-router'),
+            receipt=json_set(receipt,'$.category','issue-router') WHERE operation_id='record'",
+            [],
+        )?;
+        let saved: String =
+            store
+                .db
+                .query_row("SELECT receipt FROM direct_issue_admissions", [], |r| {
+                    r.get(0)
+                })?;
+        let Admission::Created(replay) = store.create_issue(input()?)? else {
+            panic!("expected historical receipt");
+        };
+        assert_eq!(
+            serde_json::to_value(replay)?,
+            serde_json::from_str::<serde_json::Value>(&saved)?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn receipt_survives_start_and_normalizes_title_and_prompt() -> Result<()> {
         let mut store = Store::test_fixture(Path::new(":memory:"))?;
         let prompt = format!("讨论   {}\n只讨论。", "界".repeat(85));
@@ -411,7 +424,7 @@ mod tests {
         let mut catalogue = protocol::default_agent_categories();
         let only_work = catalogue
             .iter()
-            .find(|c| c.top_level && c.role == AgentRole::Work && c.id != "investigation")
+            .find(|c| c.top_level && c.role == protocol::AgentRole::Work && c.id != "investigation")
             .unwrap()
             .id
             .clone();
@@ -446,7 +459,24 @@ mod tests {
             .find(|c| c.id == only_work)
             .unwrap()
             .enabled = false;
-        assert_eq!(choose(&mut store, &catalogue)?, "issue-router");
+        assert!(
+            work::new_category(
+                &store.db,
+                &catalogue,
+                None,
+                true,
+                &DispatchIssue {
+                    requirements: Default::default(),
+                    title: "Discuss".into(),
+                    objective: "Discuss".into(),
+                    repo_ids: vec![],
+                    required_capabilities: vec![],
+                    base_refs: Default::default(),
+                    agent: None
+                }
+            )?
+            .is_err()
+        );
         Ok(())
     }
 }

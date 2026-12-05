@@ -1,10 +1,10 @@
 # 具名 Agent 与任务分配
 
-**一期范围。** 具名 Agent 有稳定的选择身份和实际执行配置，核心字段是 harness、模型和 reasoning effort，可附简短的用途或成本说明。首期使用 Codex App Server。Server 在本机配置并执行 Router，Runner 配置并执行 Issue Agent、Work Agent 和 Review Agent。支持 `image_gen` 作为明确的任务能力要求。
+**一期范围。** 具名 Agent 有稳定的选择身份和实际执行配置，核心字段是 harness、模型和 reasoning effort，可附简短的用途或成本说明。首期使用 Codex App Server。Server 在本机配置并执行 Router，Runner 配置并执行 Work Agent 和 Review Agent。支持 `image_gen` 作为明确的任务能力要求。
 
 ## 默认按要求派发，必要时指名
 
-**已确认。** 主 Chat 的 Router 使用独立的 Server 配置，显示名可选，不参与 Runner 候选匹配。Router 按原交付选择顶层 category。单人可交付时用 `implementation` 或 `investigation`，范围小、路径明确的实现可由派发方显式指定 `implementation-economy`。多个独立交付需要协调时用 `issue-router`。派发和待安排记录都可指定 category，省略时（含旧记录）仍按 `issue-router` 解释。实际工作子 Issue 只在该顶层 Issue 所属 Runner 上匹配。派发方可以查询合格候选并指名。按要求派发和指名派发共用匹配逻辑。 [Issue 树的 Runner 归属](server-runner.md#issue-树的-runner-归属)
+**已确认。** 主 Chat 的 Router 使用独立的 Server 配置，显示名可选，不参与 Runner 候选匹配。Router 按原交付选择顶层 category。根据本轮目录明确选择启用的 Work 分类。顶层 Owner 默认直接执行，可按需委派独立工作。API 或 CLI 首次省略分类时，在符合要求且已登记的顶层 Work 分类中优先选择 `implementation`，其余按 ID 排序。无匹配配置时按相同顺序确定默认分类，实际启动仍按准入契约执行。旧记录和回执保留原分类。实际工作子 Issue 只在该顶层 Issue 所属 Runner 上匹配。派发方可以查询合格候选并指名。按要求派发和指名派发共用匹配逻辑。 [Issue 树的 Runner 归属](server-runner.md#issue-树的-runner-归属)
 
 1. **Runner 上报具体配置。** 本机保存执行与访问配置，Server 从 Runner 上报构建清单。顶层 Issue 首次选择时，多台 Runner 提供的合格配置可以共同参与匹配。同名配置有差异时按 Runner 和配置区分。
 2. **派发方提交任务要求。** 顶层 Issue 的派发携带目标、约束及已知的工作要求。实际使用 repo 或既有 workspace 的子 Issue 填写相应条件。用 `category` 表达用途和配置的默认选择，用 `required_capabilities` 提出实际必需的能力。用户明确指名时保留原选择及其来源。
@@ -37,7 +37,7 @@ CLI 的 `tend agent candidates implementation '{"model":"shared","reasoning_effo
 
 ## 顶层 Issue 首次选 Runner
 
-**已确认。** Router 在顶层派发时带上已经明确必需的 repo 和 capability。Server 筛选能访问全部所需 repo、支持所选顶层 category 的 Runner。直接 Owner 的必需 capability 匹配实际工作的具名配置。对 `issue-router`，则核对同一 Runner 是否有满足工作能力的 Work Agent。`image_gen` 等工作能力按该 Runner 上符合用途的具名 Agent 配置核对。例如工作需要 repo X 和 Y，Runner B 能同时访问两仓并有合适的配置，就可以成为候选。
+**已确认。** Router 在顶层派发时带上已经明确必需的 repo 和 capability。Server 筛选能访问全部所需 repo、支持所选顶层 category 的 Runner。直接 Owner 的必需 capability 匹配实际工作的具名配置。对历史 `issue-router`，则核对同一 Runner 是否有满足工作能力的 Work Agent。`image_gen` 等工作能力按该 Runner 上符合用途的具名 Agent 配置核对。例如工作需要 repo X 和 Y，Runner B 能同时访问两仓并有合适的配置，就可以成为候选。
 
 对于未显式指定 Runner、没有前序 Task 或既有 Runner 归属的顶层 Issue 首次派发，Server 在满足全部资格的候选中选占用比例最低的 Runner。占用数等于最新上报的 `slot_limit - available_for_assignment`，再加上 Server 尚未收到领取结论的 `reserved` 和 `issued` 分配数。分母通常为 `slot_limit`，接替期间使用 Server 当前授予后继的执行上限。占用数达到执行上限时，该 Runner 不参与首次派发。
 
@@ -51,7 +51,7 @@ Server 的候选 API、CLI 和 Router 为每一项返回稳定的 `host_id` 与�
 
 Server 从数据库旁的 `<db stem>.agent-categories.json` 发布权威快照，也可通过 `--agent-categories` 指定路径。文件仅覆盖部署声明的条目，既有五个 Runner 分类仍作为默认项。分类由稳定 ID、显示名、用途、角色、顶层/委派范围和启停状态组成。角色及范围是 ID 的不可变属性。整份声明验证后才替换快照，删除自定义 ID 时保留禁用记录。保留内置 ID 及角色/范围，内置项可显式覆盖显示名、说明或启停状态。`router` 和 `feishu-router` 只作为 Server 本机目录项展示，不是 Runner 候选，也不改变已有本机服务配置。
 
-Runner 角色是有限集合。`coordinator` 只能作为顶层协调 Owner，`work` 可分别加入顶层或委派范围，`review` 只可作为审阅子项。顶层 Work Agent 仍可按原约定报告和委派独立子项，子 Work Agent 不会获得顶层工具。分类 ID、描述和候选名称不授予权限。专用的绑定独立审阅工具仍使用 `review`，自定义 Review 分类可用于显式委派的普通审阅。Server 上的写入检查和 Runner 原生工具均以领取契约里的角色和 Issue 归属为准。
+Runner 角色是有限集合。`coordinator` 只能作为顶层协调 Owner，`work` 可分别加入顶层或委派范围，`review` 只可作为审阅子项。顶层 Work Agent 仍可按原约定报告和委派独立子项，子 Work Agent 不会获得顶层工具。分类 ID、描述和候选名称不授予权限。独立审阅使用绑定审阅工具及 `review` 分类。普通委派只接收 Work 分类。Server 上的写入检查和 Runner 原生工具均以领取契约里的角色和 Issue 归属为准。
 
 在 Server 用 `GET /api/v1/agent-categories` 与 `tend agent categories` 读目录，在现有候选 API/CLI 中按 ID 查候选。主 Router 的 `tend_agent_candidates {}` 返回顶层目录，已领取的顶层 Owner 同名工具返回委派目录。候选带筛选结果，查询不到时说明未配置、停用、范围不合、无匹配或不可用。Router 和 Owner 的动态工具用稳定类别字符串，部署更新不会改变线程的工具 schema。当前版本首次上线时，旧 Router 工具版本仍走既有的一次性 session 迁移，之后热更新不换 session。活跃回合内不重启 Codex。空闲 Router 及已停妥的 Runner Run 仍按既有生命周期释放 App Server；后续正常回合可复用原 thread，等待 Task 保持其原 Task 和领取身份。
 
@@ -63,15 +63,15 @@ Server 和 Runner 在启动时加载本机配置，默认每 60 秒复读。Runn
 
 ## Category 与 capability
 
-未配置覆盖时使用以下五个 Runner category。
+内置目录保留以下五个 Runner category。
 
 | Category | 角色 | 派发场景 |
 | --- | --- | --- |
-| `issue-router` | Issue Agent | 顶层 Issue 的委派、跟进、汇总和结案。 |
+| `issue-router` | 历史 Coordinator | 默认停用。既有绑定按统一 Work 指引恢复。 |
 | `implementation` | Work Agent | 常规实现，包括方案尚需探索、涉及多组件或需要较多技术判断的工作。 |
 | `implementation-economy` | Work Agent | 范围小、路径明确、验收直接的实现，由派发方结合这项工作主动选择。 |
 | `investigation` | Work Agent | 独立交付调查结论、复现结果、证据，或先给用户评审的方案和设计稿。 |
-| `review` | Review Agent | 通过子 Issue 委派独立审阅，交付指定候选和范围的审阅结果。 |
+| `review` | Review Agent | 通过绑定审阅工具创建审阅子 Issue，交付指定候选和范围的审阅结果。 |
 
 `investigation` 和 `review` 按实际需要派发。新派发缺少合格配置时，调用方收到拒绝原因。派发方决定是否改选。模型取自实际具名配置，effort 可由本次 Task 指定，顶层或子项角色不覆盖该配置。
 

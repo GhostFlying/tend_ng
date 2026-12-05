@@ -103,10 +103,9 @@ if not reused:
     assert ("tend_deliver_review" if model == "fixture-reviewer" else "tend_request_review") in tool_names
     assert defense_review in start["params"]["developerInstructions"]
     review_tool = "tend_deliver_review" if model == "fixture-reviewer" else "tend_request_review"
-    assert defense_review in tools[review_tool]["description"]
-    assert defense_review in tools["tend_record_review"]["description"]
+    assert defense_review not in tools[review_tool]["description"]
     if model == "fixture-reviewer":
-        assert "Use the normal final reply to answer Issue questions." in start["params"]["developerInstructions"]
+        assert tool_names == {"tend_request_attention", "tend_submit_artifact", "tend_deliver_review"}
     assert "tend_post_issue_message" not in tool_names
     (root / f"{thread}.json").write_text(json.dumps([model, cwd]))
     respond(start, {"thread": {"id": thread}})
@@ -121,10 +120,10 @@ assert turn["method"] == "turn/start", turn
 assert turn["params"]["threadId"] == thread
 turn_id = str(uuid.uuid4())
 items = turn["params"]["input"]
-assignment = work_assignment(items)
+assignment = work_assignment(items, thread)
 context = work_context(items) if len(items) > 1 else {}
 if model == "fixture-reviewer":
-    assert TITLE_GUIDANCE in work_context_text(items)
+    assert TITLE_GUIDANCE not in work_context_text(items)
 inputs = context.get("child_inputs", [])
 respond(turn, {"turn": {"id": turn_id, "status": "inProgress", "items": []}})
 
@@ -202,7 +201,7 @@ elif model == "fixture-reviewer":
     if not fallback and (mode != "guidance" or suffix == 2):
         assert Path("repos/example/guide.txt").is_file()
         checkout = ["git", "-C", "repos/example"]
-        sha = assignment["work"]["base_refs"]["example"]
+        sha = (inputs[0]["base_refs"] if suffix > 1 else assignment["work"]["base_refs"])["example"]
         head = subprocess.check_output([*checkout, "rev-parse", "HEAD"], text=True).strip()
         assert head != sha
         assert subprocess.check_output([*checkout, "symbolic-ref", "--short", "HEAD"], text=True).strip()
@@ -220,7 +219,6 @@ elif model == "fixture-reviewer":
     assert tool("tend_deliver_review", result, "duplicate-result") == receipt
     save(f"result-{suffix}", receipt)
     gate(f"allow-review-stop-{suffix}")
-    tool("tend_close_issue", {"summary": "Review delivered."}, "close")
 elif assignment["work"]["title"] == "Shared lock probe":
     assert Path("repos/example/guide.txt").read_text() == "Revised candidate with example\n"
     (root / "probe-ran").touch()

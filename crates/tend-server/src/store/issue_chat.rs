@@ -43,6 +43,7 @@ fn read_message(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Issu
         owner_source: None,
         feishu_report_quote: None,
         feishu_review_source: None,
+        external_feishu_group: None,
         agent_link: None,
         agent_preview: None,
         artifacts: Vec::new(),
@@ -85,7 +86,17 @@ pub(super) fn message(db: &Connection, id: &str) -> Result<IssueMessage> {
 /// relay belong to the relay, not the user whose original words it carries.
 pub(super) fn project_owner_source(db: &Connection, input: &mut IssueInput) -> Result<()> {
     match &mut input.cause {
-        IssueInputCause::IssueMessage { message } => project_message_source(db, message),
+        IssueInputCause::IssueMessage { message } => {
+            project_message_source(db, message)?;
+            // Feishu intake records this route only for non-dedicated rooms.
+            message.external_feishu_group = db
+                .prepare_cached(
+                    "SELECT 1 FROM issue_review_routes WHERE source=?1 AND local_id=?1",
+                )?
+                .query_row([&message.id], |row| row.get(0))
+                .optional()?;
+            Ok(())
+        }
         IssueInputCause::CodebaseReviewComment { review_message, .. } => {
             let local = db.query_row("SELECT local_id FROM issue_review_routes WHERE source=? AND local_id IS NOT NULL",
                 [&input.input_id], |row| row.get::<_,String>(0)).optional()?;

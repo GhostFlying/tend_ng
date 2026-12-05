@@ -823,7 +823,13 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             store.freeze_native_default(task, &resolved)?;
             effort = Some(resolved);
         }
-        let mut input = serde_json::to_value(&run.assignment)?;
+        // A reopened Issue may reuse its predecessor's thread. That thread
+        // has the previous Task, so introduce the new assignment in full.
+        let same_assignment = reused
+            && !followup
+                .iter()
+                .any(|candidate| candidate.thread_id == thread_id);
+        let mut input = assignment_input(&run.assignment, same_assignment)?;
         if let Some(version) = run.assignment.repo_guidance_version.as_deref() {
             let guidance = config.guidance().for_turn(&run.assignment, &cwd, version)?;
             if guidance.is_empty() {
@@ -843,7 +849,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             input["last_workspace_cache_cleanup"] = property;
         }
         let owner = run.assignment.uses_owner_input();
-        if owner {
+        if owner && !same_assignment {
             input["work_objective_kind"] = json!(if run.assignment.scheduled.is_some() {
                 "scheduled_occurrence"
             } else {
@@ -859,24 +865,13 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
             {
                 *history = crate::store::bounded_background(history.drain(..).map(Ok))?;
             }
-            if run.assignment.owns_root() {
-                let can_mark_additional = additional_work_delegation
-                    && run.assignment.role() == Some(protocol::AgentRole::Work);
-                let choices = store.run_category_choices(&run.id)?;
-                input["delegation_decision"] = json!({
-                    "enabled_work_categories": choices.get("categories").unwrap_or(&choices),
-                    "enabled_capabilities": choices.get("enabled_capabilities").cloned().unwrap_or_else(|| json!(protocol::default_capabilities())),
-                    "capability_guidance": protocol::CAPABILITY_GUIDANCE,
-                    "category_guidance": protocol::CATEGORY_CHOICE_GUIDANCE,
-                    "selection_scope": "These are the only enabled delegated Work categories available for new work from this Run. Use candidate lookup only for current availability or a named configuration. Independent review is a separate action.",
-                    "additional_work_guidance": "When scope grows, reassess the work yourself. Keep small additions toward the same outcome on this Task and native session. Delegate only genuinely new work with its own acceptance boundary when the current tier is unsuitable. Keep responsibility and the agreed endpoint on the original Task.",
-                    "recording": can_mark_additional.then_some("For that new implementation work only, pass additional_work_reason to tend_delegate_work with the concrete difficulty and independent acceptance boundary. Omit it for ordinary splitting, review, retries or continuation."),
-                });
-            } else {
-                input["additional_work_guidance"] = json!(
-                    "Keep small same-outcome additions on this Task and native session. If genuinely new work raises a concrete correctness difficulty that this tier cannot appropriately handle, use tend_request_attention to ask the parent Owner for a decision on the higher tier or separate scope. When completing the child, use tend_close_issue with an explicit summary. A final reply stays on the child Issue."
-                );
-            }
+        }
+        if run.assignment.owns_root() {
+            let choices = store.run_category_choices(&run.id)?;
+            input["delegation_decision"] = json!({
+                "enabled_work_categories": choices.get("categories").unwrap_or(&choices),
+                "enabled_capabilities": choices.get("enabled_capabilities").cloned().unwrap_or_else(|| json!(protocol::default_capabilities())),
+            });
         }
         // Native provenance authorizes execution, not a model-facing action.
         if let Some(handoff) = input
@@ -912,12 +907,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         )?;
         let context =
             store.coordination_context(run, reused, artifact.as_deref(), &owner_history)?;
-        let (text, context) = match (owner, context.as_deref()) {
-            // App Server writes context first. For an Owner, put the
-            // original dispatch before the actual input for this turn.
-            (true, Some(current)) => (current, Some(input.as_str())),
-            (_, context) => (input.as_str(), context),
-        };
+        let (text, context) = turn_parts(&input, context.as_deref());
         let collector = app.work_rollout(&thread_id).and_then(|path| {
             match crate::usage::Collector::new(path, &thread_id, reused) {
                 Ok(collector) => collector,
@@ -1079,6 +1069,34 @@ impl std::fmt::Display for StopRequested {
 }
 
 impl std::error::Error for StopRequested {}
+
+fn assignment_input(assignment: &protocol::TaskAssignment, reused: bool) -> Result<Value> {
+    if !reused {
+        return Ok(serde_json::to_value(assignment)?);
+    }
+    let mut identity = json!({
+        "resumed": true,
+        "task_id": assignment.task_id, "issue_id": assignment.issue_id,
+        "chat_id": assignment.chat_id, "source_message_id": assignment.source_message_id,
+        "placement": assignment.placement,
+        "parent_issue_id": assignment.parent_issue_id, "workspace_key": assignment.workspace_key,
+        "agent_role": assignment.agent_role, "scheduled": assignment.scheduled,
+        "review": assignment.review, "investigation": assignment.investigation
+    });
+    identity
+        .as_object_mut()
+        .unwrap()
+        .retain(|_, value| !value.is_null());
+    Ok(identity)
+}
+
+// App Server places its optional context item before its required text item.
+fn turn_parts<'a>(assignment: &'a str, records: Option<&'a str>) -> (&'a str, Option<&'a str>) {
+    match records {
+        Some(records) => (records, Some(assignment)),
+        None => (assignment, None),
+    }
+}
 
 struct Handler<'a> {
     server: &'a crate::Server,
@@ -1440,5 +1458,52 @@ impl TurnHandler for Handler<'_> {
                     ),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod turn_input_tests {
+    use super::*;
+
+    #[test]
+    fn assignment_precedes_records_and_only_same_task_resumes_are_compact() -> Result<()> {
+        for category in ["implementation", "issue-router", "review"] {
+            let assignment: protocol::TaskAssignment = serde_json::from_value(json!({
+                "task_id":"task","issue_id":"issue","chat_id":"main","source_message_id":"source",
+                "placement":{"assignment_id":"assignment","runner_id":"runner","host_id":"host",
+                    "agent":{"id":"agent","category":category,"revision":"1"}},
+                "work":{"title":"First task","objective":"Read the registered repository"},
+                "followup":{"previous_task_id":"old","issue_state":"closed"}
+            }))?;
+            let full = assignment_input(&assignment, false)?;
+            assert_eq!(full["work"]["objective"], assignment.work.objective);
+            let delta = assignment_input(&assignment, true)?;
+            assert_eq!(delta["resumed"], true);
+            for key in [
+                "task_id",
+                "issue_id",
+                "chat_id",
+                "source_message_id",
+                "placement",
+            ] {
+                assert_eq!(delta[key], full[key]);
+            }
+            for key in [
+                "work",
+                "followup",
+                "handoff",
+                "owner_message_history",
+                "review_history",
+            ] {
+                assert!(delta.get(key).is_none());
+            }
+            for item in [full, delta] {
+                let json = item.to_string();
+                let (text, context) = turn_parts(&json, Some("current records"));
+                assert_eq!(context, Some(json.as_str()));
+                assert_eq!(text, "current records");
+            }
+        }
+        Ok(())
     }
 }

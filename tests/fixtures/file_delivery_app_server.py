@@ -87,11 +87,7 @@ def serve():
             case "thread/start":
                 instructions = params["developerInstructions"]
                 rules = (("tend_submit_artifact", "tend_report_result", "after_report_id") if worker else (
-                    "asks to receive a retrievable original", "even for small standalone work with no repository",
-                    "immediately dispatch new work as a top-level Work Issue in a category whose description covers investigation or planning",
-                    "register a report-bound Attention for review", "Only if the work actually needs native image generation",
-                    "A PNG or visual design alone can be drawn or rendered", "not implementing the proposed change",
-                    "a file that is still syncing does not establish delivery", "Answer ordinary chat directly",
+                    "production of deliverable files", "image_gen", "available originals", "wait for user review",
                 ))
                 assert all(rule in instructions for rule in rules), instructions
                 tools = {entry["name"] for entry in params["dynamicTools"]}
@@ -106,7 +102,7 @@ def serve():
                 text = params["input"][-1]["text"]
                 answer = "TEND_NO_UPDATE"
                 if worker:
-                    assignment = work_assignment(params["input"])
+                    assignment = work_assignment(params["input"], thread)
                     assert "parent_issue_id" not in assignment, assignment
                     stage = assignment["work"]["title"] == DESIGN_TITLE
                     album = assignment["work"]["title"] == ALBUM_TITLE

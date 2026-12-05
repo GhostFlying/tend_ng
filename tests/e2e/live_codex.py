@@ -53,7 +53,7 @@ def main():
         runner_config = {
             "runner_id": "live-demo", "host_id": "local-phase-one", "slot_limit": 2,
             "repos": [{"id": "example", "path": "repository"}],
-            "agents": [{"id": "coordinator", "category": "issue-router", "revision": "one", "reasoning_effort": "low"},
+            "agents": [{"id": "investigator", "category": "investigation", "revision": "one", "reasoning_effort": "low"},
                        {"id": "worker", "category": "implementation", "revision": "one", "reasoning_effort": "low", "capabilities": ["image_gen"]}],
         }
         if args.direct_owner:

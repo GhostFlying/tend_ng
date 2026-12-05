@@ -43,7 +43,58 @@ pub fn catalogue(
     task_model_requirements: bool,
 ) -> (&'static str, Vec<Value>) {
     let role = assignment.role();
-    let defense_review = include_str!("../../../docs/roles/defense-review.md").trim();
+    macro_rules! instructions {
+        ($role:literal) => {
+            concat!(
+                include_str!($role),
+                "\n",
+                include_str!("../../../docs/roles/rebase-review.md"),
+                "\n",
+                include_str!("../../../docs/roles/defense-review.md")
+            )
+        };
+    }
+    let mut ask = json!({
+        "type": "function",
+        "name": ASK,
+        "description": "Record a decision needed to continue this Task. Return the durable question ID and yield the slot when independent work is done.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "context": {"type": "string"},
+                "options": {"type": "array", "items": {"type": "string"}},
+                "priority": {"type": "string"},
+                "due_at": {"type": "string"}
+            },
+            "required": ["question"],
+            "additionalProperties": false
+        }
+    });
+    let submit = json!({
+            "type": "function", "name": SUBMIT,
+            "description": "Save an immutable delivery copy of a regular file in this workspace. Returns an operation_id that is also the file ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+    });
+
+    if role == Some(AgentRole::Review) {
+        let deliver = json!({
+            "type":"function", "name": DELIVER_REVIEW,
+            "description": "Return the conclusion and evidence for this bound candidate to its author Task. Retries return the original receipt.",
+            "inputSchema": {"type":"object", "properties":{
+                "conclusion":{"type":"string"}, "evidence":{"type":"string"}
+            }, "required":["conclusion","evidence"], "additionalProperties":false}
+        });
+        return (
+            instructions!("../../../docs/roles/review-agent.md"),
+            vec![deliver, ask, submit],
+        );
+    }
     let link_pull = json!({
         "type": "function",
         "name": LINK_PULL,
@@ -121,11 +172,7 @@ pub fn catalogue(
     });
     let record_review = json!({
         "type":"function", "name":"tend_record_review",
-        "description": format!(
-            "Save independent review evidence from a Codex child thread already observed in this work Issue. {} {}",
-            include_str!("../../../docs/roles/rebase-review.md").trim(),
-            defense_review
-        ),
+        "description": "Save review evidence from an independent Codex child thread already observed in this Issue.",
         "inputSchema":{"type":"object","properties":{
             "child_thread_id":{"type":"string"},"candidate":{"type":"string"},
             "scope":{"type":"string"},"conclusion":{"type":"string"}},
@@ -142,23 +189,6 @@ pub fn catalogue(
             "additionalProperties": false
         }
     });
-    let mut ask = json!({
-        "type": "function",
-        "name": ASK,
-        "description": "Record a decision needed to continue this Task. Return the durable question ID and yield the slot when independent work is done.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "question": {"type": "string"},
-                "context": {"type": "string"},
-                "options": {"type": "array", "items": {"type": "string"}},
-                "priority": {"type": "string"},
-                "due_at": {"type": "string"}
-            },
-            "required": ["question"],
-            "additionalProperties": false
-        }
-    });
     if assignment.owns_root() && stage_attention {
         ask["inputSchema"]["properties"]["report_review"] = json!({
             "type":"boolean",
@@ -169,34 +199,16 @@ pub fn catalogue(
             "description":"Use the saved investigation message ID or this Task's tend_report_result operation ID. Tend publishes the question only after that report reaches the original Chat."
         });
     }
-    let review_handoff = if role == Some(AgentRole::Review) {
-        json!({
-            "type": "function", "name": DELIVER_REVIEW,
-            "description": format!(
-                "Return the conclusion and evidence for this Run's bound request and candidate to the exact author Task. Retries return the original receipt. {} {}",
-                include_str!("../../../docs/roles/rebase-review.md").trim(),
-                defense_review
-            ),
-            "inputSchema": {"type":"object", "properties":{
-                "conclusion":{"type":"string"}, "evidence":{"type":"string"}
-            }, "required":["conclusion","evidence"], "additionalProperties":false}
-        })
-    } else {
-        json!({
-            "type": "function", "name": REQUEST_REVIEW,
-            "description": format!(
-                "Request independent Tend review in your existing workspace. You may finish the turn before yielding; the reviewer starts after you stop. Use artifact:<file_id> or exact Git commit base_refs. For a new candidate after a result, pass its child_task_id as review_task_id to reuse the same Review Issue, Task and Reviewer. Omit agent_id on a re-review. {} {}",
-                include_str!("../../../docs/roles/rebase-review.md").trim(),
-                defense_review
-            ),
-            "inputSchema": {"type":"object", "properties":{
-                "candidate":{"type":"string"}, "scope":{"type":"string"},
-                "agent_id":{"type":"string"},
-                "review_task_id":{"type":"string"},
-                "base_refs":{"type":"object","additionalProperties":{"type":"string"}}
-            }, "required":["candidate","scope"], "additionalProperties":false}
-        })
-    };
+    let review_handoff = json!({
+        "type": "function", "name": REQUEST_REVIEW,
+        "description": "Request review of an immutable artifact:<file_id> or exact Git base_refs in this workspace after you yield. For a revised candidate reuse the returned child_task_id as review_task_id and omit agent_id.",
+        "inputSchema": {"type":"object", "properties":{
+            "candidate":{"type":"string"}, "scope":{"type":"string"},
+            "agent_id":{"type":"string"},
+            "review_task_id":{"type":"string"},
+            "base_refs":{"type":"object","additionalProperties":{"type":"string"}}
+        }, "required":["candidate","scope"], "additionalProperties":false}
+    });
     let mut catalogue = vec![
         close,
         ask,
@@ -209,6 +221,7 @@ pub fn catalogue(
         issue_state,
         record_review,
         review_handoff,
+        submit,
     ];
     if attention_withdrawal {
         catalogue.push(json!({
@@ -240,18 +253,6 @@ pub fn catalogue(
             ),
             "inputSchema": {"type":"object","properties":{"title":{"type":"string"}},
                             "required":["title"],"additionalProperties":false}
-        }));
-    }
-    if role != Some(AgentRole::Coordinator) {
-        catalogue.push(json!({
-            "type": "function", "name": SUBMIT,
-            "description": "Save an immutable delivery copy of a regular file in this workspace. Returns an operation_id that is also the file ID.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "path": { "type": "string" } },
-                "required": ["path"],
-                "additionalProperties": false
-            }
         }));
     }
     if assignment.owns_root() {
@@ -384,24 +385,6 @@ pub fn catalogue(
                             "additionalProperties":false}
         }));
     }
-    macro_rules! owner_instructions {
-        ($($role:literal),+) => {
-            concat!($(include_str!($role), "\n",)+
-                    include_str!("../../../docs/roles/owner-title-guidance.md"), "\n",
-                    include_str!("../../../docs/roles/owner-attention.md"), "\n",
-                    include_str!("../../../docs/roles/rebase-review.md"), "\n",
-                    include_str!("../../../docs/roles/defense-review.md"))
-        };
-    }
-    let instructions = match role {
-        Some(AgentRole::Coordinator) => owner_instructions!("../../../docs/roles/issue-agent.md"),
-        Some(AgentRole::Review) => owner_instructions!("../../../docs/roles/review-agent.md"),
-        _ if assignment.owns_root() => owner_instructions!(
-            "../../../docs/roles/work-agent.md",
-            "../../../docs/roles/direct-owner.md"
-        ),
-        _ => owner_instructions!("../../../docs/roles/work-agent.md"),
-    };
     if review_group_replies {
         for tool in &mut catalogue {
             if matches!(tool["name"].as_str(), Some(REPORT)) {
@@ -409,17 +392,16 @@ pub fn catalogue(
             }
         }
     }
-    (instructions, catalogue)
+    (
+        instructions!("../../../docs/roles/work-agent.md"),
+        catalogue,
+    )
 }
 
 fn can_mount_repo(assignment: &protocol::TaskAssignment) -> bool {
     assignment.review.is_none()
         && assignment.role().is_some_and(|role| {
-            protocol::can_mount_registered_repo(
-                role,
-                &assignment.placement.agent.category,
-                assignment.parent_issue_id.is_none(),
-            )
+            protocol::can_mount_registered_repo(role, assignment.parent_issue_id.is_none())
         })
 }
 
@@ -587,6 +569,18 @@ pub fn action(
     proposal_approval: bool,
     stage_attention: bool,
 ) -> Result<WorkAction> {
+    if run.assignment.role() == Some(AgentRole::Review) {
+        ensure!(
+            matches!(call.tool.as_str(), DELIVER_REVIEW | ASK | SUBMIT),
+            "Tool unavailable to a bound reviewer"
+        );
+        ensure!(
+            call.tool != ASK
+                || (call.arguments.get("after_report_id").is_none()
+                    && call.arguments.get("report_review").is_none()),
+            "Review decisions cannot bind an author report"
+        );
+    }
     match call.tool.as_str() {
         REQUEST_REVIEW if run.assignment.role() != Some(AgentRole::Review) => {
             let args: ReviewRequest = serde_json::from_value(call.arguments.clone())?;
@@ -876,7 +870,7 @@ pub fn action(
                 summary: args.summary,
             })
         }
-        SUBMIT if run.assignment.role() != Some(AgentRole::Coordinator) => {
+        SUBMIT => {
             let args: Submission = serde_json::from_value(call.arguments.clone())?;
             crate::artifacts::snapshot(artifacts, cwd, &args.path, operation)
         }
@@ -1095,42 +1089,50 @@ mod tests {
         )
     }
 
-    fn description<'a>(tools: &'a [Value], name: &str) -> &'a str {
-        tools
-            .iter()
-            .find(|tool| tool["name"] == name)
-            .and_then(|tool| tool["description"].as_str())
-            .unwrap_or_else(|| panic!("missing {name} description"))
-    }
-
     #[test]
-    fn rebase_review_guidance_reaches_every_role_and_review_tool() {
-        let guidance = include_str!("../../../docs/roles/rebase-review.md").trim();
-        let cases = [
+    fn roles_receive_only_their_tools_and_one_copy_of_review_rules() {
+        let (work, _) = instructions_and_tools("implementation", AgentRole::Work, None);
+        for (category, role, parent) in [
             ("implementation", AgentRole::Work, None),
             ("implementation", AgentRole::Work, Some("parent")),
             ("issue-router", AgentRole::Coordinator, None),
             ("review", AgentRole::Review, Some("parent")),
-        ];
-        for (category, role, parent) in cases {
-            let (instructions, tools) = instructions_and_tools(category, role, parent);
-            assert!(
-                instructions.contains(guidance),
-                "{category} role prompt omitted the rebase review guidance"
+        ] {
+            let (instructions, tools) = catalogue(
+                &assignment(category, role, parent),
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
             );
-            assert!(
-                description(&tools, "tend_record_review").contains(guidance),
-                "tend_record_review omitted the rebase review guidance"
-            );
+            let names: HashSet<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
             if role == AgentRole::Review {
-                assert!(
-                    description(&tools, DELIVER_REVIEW).contains(guidance),
-                    "tend_deliver_review omitted the rebase review guidance"
-                );
+                assert_eq!(names, HashSet::from([ASK, SUBMIT, DELIVER_REVIEW]));
+                let ask = tools.iter().find(|t| t["name"] == ASK).unwrap();
+                for flag in ["after_report_id", "report_review"] {
+                    assert!(ask["inputSchema"]["properties"].get(flag).is_none());
+                }
             } else {
+                assert_eq!(instructions, work);
+                assert!(names.contains(SUBMIT));
+            }
+            for rule in [
+                include_str!("../../../docs/roles/rebase-review.md"),
+                include_str!("../../../docs/roles/defense-review.md"),
+            ] {
+                assert_eq!(instructions.matches(rule.trim()).count(), 1);
                 assert!(
-                    description(&tools, REQUEST_REVIEW).contains(guidance),
-                    "tend_request_review omitted the rebase review guidance"
+                    tools
+                        .iter()
+                        .all(|t| !t["description"].as_str().unwrap().contains(rule.trim()))
                 );
             }
         }
@@ -1184,22 +1186,15 @@ mod tests {
     }
 
     #[test]
-    fn token_usage_review_gate_reaches_the_review_prompt() {
-        let (instructions, _) = instructions_and_tools("review", AgentRole::Review, Some("parent"));
-        for rule in [
-            "personal reference panel",
-            "raw usage records",
-            "unknown or incomplete coverage",
-            "recomputable from raw records",
-            "short lag",
-            "user-visible error",
-            "recomputation from existing raw records is insufficient",
-        ] {
-            assert!(
-                instructions.contains(rule),
-                "review prompt omitted the token usage rule: {rule}"
-            );
-        }
+    fn review_role_leaves_product_criteria_to_the_repository() {
+        let role = include_str!("../../../docs/roles/review-agent.md");
+        assert!(role.contains("Follow the project instructions"));
+        assert!(role.contains("tend_deliver_review"));
+        assert!(
+            role.split_whitespace().count() <= 120,
+            "keep the role brief"
+        );
+        assert!(!role.to_ascii_lowercase().contains("token usage"));
     }
 
     #[test]
@@ -1225,62 +1220,17 @@ mod tests {
         let guidance = include_str!("../../../docs/roles/rebase-review.md");
         for rule in [
             "latest independently reviewed candidate",
-            "that review's conclusion",
-            "actual patch or range-diff",
-            "conflict resolution",
-            "new baseline's effect",
-            "merge trees",
-            "focused verification",
-            "matching SHA",
+            "range-diff",
+            "conflict resolutions",
             "patch-id alone",
-            "old and new candidates",
-            "carries over",
-            "routine repeat review",
-            "If the latest review required changes",
-            "do not substitute an older passed review",
+            "both candidates",
+            "outstanding findings",
             "original reviewer",
-            "increment and its impact",
             "first independent review",
-            "required CI on the current candidate",
-            "hard approvals",
-            "applicable completed review",
-            "not passed",
-            "present or finished does not itself mean it passed",
+            "current CI",
+            "required repository approvals",
         ] {
             assert!(guidance.contains(rule), "missing review rule: {rule}");
-        }
-    }
-
-    #[test]
-    fn defense_review_guidance_reaches_every_role_and_review_tool() {
-        let guidance = include_str!("../../../docs/roles/defense-review.md").trim();
-        let cases = [
-            ("implementation", AgentRole::Work, None),
-            ("implementation", AgentRole::Work, Some("parent")),
-            ("issue-router", AgentRole::Coordinator, None),
-            ("review", AgentRole::Review, Some("parent")),
-        ];
-        for (category, role, parent) in cases {
-            let (instructions, tools) = instructions_and_tools(category, role, parent);
-            assert!(
-                instructions.contains(guidance),
-                "{category} role prompt omitted the defense review guidance"
-            );
-            assert!(
-                description(&tools, "tend_record_review").contains(guidance),
-                "tend_record_review omitted the defense review guidance"
-            );
-            if role == AgentRole::Review {
-                assert!(
-                    description(&tools, DELIVER_REVIEW).contains(guidance),
-                    "tend_deliver_review omitted the defense review guidance"
-                );
-            } else {
-                assert!(
-                    description(&tools, REQUEST_REVIEW).contains(guidance),
-                    "tend_request_review omitted the defense review guidance"
-                );
-            }
         }
     }
 
@@ -1288,18 +1238,12 @@ mod tests {
     fn defense_review_guidance_is_repo_agnostic_and_covers_required_decisions() {
         let guidance = include_str!("../../../docs/roles/defense-review.md");
         for rule in [
-            "defense, validation, rejection, or other restriction",
             "declared trust boundary",
-            "operating modes and invocation paths it actually supports",
-            "failures reachable within that boundary",
+            "supported entry points",
+            "reachable failure",
             "user-visible consequence",
-            "at least one representative supported workflow",
-            "not only rejected, invalid, or adversarial inputs",
-            "Do not infer a broader threat model",
-            "requires violating that boundary or an unsupported mode",
-            "blocks a valid supported workflow is a finding",
-            "establishes a reachable failure",
-            "justifies that tradeoff",
+            "representative supported workflow",
+            "breaks valid use",
         ] {
             assert!(guidance.contains(rule), "missing review rule: {rule}");
         }

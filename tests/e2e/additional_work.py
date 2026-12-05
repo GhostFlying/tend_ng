@@ -72,13 +72,6 @@ def exercise(args, root, verify_browser=None):
         assert all(entry["description"].strip() for entry in entries)
         return {entry["id"]: entry["description"] for entry in entries}
 
-    def generic_guidance(guidance):
-        assert "original delegation" in guidance
-        assert "category IDs and descriptions provided for this decision" in guidance
-        assert "do not assume any other category or tier exists" in guidance
-        lowered = guidance.lower()
-        assert "economy" not in lowered and "complex" not in lowered and "regular implementation" not in lowered
-
     def schema_property(tools, tool_name, property_name):
         tool = next(entry for entry in tools if entry["name"] == tool_name)
         return tool["inputSchema"]["properties"][property_name]
@@ -119,12 +112,8 @@ def exercise(args, root, verify_browser=None):
         assert not (root / "legacy-router-resumed.json").exists()
         launch = f.read("router-launch.json")
         instructions = launch["developerInstructions"]
-        assert "Use the category decision context for this input and its stable IDs" in instructions
-        assert "After any rebase or conflict resolution" in instructions
-        assert "that review's conclusion" in instructions
-        assert "For a deployment-specific category, use tend_agent_candidates" not in instructions
-        assert "issue-router" not in instructions
-        assert "top-level coordination category from the category decision context" in instructions
+        assert "Choose category from this input's categories" in instructions
+        assert "issue-router" not in instructions and "After any rebase" not in instructions
         assert OLD_ONLY not in instructions and OLD_ONLY not in json.dumps(launch["dynamicTools"])
         [(migrated, revision)] = f.sql("SELECT thread_id,tool_revision FROM router_threads WHERE chat_id='main'")
         assert migrated == first_router["thread"] and revision == 0
@@ -136,9 +125,9 @@ def exercise(args, root, verify_browser=None):
         assert "candidate directory" not in router_category["description"]
         router_candidates = schema_property(launch["dynamicTools"], "tend_agent_candidates", "category")
         assert "check availability or a named configuration" in router_candidates["description"]
-        assert {OLD_ONLY, TOP_ONLY, ECONOMY, "issue-router"} <= ids(first_router["choices"])
-        assert {DISABLED, "review", sample.COMPLEX, "router"}.isdisjoint(ids(first_router["choices"]))
-        generic_guidance(first_router["guidance"])
+        assert {OLD_ONLY, TOP_ONLY, ECONOMY} <= ids(first_router["choices"])
+        assert {DISABLED, "review", "issue-router", sample.COMPLEX, "router"}.isdisjoint(ids(first_router["choices"]))
+        assert "image_gen" in ids(first_router["capabilities"])
         router_descriptions = descriptions(first_router["choices"])
         assert router_descriptions[OLD_ONLY] == "Fixture purpose for retiring-work"
         assert "more specific implementation" in router_descriptions["implementation"]
@@ -151,9 +140,7 @@ def exercise(args, root, verify_browser=None):
         owner_descriptions = descriptions(initial_choices)
         assert owner_descriptions[OLD_ONLY] == router_descriptions[OLD_ONLY]
         assert owner_descriptions[ECONOMY] == router_descriptions[ECONOMY]
-        assert decision["category_guidance"] == first_router["guidance"]
-        assert decision["selection_scope"].startswith(
-            "These are the only enabled delegated Work categories available for new work from this Run.")
+        assert "image_gen" in ids(decision["enabled_capabilities"])
         assert first["assignment"]["placement"]["agent"]["model"] == "fixture-economy"
         start = f.read(f"start-{thread}.json")
         assert OLD_ONLY not in start["developerInstructions"]
@@ -186,7 +173,7 @@ def exercise(args, root, verify_browser=None):
         assert new_router["thread"] == first_router["thread"]
         assert {sample.COMPLEX, TOP_ONLY} <= ids(new_router["choices"])
         assert {OLD_ONLY, ECONOMY, sample.PARTNER, sample.UNCLAIMED}.isdisjoint(ids(new_router["choices"]))
-        generic_guidance(new_router["guidance"])
+        assert "image_gen" in ids(new_router["capabilities"])
         refreshed_router = descriptions(new_router["choices"])
         assert refreshed_router[sample.COMPLEX] == "Fixture purpose for implementation-complex"
         assert refreshed_router[TOP_ONLY] == "Fixture purpose for top-only"
@@ -200,14 +187,14 @@ def exercise(args, root, verify_browser=None):
         _, (small, small_run, small_thread, small_key) = work_runs(task, 2)
         assert (small_thread, small_key) == (thread, resume_key)
         assert small["assignment"]["placement"] == first["assignment"]["placement"]
-        assert "Keep small additions" in small["assignment"]["delegation_decision"]["additional_work_guidance"]
+        assert small["assignment"]["resumed"] and "work" not in small["assignment"]
         current = small["assignment"]["delegation_decision"]["enabled_work_categories"]
         assert {sample.COMPLEX, sample.PARTNER, sample.UNCLAIMED} <= ids(current)
         assert {OLD_ONLY, TOP_ONLY, ECONOMY, DISABLED, "review"}.isdisjoint(ids(current))
         current_descriptions = descriptions(current)
         assert current_descriptions[sample.COMPLEX] == "Fixture purpose for implementation-complex"
         assert current_descriptions[sample.PARTNER] == "Fixture purpose for partner-specialist"
-        assert small["assignment"]["delegation_decision"]["category_guidance"] == first_router["guidance"]
+        assert set(small["assignment"]["delegation_decision"]) == {"enabled_work_categories", "enabled_capabilities"}
         assert f.sql("SELECT choices->'categories' FROM run_category_choices WHERE run_id=?",
                      first_run, database="runner") == [(json.dumps(initial_choices, separators=(",", ":"), ensure_ascii=False),)]
         assert not f.sql("SELECT id FROM issues WHERE parent_issue_id=?", issue)

@@ -86,11 +86,6 @@ pub fn apply(
     };
     let owns_root =
         parent_issue.is_none() && matches!(role, AgentRole::Coordinator | AgentRole::Work);
-    if role == AgentRole::Coordinator
-        && matches!(operation.action, WorkAction::SubmitArtifact { .. })
-    {
-        return Ok(false);
-    }
     if !owns_root
         && matches!(
             operation.action,
@@ -1654,6 +1649,7 @@ mod tests {
                 owner_source: None,
                 feishu_report_quote: None,
                 feishu_review_source: None,
+                external_feishu_group: None,
                 agent_link: None,
                 agent_preview: None,
                 artifacts: Vec::new(),

@@ -24,31 +24,31 @@ Server 按原 Runner/Assignment/Task/Run、Issue 和最新已接受的 Assignmen
 
 直接创建时未指定 category，优先选已启用且与已登记 Runner、具名 Agent 和所选仓库匹配的类别。心跳和空闲 slot 只影响后续分配。没有登记匹配时仍按目录顺序受理，显式选择与重放回执不变。
 
-顶层 Owner 保留用户原目标、授权和停点。单人交付由 Work Agent 在原顶层 Task 执行，不创建占位子 Issue。协调工作由 Issue Agent 委派，直接 Owner 也可以按需委派真正独立的目标。Server 按 category 分配具名配置，Runner 持久领取后生效。同一份明确交付默认由一个作者 Task 连续调查、设计或实施、验证、吸收反馈和局部修订，阶段交付不拆新 Task。是否拆分由责任 Agent 按工作能否独立推进和仓库约定决定。
+顶层 Owner 保留用户原目标、授权和停点。单人交付由 Work Agent 在原顶层 Task 执行，不创建占位子 Issue。顶层 Work Agent 按需委派可独立推进的目标。Server 按 category 分配具名配置，Runner 持久领取后生效。同一份明确交付默认由一个作者 Task 连续调查、设计或实施、验证、吸收反馈和局部修订，阶段交付不拆新 Task。是否拆分由责任 Agent 按工作能否独立推进和仓库约定决定。
 
 只读调查或待确认建议以一份主报告说明根因证据、推荐以及会影响决定的取舍或未知，备查证据按需提供。需要用户作决定时沿现有 Attention 等待，保持原停点。已直接授权的实现按授权完成，不另设调查或审批阶段。
 
-**已确认。** 子 Issue 之间的先后顺序、代码起点与交付衔接由 Issue Agent 协调。后续子项需要前一项改动时，Issue Agent 可以安排它在共用 workspace 接着做，也可以为独立 worktree 指定前一项交付的分支或提交。需要整合多项交付并验证时，Issue Agent 可以把这项工作交给合适的工作子 Issue。 [新 worktree 的起点](server-runner.md#新-worktree-的起点)
+**已确认。** 子 Issue 之间的先后顺序、代码起点与交付衔接由 Issue Owner 协调。后续子项需要前一项改动时，Issue Owner 可以安排它在共用 workspace 接着做，也可以为独立 worktree 指定前一项交付的分支或提交。需要整合多项交付并验证时，Issue Owner 可以把这项工作交给合适的工作子 Issue。 [新 worktree 的起点](server-runner.md#新-worktree-的起点)
 
 Work Agent 可以随时提交阶段或最终产物，也可以显式结算自己负责的 Task。Task 结算可与最终产物同一次提交，也允许无产物结算。各 Issue 的结案由各自 Owner 决定。子 Issue 仍在推进时，父 Issue 可以先结案。子 Issue 的实际状态和 Owner 继续保留，停止与资源归还依据相应控制操作和 Runner 的停妥证据。 [Run 正常结束时的 Task 结算](#run-正常结束时的-task-结算)
 
 结案指引要求顶层 Owner 对照原用户目标说明实际交付、尚存风险和有影响的子项后续安排。产物、Task 结算和 Issue 结案沿原操作持久化，界面按 Server 已应用的事实显示。 [Agent 角色](design.md#agent-角色)
 
-用户明确要求当前 Issue 交付计划、报告或附件后原地等待确认或审阅时，顶层 Owner 用 `tend_report_result` 上报阶段结果和原件，再用 `tend_request_attention` 的 `after_report_id` 引用该次报告操作，登记一个具体、可作答的选择。原 Chat 实际发布该报告后，才可以发布关联问题。独立 Attention 不使用这项依赖。结束当前 Run，停妥后归还 slot，Issue 保持开放。报告或附件回执不等于结案。答复唤醒原 Task 后，Issue Agent 决定继续还是结案。顶层独立调查以报告为约定交付时默认等待评阅，明确要求交报告就关或不用等时照办。子调查向父 Owner 交付，由父 Owner 验收。其他工作无明确等待要求时，Owner 仍可在目标达成后上报并结案。用户只指定阶段终点、未要求原地等待时，不按阶段交付提问；到达终点后再按实际门槛处理。 [结果怎样回来](chat-routing.md#结果怎样回来) · [当前步骤审批门槛](plans/owner-approval-gate-guidance.md) · [等待期间的用户输入](#等待期间的用户输入)
+用户明确要求当前 Issue 交付计划、报告或附件后原地等待确认或审阅时，顶层 Owner 用 `tend_report_result` 上报阶段结果和原件，再用 `tend_request_attention` 的 `after_report_id` 引用该次报告操作，登记一个具体、可作答的选择。原 Chat 实际发布该报告后，才可以发布关联问题。独立 Attention 不使用这项依赖。结束当前 Run，停妥后归还 slot，Issue 保持开放。报告或附件回执不等于结案。答复唤醒原 Task 后，Issue Owner 决定继续还是结案。顶层独立调查以报告为约定交付时默认等待评阅，明确要求交报告就关或不用等时照办。子调查向父 Owner 交付，由父 Owner 验收。其他工作无明确等待要求时，Owner 仍可在目标达成后上报并结案。用户只指定阶段终点、未要求原地等待时，不按阶段交付提问；到达终点后再按实际门槛处理。 [结果怎样回来](chat-routing.md#结果怎样回来) · [当前步骤审批门槛](plans/owner-approval-gate-guidance.md) · [等待期间的用户输入](#等待期间的用户输入)
 
 ## 父子 Issue 的等待与唤醒
 
-**已确认。** 顶层 Issue Agent 取得 Runner 的本地持久委派回执后，手头工作处理完即可结束当前回合。Runner 确认停妥后归还 slot，待同步的委派留在本机持久记录里。父 Issue 保留当前 Owner 和工作上下文，等待期间由系统保存待处理输入。
+**已确认。** 顶层 Issue Owner 取得 Runner 的本地持久委派回执后，手头工作处理完即可结束当前回合。Runner 确认停妥后归还 slot，待同步的委派留在本机持久记录里。父 Issue 保留当前 Owner 和工作上下文，等待期间由系统保存待处理输入。
 
 同一个尚未结算的协调目标沿原 Task 接续。等待子项时，原 Task 保留协调责任并让出执行 slot 和新任务准入容量。子项回报成为原 Task 的持久输入，Owner 在下一次开工时使用新的 Run。原协调目标结算后，由后到的独立工作建立新的 Task。
 
-Issue Agent 已持久委派子项后，如果这轮 Run 因 API 等原因失败并停妥，沿原 Run 保留失败证据。仍需跟进的协调目标继续等待子项回报，收到后沿原 Task 启动新 Run，由 Owner 判断后续动作。
+Issue Owner 已持久委派子项后，如果这轮 Run 因 API 等原因失败并停妥，沿原 Run 保留失败证据。仍需跟进的协调目标继续等待子项回报，收到后沿原 Task 启动新 Run，由 Owner 判断后续动作。
 
-派发应用失败沿原派发身份送回发起方。子 Issue 的业务状态改变、Agent 在 Issue Chat 的显式留言、新交付都必须沿原委派关系送达每一级上级 Issue 的 Owner，直到顶层 Issue Agent。Server 为每个上级持久记录输入，按原事件和目标 Issue 去重。空闲或等待中的 Owner 由输入重新调度，正在执行的 Owner 在下一轮消费。 [旧 Tend 的回传](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/issue-agent-design.md#L81-L84) · [执行 slot](server-runner.md#执行-slot)
+派发应用失败沿原派发身份送回发起方。子 Issue 的业务状态改变、Agent 在 Issue Chat 的显式留言、新交付都必须沿原委派关系送达每一级上级 Issue 的 Owner，直到顶层 Issue Owner。Server 为每个上级持久记录输入，按原事件和目标 Issue 去重。空闲或等待中的 Owner 由输入重新调度，正在执行的 Owner 在下一轮消费。 [旧 Tend 的回传](https://github.com/GhostFlying/tend/blob/83bc15ae/docs/issue-agent-design.md#L81-L84) · [执行 slot](server-runner.md#执行-slot)
 
 文件交付首次在 Server 完整可读时，沿原交付身份生成新交付输入。先到的 Task 结算和留言按各自事实送达。已交付文件的补回沿原身份恢复可用状态。 [交付副本与全量补回](server-runner.md#交付副本与全量补回)
 
-上级 Issue 已结案时仍按必送规则唤醒。顶层 Issue Agent 自身的 Run 开始时持久重开，读取原结案和新的子项事实后，再决定是否显式结案。子 Issue 的晚到事实和结果始终留在来源子 Issue。纯进展、回执和已有记录或原件的补传只补齐来源事实。新交付以实际发生的交付行为为准。 [Issue Chat 合并展示](chat-routing.md#issue-chat-合并展示)
+上级 Issue 已结案时仍按必送规则唤醒。顶层 Issue Owner 自身的 Run 开始时持久重开，读取原结案和新的子项事实后，再决定是否显式结案。子 Issue 的晚到事实和结果始终留在来源子 Issue。纯进展、回执和已有记录或原件的补传只补齐来源事实。新交付以实际发生的交付行为为准。 [Issue Chat 合并展示](chat-routing.md#issue-chat-合并展示)
 
 同一父 Task 的普通输入按固定五分钟窗口调度。第一条普通事实入账时固定截止，窗口内追加不延长。普通包括 Agent 子项留言、新文件首次可读、子 Issue 结案和仍开放的子项成功停妥。所有事实立即持久化并可按原来源查看，到期组内一起投递；父 Task 正忙时由后续 Run 读取。用户留言或转发、Attention 请求和答复、取消与停止控制、失败停妥和派发无可用候选属于即时路径。同一目标接受即时操作时，先把先前已受理的普通窗口和已匹配外部批次释放为有序待送，再与该操作一同提交。该操作之后的新事实另起一批。正常读取不释放窗口，释放本身不创建 Run。顺序取自 Server 的持久收件与可核实的因果关系，不比较 Host 时钟。过期重传与现有原件补回不再计新事实。已终结的父 Task 在普通窗口到期前不因该窗创建后继 Task。
 
@@ -58,7 +58,7 @@ Issue Agent 已持久委派子项后，如果这轮 Run 因 API 等原因失败�
 
 模型启动前，Git fetch 明确报告本地引用当前值与预期值不符时，Runner 在同一 Run 持久记录首次诊断并重试一次。Runner 重启时复用已保存的重试结果；若结果未知，确认旧命令停妥后上报中断。对冗长的 Git 输出扫描完整诊断，将关键错误和末尾片段随停妥回执同步。权限、路径或普通锁文件错误直接保留实际失败。Server 在接收失败停妥的事务中按 Run 去重。直接创建的顶层 Issue 只在 Issue 内记录原 Run、原始错误和重试状态，不唤醒主 Router。原先由 Router 派发的顶层 Issue 仍通知主 Router，带阶段、原始错误、重试状态和原 Issue 链接；子 Issue 走上级 Owner 通知。原因解除后可在原 Issue 留言接续。
 
-当前 Owner 接手原失败事实和已完成的进展。已明确的 API 或 Provider 故障沿原错误处理，由 Owner 决定如何恢复、重试或结束。执行系统中的非预期异常作为待修复的缺陷，由 Owner 依据原证据跟进。归因未明时保留已有事实供调查。需要上级决定的事项沿原 Issue 逐级上报。Issue Agent 能决定时用 `tend_answer_child_attention` 回答原子 Attention，确需用户决定时用 `tend_escalate_attention` 传原 ID 并保持原问题未答。仅自己的新问题用 `tend_request_attention`。 [逐级上报与用户决策](chat-routing.md#逐级上报与用户决策)
+当前 Owner 接手原失败事实和已完成的进展。已明确的 API 或 Provider 故障沿原错误处理，由 Owner 决定如何恢复、重试或结束。执行系统中的非预期异常作为待修复的缺陷，由 Owner 依据原证据跟进。归因未明时保留已有事实供调查。需要上级决定的事项沿原 Issue 逐级上报。Issue Owner 能决定时用 `tend_answer_child_attention` 回答原子 Attention，确需用户决定时用 `tend_escalate_attention` 传原 ID 并保持原问题未答。仅自己的新问题用 `tend_request_attention`。 [逐级上报与用户决策](chat-routing.md#逐级上报与用户决策)
 
 ## Run 正常结束时的 Task 结算
 
@@ -78,13 +78,13 @@ Run 停妥后按开放 Issue 的普通规则进入待推进、等待等阶段。
 
 ## 取消与逐级停止
 
-**已确认。** 取消整个 Issue 时，预期沿委派关系逐级停止相关工作。Issue Agent 按原取消范围向下转达，各级 Owner 继续传给自己负责的子项，并为已明确的目标提交停止控制。用户指明子项时，沿该范围处理。
+**已确认。** 取消整个 Issue 时，预期沿委派关系逐级停止相关工作。Issue Owner 按原取消范围向下转达，各级 Owner 继续传给自己负责的子项，并为已明确的目标提交停止控制。用户指明子项时，沿该范围处理。
 
 针对 Runner 上执行的停止控制持久投递给目标 Runner。Runner 收到后实际执行停止，停妥证据和控制回执保留原 Task、Run 与操作身份。取消意图、控制送达和实际停妥分别可查。确认停妥后归还 slot，Runner 离线时保留尚待送达的控制。 [Runner 的本地接收](server-runner.md#派发与本地接收)
 
 Server 确认 Task 尚未投递时，可以在本机结束原派发并记录取消。领取结果待确认时，沿原分配核实接收和停止。Runner 已接收的 Task 若仍在本机排队或 `waitfor`，由当前负责该 Task 的 Runner 结束待执行或待续跑安排。原等待和外部事实保留在历史里，相关执行确认停妥后释放目录占用。 [匹配时机与预分配有效期](server-runner.md#匹配时机与预分配有效期)
 
-Issue Agent 按原取消范围发出停止控制后，可以显式将父 Issue 标记为业务已取消。Server 应用后，父 Issue 显示「已取消」，子任务仍按实际证据显示运行、停止待确认或已停。原停止控制继续投递和对账。
+Issue Owner 按原取消范围发出停止控制后，可以显式将父 Issue 标记为业务已取消。Server 应用后，父 Issue 显示「已取消」，子任务仍按实际证据显示运行、停止待确认或已停。原停止控制继续投递和对账。
 
 ## 开放 Issue 退回待安排
 
@@ -96,9 +96,9 @@ Issue Agent 按原取消范围发出停止控制后，可以显式将父 Issue �
 
 ## 重开后的接续
 
-**已确认。** Issue Agent 可以显式重开同一个 Issue，保存新输入或重开原因。即使旧子执行仍为「停止待确认」，也可以记录父 Issue 已重开。已有 Task 和执行保留原状态与历史，停止控制及迟到回执继续沿原执行处理。
+**已确认。** Issue Owner 可以显式重开同一个 Issue，保存新输入或重开原因。即使旧子执行仍为「停止待确认」，也可以记录父 Issue 已重开。已有 Task 和执行保留原状态与历史，停止控制及迟到回执继续沿原执行处理。
 
-重开后的工作由 Issue Agent 决定，在原 Host 按 Issue 树当前归属调度。Runner 不可用时等待恢复，缺 slot 时留在队列。复用原 workspace 写入前，由 Runner 根据实际退出或隔离证据核实旧执行已失去写入权。 [Issue 树的 Runner 归属](server-runner.md#issue-树的-runner-归属)
+重开后的工作由 Issue Owner 决定，在原 Host 按 Issue 树当前归属调度。Runner 不可用时等待恢复，缺 slot 时留在队列。复用原 workspace 写入前，由 Runner 根据实际退出或隔离证据核实旧执行已失去写入权。 [Issue 树的 Runner 归属](server-runner.md#issue-树的-runner-归属)
 
 ## 独立审阅
 
@@ -161,9 +161,9 @@ Codebase CQ 的等待固定到登记的 MR 和本轮构建。节点失败输入�
 
 ## 首期验收
 
-复用主链 fixture，并将 Runner A 容量设为一个 slot。增加一台满足子项要求且空闲的 Runner B。Issue Agent 拿到本地委派回执后，子 Issue 在 A 排队，待同一 Runner 归还 slot 后由 Work Agent 领取。子 Issue 结算后，Issue Agent 用原 Issue 责任恢复。核对每一步的实际运行数、Runner 归属和原回传身份。
+复用主链 fixture，并将 Runner A 容量设为一个 slot。增加一台满足子项要求且空闲的 Runner B。Issue Owner 拿到本地委派回执后，子 Issue 在 A 排队，待同一 Runner 归还 slot 后由 Work Agent 领取。子 Issue 结算后，Issue Owner 用原 Issue 责任恢复。核对每一步的实际运行数、Runner 归属和原回传身份。
 
-在同一主链验证父 Issue 结案时仍有子项未结。子 Issue 晚到的原件补传只补齐原记录。随后模拟业务状态改变、Agent 留言及新交付，核对每一级上级均可处理原事件，顶层状态由 Issue Agent 显式决定。父 Issue Chat 可读到原子 Issue 留言并保留其身份。
+在同一主链验证父 Issue 结案时仍有子项未结。子 Issue 晚到的原件补传只补齐原记录。随后模拟业务状态改变、Agent 留言及新交付，核对每一级上级均可处理原事件，顶层状态由 Issue Owner 显式决定。父 Issue Chat 可读到原子 Issue 留言并保留其身份。
 
 复用主链中的用户决策场景，用 API 故障和执行系统异常验证同一收尾路径。在没有结果报告且 Server 断联的场景，Runner 确认失败的 Run 停妥后在本机归还 slot，保存原失败证据。恢复通信后核对故障处置归到原 Owner，并覆盖逐级上报、用户决策项及答复回到原工作。
 

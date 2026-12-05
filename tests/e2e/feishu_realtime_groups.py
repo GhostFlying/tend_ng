@@ -303,6 +303,11 @@ def run(args, root, pass_fds, *, rereview=False):
             assert cli("issue","create","RT CLI","realtime-cli","--feishu-group")["feishu_group"]["group_url"] == sixth["group_url"]
             assert sql(db,"SELECT count(*) FROM issues") == [(6,)]
 
+            wait_for(lambda: cli("issue", "read", "#6"), lambda row: row["status"] == "completed")
+            group_intake_latency(incoming(sixth["chat_id"], "om_dedicated_followup", "RT dedicated follow-up",
+                                          mention=True), "om_dedicated_followup")
+            live(sixth["chat_id"], "RT dedicated follow-up", "RT FINAL")
+
             # Existing manual groups can be multi-human. Only the mention
             # is immediately eligible, even though both originals are durable.
             reserve = cli("issue","create","RT multi","realtime-multi")

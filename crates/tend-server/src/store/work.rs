@@ -42,7 +42,7 @@ impl DispatchRequest {
         Ok(Self {
             create_feishu_group,
             create_telegram_topic,
-            category: category.filter(|value| value != "issue-router"),
+            category,
             work: DispatchIssue::deserialize(serde_json::Value::Object(fields))?,
         })
     }
@@ -63,6 +63,43 @@ impl DispatchRequest {
     pub(crate) fn category(&self) -> &str {
         self.category.as_deref().unwrap_or("issue-router")
     }
+}
+
+/// Choose from the same current directory for Main Chat and direct Issue admissions.
+pub(super) fn new_category<'a>(
+    db: &Connection,
+    catalogue: &'a [protocol::AgentCategory],
+    requested: Option<&str>,
+    record_only: bool,
+    work: &DispatchIssue,
+) -> Result<Result<&'a protocol::AgentCategory, String>> {
+    if let Some(id) = requested {
+        let entry = protocol::admitted_agent_category(catalogue, id, Some(true));
+        if record_only
+            && entry
+                .as_ref()
+                .is_ok_and(|entry| entry.role == protocol::AgentRole::Work)
+        {
+            return Ok(entry);
+        }
+        return Ok(
+            protocol::check_agent_category(catalogue, id, Some(true)).and_then(|entry| {
+                if entry.role == protocol::AgentRole::Work || entry.id == "issue-router" {
+                    Ok(entry)
+                } else {
+                    Err(format!("New Issue dispatch requires a Work category: {id}"))
+                }
+            }),
+        );
+    }
+    let mut choices: Vec<_> = catalogue
+        .iter()
+        .filter(|c| c.dispatchable(true) && c.role == protocol::AgentRole::Work)
+        .collect();
+    choices.sort_by_key(|c| (c.id != "implementation", &c.id));
+    let selected = super::runner::preferred_registered_category(db, catalogue, &choices, work)?
+        .or_else(|| choices.first().copied());
+    Ok(selected.ok_or_else(|| "no enabled top-level Work category".to_owned()))
 }
 
 pub(super) const DISPATCH_QUERY: &str =
@@ -161,7 +198,7 @@ impl Store {
         &mut self,
         attempt_id: &str,
         call: &ToolCall,
-        dispatch: &DispatchRequest,
+        mut dispatch: DispatchRequest,
         record_only: bool,
         dispatcher_name: Option<&str>,
     ) -> Result<Option<IssueDetail>> {
@@ -210,23 +247,31 @@ impl Store {
         )? {
             return Ok(None);
         }
-        let request = serde_json::to_string(dispatch)?;
+        // Prior to v120 an explicit issue-router was stored as an omitted category.
+        let submitted = dispatch.category.take();
+        let legacy_request = serde_json::to_string(&dispatch)?;
+        dispatch.category = submitted;
+        let request = serde_json::to_string(&dispatch)?;
+        let legacy_replay = dispatch.category.as_deref() == Some("issue-router");
         let work = &dispatch.work;
         let prior = tx
             .query_row(
-                "SELECT operation_id, request, recorded FROM router_dispatches WHERE attempt_id=?1 AND call_id=?2",
+                "SELECT operation_id, replay_request, recorded, category_defaulted FROM router_dispatches WHERE attempt_id=?1 AND call_id=?2",
                 params![attempt_id, call.call_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, bool>(2)?,
+                        row.get::<_, bool>(3)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((operation_id, saved, recorded)) = prior {
-            return if saved == request && recorded == record_only {
+        if let Some((operation_id, saved, recorded, defaulted)) = prior {
+            return if (saved == request || (legacy_replay && !defaulted && saved == legacy_request))
+                && recorded == record_only
+            {
                 Ok(Some(receipt(&tx, &operation_id)?))
             } else {
                 Ok(None)
@@ -238,9 +283,9 @@ impl Store {
         // separate, still outstanding part of a multi-Issue request.
         if attempt_number > 1 && let Some(operation) = tx.query_row(
             "SELECT d.operation_id FROM router_attempts old JOIN router_dispatches d ON d.attempt_id=old.id
-             WHERE old.seq=?1 AND old.number<?2 AND d.request=?3 AND d.recorded=?4
+             WHERE old.seq=?1 AND old.number<?2 AND (d.replay_request=?3 OR (?5 AND NOT d.category_defaulted AND d.request=?6)) AND d.recorded=?4
              ORDER BY old.number,d.rowid LIMIT 1",
-            params![input_seq, attempt_number, request, record_only], |row| row.get::<_,String>(0),
+            params![input_seq, attempt_number, request, record_only, legacy_replay, legacy_request], |row| row.get::<_,String>(0),
         ).optional()? {
             return Ok(Some(receipt(&tx, &operation)?));
         }
@@ -275,15 +320,18 @@ impl Store {
         if dispatch.create_telegram_topic && !super::telegram_topics::enabled(&tx)? {
             return Err(super::telegram_topics::Unavailable.into());
         }
-        if record_only {
-            // A backlog record has no Task yet. Check enablement on explicit start.
-            protocol::admitted_agent_category(
-                &super::categories::read(&tx)?,
-                dispatch.category(),
-                Some(true),
-            )
-            .map_err(super::categories::Unavailable)?;
-        }
+        let defaulted = dispatch.category.is_none();
+        let catalogue = super::categories::read(&tx)?;
+        let selected = new_category(
+            &tx,
+            &catalogue,
+            dispatch.category.as_deref(),
+            record_only,
+            work,
+        )?
+        .map_err(super::categories::Unavailable)?;
+        dispatch.category = Some(selected.id.clone());
+        let request = serde_json::to_string(&dispatch)?;
         if !record_only {
             dispatch.check_new_work(&tx)?;
         }
@@ -294,9 +342,9 @@ impl Store {
             params![issue_id, source, work.title, work.objective],
         )?;
         tx.execute(
-            "INSERT INTO router_dispatches (operation_id, issue_id, attempt_id, call_id, request, recorded)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![operation_id, issue_id, attempt_id, call.call_id, request, record_only],
+            "INSERT INTO router_dispatches (operation_id, issue_id, attempt_id, call_id, request, recorded, category_defaulted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![operation_id, issue_id, attempt_id, call.call_id, request, record_only, defaulted],
         )?;
         let (source_id, source_chat): (String, String) = tx.query_row(
             "SELECT id, chat_id FROM chat_messages WHERE seq = ?1",
@@ -313,7 +361,7 @@ impl Store {
             dispatcher_name.filter(|_| source_chat == "main"),
         )?;
         if !record_only {
-            start_first_task(&tx, &issue_id, dispatch, &protocol::new_id())?;
+            start_first_task(&tx, &issue_id, &dispatch, &protocol::new_id())?;
             if !background {
                 super::router_feedback::accept_work(
                     &tx,

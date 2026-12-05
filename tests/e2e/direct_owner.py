@@ -105,12 +105,19 @@ def exercise(server_bin, cli_bin, runner_bin, root, legacy_bin):
         assert sql("server", "SELECT id FROM tasks WHERE issue_id = ?", issue) == [(task,)]
 
     hold_upload = Event()
-    with server(server_bin, root, server_env, listen=address, github_cli=TESTS / "fixtures/github_cli.py"), \
+    catalogue = None
+    if legacy_bin:
+        catalogue = root / "legacy-categories.json"
+        catalogue.write_text(json.dumps([{"id":"issue-router", "display_name":"Legacy Owner",
+                                         "description":"Explicit compatibility exercise", "role":"coordinator",
+                                         "enabled":True,"top_level":True,"delegated":False}]))
+    with server(server_bin, root, server_env, listen=address, category_config=catalogue, github_cli=TESTS / "fixtures/github_cli.py"), \
          lose_first_response(address, drop_when=lambda _: False,
                              block_upload=hold_upload.is_set) as (runner_address, _):
         try:
             if legacy_bin:
-                start("legacy", {**config, "runner_id": "legacy-runner"}, legacy_bin)
+                legacy_agents = [{**config["agents"][0], "category": "issue-router"}, config["agents"][1]]
+                start("legacy", {**config, "agents": legacy_agents, "runner_id": "legacy-runner"}, legacy_bin)
                 [old] = wait_for(lambda: cli("runner", "list"), bool)
                 assert old["protocol"] == 2 and "direct_issue_owners" not in old["profile"]
                 # Register the direct Owner before it goes offline. A first dispatch
@@ -326,7 +333,7 @@ def exercise(server_bin, cli_bin, runner_bin, root, legacy_bin):
             [multi_task] = sql("server", "SELECT id FROM tasks WHERE issue_id = ?", multi)
             expire_child_window(root, "issue_closed", task=multi_task[0])
             done = state(multi, "completed")
-            assert done["category"] == "issue-router"
+            assert done["category"] == "investigation"
             assert sql("server", "SELECT DISTINCT a.runner_id FROM runner_assignments a JOIN tasks t "
                        "ON t.id=a.task_id JOIN issues i ON i.id=t.issue_id WHERE i.parent_issue_id = ?", multi) == [
                            ("next-runner",)]

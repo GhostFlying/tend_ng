@@ -54,6 +54,9 @@ def router():
 
 
 def owner(assignment):
+    if assignment.get("scheduled"):
+        assert "fixed authorized instruction" in app.text
+        assert "close again when settled" not in app.text
     assert TOOL in app.tools
     if assignment["work"]["title"] == SELF:
         create("dependency-check", "0 10 * * 1-5", "检查当前 Issue 的依赖版本。")

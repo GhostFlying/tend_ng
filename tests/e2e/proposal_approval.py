@@ -102,7 +102,7 @@ def main():
             try:
                 runner = start_runner(args.runner, "runner")
                 daemons.append(runner)
-                wait_for(lambda: read("agent", "candidates", "issue-router",
+                wait_for(lambda: read("agent", "candidates", "investigation",
                                       '{"repo_ids":["example"],"required_capabilities":["image_gen"]}')["candidates"], bool)
                 source = (seed_archived_input(root, chat, REQUEST) if args.archived_origin
                           else read("chat", "send", chat, REQUEST))["message_id"]

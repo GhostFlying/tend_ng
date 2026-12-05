@@ -71,7 +71,7 @@ def prepare(root):
         ],
         "agents": [{"id": "investigator", "category": "investigation", "revision": "one",
                     "model": "fixture-investigator"},
-                   {"id": "coordinator", "category": "issue-router", "revision": "one",
+                   {"id": "coordinator", "category": "implementation", "revision": "one",
                     "model": "fixture-coordinator"}],
     }))
     shim = root / "bin"
@@ -176,15 +176,15 @@ def exercise(args, root):
                 _, coordinator = dispatch("飞书群线索 [coordinator]，请 Owner 核对源码。")
                 done = state(coordinator, "completed", closed=True)
                 check_single_task(coordinator, done["task_id"])
-                task_root = root / "workspaces/tasks" / done["task_id"]
+                task_root = root / "workspaces/workspaces" / done["issue_id"]
                 assert (task_root / "repos/example/src/retry.py").is_file()
                 assert reclaim(coordinator, "coordinator-mount")["state"] == "reclaimed"
-                assert sql("runner", "SELECT json_extract(command, '$.task_keys[0]') "
-                           "FROM local_workspace_reclaims WHERE id='coordinator-mount'") == [(done["task_id"],)]
+                assert sql("runner", "SELECT json_extract(command, '$.keys[0]') "
+                           "FROM local_workspace_reclaims WHERE id='coordinator-mount'") == [(coordinator,)]
                 assert not task_root.exists()
                 _, custom_guide = dispatch("飞书群线索 [coordinator-guide]，请 Owner 核对源码。")
                 done = state(custom_guide, "completed", closed=True)
-                task_root = root / "workspaces/tasks" / done["task_id"]
+                task_root = root / "workspaces/workspaces" / done["issue_id"]
                 guide = task_root / "AGENTS.md"
                 before = guide.read_bytes()
                 refused = reclaim(custom_guide, "coordinator-guide-mount")

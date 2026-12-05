@@ -46,7 +46,7 @@ DIRECT_CASES = {
     "Schedule a bounded check of the fixture TTP review.": ("timer", "implementation"),
     "Use the slot while the fixture TTP review waits.": ("timer-slot", "implementation"),
     "Merge the example change and wait for green CI on remote main.": ("ci", "implementation-economy"),
-    "Coordinate two independent deliverables in example.": ("multi", "issue-router"),
+    "Coordinate two independent deliverables in example.": ("multi", "investigation"),
     "Investigate example and get an independent review if necessary.": ("review", "investigation"),
     "Deliver an example plan, then wait for my decision.": ("stage", "investigation"),
     "Advance the example change to the dry-run pass endpoint. The platform says release approval is required later; do not merge.": ("dry-run", "implementation"),
@@ -195,7 +195,7 @@ def dispatch(thread_id, turn_id, token, *, remaining=False, guide=False, pending
         "callId": "create-remaining-work" if remaining else "create-work",
         "tool": "tend_dispatch_issue", "namespace": None,
         "arguments": {
-            "title": "Prepare a demo", "objective": "Write a small fixture document.",
+            "category": "investigation", "title": "Prepare a demo", "objective": "Write a small fixture document.",
             "repo_ids": ["example"], "required_capabilities": ["image_gen"],
         },
     }
@@ -211,7 +211,7 @@ def dispatch(thread_id, turn_id, token, *, remaining=False, guide=False, pending
     if proposal:
         params["arguments"].update(title="设计任务运行摘要导出", objective=PROPOSAL_REQUEST)
     if pinned:
-        requirements = {"category": "issue-router", "repo_ids": ["example"],
+        requirements = {"category": "investigation", "repo_ids": ["example"],
                         "required_capabilities": ["image_gen"]}
         result = decision_tool("tend_agent_candidates", requirements, thread_id, turn_id, token)
         [selected] = [row for row in result["candidates"] if row["agent"]["id"] == "selected-coordinator"]
@@ -294,12 +294,8 @@ for line in sys.stdin:
         case "thread/start":
             assert params["ephemeral"] is False and params["historyMode"] == "legacy"
             instructions = params["developerInstructions"]
-            assert "Preserve the user's original goal, named targets, explicit limits, and stopping point" in instructions
-            assert "Do not add operational restrictions the user did not specify." in instructions
-            assert "the actual effect would materially expand the user's goal or authorization" in instructions
-            assert "Keep read-only investigations and recommendations pending confirmation read-only." in instructions
-            assert "not a fresh user request or authorization to implement" in instructions
-            assert "publish the report with its files and the related Attention" in instructions
+            assert "exact stopping point in objective" in instructions
+            assert "tend_read_chat_history" in instructions and "tend_agent_candidates" in instructions
             thread_id = str(uuid.uuid4())
             with database:
                 database.execute(
@@ -321,6 +317,9 @@ for line in sys.stdin:
             turn_id = str(uuid.uuid4())
             text = params["input"][-1]["text"]
             context = params["input"][0]["text"] if len(params["input"]) > 1 else None
+            if context:
+                assert context.startswith("<tend_context>\n") and context.endswith("\n</tend_context>")
+                context = context.removeprefix("<tend_context>\n").removesuffix("\n</tend_context>")
             if routing_only:
                 assert params["approvalPolicy"] == "never" and params["runtimeWorkspaceRoots"] == []
                 assert params["permissions"] == "tend-router-routing" and "sandboxPolicy" not in params
@@ -661,10 +660,7 @@ for line in sys.stdin:
                         assert category in category_schema["enum"]
                     else:
                         assert category_schema["type"] == "string" and "enum" not in category_schema
-                    for rule in ("one person can deliver the outcome", "verified remote main SHA",
-                                 "only when the user explicitly asks for that endpoint",
-                                 "one responsible Agent observe"):
-                        assert rule in instructions, rule
+                    assert "category" in schema["required"]
                     args = {"title": title, "objective": text, "repo_ids": ["example"]}
                     if title == "dry-run":
                         args["objective"] += (" The original dispatch required user review "

@@ -155,11 +155,7 @@ def exercise(args, root):
             owner_dispatch = send("owner")["dispatch"]
             owner = read("owner-before")
             owner_decision = owner["assignment"]["delegation_decision"]
-            guidance = owner_decision["category_guidance"]
-            assert "original delegation" in guidance
-            assert "economy" not in guidance.lower()
-            assert "complex" not in guidance.lower()
-            assert "regular implementation" not in guidance.lower()
+            assert set(owner_decision) == {"enabled_work_categories", "enabled_capabilities"}
             owner_choices = {choice["id"]: choice["description"]
                              for choice in owner_decision["enabled_work_categories"]}
             assert owner_choices["early-work"] == "Fixture purpose for early-work"
@@ -209,14 +205,12 @@ def exercise(args, root):
             assert ark_child["assignment"]["task_id"] == delegated["ark_child"]["action"]["task_id"]
             assert ark_child["assignment"]["placement"]["agent"]["reasoning_effort"] == "low"
             child = read("work-hot-child")["assignment"]
-            reviewer = read("work-child-review")["assignment"]
-            for assignment, receipt, role in ((child, delegated["child"], "work"),
-                                               (reviewer, delegated["review"], "review")):
-                assert assignment["parent_issue_id"] == owner_dispatch["issue_id"]
-                assert assignment["task_id"] == receipt["action"]["task_id"]
-                assert assignment["placement"]["runner_id"] == "hot"
-                assert assignment["placement"]["host_id"] == "hot-host"
-                assert assignment["agent_role"] == role
+            assert "Work category" in delegated["review"]["error"]
+            assert child["parent_issue_id"] == owner_dispatch["issue_id"]
+            assert child["task_id"] == delegated["child"]["action"]["task_id"]
+            assert child["placement"]["runner_id"] == "hot"
+            assert child["placement"]["host_id"] == "hot-host"
+            assert child["agent_role"] == "work"
             edited = {**hot, "display_name": "Hot edited", "description": "Updated purpose"}
             write(catalogue, [{**early, "enabled": False}, edited, review, coordinator])
             hot_settings["agents"][0] = agent("hot-second", "hot-work", "two", model="fixture-second")
@@ -274,15 +268,16 @@ def exercise(args, root):
             resumed = read("owner-resumed")
             assert resumed["thread"] == owner["thread"] and resumed["turn"] != owner["turn"]
             decision = "delegation_decision"
-            assert {key: value for key, value in resumed["assignment"].items() if key != decision} == {
-                key: value for key, value in owner["assignment"].items() if key != decision}
+            assert resumed["assignment"]["resumed"] and "work" not in resumed["assignment"]
+            for key in ("task_id", "issue_id", "source_message_id", "chat_id", "placement"):
+                assert resumed["assignment"][key] == owner["assignment"][key]
             assert resumed["launcher"] == owner["launcher"]
             before_choices = owner["assignment"][decision]["enabled_work_categories"]
             after_choices = resumed["assignment"][decision]["enabled_work_categories"]
             assert "early-work" in {choice["id"] for choice in before_choices}
             assert {"early-work", "hot-work", "hot-review"}.isdisjoint(
                 choice["id"] for choice in after_choices)
-            assert resumed["assignment"][decision]["category_guidance"] == guidance
+            assert set(resumed["assignment"][decision]) == set(owner["assignment"][decision])
             assert sql("server", "SELECT id FROM tasks WHERE issue_id=?", issue) == [(task,)]
             assert sql("server", "SELECT count(*) FROM issues WHERE title='must-not-create'") == [(0,)]
             assert sql("server", "SELECT count(*) FROM issues WHERE title='hot-child'") == [(1,)]
@@ -357,8 +352,7 @@ def exercise(args, root):
             assert sql("server", "SELECT count(*) FROM tasks WHERE issue_id=?", recorded["issue_id"]) == [(0,)]
             scope = send("scope")
             assert "Server" in scope["local"] and "does not allow top-level" in scope["review"]
-            send("coordinator")
-            assert read("work-coordinator")["assignment"]["agent_role"] == "coordinator"
+            assert "Work category" in send("coordinator")["dispatch"]["error"]
             if old is not None:
                 economy = send("economy")
                 assert economy["candidates"]["candidates"][0]["runner_id"] == "old"

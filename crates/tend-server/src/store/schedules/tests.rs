@@ -17,7 +17,7 @@ fn create(name: &str, rule: &str) -> ScheduleChange {
 }
 fn seed(store: &Store) -> Result<()> {
     store.register_full_fixture_runner("implementation")?;
-    store.register_full_fixture_runner("issue-router")?;
+    store.register_full_fixture_runner("investigation")?;
     store.db.execute_batch(r#"INSERT INTO chat_messages(id,chat_id,text) VALUES ('source','main','Weekday CI');
     INSERT INTO router_inputs(seq,chat_id,message_seq) VALUES (1,'main',1);
     INSERT INTO router_attempts(seq,number,id,thread_id,turn_id) VALUES (1,1,'attempt','thread','turn');
@@ -247,7 +247,7 @@ fn first_admission_checks_live_catalogue_and_other_schedules_keep_advancing() ->
     s.db.execute_batch(r#"
         INSERT INTO issues(id,source_seq,title,objective) VALUES('other',1,'Other','Open');
         INSERT INTO router_dispatches(operation_id,issue_id,attempt_id,call_id,request,recorded) VALUES
-        ('other','other','attempt','other','{"title":"Other","objective":"Open","category":"issue-router"}',1);
+        ('other','other','attempt','other','{"title":"Other","objective":"Open","category":"investigation"}',1);
     "#)?;
     let start = ms("2026-12-04T08:59:59+08:00");
     for issue in ["ci", "other"] {

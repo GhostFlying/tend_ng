@@ -10,7 +10,7 @@
 | **通信** | 独立的 Go tsnet 进程、LAN 直连、宿主机 `tailscaled` | 各通道承载同一套 HTTP 协议。tsnet 节点状态和连接转发由通信进程负责。 |
 | **用户 API 和同步** | HTTP/JSON。Web 定期查询，Runner 定期通信 | CLI 与 Web 调同一套用户 API。Server 与 Runner 通过全量对账和批量增量 API 同步完整记录。 |
 | **Web** | React、TypeScript、Vite，静态构建同源部署 | Chat 时间线、草稿、只读通知和 Issue 讨论有各自直接可测的组件边界。旧 Tend 的界面组织可以作为参考。 |
-| **Codex** | Server 和 Runner 各自使用本机 Codex App Server | Server 托管 Router，Runner 托管 Issue Agent、Work Agent 和 Review Agent。CLI 和 Web 从 Tend API 读取执行事实。 |
+| **Codex** | Server 和 Runner 各自使用本机 Codex App Server | Server 托管 Router，Runner 托管 Issue Owner、Work Agent 和 Review Agent。CLI 和 Web 从 Tend API 读取执行事实。 |
 | **开发环境** | devcontainer 中固定后端工具链、Node、包管理器和 Codex 版本 | 同一环境能启动独立的 Server 与 Runner，并用回环地址注入断线、重连和延迟。实际通道在部署环境做连通和鉴权验证。 |
 
 devcontainer 统一提供 Rust 和 Go 工具链。Web 工具链跟随选中的 Vite 版本。 [tsnet Go API](https://pkg.go.dev/tailscale.com/tsnet) · [Vite 工具链要求](https://vite.dev/guide/#scaffolding-your-first-vite-project) · [Vite 静态构建](https://vite.dev/guide/build)
@@ -33,7 +33,7 @@ devcontainer 统一提供 Rust 和 Go 工具链。Web 工具链跟随选中的 V
 2. Runner 在本机完成 fixture，保存一条完整留言、一个交付文件和停妥证据，归还执行 slot。
 3. 恢复通信，只用全量对账补齐原记录。重复递送，核对 CLI 查到同一个 Task、一次结算和同一份可下载交付。
 
-本地 smoke 已在隔离开发容器内通过三轮。覆盖离线推进、提交后丢回执、Runner 重启后的全量重传，以及同一套 HTTP 接口通过真实 tsnet 监听、拨号和节点恢复后补传。产品主链再把 Chat、Router 和 Issue Agent 接到同一派发与回传入口。 [验证结果和复跑命令](plans/rust-offline-smoke.md#执行结果)
+本地 smoke 已在隔离开发容器内通过三轮。覆盖离线推进、提交后丢回执、Runner 重启后的全量重传，以及同一套 HTTP 接口通过真实 tsnet 监听、拨号和节点恢复后补传。产品主链再把 Chat、Router 和 Issue Owner 接到同一派发与回传入口。 [验证结果和复跑命令](plans/rust-offline-smoke.md#执行结果)
 
 ### 独立 tsnet 进程
 
@@ -99,7 +99,7 @@ Runner 发起定期同步。外置 tsnet、LAN 和宿主机 `tailscaled` 共用�
 
 ## 实现顺序与验证范围
 
-1. 先在 devcontainer 跑通 CLI 发消息与 Router 回答，再用固定 fixture 接上 Router 分发、Issue Agent 委派、Work Agent 交付、Issue Agent 上报和 Router 在原 Chat 回报。用一个 Runner slot 核对实际接手和停妥。用全量对账跑通断线回传与丢回复重试，CLI 与纯文本 Web 读取同一 API 结果。 [第一段实现](plans/first-product-slice.md#第一段实现) · [首个产品切片](plans/first-product-slice.md)
+1. 先在 devcontainer 跑通 CLI 发消息与 Router 回答，再用固定 fixture 接上 Router 分发、Issue Owner 委派、Work Agent 交付、Issue Owner 上报和 Router 在原 Chat 回报。用一个 Runner slot 核对实际接手和停妥。用全量对账跑通断线回传与丢回复重试，CLI 与纯文本 Web 读取同一 API 结果。 [第一段实现](plans/first-product-slice.md#第一段实现) · [首个产品切片](plans/first-product-slice.md)
 2. 一期必须完成 Attention 逐级上报给 Router，再由 Router 在原 Chat 提问和转回答复。第一次试用后接入这条链，再增加 Issue 讨论、Queue 和 Steer。用固定的 PR / CI 输入验证收件路由、订阅、必送和固定窗口合并。 [一期 Attention 验收](plans/first-product-slice.md#一期-attention-验收)
 3. 在全量路径基础上，用同一 fixture 核对增量 API 的完整消息边界和结算结果。复用故障 fixture 覆盖同步状态丢失、重启、session 替换、晚到原生终态和写入争用。按范围运行模块测试、协议边界测试和少量端到端用例。
 4. 在 devcontainer 验证真实 Codex 和独立进程，在部署环境核对实际配置的通道和预共享 token 鉴权。同机并行接替验证两代独立同步，以及后继在原 workspace 接续同一 Task 的下一次 Run。实际升代时，用前代 Runner 构建产物验证 Server 升级期间原 Task 可以继续并回传，定向验证越窗 Runner 使升级在切换前被拒绝。 [同机 Run 交接](server-runner.md#同机接替时的-run-交接) · [Server 升级兼容窗口](server-runner.md#server-升级兼容窗口)

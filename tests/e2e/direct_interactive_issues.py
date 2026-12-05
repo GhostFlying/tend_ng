@@ -170,7 +170,7 @@ def exercise(args, root):
             task = receipt["task_id"]
             assert receipt == {
                 "issue_id": issue, "short_number": int(number), "task_id": task,
-                "title": PROMPT.splitlines()[0], "category": "investigation", "repo_ids": [],
+                "title": PROMPT.splitlines()[0], "category": "implementation", "repo_ids": [],
                 "recorded": False,
             }, receipt
             assert receipt == cli("issue", "create", PROMPT, "direct-talk", "--title", " ")
@@ -294,7 +294,7 @@ def exercise(args, root):
             print("PASS same-origin Web creation, private formal report, ordinary answer, and exact proposal approval")
 
             backlog = cli("issue", "create", BACKLOG, "direct-backlog", "--repo", "example",
-                          "--repo", "example", "--category", "issue-router", "--backlog")
+                          "--repo", "example", "--category", "implementation", "--backlog")
             backlog_number = str(backlog["short_number"])
             assert backlog["recorded"] and "task_id" not in backlog and backlog["repo_ids"] == ["example"]
             assert page(backlog_number)["awaiting_start"]
@@ -309,7 +309,7 @@ def exercise(args, root):
             ]
             assert (first_coord["cwd"], first_coord["thread"]) == (second_coord["cwd"], second_coord["thread"])
             assert cli("issue", "create", BACKLOG, "direct-backlog", "--repo", "example",
-                       "--category", "issue-router", "--backlog") == backlog
+                       "--category", "implementation", "--backlog") == backlog
             assert cli("chat", "read", "main")["messages"] == []
             assert sql("server", "SELECT count(*) FROM router_attempts") == [(0,)]
             print("PASS backlog start keeps the original receipt and direct activity never enters main Chat or a Router turn")

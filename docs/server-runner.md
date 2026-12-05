@@ -146,7 +146,7 @@ Reviewer 验证作者原目录和 Git 挂载，从对象库按完整 SHA 读取�
 
 ### 调查中加挂仓库
 
-从飞书建议、群线索等材料开始的调查无需预先指定 repo。当前顶层 Owner 或 investigation Work Agent 只有在确需源码时才调用 `tend_mount_repo`。Runner 在该 Run 已独占的实际目录内使用自己的仓库登记，复用 `repos/<id>` worktree、`mounts.json` 和外层 `AGENTS.md`。新挂载按正常 Git 准备方式 fetch 并使用登记主干。有已登记的同源 worktree 时不刷新、不切换、不覆盖已有工作，并保留已记录的起点。不认领未经登记的现有路径，即使它和目标指向同一个 Git 缓存。
+从飞书建议、群线索等材料开始的调查无需预先指定 repo。Work Agent 或已领取的历史协调 Owner 只有在确需源码时才调用 `tend_mount_repo`。Runner 在该 Run 已独占的实际目录内使用自己的仓库登记，复用 `repos/<id>` worktree、`mounts.json` 和外层 `AGENTS.md`。新挂载按正常 Git 准备方式 fetch 并使用登记主干。有已登记的同源 worktree 时不刷新、不切换、不覆盖已有工作，并保留已记录的起点。不认领未经登记的现有路径，即使它和目标指向同一个 Git 缓存。
 
 新 worktree 在 checkout 前记录已占位目录的身份，checkout 成功且核实后才成为可用的挂载。准备失败仍沿原目录保存可核对的尝试，安全的干净半成品可按既有回收流程清理。调查回合中的 Git 受两分钟预算约束，等待期间原回合仍处理 Steer。Stop 或 Runner 退出使监管进程关闭 Git 进程组。Runner 恢复结算和回收都要等待该组停妥并归还 workspace 目录锁。
 

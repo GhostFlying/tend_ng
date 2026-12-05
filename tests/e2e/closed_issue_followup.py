@@ -227,14 +227,15 @@ env_key = "TEND_FIXTURE_MODEL_KEY"
         wait_for(lambda: len(calls), lambda n: n == 5, timeout=20)
         followup_prompt = json.dumps(calls[4], ensure_ascii=False)
         reused = args.mode in {"same-runner", "replacement"}
-        assert question in followup_prompt and "reopens it if it was previously closed" in followup_prompt
+        assert question in followup_prompt
+        assert ("close again when settled" in followup_prompt) != reused
         assert (ORIGINAL in followup_prompt) == reused
         this_run = running["run"]
         injected = (root / f"native-input-{this_run['run_id']}.json").read_text()
         for value in (SUMMARY, report_id, artifact_id):
             assert (value in injected) != reused
             assert value in followup_prompt
-        assert str(home) not in injected and "stopped_execution" not in injected and "native_candidates" not in injected
+        assert str(home) not in injected and "stopped_execution" not in injected and "codex_home" not in injected
         assert this_run["run_id"] != original["run_id"] and this_run["turn_id"] != original["turn_id"]
         assert (this_run["thread_id"] == old_thread) == reused
         if input_run:

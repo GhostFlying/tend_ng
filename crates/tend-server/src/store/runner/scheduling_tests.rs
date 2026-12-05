@@ -184,7 +184,7 @@ fn dispatch_category(
                 namespace: None,
                 arguments: args,
             },
-            &request,
+            request,
             record_only,
             None,
         )?
@@ -275,7 +275,7 @@ fn equal_load_rotates_across_reopen_and_ignores_pinned_assignments() -> Result<(
         if call == "first" {
             let mut pinned = work();
             pinned.agent = Some(AgentPin {
-                id: "owner".into(),
+                id: "worker".into(),
                 runner_id: Some("b".into()),
             });
             let pinned = top_level(&mut store, "pinned", &pinned)?;
@@ -384,7 +384,7 @@ fn low_load_does_not_bypass_matching_or_generation_eligibility() -> Result<()> {
     no_work_cap.agents[1].capabilities.clear();
     announce(&mut store, no_work_cap, 2)?;
     let mut no_named_agent = runner("c-no-named", 6, 6);
-    no_named_agent.agents[0].id = "other-owner".into();
+    no_named_agent.agents[1].id = "other-owner".into();
     announce(&mut store, no_named_agent, 2)?;
     announce(&mut store, runner("d-predecessor", 6, 6), 2)?;
     for id in ["e-standby", "z-successor"] {
@@ -401,7 +401,7 @@ fn low_load_does_not_bypass_matching_or_generation_eligibility() -> Result<()> {
     required.repo_ids = vec!["repo".into()];
     required.required_capabilities = vec!["image_gen".into()];
     required.agent = Some(AgentPin {
-        id: "owner".into(),
+        id: "worker".into(),
         runner_id: None,
     });
     let issue = top_level(&mut store, "requirements", &required)?;
@@ -444,7 +444,7 @@ fn explicit_pin_children_and_followup_keep_their_runner() -> Result<()> {
     announce(&mut store, runner("z", 6, 3), 2)?;
     let mut pinned = work();
     pinned.agent = Some(AgentPin {
-        id: "owner".into(),
+        id: "worker".into(),
         runner_id: Some("z".into()),
     });
     let root = top_level(&mut store, "root", &pinned)?;
@@ -485,7 +485,7 @@ fn bound_review_still_requires_shared_protocol_and_released_workspace() -> Resul
         "review",
         "artifact:fixture",
         "workspace scope",
-        &format!("tasks/{}", root.task_id),
+        &format!("workspaces/{}", root.issue_id),
     )?;
 
     let mut without_shared = runner("z-author", 1, 1);
@@ -617,24 +617,20 @@ fn direct_root_keeps_recorded_intent_and_requires_a_compatible_named_profile() -
         assignment.workspace_key.as_deref(),
         Some(record.issue_id.as_str())
     );
-    let legacy = top_level(&mut store, "legacy", &work)?;
-    let saved: String = store.db.query_row(
-        "SELECT request FROM router_dispatches WHERE issue_id = ?1",
-        [&legacy.issue_id],
-        |row| row.get(0),
-    )?;
-    assert_eq!(saved, serde_json::to_string(&work)?);
-    let IssueDetail::Dispatched(replay) =
-        dispatch_category(&mut store, "legacy", &work, false, Some("issue-router"))?
-    else {
-        panic!("expected legacy replay");
-    };
-    assert_eq!(legacy.category, "issue-router");
-    assert_eq!(legacy.task_id, replay.task_id);
-    assert_eq!(
-        placement(&store, &legacy.task_id)?.as_deref(),
-        Some("legacy")
-    );
+    // v119 encoded both omitted and explicit issue-router requests without a category.
+    store.db.execute_batch("INSERT INTO issues(id,source_seq,title,objective) VALUES('historical-root',1,'original','original');
+        INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities) VALUES('historical-task','historical-root','issue-router','completed','[]','[]');")?;
+    store.db.execute("INSERT INTO router_dispatches(operation_id,issue_id,task_id,attempt_id,call_id,request,recorded)
+        VALUES('old','historical-root','historical-task','attempt','legacy',?1,0)", [serde_json::to_string(&work)?])?;
+    for requested in [None, Some("issue-router")] {
+        let IssueDetail::Dispatched(replay) =
+            dispatch_category(&mut store, "legacy", &work, false, requested)?
+        else {
+            panic!("expected historical receipt")
+        };
+        assert_eq!(replay.category, "issue-router");
+        assert_eq!(replay.task_id, "historical-task");
+    }
     Ok(())
 }
 
@@ -1049,7 +1045,7 @@ fn dispatch_rejects_before_writes_and_replays_after_disable() -> Result<()> {
             namespace: None,
             arguments: args,
         };
-        store.dispatch_issue("attempt", &call, &req, false, None)
+        store.dispatch_issue("attempt", &call, req, false, None)
     };
     for (caps, pin, code) in [
         (vec!["fabricated-tag"], "provider", "unknown_capability"),
@@ -1147,8 +1143,9 @@ fn correct_old_unsent_dispatch_keeps_issue_task_and_original_receipt() -> Result
             unreachable!()
         };
         let task = protocol::new_id();
-        let request =
+        let mut request =
             crate::store::DispatchRequest::parse(json!(scope).as_object().unwrap().clone())?;
+        request.category = Some("implementation".into());
         super::super::work::start_first_task(&store.db, &record.issue_id, &request, &task)?;
         store.db.execute(
             "UPDATE router_dispatches SET recorded=0 WHERE issue_id=?",

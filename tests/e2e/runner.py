@@ -33,8 +33,8 @@ def main():
                 "slot_limit": 1,
                 "repos": [{"id": "example", "path": "example"}],
                 "agents": [
-                    {"id": "coordinator", "category": "issue-router", "revision": "coord-1",
-                     "capabilities": ["old-unregistered-label"] if runner_id == "matching" else []},
+                    {"id": "coordinator", "category": "issue-router" if args.legacy_review_capability else "investigation", "revision": "coord-1",
+                     "capabilities": (["old-unregistered-label"] if runner_id == "matching" else []) + ([] if args.legacy_review_capability else capabilities)},
                     {"id": "worker", "category": "review" if args.legacy_review_capability else "implementation",
                      "revision": "worker-1", "capabilities": capabilities},
                 ],
@@ -82,7 +82,7 @@ def main():
             placement = reserved["placement"]
             assignment = placement["assignment_id"]
             assert placement["runner_id"] == "matching", placement
-            assert placement["agent"]["revision"].startswith("coord-1@") and not placement["agent"]["capabilities"], placement
+            assert placement["agent"]["revision"].startswith("coord-1@") and placement["agent"]["capabilities"] == ([] if args.legacy_review_capability else ["image_gen"]), placement
 
             # First delivery enters the durable issued state before the response.
             with lose_first_response(address) as (proxy, posted):

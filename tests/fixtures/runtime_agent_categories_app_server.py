@@ -103,7 +103,7 @@ def route(name):
             result["dispatch"] = tool("tend_dispatch_issue", work(
                 name, category, agent={"id": "not-registered", "runner_id": "hot"}), success=False)
         else:
-            result["dispatch"] = tool("tend_dispatch_issue", work(name, category))
+            result["dispatch"] = tool("tend_dispatch_issue", work(name, category), success=name != "coordinator")
     elif name in ("owner", "delayed-owner", "new-owner"):
         filters = {} if name == "new-owner" else {"model": "fixture-original", "reasoning_effort": "medium"}
         result["dispatch"] = tool("tend_dispatch_issue", work(name, "early-work", **filters))
@@ -133,7 +133,7 @@ def route(name):
 
 def execute(assignment, items):
     name = assignment["work"]["title"]
-    result = {**info(), "assignment": assignment, "tools": sorted(tools), "effective": [model, effort]}
+    result = {**info(), "assignment": work_assignment(items), "tools": sorted(tools), "effective": [model, effort]}
     if name == "model-default":
         if not (root / "default-wait.json").exists():
             result["attention"] = tool("tend_request_attention", {"question": "Resume with the frozen default?"})
@@ -173,7 +173,7 @@ def execute(assignment, items):
         delegation = work("hot-child", "hot-work", isolated_workspace=True)
         result["child"] = tool("tend_delegate_work", delegation, call_id="same-delegation")
         result["review"] = tool("tend_delegate_work", work(
-            "child-review", "hot-review", isolated_workspace=True))
+            "child-review", "hot-review", isolated_workspace=True), False)
         write("owner-delegated.json", result)
         gate("disable.release")
         result["disabled"] = tool("tend_delegate_work", work("must-not-create", "hot-work"), False)
@@ -194,18 +194,11 @@ def execute(assignment, items):
         tool("tend_close_issue", {"summary": "Original Owner resumed"})
         write("owner-resumed.json", result)
         return
-    if name in ("hot-child", "child-review"):
+    if name == "hot-child":
         assert "tend_delegate_work" not in tools
         assert "tend_report_result" not in tools
         result["forbidden"] = tool(
             "tend_delegate_work", work("must-not-create", "hot-work"), False, unlisted=True)
-    if name == "child-review":
-        assert "tend_request_review" not in tools
-        result["review_forbidden"] = tool("tend_request_review", {}, False, unlisted=True)
-    if name == "coordinator":
-        assert "tend_delegate_work" in tools
-        assert "tend_submit_artifact" not in tools
-        result["forbidden"] = tool("tend_submit_artifact", {"path": "anything"}, False, unlisted=True)
     if name in ("hot-top", "economy"):
         assert "tend_submit_artifact" in tools and "tend_report_result" in tools
     # Do not close the children while the Owner is testing its own Attention.
@@ -255,7 +248,7 @@ for raw in sys.stdin:
                     tool("tend_publish_attention", {"attention_id": fact["attention_id"],
                                                      "text": fact["request"]["question"]})
             else:
-                execute(work_assignment(items), items)
+                execute(work_assignment(items, thread), items)
             history = {"id": turn, "status": "completed", "items": [
                 {"type": "userMessage", "clientId": client_id},
                 {"type": "agentMessage", "id": f"{turn}-answer", "phase": "final_answer",
