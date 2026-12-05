@@ -375,7 +375,8 @@ fn task_agent(
     let mut saved = db.prepare("SELECT agent FROM task_agent_versions WHERE task_id = ?1")?;
     let known = saved
         .query_map([&dispatch.task_id], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .map(|row| Ok(serde_json::from_str::<protocol::AgentProfile>(&row?)?.execution_config()))
+        .collect::<Result<Vec<_>>>()?;
     for agent in matching_agents(
         profile,
         category,
@@ -385,7 +386,7 @@ fn task_agent(
         &dispatch.work.requirements,
         named,
     ) {
-        if known.is_empty() || known.contains(&serde_json::to_string(agent)?) {
+        if known.is_empty() || known.contains(&agent.clone().execution_config()) {
             return Ok(Some(agent.clone()));
         }
     }

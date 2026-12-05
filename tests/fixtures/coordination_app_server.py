@@ -148,6 +148,9 @@ history_home = Path(os.environ.get("CODEX_HOME", root))
 respond(request("initialize"), {})
 request("initialized")
 start = json.loads(sys.stdin.readline())
+if start["method"] == "model/list":
+    respond(start, {"data": [], "nextCursor": None})
+    sys.exit(0)
 if scenario in {"issue-chat", "codebase-comments"} and start["method"] == "thread/turns/list":
     thread = start["params"]["threadId"]
     with (root / "inspection.jsonl").open("a") as visits:

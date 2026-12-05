@@ -156,10 +156,8 @@ impl Config {
         }
         // The wire profile is also the launcher's immutable lookup key.
         let mut filtered = (*inventory).clone();
-        for agent in &mut filtered.agents {
-            agent.capabilities.retain(registered);
-        }
-        self.versions().publish(&mut filtered)?;
+        self.versions()
+            .register_filtered(&mut filtered, capabilities)?;
         Ok(self.profile_with_inventory(unfinished, &filtered))
     }
 
