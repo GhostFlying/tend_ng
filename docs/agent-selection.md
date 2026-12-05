@@ -29,7 +29,7 @@
 
 已记录但尚未开工的 Issue 由定时任务首次开工时，使用该 Issue 记录的模型条件。后续独立定时 Task 沿用已有 Owner 路由，一次性 effort 仅适用于首次开工的 Task。
 
-Runner 使用配置的程序、参数和专用 home 调用原生 `model/list`，读取对应模型的 `supportedReasoningEfforts`。每轮清单刷新按 launcher 去重查询，能力探测只读取目录与配置。原生目录无法证实某档位时，该 Agent 仍可承接使用默认 effort 的工作。目录中其他可用模型不进入具名配置的 model 候选。具名配置省略模型时，具体模型可能随 workspace 变化；该配置可以继续接默认任务，管理员可登记明确模型以参与按档位筛选。仅指定模型且具名配置没有显式 effort 时，Runner 从实际工作目录的原生线程响应解析默认档位，在发送首个 turn 前写入本地 Task 绑定。原生响应没有值时核实该目录的有效配置与确切模型的默认档位。Run 回执把确认值同步给 Server，供历史展示、后续 Task 接续和同 Host 接替使用。后续 workspace 默认值变化时仍发送首次冻结的档位。
+Runner 使用配置的程序、参数和专用 home 调用原生 `model/list`，读取对应模型的 `supportedReasoningEfforts`。每轮清单刷新按 launcher 去重查询。心跳和回执复用已发布的探测结果，能力目录过滤后仍使用该配置的启动程序。目录证据只用于判断请求的档位，执行配置相同的后上线 Runner 也能领取排队的普通任务。原生目录无法证实某档位时，该 Agent 仍可承接使用默认 effort 的工作。目录中其他可用模型不进入具名配置的 model 候选。具名配置省略模型时，具体模型可能随 workspace 变化；该配置可以继续接默认任务，管理员可登记明确模型以参与按档位筛选。仅指定模型且具名配置没有显式 effort 时，Runner 从实际工作目录的原生线程响应解析默认档位，在发送首个 turn 前写入本地 Task 绑定。原生响应没有值时核实该目录的有效配置与确切模型的默认档位。Run 回执把确认值同步给 Server，供历史展示、后续 Task 接续和同 Host 接替使用。后续 workspace 默认值变化时仍发送首次冻结的档位。
 
 Server 在首次选择前将原要求写入 Task。Runner 离线受理的委派把要求和当时匹配的版本放在同一份持久操作里。分配契约中的 `placement.agent` 保存登记版本，`placement.reasoning_effort` 保存本次生效的覆盖值。重投、原 Task 接续和同 Host 接替读取该绑定，历史署名与启动参数均采用生效值。新字段受 Server/Runner 特性协商保护。新派发缺少匹配时返回具体原因，有合格配置但缺少 slot 时继续排队。
 

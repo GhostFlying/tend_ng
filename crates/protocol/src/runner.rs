@@ -24,6 +24,14 @@ pub struct AgentProfile {
     pub description: Option<String>,
 }
 
+impl AgentProfile {
+    /// The launcher binding is independent of the latest model/list response.
+    pub fn execution_config(mut self) -> Self {
+        self.native_model = None;
+        self
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct NativeModel {
     pub model: String,

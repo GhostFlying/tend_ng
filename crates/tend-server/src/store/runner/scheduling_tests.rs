@@ -831,6 +831,12 @@ fn pending_task_can_move_to_a_later_host_offering_the_same_version() -> Result<(
     let mut store = fixture(Path::new(":memory:"))?;
     let mut full = runner("original", 1, 0);
     full.host_id = "old-host".into();
+    full.task_model_requirements = true;
+    full.agents[1].model = Some("shared".into());
+    full.agents[1].native_model = Some(protocol::NativeModel {
+        model: "shared".into(),
+        supported_efforts: vec!["high".into()],
+    });
     full.dynamic_categories = true;
     announce(&mut store, full.clone(), 2)?;
     let IssueDetail::Dispatched(task) = dispatch_category(
@@ -850,7 +856,7 @@ fn pending_task_can_move_to_a_later_host_offering_the_same_version() -> Result<(
     announce(&mut store, newcomer.clone(), 2)?;
     store.schedule_assignments(&mut 0)?;
     assert!(placement(&store, &task.task_id)?.is_none());
-    newcomer.agents[1] = full.agents[1].clone();
+    newcomer.agents[1] = full.agents[1].clone().execution_config();
     announce(&mut store, newcomer, 2)?;
     store.schedule_assignments(&mut 0)?;
     assert_eq!(

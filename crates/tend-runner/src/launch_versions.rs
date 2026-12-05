@@ -114,27 +114,29 @@ impl LaunchVersions {
                     .and_then(|id| inventory.app_servers.get(id)),
             );
             let launcher = serde_json::to_string(&launcher)?;
-            let mut key = serde_json::to_string(&profile)?;
-            if exact_version(&tx, &key)?.as_deref() != Some(&launcher) {
-                if tx.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM versions WHERE agent_id=?1 AND revision=?2)",
-                    params![profile.id, profile.revision],
-                    |r| r.get::<_, bool>(0),
-                )? {
-                    // Preserve human-supplied revision names when possible. An
-                    // edit under the same label needs its own wire identity.
-                    let digest = Sha256::digest(serde_json::to_vec(&(&key, &launcher))?);
-                    profile.revision = format!("{}@{digest:x}", profile.revision);
-                    key = serde_json::to_string(&profile)?;
-                }
-                save(&tx, profile, &key, &launcher)?;
-            }
-            // N-1 Servers project this same advertised revision without native metadata.
-            // The alias retains the exact launcher even after a same-name configuration edit.
-            if profile.native_model.is_some() {
-                let mut legacy = profile.clone();
-                legacy.native_model = None;
-                save(&tx, &legacy, &serde_json::to_string(&legacy)?, &launcher)?;
+            bind(&tx, profile, &launcher)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Register a capability-filtered projection with its already frozen launcher.
+    pub fn register_filtered(
+        &self,
+        inventory: &mut Inventory,
+        capabilities: &[protocol::Capability],
+    ) -> Result<()> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for agent in &mut inventory.agents {
+            let original = agent.clone().execution_config();
+            agent
+                .capabilities
+                .retain(|id| capabilities.iter().any(|entry| &entry.id == id));
+            if original.capabilities != agent.capabilities {
+                let launcher = exact_version(&tx, &serde_json::to_string(&original)?)?
+                    .context("filtered Agent has no published launcher")?;
+                bind(&tx, agent, &launcher)?;
             }
         }
         tx.commit()?;
@@ -142,9 +144,12 @@ impl LaunchVersions {
     }
 
     pub fn launcher(&self, profile: &AgentProfile) -> Result<Option<AppServer>> {
-        exact_version(&self.connect()?, &serde_json::to_string(profile)?)?
-            .map(|json| Ok(serde_json::from_str(&json)?))
-            .transpose()
+        exact_version(
+            &self.connect()?,
+            &serde_json::to_string(&profile.clone().execution_config())?,
+        )?
+        .map(|json| Ok(serde_json::from_str(&json)?))
+        .transpose()
     }
 
     // Before the first upgrade with launcher history, the predecessor alone
@@ -171,7 +176,7 @@ impl LaunchVersions {
         })?;
         for row in rows {
             let (raw, app) = row?;
-            let profile: AgentProfile = serde_json::from_str(&raw)?;
+            let profile = serde_json::from_str::<AgentProfile>(&raw)?.execution_config();
             let app: Option<AppServer> = app.as_deref().map(serde_json::from_str).transpose()?;
             ensure!(
                 profile.app_server.is_none() || app.is_some(),
@@ -185,6 +190,25 @@ impl LaunchVersions {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn bind(db: &Connection, profile: &mut AgentProfile, launcher: &str) -> Result<()> {
+    let mut config = profile.clone().execution_config();
+    let mut key = serde_json::to_string(&config)?;
+    if exact_version(db, &key)?.as_deref() == Some(launcher) {
+        return Ok(());
+    }
+    if db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM versions WHERE agent_id=?1 AND revision=?2)",
+        params![config.id, config.revision],
+        |r| r.get::<_, bool>(0),
+    )? {
+        let digest = Sha256::digest(serde_json::to_vec(&(&key, launcher))?);
+        config.revision = format!("{}@{digest:x}", config.revision);
+        profile.revision.clone_from(&config.revision);
+        key = serde_json::to_string(&config)?;
+    }
+    save(db, &config, &key, launcher)
 }
 
 fn exact_version(db: &Connection, profile: &str) -> Result<Option<String>> {
@@ -216,6 +240,49 @@ fn save(db: &Connection, profile: &AgentProfile, key: &str, launcher: &str) -> R
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn filtered_heartbeats_reuse_the_published_launcher_without_probing() -> Result<()> {
+        let root = std::env::temp_dir().join(protocol::new_id());
+        std::fs::create_dir(&root)?;
+        let path = root.join("runner.json");
+        std::fs::write(
+            &path,
+            json!({
+                "host_id":"host", "runner_id":"runner", "slot_limit":1, "repos":[],
+                "agents":[{"id":"leaf", "category":"implementation", "revision":"one",
+                           "model":"shared", "capabilities":["future_capability"]}]
+            })
+            .to_string(),
+        )?;
+        let probes = root.join("probes");
+        let launcher = AppServer {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"echo probe >> "$1""#.into(),
+                "fixture".into(),
+                probes.to_string_lossy().into_owned(),
+            ],
+            codex_home: Some(root.join("home")),
+        };
+        let config = crate::config::Config::load(
+            &path,
+            &root.join("runner.sqlite"),
+            launcher.clone(),
+            None,
+        )?;
+        assert_eq!(std::fs::read_to_string(&probes)?, "probe\n");
+        for _ in 0..2 {
+            let profile = config.registered_profile(0, &[])?;
+            let agent = &profile.agents[0];
+            assert!(agent.capabilities.is_empty());
+            assert_eq!(config.versions().launcher(agent)?, Some(launcher.clone()));
+        }
+        assert_eq!(std::fs::read_to_string(&probes)?, "probe\n");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn replacements_can_claim_original_launchers_after_reconfiguration() -> Result<()> {
