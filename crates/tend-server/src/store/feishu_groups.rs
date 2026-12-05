@@ -15,6 +15,7 @@ pub(super) mod collaborative;
 pub(super) mod history;
 pub(crate) mod report_copies;
 pub(crate) mod review;
+pub(super) mod scheduled_runs;
 
 type RoomFence = Mutex<()>;
 type RoomFences = HashMap<(String, String), Weak<RoomFence>>;
@@ -405,6 +406,7 @@ pub(crate) enum OutgoingBody {
         text: String,
         link: String,
     },
+    ScheduledRun(String),
     Report(String),
     ReportCopy(i64),
 }
@@ -1095,6 +1097,8 @@ impl Store {
                 "SELECT o.seq,send_key,kind,source,CASE WHEN o.legacy_reply THEN reply_id END,d.run_id,o.single_content,CASE WHEN o.legacy_reply AND o.reply_thread GLOB 'omt_*' THEN o.reply_thread END FROM issue_group_outbox o
             LEFT JOIN issue_group_post_decisions d ON d.seq=o.seq
             WHERE binding=?1 AND (?2 IS NULL OR o.seq=?2) AND provider_id IS NULL AND skipped=0 AND NOT EXISTS(SELECT 1 FROM issue_group_notice_attempts n WHERE n.seq=o.seq AND n.first_attempt<=unixepoch()-3500) AND (retry_at IS NULL OR retry_at<=unixepoch())
+            AND NOT EXISTS(SELECT 1 FROM scheduled_group_reports report
+                WHERE report.seq=o.seq AND report.phase->>'state'='started')
             AND (d.seq IS NULL OR (SELECT observation->>'$.phase.state' FROM task_runs WHERE id=d.run_id)='stopped')
             AND (reply_thread IS NULL OR NOT EXISTS(SELECT 1 FROM issue_group_outbox earlier
                 WHERE earlier.binding=o.binding AND earlier.reply_thread=o.reply_thread AND earlier.provider_id IS NULL
@@ -1220,6 +1224,19 @@ impl Store {
                 body,
                 reply_id,
                 legacy_thread,
+            }));
+        }
+        if kind == "scheduled_run" {
+            let body = self
+                .scheduled_group_notice(&binding.id, &source)?
+                .map_or(OutgoingBody::Text(None), OutgoingBody::ScheduledRun);
+            return Ok(Some(Outgoing {
+                historical: false,
+                seq,
+                key,
+                reply_id,
+                legacy_thread,
+                body,
             }));
         }
         let text = match kind.as_str() {

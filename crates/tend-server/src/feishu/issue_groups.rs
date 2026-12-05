@@ -202,7 +202,6 @@ pub(super) fn spawn(
     thread::Builder::new()
         .name("feishu-issue-groups".into())
         .spawn(move || {
-            let mut navigation = HashMap::new();
             let mut observed = 0;
             let mut reconcile_at = Instant::now();
             loop {
@@ -214,7 +213,6 @@ pub(super) fn spawn(
                     &mut store,
                     &reader,
                     app.as_deref(),
-                    &mut navigation,
                     &origin,
                     &artifacts,
                     periodic,
@@ -254,7 +252,6 @@ fn fast_cycle(
     store: &mut Store,
     reader: &Reader,
     app: Option<&str>,
-    navigation: &mut HashMap<String, String>,
     origin: &str,
     artifacts: &Path,
     periodic: bool,
@@ -388,8 +385,7 @@ fn fast_cycle(
                 nav_text.as_deref().unwrap(),
                 &g,
                 chat,
-                app,
-                navigation,
+                profile_app,
             )
         } else {
             Ok(())
@@ -580,20 +576,22 @@ fn sync_navigation(
     g: &Binding,
     chat: &str,
     app: Option<&str>,
-    navigation: &mut HashMap<String, String>,
 ) -> Result<()> {
     if !store.group_live(&g.id)? {
         return Ok(());
     }
     let mut pinned = g.pinned;
-    // Only the original Feishu app can edit its navigation. Check the sender once
-    // per stored navigation on startup, and keep the old message in the receipt ledger.
+    // The periodic read also detects deletion after startup. It does not edit
+    // or pin a healthy, unchanged message. Keep old IDs in the receipt ledger.
     let replace = match (&g.nav_id, app) {
-        (Some(id), Some(app)) if navigation.get(&g.id) != Some(id) => {
-            !reader.owns_group_navigation(chat, id, app)?
-        }
+        (Some(id), Some(app)) => !reader
+            .bounded(Duration::from_secs(4))
+            .owns_group_navigation(chat, id, app)?,
         _ => false,
     };
+    if !replace && pinned && g.nav_id.is_some() && g.nav_text.as_deref() == Some(text) {
+        return Ok(());
+    }
     group_write(store, g, chat, || {
         let id = match g.nav_id.as_ref() {
             Some(id) if !replace && g.nav_text.as_deref() == Some(text) => id.clone(),
@@ -609,9 +607,6 @@ fn sync_navigation(
                 id
             }
         };
-        if app.is_some() && navigation.get(&g.id) != Some(&id) {
-            navigation.insert(g.id.clone(), id.clone());
-        }
         if !pinned {
             reader.group_pin(&id, chat)?;
             store.group_nav_pinned(&g.id)?;
@@ -721,7 +716,10 @@ fn send_outgoing(
         }
         OutgoingBody::ReportCopy(report) => return store.group_report_copy(out.seq, *report),
         OutgoingBody::Report(source) => {
-            let (summary, files, inline) = store.group_report(source)?;
+            let (mut summary, files, inline) = store.group_report(source)?;
+            if let Some(status) = store.scheduled_report_status(out.seq)? {
+                summary = format!("{status}\n\n{summary}");
+            }
             let mut issue_link = format!("{origin}/issues/{}", g.number);
             if inline {
                 issue_link.push_str(&format!("#message-{source}"));
@@ -878,6 +876,11 @@ fn send_outgoing(
             }
             store.prepare_group_single(out.seq, &content)?;
             return send_single(store, reader, g, chat, &out, true, &content);
+        }
+        OutgoingBody::ScheduledRun(text) => {
+            let link = format!("{origin}/issues/{}", g.number);
+            let content = post::post("定时运行结果", &[post::literal(text), post::link(&link)]);
+            return send_parts(store, reader, origin, g, chat, &out, vec![content]);
         }
         OutgoingBody::Text(text) => text,
     };

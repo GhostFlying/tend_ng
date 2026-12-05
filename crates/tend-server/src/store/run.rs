@@ -214,6 +214,7 @@ pub(super) fn apply_receipt(
         }
     } else {
         super::native_replies::record(db, effective)?;
+        super::feishu_groups::scheduled_runs::enqueue(db, &observation.run_id)?;
     }
     db.execute(
         "INSERT INTO runner_run_events (id, runner_id, observation) VALUES (?1, ?2, ?3)",

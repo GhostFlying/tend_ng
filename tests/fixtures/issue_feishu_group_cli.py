@@ -229,6 +229,9 @@ elif path.endswith("/members") and method == "POST":
         data = {}
 elif path.endswith("/put_top_notice"):
     assert any(path.startswith(f"/open-apis/im/v1/chats/{chat}/") for chat in chats) and identity == "bot" and method == "POST"
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS navigation_pins(message_id TEXT NOT NULL)")
+        db.execute("INSERT INTO navigation_pins VALUES(?)", (body["chat_top_notice"][0]["message_id"],))
     data = {}
 elif method == "POST" and path.endswith("/messages/search"):
     assert identity == "user"
@@ -297,6 +300,10 @@ elif method == "PUT" and path.startswith("/open-apis/im/v1/messages/om_"):
     mid = path.split("/")[-1]
     content = json.loads(body["content"])
     text = render_post(content) if body["msg_type"] == "post" else content["text"]
+    denied = root / "deny-navigation-edit"
+    if denied.exists() and mid == denied.read_text():
+        print(json.dumps({"identity":identity,"ok":False,"error":{"code":230075}}), file=sys.stderr)
+        sys.exit(1)
     marker = root / "delete-progress-before-final"
     if realtime and body["msg_type"] == "post" and "RT FINAL" in text and marker.exists():
         marker.unlink()
@@ -498,7 +505,7 @@ elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1
     if path.endswith("mget"):
         assert params["card_msg_content_type"] == "raw_card_content"
         ids = params["message_ids"]
-        rows = [db.execute("SELECT * FROM messages WHERE id=?", (i,)).fetchone() for i in ids]
+        rows = [row for i in ids if (row := db.execute("SELECT * FROM messages WHERE id=?", (i,)).fetchone()) is not None]
     else:
         chat = params["container_id"]
         assert chat in chats and params["container_id_type"] == "chat" and params["with_sender_name"]

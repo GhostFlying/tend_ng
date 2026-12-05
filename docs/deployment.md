@@ -426,6 +426,8 @@ Server schema 117 随启动事务自动为 Issue 动态创建并补齐当前可�
 
 Server schema 119 随启动迁移。既有 Codebase MR 群回到静默状态，保留已交付的原文和回执。阻止其旧未消费输入继续派发，仅由这些输入造成的未开始接续仍按原任务发停止命令。较旧 Runner 已收到的输入与 Steer ID 不删除，已经发生的 Run 启动或 Steer 回执仍可重放。已激活的手动或提及绑定保留出站队列。旧版已准备的单条或分段发送保留原请求键与父消息，并沿 v117 的定位方式查证重试。未保存话题时查询原父消息当前的归属，无法恢复未记录的历史首发选项，查证失败则稍后重试。飞书和 Telegram Issue Topic 中未确认的旧静默标记不再发送，原文和已确认回执不删。新飞书出站走群主线。部署者须在每个要继续工作的评审群重新结构化 @Tend。无需新增权限。用上面的只读 SQLite 命令核对版本 `119`，再用 `tend issue feishu-group <issue>` 查激活状态。
 
+Server schema 121 随启动迁移，既有排程及已记录发生点的飞书 Run 停妥通知默认关闭。升级不修改排程规则、游标、权限或 Runner 配置。需要同步某条排程时，由部署者在主 Chat 明确开启。使用 `tend issue schedules <issue>` 只读核对 `group_notify`，使用 `tend issue feishu-group <issue>` 查看原专属群绑定。用上述只读 SQLite 命令核对版本 `121`。旧 Server 不应直接打开升级后的库。
+
 ### Runner 常规同机接替
 
 1. 先确认 Server 支持共享接替预算和退役确认，`tend runner list` 可见前驱在线、`execution_slot_limit` 和 `host_data_policy: 1`。首次接替要求前驱配置里的 `slot_limit` 大于 0，且注册记录里的 `successor` 为 `null`；已有接替则按原 journal 恢复。解出目标 main-build，保留完整 `bin/` 与 40 位提交 `REVISION`，不覆盖前驱二进制。必须在前驱所在 Linux 主机、相同服务用户和 PID 命名空间运行，保持前驱运行。

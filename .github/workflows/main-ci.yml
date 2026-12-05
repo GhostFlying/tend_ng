@@ -111,6 +111,8 @@ jobs:
         run: python3 -B tests/e2e/feishu_board_router.py target/release/tend-server target/release/tend
       - name: Check dedicated Issue group identity and navigation handover
         run: python3 -B tests/e2e/issue_feishu_groups.py target/release/tend-server target/release/tend target/release/tend-runner
+      - name: Check stable Feishu navigation and opted-in scheduled Run results
+        run: python3 -B tests/e2e/issue_group_scheduled_runs.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check real-time Feishu Issue groups and one-click creation
         run: |
           python3 -B tests/e2e/feishu_realtime_groups.py target/release/tend-server target/release/tend target/release/tend-runner

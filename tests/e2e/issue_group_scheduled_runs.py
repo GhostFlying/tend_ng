@@ -1,0 +1,175 @@
+"""Check scheduled Runs and navigation using real Tend binaries and only a synthetic Feishu group."""
+import argparse
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+
+from chat import server, wait_for
+from fixture_sql import sql
+from issue_feishu_groups import fixture_process_lifetime, setup_provider
+from issue_title import Fixture, TESTS
+import issue_group_schedule_app_server as sample
+
+PULL = "https://github.com/example/fixture/pull/348"
+ORIGIN = "https://tend.example"
+
+
+def exercise(args, root, fds):
+    f = Fixture(args, root, TESTS / "fixtures/issue_group_schedule_app_server.py")
+    f.env, provider, config = setup_provider(root, f.address)
+    f.env["PYTHONDONTWRITEBYTECODE"] = "1"
+    (root / "realtime-group-mode").touch()
+
+    @contextmanager
+    def start():
+        with server(args.server, root, f.env, listen=f.address, web_origin=ORIGIN, router_name="Tend",
+                    router_fixture=f.app_fixture, feishu_config=config, github_cli="/bin/false",
+                    codebase_cli="/bin/false", pass_fds=fds):
+            yield
+
+    def nav():
+        [(mid, content, pinned)] = f.sql(
+            "SELECT nav_id,nav_text,pinned FROM issue_group_bindings WHERE id=?", binding)
+        return mid, content, pinned
+
+    def nav_writes():
+        return (
+            sql(provider, "SELECT message_id FROM navigation_pins ORDER BY rowid"),
+            sql(provider, "SELECT path FROM calls WHERE method='PUT' AND path LIKE '%/messages/om_%' ORDER BY rowid"),
+            sql(provider, "SELECT key,text FROM attempts WHERE text LIKE 'Tend #1 · %' ORDER BY rowid"),
+        )
+
+    def room_posts():
+        return sql(provider, """SELECT m.id,m.parent,m.text FROM messages m JOIN posts p ON p.id=m.id
+                   WHERE chat='oc_group2' ORDER BY m.rowid""")
+
+    def legacy(mid, content, *, seed_eight=False):
+        # Model the historical ledger without needing to replay production side effects.
+        with sqlite3.connect(provider) as db:
+            if seed_eight:
+                for n in range(2, 10):
+                    db.execute("INSERT INTO messages VALUES(?,?,'app','cli_group','Tend',?,NULL,'oc_group2')",
+                               (f"om_old_{n}", int(time.time() * 1000), content))
+            else:
+                db.execute("UPDATE messages SET text=? WHERE id=?", (content, mid))
+        with sqlite3.connect(root / "server.sqlite") as db:
+            if seed_eight:
+                db.executemany("INSERT INTO issue_group_navigation VALUES(?,?)",
+                               ((binding, f"om_old_{n}") for n in range(2, 10)))
+            db.execute("UPDATE issue_group_bindings SET nav_id=?,nav_text=?,pinned=1 WHERE id=?",
+                       (mid, content, binding))
+
+    stable = f"Tend #1 · {sample.TITLE}\n{ORIGIN}/issues/1\n{PULL}"
+    old = f"Tend #1 · {sample.TITLE}\n{ORIGIN}/issues/1\n进行中\n{PULL}"
+    with start(), f.run():
+        f.owners_ready()
+        f.settled_router(f.send(sample.TITLE))
+        issue = f.read("scheduled-issue.json")
+        flags = {s["id"]:s["group_notify"] for s in f.cli("issue", "schedules", issue)}
+        assert flags == {sample.BRIEF: True, sample.QUIET: False}, flags
+        f.cli("pr", "link", issue, PULL, "fixture-pr")
+        binding = f.cli("issue", "feishu-group", issue, "create", "fixture-room")["binding_id"]
+        first, _, _ = wait_for(nav, lambda row: row[1:] == (stable, 1), timeout=30)
+        assert tuple(map(len, nav_writes())) == (1, 0, 1), nav_writes()
+        wait_for(lambda: f.sql("""SELECT 1 FROM issue_group_outbox WHERE binding=?
+                                  AND NOT skipped AND provider_id IS NULL""", binding), lambda rows: not rows)
+
+    legacy("om_old_9", old, seed_eight=True)
+    assert f.sql("SELECT count(*) FROM issue_group_navigation WHERE binding=?", binding) == [(9,)]
+    (root / "deny-navigation-edit").write_text("om_old_9")
+    with start(), f.run():
+        f.owners_ready()
+        current, _, _ = wait_for(nav, lambda row: row[1:] == (stable, 1), timeout=30)
+        assert current not in (first, "om_old_9")
+        writes = nav_writes()
+        assert tuple(map(len, writes)) == (2, 1, 2), writes
+        assert writes[0][-1] == (current,) and writes[1][-1][0].endswith("/om_old_9"), writes
+        before = room_posts()
+
+        def round_(case, expected, *, lose=False):
+            prior = room_posts()
+            f.settled_router(f.send("Run " + case))
+            task = f.read(f"{case}-assignment.json")["task_id"]
+            if case in ("report", "failed-report"):
+                report = f.read(f"{case}-report.json")
+                wait_for(lambda: f.sql("SELECT provider_id FROM issue_group_outbox WHERE source=?", report),
+                         lambda rows: rows == [(None,)])
+            else:
+                report = None
+            [(run,)] = wait_for(lambda: f.sql("SELECT id FROM task_runs WHERE task_id=?", task), bool)
+            wait_for(lambda: f.sql("SELECT 1 FROM issue_run_commentary WHERE run_id=?", run), bool)
+            assert room_posts() == prior, "opted-in Runs do not publish start bubbles or reports before stop"
+            if lose:
+                (root / "lose-report-receipt").write_text("定时运行结果")
+            f.gate("finish-" + case)
+            expected_outcome = "failed" if case in ("failure", "failed-report") else "completed"
+            wait_for(lambda: f.sql("SELECT observation->>'$.phase.outcome' FROM task_runs WHERE id=?", run),
+                     lambda rows: rows == [(expected_outcome,)])
+            done = wait_for(lambda: f.sql("""SELECT skipped,provider_id FROM issue_group_outbox
+                WHERE kind='scheduled_run' AND source=?""", run),
+                lambda rows: rows and (rows[0][0] or rows[0][1]), timeout=30)
+            if report:
+                assert done == [(1, None)], done
+                wait_for(lambda: f.sql("SELECT provider_id FROM issue_group_outbox WHERE source=?", report),
+                         lambda rows: rows[0][0])
+            elif case == "native":
+                assert done == [(1, None)], done
+                wait_for(lambda: len(room_posts()), lambda n: n > len(prior))
+            else:
+                assert done[0][1] is not None and not done[0][0], done
+            f.reconcile(task)
+            after = room_posts()
+            assert after[:len(prior)] == prior and len(after) == len(prior) + 1, after[len(prior):]
+            mid, parent, text = after[-1]
+            assert parent is None and expected in text, after[-1]
+            if lose:
+                assert len(sql(provider, "SELECT text FROM attempts WHERE key=?", mid.removeprefix("om_"))) == 2
+            assert not f.sql("SELECT 1 FROM issue_group_progress WHERE run_id=?", run)
+            assert nav() == (current, stable, 1) and nav_writes() == writes
+            return run
+
+        first_run = round_("silent", "本轮 Run 已结束", lose=True)
+        failed_run = round_("failure", "本轮 Run 执行失败")
+        round_("report", "Business report · report")
+        three = room_posts()[len(before):]
+        assert len(three) == 3 and first_run in three[0][2] and failed_run in three[1][2], three
+        print("PASS nine old IDs, one conversion, three independent Runs, failed outcome, result reuse, and lost/replayed receipts")
+        round_("failed-report", "本轮 Run 执行失败")
+        assert "Business report · failed-report" in room_posts()[-1][2]
+        round_("native", "Native scheduled result.")
+        # An opt-out still uses the pre-existing native-progress rules. The
+        # terminal fallback itself must never be queued for that schedule.
+        f.settled_router(f.send("Run quiet"))
+        quiet = f.read("quiet-assignment.json")["task_id"]
+        f.gate("finish-quiet")
+        wait_for(lambda: f.sql("SELECT status FROM tasks WHERE id=?", quiet), lambda rows: rows == [("completed",)])
+        assert not f.sql("""SELECT 1 FROM issue_group_outbox o JOIN task_runs r ON r.id=o.source
+                            WHERE o.kind='scheduled_run' AND r.task_id=?""", quiet)
+
+    # Existing cards that are editable keep both their ID and their pin.
+    legacy(current, old)
+    with start():
+        wait_for(nav, lambda row: row == (current, stable, 1), timeout=30)
+        updated = nav_writes()
+        assert updated[0] == writes[0] and updated[2] == writes[2] and len(updated[1]) == len(writes[1]) + 1
+        # Delete after this process already checked ownership. Recovery must
+        # work through live periodic reconciliation, not only startup.
+        with sqlite3.connect(provider) as db:
+            db.execute("DELETE FROM messages WHERE id=?", (current,))
+        found, _, _ = wait_for(nav, lambda row: row[0] != current and row[1:] == (stable, 1), timeout=45)
+        recovered = nav_writes()
+        assert recovered[0] == updated[0] + [(found,)]
+        assert recovered[1] == updated[1] and len(recovered[2]) == len(updated[2]) + 1
+    print("PASS native and failed report reuse, opt-out, healthy in-place edit, and genuinely deleted navigation recovery")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arg in ("server", "cli", "runner"):
+        parser.add_argument(arg, type=lambda path: Path(path).resolve())
+    with tempfile.TemporaryDirectory(prefix="tend-schedule-group-") as directory:
+        with fixture_process_lifetime() as pass_fds:
+            exercise(parser.parse_args(), Path(directory), pass_fds)

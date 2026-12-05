@@ -627,7 +627,9 @@ impl Store {
     pub(crate) fn has_fast_group_work(&self, binding: &str) -> Result<bool> {
         if self.db.prepare_cached(
             "SELECT 1 FROM issue_group_outbox o WHERE binding=? AND provider_id IS NULL AND NOT skipped
-             AND (retry_at IS NULL OR retry_at<=unixepoch()) LIMIT 1"
+             AND (retry_at IS NULL OR retry_at<=unixepoch())
+             AND NOT EXISTS(SELECT 1 FROM scheduled_group_reports report
+                 WHERE report.seq=o.seq AND report.phase->>'state'='started') LIMIT 1"
         )?.exists([binding])? {
             return Ok(true);
         }
@@ -645,6 +647,7 @@ impl Store {
              JOIN task_runs r ON r.id=p.run_id
              WHERE p.binding=? AND NOT p.finished AND NOT p.fenced AND p.provider_id IS NULL
                AND p.attempt_thread IS NOT NULL AND r.observation->>'$.phase.state'='started'
+               AND NOT EXISTS(SELECT 1 FROM schedule_occurrences s WHERE s.task_id=r.task_id AND s.group_notify)
                AND {ordinary}
                AND p.first_attempt>unixepoch()-3500 ORDER BY p.first_attempt LIMIT 1"),
             [binding], |r| Ok(Progress {
@@ -667,6 +670,7 @@ impl Store {
              LEFT JOIN issue_group_progress p ON p.binding=b.id AND p.run_id=r.id
              WHERE b.id=? AND b.state='active' AND b.review_url IS NULL AND b.creation_key IS NOT NULL
              AND r.observation->>'$.phase.state'='started'
+             AND NOT EXISTS(SELECT 1 FROM schedule_occurrences s WHERE s.task_id=r.task_id AND s.group_notify)
              AND {ordinary}
              AND (p.run_id IS NULL OR (NOT p.finished AND NOT p.fenced AND p.provider_id IS NOT NULL
                   AND (c.seq,c.item_id) IS NOT (p.rendered_seq,p.rendered_item)))

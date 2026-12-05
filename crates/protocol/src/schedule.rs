@@ -24,11 +24,17 @@ pub enum ScheduleChange {
         timezone: String,
         rule: String,
         notify: ScheduleNotify,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        group_notify: bool,
     },
     Reschedule {
         schedule_id: String,
         timezone: String,
         rule: String,
+    },
+    SetGroupNotify {
+        schedule_id: String,
+        group_notify: bool,
     },
     Pause {
         schedule_id: String,
@@ -51,10 +57,22 @@ pub enum ScheduleNotify {
 }
 
 impl ScheduleChange {
+    pub fn changes_group_notifications(&self) -> bool {
+        matches!(
+            self,
+            Self::SetGroupNotify { .. }
+                | Self::Create {
+                    group_notify: true,
+                    ..
+                }
+        )
+    }
+
     pub fn id(&self) -> Option<&str> {
         match self {
             Self::Create { schedule_id, .. }
             | Self::Reschedule { schedule_id, .. }
+            | Self::SetGroupNotify { schedule_id, .. }
             | Self::Pause { schedule_id }
             | Self::Resume { schedule_id }
             | Self::RunNow { schedule_id } => Some(schedule_id),
@@ -70,9 +88,14 @@ pub fn schedule_tool(router: bool) -> Value {
         "objective":{"type":"string","description":"Required for create. Freeze the authorized work and its stopping point."},
         "timezone":{"type":"string","description":"Required for create and reschedule. IANA time zone."},
         "rule":{"type":"string","description":"Required for create and reschedule. Five-field cron, hourly, daily, weekdays, weekly, or a one-time RFC 3339 timestamp."},
-        "notify":{"type":"string","enum":["each","exceptions"],"description":"Required for create."}
+        "notify":{"type":"string","enum":["each","exceptions"],"description":"Required for create. Controls the existing Chat notification feed."}
     },"required":["action"],"additionalProperties":false});
     if router {
+        schema["properties"]["action"]["enum"]
+            .as_array_mut()
+            .expect("schedule action enum")
+            .push(json!("set_group_notify"));
+        schema["properties"]["group_notify"] = json!({"type":"boolean","description":"Opt in to terminal Run messages in the dedicated Feishu work group. Defaults to false at creation. Required for set_group_notify, which applies to future occurrences only."});
         schema["properties"]["issue_id"] =
             json!({"type":"string","description":"Existing Issue ID or displayed number."});
         schema["required"] = json!(["action", "issue_id"]);

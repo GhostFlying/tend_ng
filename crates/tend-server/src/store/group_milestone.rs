@@ -11,7 +11,6 @@ pub(crate) struct GroupStatus {
     pub title: String,
     pub closed: bool,
     prefix: &'static str,
-    summary: Option<&'static str>,
     pulls: Vec<(PullProvider, i64)>,
 }
 
@@ -21,15 +20,10 @@ impl GroupStatus {
     }
 
     pub fn navigation(&self, origin: &str) -> String {
-        let mut text = format!(
+        format!(
             "Tend #{} · {}\n{origin}/issues/{}",
             self.number, self.title, self.number
-        );
-        if let Some(summary) = self.summary {
-            text.push('\n');
-            text.push_str(summary);
-        }
-        text
+        )
     }
 }
 
@@ -172,7 +166,7 @@ fn format_pull_segment(pulls: &[(PullProvider, i64)], budget: usize) -> String {
 
 impl super::Store {
     pub(crate) fn group_milestone(&self, issue: &str) -> Result<GroupStatus> {
-        let (number, title, closed, prefix, summary, pulls) = self.db.query_row(
+        let (number, title, closed, prefix, pulls) = self.db.query_row(
             "WITH RECURSIVE tree(id) AS (
                 SELECT ?1 UNION ALL SELECT i.id FROM issues i JOIN tree ON tree.id=i.parent_issue_id
              ), linked AS (
@@ -186,28 +180,21 @@ impl super::Store {
                EXISTS(SELECT 1 FROM tree JOIN attentions a ON a.issue_id=tree.id
                   WHERE a.question_seq IS NOT NULL AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL),
                EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=i.id),
-               EXISTS(SELECT 1 FROM tree JOIN tasks t ON t.issue_id=tree.id WHERE t.status='running'),
-               EXISTS(SELECT 1 FROM tree JOIN tasks t ON t.issue_id=tree.id
-                  WHERE t.status IN ('awaiting_assignment','reserved','awaiting_receipt','accepted')),
-               EXISTS(SELECT 1 FROM tree JOIN tasks t ON t.issue_id=tree.id WHERE t.status='waiting'),
                (SELECT json_group_array(json_array(provider, number)
                     ORDER BY own_rowid IS NULL, coalesce(own_rowid, first_rowid)) FROM linked)
              FROM issues i JOIN issue_short_numbers n ON n.issue_id=i.id WHERE i.id=?1",
             params![issue],
             |r| {
                 let state: String = r.get(2)?;
-                let (prefix, summary) = match state.as_str() {
-                    "closed" => ("✓ ", Some("已完成")),
-                    "cancelled" => ("× ", Some("已取消")),
-                    _ if r.get(3)? => ("🔴 ", Some("待你决定")),
-                    _ if r.get(4)? => ("⏸ ", Some("已停放")),
-                    _ if r.get(5)? => ("", Some("进行中")),
-                    _ if r.get(6)? => ("", Some("待推进")),
-                    _ if r.get(7)? => ("", Some("等待中")),
-                    _ => ("", None),
+                let prefix = match state.as_str() {
+                    "closed" => "✓ ",
+                    "cancelled" => "× ",
+                    _ if r.get(3)? => "🔴 ",
+                    _ if r.get(4)? => "⏸ ",
+                    _ => "",
                 };
                 Ok((r.get(0)?, r.get(1)?, matches!(state.as_str(), "closed" | "cancelled"),
-                    prefix, summary, r.get::<_, String>(8)?))
+                    prefix, r.get::<_, String>(5)?))
             },
         )?;
         Ok(GroupStatus {
@@ -215,7 +202,6 @@ impl super::Store {
             title,
             closed,
             prefix,
-            summary,
             pulls: serde_json::from_str(&pulls)?,
         })
     }

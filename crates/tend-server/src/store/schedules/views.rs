@@ -23,7 +23,7 @@ pub(in crate::store) fn summaries(
 impl Store {
     pub fn schedules(&self, issue: Option<&str>) -> Result<Vec<Value>> {
         let sql="SELECT s.name,s.issue_id,i.title,n.number,s.objective,s.rule,s.timezone,s.creator,s.creator_ref,
-            s.state,s.next_ms,s.last_ms,s.notify,CASE WHEN o.state='admitted' THEN t.status ELSE o.state END,o.seq
+            s.state,s.next_ms,s.last_ms,s.notify,CASE WHEN o.state='admitted' THEN t.status ELSE o.state END,o.seq,s.group_notify
             FROM issue_schedules s JOIN issues i ON i.id=s.issue_id JOIN issue_short_numbers n ON n.issue_id=i.id
             LEFT JOIN schedule_occurrences o ON o.seq=(SELECT seq FROM schedule_occurrences
                 WHERE schedule=s.seq ORDER BY seq DESC LIMIT 1)
@@ -39,7 +39,7 @@ impl Store {
             "objective":r.get::<_,String>(4)?,"rule":r.get::<_,String>(5)?,"timezone":r.get::<_,String>(6)?,
             "creator":r.get::<_,String>(7)?,"creator_ref":r.get::<_,String>(8)?,"state":r.get::<_,String>(9)?,
             "next_ms":r.get::<_,Option<i64>>(10)?,"last_ms":r.get::<_,Option<i64>>(11)?,"notify":r.get::<_,String>(12)?,
-            "latest":r.get::<_,Option<String>>(13)?, "latest_seq":r.get::<_,Option<i64>>(14)?
+            "latest":r.get::<_,Option<String>>(13)?, "latest_seq":r.get::<_,Option<i64>>(14)?, "group_notify":r.get::<_,bool>(15)?
         })))?.collect::<rusqlite::Result<_>>()?)
     }
 

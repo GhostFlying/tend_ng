@@ -106,6 +106,7 @@ pub(super) fn owner(
 ) -> Result<()> {
     if let Some((current, Some(agent))) = work::accepted_owner(db, issue)?
         && current == assignment
+        && !change.changes_group_notifications()
     {
         manage(db, issue, &agent, assignment, operation, change, clock(db)?)?;
     } else {
@@ -119,8 +120,12 @@ pub(super) fn owner(
                 issue,
                 assignment,
                 serde_json::to_string(change)?,
-                json!({"error":"The source assignment is no longer the current Issue Owner"})
-                    .to_string()
+                json!({"error": if change.changes_group_notifications() {
+                    "Feishu schedule notifications require the deployer's direct main Chat request"
+                } else {
+                    "The source assignment is no longer the current Issue Owner"
+                }})
+                .to_string()
             ],
         )?;
     }
@@ -181,6 +186,7 @@ fn apply_change(
             timezone,
             rule,
             notify,
+            group_notify,
             ..
         } => {
             if objective.trim().is_empty() || objective.len() > 8192 {
@@ -190,9 +196,9 @@ fn apply_change(
                 Ok(t) => t,
                 Err(e) => return Ok(json!({"error":e.to_string()})),
             };
-            db.execute("INSERT INTO issue_schedules(issue_id,name,objective,timezone,rule,notify,creator,creator_ref,state,next_ms)
-                VALUES(?,?,?,?,?,?,?,?,'active',?) ON CONFLICT(issue_id,name) DO NOTHING",
-                params![issue,name,objective,timezone,rule,match notify {ScheduleNotify::Each=>"each",ScheduleNotify::Exceptions=>"exceptions"},actor,actor_ref,next])?
+            db.execute("INSERT INTO issue_schedules(issue_id,name,objective,timezone,rule,notify,creator,creator_ref,state,next_ms,group_notify)
+                VALUES(?,?,?,?,?,?,?,?,'active',?,?) ON CONFLICT(issue_id,name) DO NOTHING",
+                params![issue,name,objective,timezone,rule,match notify {ScheduleNotify::Each=>"each",ScheduleNotify::Exceptions=>"exceptions"},actor,actor_ref,next,group_notify])?
         }
         Reschedule { timezone, rule, .. } => {
             let next = match Calendar::parse(rule, timezone).and_then(|c| c.next(now)) {
@@ -202,6 +208,10 @@ fn apply_change(
             db.execute("UPDATE issue_schedules SET timezone=?3,rule=?4,state=CASE WHEN state='paused' THEN 'paused' ELSE 'active' END,
                 next_ms=CASE WHEN state!='paused' THEN ?5 END WHERE issue_id=?1 AND name=?2",params![issue,name,timezone,rule,next])?
         }
+        SetGroupNotify { group_notify, .. } => db.execute(
+            "UPDATE issue_schedules SET group_notify=?3 WHERE issue_id=?1 AND name=?2",
+            params![issue, name, group_notify],
+        )?,
         Pause { .. } | PauseAll {} => db.execute(
             "UPDATE issue_schedules SET state='paused',next_ms=NULL
             WHERE issue_id=?1 AND (?2 IS NULL OR name=?2) AND state='active'",

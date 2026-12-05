@@ -15,8 +15,8 @@ pub(super) fn occur(
             |r| r.get::<_, bool>(0),
         )?;
     let task = (!overlaps).then(protocol::new_id);
-    let inserted = db.execute("INSERT INTO schedule_occurrences(schedule,planned_ms,manual,task_id,objective,state,notify)
-        SELECT seq,?2,?3,?4,objective,?5,notify FROM issue_schedules WHERE seq=?1
+    let inserted = db.execute("INSERT INTO schedule_occurrences(schedule,planned_ms,manual,task_id,objective,state,notify,group_notify)
+        SELECT seq,?2,?3,?4,objective,?5,notify,group_notify FROM issue_schedules WHERE seq=?1
         ON CONFLICT(schedule,planned_ms) WHERE manual=0 DO NOTHING",
         params![schedule,planned,manual,task,if overlaps {"overlap"} else {"queued"}])?;
     if inserted != 0
