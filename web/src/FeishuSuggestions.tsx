@@ -38,6 +38,7 @@ import type {
   FeishuIgnoredChat,
   FeishuMessage,
 } from "./feishuApi";
+import { Notifications } from "./Notifications";
 import {
   navigate,
   trackPageVisit,
@@ -392,64 +393,69 @@ export function FeishuSuggestions({
         >
           <NavIcon name="left" /> 群列表
         </a>
-        <div className="fs-scan" id="scan-status" tabIndex={-1}>
-          {scan?.last_success_at && (
-            <span className="fs-scan-stamp">
-              上次扫描 {stamp(scan.last_success_at)}
-            </span>
-          )}
-          {scan && scan.phase !== "disabled" && (
-            <button
-              type="button"
-              className="fs-button"
-              disabled={busy}
-              onClick={() => void action(feishuSync, "已请求扫描。")}
-            >
-              <NavIcon name="scan" /> 扫描新消息
-            </button>
-          )}
-          <ActionsMenu label="更多扫描设置">
-            {(close) => (
-              <>
-                {scan && (
-                  <div className="fs-scan-copy">
-                    <ScanStatus scan={scan} />
-                  </div>
-                )}
-                <button
-                  onClick={() => {
-                    close();
-                    setRules(true);
-                  }}
-                >
-                  已忽略会话
-                </button>
-                {scan && scan.phase !== "disabled" && (
-                  <button
-                    onClick={() => {
-                      close();
-                      setNameSettings(true);
-                    }}
-                  >
-                    群名排除规则
-                  </button>
-                )}
-                {data?.member_threshold != null && (
-                  <button
-                    onClick={() => {
-                      close();
-                      setThreshold(String(data.member_threshold));
-                    }}
-                  >
-                    大群人数阈值
-                  </button>
-                )}
-                <button disabled={ending} onClick={onDisconnect}>
-                  断开连接
-                </button>
-              </>
+        <div className="fs-intro-actions">
+          <div className="fs-intro-notice">
+            <Notifications />
+          </div>
+          <div className="fs-scan" id="scan-status" tabIndex={-1}>
+            {scan?.last_success_at && (
+              <span className="fs-scan-stamp">
+                上次扫描 {stamp(scan.last_success_at)}
+              </span>
             )}
-          </ActionsMenu>
+            {scan && scan.phase !== "disabled" && (
+              <button
+                type="button"
+                className="fs-button"
+                disabled={busy}
+                onClick={() => void action(feishuSync, "已请求扫描。")}
+              >
+                <NavIcon name="scan" /> 扫描新消息
+              </button>
+            )}
+            <ActionsMenu label="更多扫描设置">
+              {(close) => (
+                <>
+                  {scan && (
+                    <div className="fs-scan-copy">
+                      <ScanStatus scan={scan} />
+                    </div>
+                  )}
+                  <button
+                    onClick={() => {
+                      close();
+                      setRules(true);
+                    }}
+                  >
+                    已忽略会话
+                  </button>
+                  {scan && scan.phase !== "disabled" && (
+                    <button
+                      onClick={() => {
+                        close();
+                        setNameSettings(true);
+                      }}
+                    >
+                      群名排除规则
+                    </button>
+                  )}
+                  {data?.member_threshold != null && (
+                    <button
+                      onClick={() => {
+                        close();
+                        setThreshold(String(data.member_threshold));
+                      }}
+                    >
+                      大群人数阈值
+                    </button>
+                  )}
+                  <button disabled={ending} onClick={onDisconnect}>
+                    断开连接
+                  </button>
+                </>
+              )}
+            </ActionsMenu>
+          </div>
         </div>
       </header>
       {scan?.gap && (
