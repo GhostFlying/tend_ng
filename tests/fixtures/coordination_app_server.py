@@ -185,6 +185,8 @@ if scenario in {"issue-chat", "codebase-comments"}:
 if scenario == "external-wait":
     if worker and (root / "wait-registration.json").exists():
         role = "external-resumed"
+        if (root / "association-fixture").exists():
+            role = "association-result" if (root / "association-diagnostic.json").exists() else "association-diagnostic"
     elif worker:
         role = "child"
 thread_id = f"fixture-{role}-thread"
@@ -439,6 +441,21 @@ elif role == "other-work":
         assert (root / "resumed-wait.json").exists() or (root / "cancelled-wait").exists()
         (root / "shared-ran").touch()
     tool("tend_close_issue", {"summary": "The requested guide is ready."}, "close-other", "close-other")
+elif role in {"association-diagnostic", "association-result"}:
+    saved = json.loads((root / "wait-registration.json").read_text())
+    hits = [entry for entry in work_context(items)["child_inputs"] if entry.get("watch_id") == saved["operation_id"]]
+    assert len(hits) == 1
+    hit = hits[0]
+    assert assignment["placement"]["assignment_id"] == saved["assignment_id"]
+    assert (hit["fact"]["url"], hit["fact"]["head_sha"], hit["fact"]["run_id"], hit["fact"]["run_attempt"]) == (
+        "https://github.com/example/guide/pull/82", "a" * 40, "51", 2)
+    if role == "association-diagnostic":
+        assert hit["error"] == hit["fact"]["state"] == "pr_association_unknown"
+        (root / "association-diagnostic.json").write_text(json.dumps(hit))
+    else:
+        assert hit.get("error") is None and hit["fact"]["state"] == "failure"
+        (root / "resumed-wait.json").write_text(json.dumps(hit))
+        tool("tend_close_issue", {"summary": "The requested guide is ready."}, "complete", "complete")
 elif role == "external-resumed":
     saved = json.loads((root / "wait-registration.json").read_text())
     if (root / "handoff-happened").exists():

@@ -24,7 +24,7 @@ impl Store {
         let Some(source) = tx
             .query_row(
                 "SELECT m.seq FROM chat_messages m WHERE m.id = ?1 AND m.operation_id IS NOT NULL
-                 AND NOT EXISTS(SELECT 1 FROM discussions d WHERE d.chat_id=m.chat_id)",
+                 AND (m.chat_id='main' OR EXISTS(SELECT 1 FROM archived_chats a WHERE a.chat_id=m.chat_id))",
                 [message],
                 |row| row.get::<_, i64>(0),
             )
@@ -138,16 +138,17 @@ fn register(
         "INSERT INTO external_routes(id, message_seq, url, condition, mode) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![id, source, condition.url, serde_json::to_string(condition)?, mode],
     )?;
-    let mut query = db.prepare(
+    let mut query = db.prepare(&format!(
         "SELECT f.id, f.fact FROM external_latest l JOIN external_facts f ON f.id = l.fact_id
          JOIN pulls p ON p.url = l.url
-         WHERE l.url = ?1 AND p.observation_error IS NULL AND f.error IS NULL
+         WHERE l.url = ?1 AND {} AND f.error IS NULL
            AND (?2 IS NOT NULL OR json_extract(f.fact, '$.head_sha') = json_extract(p.facts, '$.head_sha'))
-         ORDER BY f.rowid",
-    )?;
-    for row in query.query_map(params![condition.url, condition.head_sha], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })? {
+         ORDER BY f.rowid", external::REPLAYABLE
+    ))?;
+    for row in query.query_map(
+        params![condition.url, condition.head_sha, condition.run_attempt],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )? {
         let (fact_id, raw) = row?;
         if condition.matches(&serde_json::from_str(&raw)?) {
             queue(db, id, &fact_id, &condition.url, mode, source)?;

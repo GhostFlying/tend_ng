@@ -1,6 +1,6 @@
 # Agent 工具与本地受理
 
-GitHub PR CI 的 `tend_waitfor` 可省略 state，默认 `terminal`。例如重跑 run 123 的第 2 轮，登记 `{"event":"ci","url":"https://github.com/example/guide/pull/82","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","run_id":"123","run_attempt":2}`。使用双方已协商的 `github_attempts`。Server 读取指定轮次并核对 PR 与 head；请求时该轮已经完成也能收到。具名检查的 `run_id` 仍为 check-run ID。显式 `tend_subscribe` 保留 state 过滤，订阅 success 时仅收成功。开放 PR 确认冲突时，等待者可收到 `event=pull, state=conflicting`。缺失或未知保留未决，可预约单次复查。
+GitHub PR CI 的 `tend_waitfor` 可省略 state，默认 `terminal`。例如重跑 run 123 的第 2 轮，登记 `{"event":"ci","url":"https://github.com/example/guide/pull/82","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","run_id":"123","run_attempt":2}`。使用双方已协商的 `github_attempts`。Server 读取指定轮次并核对 PR 与 head；请求时该轮已经完成也能收到。具名检查的 `run_id` 仍为 check-run ID。显式 `tend_subscribe` 保留 state 过滤，订阅 success 时仅收成功。开放 PR 确认冲突时，等待者可收到 `event=pull, state=conflicting`。若已核对 run、attempt、head 但 GitHub 未提供关联 PR，原 Task 收到一次带身份的 `pr_association_unknown` 诊断。原等待保持 active，关联恢复后可接收真实终态。Owner 也可预约单次复查。已确认的精确终态在 PR 暂时不可读期间仍可供新订阅匹配。
 
 Owner 的 `tend_waitfor` / `tend_subscribe` 也支持已协商的 Codebase `cq`：提供规范 MR URL、`run_id`（正整数 CQ build ID）及 `state: "terminal"`，不填 `head_sha` 或 `check`。无需为同一构建后来失败的节点或最终结果再登记。程序仅陈述事实，是否调查、重试、修复或请用户介入由 Owner 按当前授权决定。可登记等待时停止本轮，不循环读终端。
 

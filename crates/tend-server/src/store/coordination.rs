@@ -466,7 +466,7 @@ pub fn apply(
             super::timer::discard_unread(db, &source_task)?;
             db.execute(
                 "UPDATE external_watches SET state='withdrawn' WHERE task_id=?1
-                 AND mode='wait' AND state='active' AND condition->>'event'='cq'",
+                 AND mode='wait' AND state='active' AND (condition->>'event'='cq' OR condition->>'run_attempt' IS NOT NULL)",
                 [&source_task],
             )?;
             let changed = db.execute(

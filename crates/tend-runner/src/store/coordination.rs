@@ -1328,7 +1328,7 @@ pub(super) const OPEN_EXTERNAL_WAIT: &str = "o.rowid > coalesce((
             AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i WHERE i.assignment_id = ?1
                 AND i.run_id IS NOT NULL AND i.payload->>'kind' IN ('external_fact','timer_due')
                 AND json_extract(i.payload, '$.watch_id') = o.id
-                AND coalesce(i.payload->'fact'->>'state','') != 'node_failure')";
+                AND coalesce(i.payload->'fact'->>'state','') NOT IN ('node_failure','pr_association_unknown'))";
 
 pub(super) fn waiting_for_external(db: &Connection, assignment: &str) -> Result<bool> {
     Ok(db.query_row(

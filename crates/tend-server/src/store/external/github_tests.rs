@@ -204,3 +204,103 @@ fn conflict_wakes_current_ci_wait_on_fresh_observation_without_any_check() -> Re
     assert_eq!(inputs, 2); // One input for each of the two separate registrations.
     Ok(())
 }
+
+#[test]
+fn confirmed_attempt_replays_for_new_subscription_during_pr_outage() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.pr("MERGEABLE", None)?;
+    f.watch("original", SHA, Some(2), WatchMode::Wait)?;
+    f.attempt(2, 2, 8, SHA, "success")?;
+    f.poll()?;
+    let fact_id: String = f.store.db.query_row(
+        "SELECT fact_id FROM external_deliveries WHERE watch_id='original'",
+        [],
+        |r| r.get(0),
+    )?;
+    f.store
+        .observe_pull(&(&f.pull).into(), Err("not_accessible"))?;
+    f.watch("required", SHA, Some(2), WatchMode::Required)?;
+    let route_condition = serde_json::from_value(json!({
+        "url":URL,"event":"ci","state":"success","head_sha":SHA,"run_id":"51","run_attempt":2
+    }))?;
+    f.store.db.execute(
+        "UPDATE chat_messages SET operation_id='source' WHERE id='source'",
+        [],
+    )?;
+    f.store
+        .require_external("explicit-route", "source", &route_condition)?;
+    let routed: String = f.store.db.query_row(
+        "SELECT fact_id FROM external_route_deliveries WHERE route_id='explicit-route'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(routed, fact_id);
+    f.store.db.execute_batch("INSERT INTO archived_chats VALUES ('archive');
+        INSERT INTO chat_messages(id,chat_id,text,operation_id) VALUES ('archived-source','archive','prior','op1'),
+        ('retired-source','retired-discussion','prior','op2')")?;
+    use crate::store::external_routing::Registration;
+    assert!(matches!(
+        f.store
+            .require_external("archived-route", "archived-source", &route_condition)?,
+        Registration::Saved(_)
+    ));
+    assert!(matches!(
+        f.store
+            .require_external("retired-route", "retired-source", &route_condition)?,
+        Registration::Missing
+    ));
+    f.watch("next-attempt", SHA, Some(3), WatchMode::Required)?;
+    f.reopen()?;
+    f.poll()?;
+    f.poll()?;
+    let ids = f
+        .store
+        .db
+        .prepare("SELECT fact_id FROM external_deliveries WHERE watch_id='required'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(ids, [fact_id]);
+    assert!(f.deliveries("next-attempt")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn missing_pr_association_is_one_diagnostic_until_verified_result() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.pr("MERGEABLE", None)?;
+    f.watch("owner-wait", SHA, Some(2), WatchMode::Wait)?;
+    f.watch("success-only", SHA, Some(2), WatchMode::Required)?;
+    let path = f.dir.0.join("attempt-2.json");
+    let mut response =
+        json!({"id":51,"run_attempt":2,"head_sha":SHA,"status":"completed","conclusion":"success"});
+    fs::write(&path, response.to_string())?;
+    f.poll()?;
+    f.reopen()?;
+    response["pull_requests"] = json!([]);
+    fs::write(&path, response.to_string())?;
+    f.poll()?;
+    let facts = f.deliveries("owner-wait")?;
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].state, "pr_association_unknown");
+    assert_eq!(
+        f.store
+            .external_watches("issue")?
+            .iter()
+            .find(|w| w["id"] == "owner-wait")
+            .unwrap()["state"],
+        "active"
+    );
+    assert!(f.deliveries("success-only")?.is_empty());
+    f.attempt(2, 2, 8, SHA, "success")?;
+    f.poll()?;
+    f.poll()?;
+    assert_eq!(f.deliveries("success-only")?.len(), 1);
+    assert_eq!(
+        f.deliveries("owner-wait")?
+            .iter()
+            .map(|f| f.state.as_str())
+            .collect::<Vec<_>>(),
+        ["pr_association_unknown", "success"]
+    );
+    Ok(())
+}
