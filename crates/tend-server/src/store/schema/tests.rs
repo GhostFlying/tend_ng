@@ -1064,7 +1064,7 @@ fn v120_tree_backfill_preserves_original_attention_recipient_and_router_handoff(
             ('local','leaf','task',1,'{}'),('up','leaf','task',1,'{}');
         INSERT INTO router_inputs(chat_id,message_seq,attention_id) VALUES('main',1,'up');")?;
     migrate(&mut db, MIGRATIONS)?;
-    assert_eq!(version(&db)?, 121);
+    assert_eq!(version(&db)?, SCHEMA_VERSION);
     let tree = db
         .prepare("SELECT root_issue_id, depth FROM issues ORDER BY rowid")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
@@ -1091,5 +1091,52 @@ fn v120_tree_backfill_preserves_original_attention_recipient_and_router_handoff(
         [],
         |r| r.get::<_, bool>(0)
     )?);
+    Ok(())
+}
+
+#[test]
+fn v121_scheduled_group_upgrade_preserves_existing_opt_out_and_tree() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut db, &MIGRATIONS[..(121 - BASELINE) as usize])?;
+    db.execute_batch("INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Work');
+        INSERT INTO issues(id,source_seq,title,objective,parent_issue_id) VALUES
+            ('root',1,'Root','',NULL),('child',1,'Child','','root');
+        INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+            VALUES('task','child','implementation','schedule_queued','[]','[]');
+        INSERT INTO issue_schedules(seq,issue_id,name,objective,timezone,rule,notify,creator,creator_ref,state)
+            VALUES(1,'child','daily','Original scope','UTC','daily','exceptions','router','original','paused');
+        INSERT INTO schedule_occurrences(schedule,planned_ms,manual,task_id,objective,state,notify)
+            VALUES(1,123,0,'task','Frozen scope','queued','each');")?;
+    assert_eq!(version(&db)?, 121);
+    migrate(&mut db, MIGRATIONS)?;
+    assert_eq!(version(&db)?, SCHEMA_VERSION);
+    let row = db.query_row(
+        "SELECT d.objective,d.notify,d.group_notify,s.task_id,s.objective,s.state,s.notify,s.group_notify,i.root_issue_id,i.depth
+         FROM issue_schedules d JOIN schedule_occurrences s ON s.schedule=d.seq
+         JOIN issues i ON i.id=d.issue_id",
+        [],
+        |r| {
+            Ok((
+                (r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?),
+                (r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, bool>(7)?),
+                (r.get::<_, String>(8)?, r.get::<_, u32>(9)?),
+            ))
+        },
+    )?;
+    assert_eq!(
+        row,
+        (
+            ("Original scope".into(), "exceptions".into(), false),
+            (
+                "task".into(),
+                "Frozen scope".into(),
+                "queued".into(),
+                "each".into(),
+                false
+            ),
+            ("root".into(), 1),
+        )
+    );
     Ok(())
 }

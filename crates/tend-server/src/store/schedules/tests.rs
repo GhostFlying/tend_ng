@@ -13,6 +13,7 @@ fn create(name: &str, rule: &str) -> ScheduleChange {
         timezone: "Asia/Shanghai".into(),
         rule: rule.into(),
         notify: ScheduleNotify::Exceptions,
+        group_notify: false,
     }
 }
 fn seed(store: &Store) -> Result<()> {
@@ -420,6 +421,69 @@ fn queued_task_becomes_ready_after_earlier_work_and_controls_settle() -> Result<
     assert_eq!(
         s.schedule_history("ci", "once", i64::MAX)?["items"][0]["result"],
         "awaiting_assignment"
+    );
+    Ok(())
+}
+
+#[test]
+fn feishu_preference_is_frozen_per_automatic_occurrence_and_independent_of_chat() -> Result<()> {
+    let mut store = Store::test_fixture(std::path::Path::new(":memory:"))?;
+    seed(&store)?;
+    let start = ms("2026-12-04T08:59:59+08:00");
+    let hour = 3_600_000;
+    manage(
+        &store.db,
+        "ci",
+        "router",
+        "source",
+        "create",
+        &create("digest", "hourly"),
+        start,
+    )?;
+    for (n, enabled) in [false, true, false].into_iter().enumerate() {
+        let due = start + 1_000 + n as i64 * hour;
+        if n != 0 {
+            manage(
+                &store.db,
+                "ci",
+                "router",
+                "source",
+                &format!("group-notify-{n}"),
+                &ScheduleChange::SetGroupNotify {
+                    schedule_id: "digest".into(),
+                    group_notify: enabled,
+                },
+                due - 1,
+            )?;
+        }
+        store.release_schedules_at(due)?;
+        store.release_schedules_at(due)?;
+        let history = store.schedule_history("ci", "digest", i64::MAX)?;
+        let items = history["items"].as_array().unwrap();
+        assert_eq!(items.len(), n + 1);
+        assert_eq!(items[0]["manual"], false);
+        assert_eq!(items[0]["planned_ms"], due);
+        store.db.execute(
+            "UPDATE tasks SET status='completed' WHERE id=?",
+            [items[0]["task_id"].as_str().unwrap()],
+        )?;
+    }
+    let mut stmt = store
+        .db
+        .prepare("SELECT group_notify,notify FROM schedule_occurrences ORDER BY seq")?;
+    let snapshots = stmt
+        .query_map([], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        snapshots,
+        [false, true, false].map(|enabled| (enabled, "exceptions".to_owned()))
+    );
+    assert!(
+        !store
+            .notifications("main", i64::MAX)?
+            .activities
+            .iter()
+            .any(|a| a.current == "completed")
     );
     Ok(())
 }
