@@ -236,7 +236,6 @@ function App() {
   return (
     <div
       className={connected ? "app connected" : "app"}
-      data-feishu={connected && feishu ? true : undefined}
       onClick={followPageLink}
     >
       {connected && (
@@ -271,7 +270,6 @@ function App() {
               <NavIcon name="chat" />
               <span>主对话</span>
             </a>
-            {feishu && feishuLink}
             <div className="board-nav-row">
               <a
                 href="/issues"
@@ -292,12 +290,7 @@ function App() {
               </button>
             </div>
 
-            {!feishu && feishuLink}
-            {feishu && (
-              <div className="fs-rail-notice">
-                <Notifications mobileIcon={<NavIcon name="bell" />} />
-              </div>
-            )}
+            {feishuLink}
             <a
               href="/maintenance-suggestions"
               aria-label="维护建议"
