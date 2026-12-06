@@ -1,4 +1,4 @@
-use super::{Accepted, Store, board, proposals};
+use super::{Accepted, Store, board, issue_links, proposals};
 use crate::main_channels::markdown::chunks;
 use crate::main_channels::{
     ALBUM_LIMIT, Incoming, IncomingKind, Outgoing, Part, Photo, operation_key, photo_compatible,
@@ -474,14 +474,16 @@ struct SavedPart {
 // Use the same public message and nested state as the Web main conversation.
 // Lifecycle events only invalidate this projection; their payloads are private.
 fn render_channel_message(
+    db: &Connection,
     message: &Message,
     origin: Option<&str>,
     mirror_header: Option<&str>,
-) -> Vec<SavedPart> {
+) -> Result<Vec<SavedPart>> {
     use protocol::AttentionState;
     let user = matches!(message.author, Author::User);
     let mut text = message.text.clone();
     let mut version = None;
+    let mut issue_reply = None;
     if let Some(status) = &message.attention {
         if let Some(proposal) = &status.proposal {
             let url = origin.map(|o| format!("{o}/issues/{}", proposal.issue_id));
@@ -535,10 +537,14 @@ fn render_channel_message(
             if let Some(reason) = status.withdrawal.as_ref().and_then(|w| w.reason.as_deref()) {
                 text.push_str(&format!("\n撤回原因\n{reason}"));
             }
-            if let Some(reply) = &status.issue_reply {
-                text.push_str(&format!("\n在 Issue 页答复\n{reply}"));
-            }
+            issue_reply = status.issue_reply.as_deref();
         }
+    }
+    if !user && let Some(origin) = origin {
+        text = issue_links::expand(db, issue_links::Scope::Chat(message), origin, text)?;
+    }
+    if let Some(reply) = issue_reply {
+        text.push_str(&format!("\n在 Issue 页答复\n{reply}"));
     }
     if user && mirror_header.is_none() {
         let sender = match message.channel_origin.as_deref() {
@@ -560,7 +566,12 @@ fn render_channel_message(
     if let Some(origin) = origin {
         for number in &message.issue_numbers {
             let link = format!("{origin}/issues/{number}");
-            if !text.contains(&link) {
+            if !text.match_indices(&link).any(|(at, _)| {
+                !text
+                    .as_bytes()
+                    .get(at + link.len())
+                    .is_some_and(u8::is_ascii_digit)
+            }) {
                 text.push_str(&format!("\n{link}"));
             }
         }
@@ -612,7 +623,7 @@ fn render_channel_message(
             None,
         ));
     }
-    parts
+    Ok(parts)
 }
 
 fn telegram_albums(parts: &[SavedPart], message: &Message) -> Vec<Range<usize>> {
@@ -716,8 +727,12 @@ impl Store {
             && let Some(m) = self.channel_message(&id)?
         {
             if kind == "message" {
-                parts =
-                    render_channel_message(&m, origin, self.telegram_mirror_header(&m, &platform)?);
+                parts = render_channel_message(
+                    &self.db,
+                    &m,
+                    origin,
+                    self.telegram_mirror_header(&m, &platform)?,
+                )?;
                 if platform == "telegram" {
                     albums = telegram_albums(&parts, &m);
                 }
@@ -732,6 +747,7 @@ impl Store {
                      LIMIT 1",params![binding,id],|r|Ok((r.get(0)?, r.get(1)?))).optional()?;
                 if let Some((target, native_quote)) = target
                     && let Some(mut anchor) = render_channel_message(
+                        &self.db,
                         &m,
                         origin,
                         if native_quote {
@@ -739,7 +755,7 @@ impl Store {
                         } else {
                             None
                         },
-                    )
+                    )?
                     .into_iter()
                     .next()
                     && let Content::Text(text) = anchor.content
@@ -825,8 +841,9 @@ impl Store {
                     [seq],|r|r.get(0)).optional()?;
                 if let Some(id) = id
                     && let Some(m) = self.channel_message(&id)?
-                    && let Some(current) =
-                        render_channel_message(&m, origin, None).into_iter().next()
+                    && let Some(current) = render_channel_message(&self.db, &m, origin, None)?
+                        .into_iter()
+                        .next()
                 {
                     saved = current;
                     self.db.execute(
@@ -1133,6 +1150,39 @@ impl Store {
 mod tests {
     use super::*;
     use crate::main_channels::ResolveDelivery;
+
+    #[test]
+    fn issue_links_in_main_chat_keep_user_text_and_fallback_links() -> Result<()> {
+        let store = Store::test_fixture(Path::new(":memory:"))?;
+        store.db.execute_batch("INSERT INTO chat_messages(seq,id,chat_id,text) VALUES
+            (1,'user','main','Open #1'),(2,'router','main','Follow #1'),(3,'other','main','See #10');
+            INSERT INTO router_inputs(chat_id,message_seq) VALUES('main',1);
+            INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Local','');
+            UPDATE sqlite_sequence SET seq=9 WHERE name='issue_short_numbers';
+            INSERT INTO issues(id,source_seq,title,objective) VALUES('ten',1,'Ten','');
+            INSERT INTO router_chat_feedback(message_seq,issue_id) VALUES(2,'issue'),(3,'issue');")?;
+        let origin = "https://tend.example";
+        let render = |id, origin| -> Result<String> {
+            let m = store.channel_message(id)?.unwrap();
+            let parts = render_channel_message(&store.db, &m, origin, None)?;
+            let Content::Text(body) = &parts[0].content else {
+                panic!("expected text")
+            };
+            Ok(body.clone())
+        };
+        assert_eq!(
+            render("router", Some(origin))?,
+            "Follow [#1 Local](https://tend.example/issues/1)"
+        );
+        assert_eq!(render("router", None)?, "Follow #1");
+        assert_eq!(
+            render("other", Some(origin))?,
+            "See [#10 Ten](https://tend.example/issues/10)\nhttps://tend.example/issues/1"
+        );
+        assert!(render("user", Some(origin))?.contains("Open #1\nhttps://tend.example/issues/1"));
+        assert_eq!(store.channel_message("router")?.unwrap().text, "Follow #1");
+        Ok(())
+    }
 
     #[test]
     fn claimed_album_restarts_as_one_unconfirmed_delivery() -> Result<()> {

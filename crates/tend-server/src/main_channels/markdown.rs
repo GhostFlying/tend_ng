@@ -3,7 +3,7 @@ use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEn
 use serde_json::{Value, json};
 
 const LIMIT: usize = 3500; // Reserve room for the per-channel approval instruction.
-pub(super) fn parse(text: &str) -> Parser<'_> {
+pub(crate) fn parse(text: &str) -> Parser<'_> {
     Parser::new_ext(
         text,
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,

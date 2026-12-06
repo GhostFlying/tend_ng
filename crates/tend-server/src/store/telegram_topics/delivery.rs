@@ -1,5 +1,6 @@
 use super::{Store, Topic, params};
 use crate::store::feishu_groups::review::ordinary_progress;
+use crate::store::issue_links::{self, Scope};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
@@ -82,13 +83,17 @@ impl Store {
             return Ok(false);
         };
         let mut attachments = Vec::new();
+        let render = |text| match origin.filter(|_| topic.dedicated) {
+            Some(origin) => issue_links::expand(&tx, Scope::Issue(&topic.issue), origin, text),
+            None => Ok(text),
+        };
         let (body, reply) = match kind.as_str() {
             "message_post" => {
-                let (text, run, parent, suppress): (String,Option<String>,Option<String>,bool)=tx.query_row(
+                let (text, run, parent, suppress, user): (String,Option<String>,Option<String>,bool,bool)=tx.query_row(
                     "SELECT text,run_id,reply_to,EXISTS(SELECT 1 FROM issue_native_replies n
-                     WHERE n.message_id=m.id AND (n.result_id IS NOT NULL OR n.explicit_message_id IS NOT NULL))
+                     WHERE n.message_id=m.id AND (n.result_id IS NOT NULL OR n.explicit_message_id IS NOT NULL)),kind IN ('user','relay')
                      FROM issue_messages m WHERE id=?", [&source],
-                    |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+                    |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
                 )?;
                 let target = if let Some(parent) = parent {
                     tx.query_row(
@@ -112,10 +117,14 @@ impl Store {
                 } else {
                     target
                 };
-                (
-                    (!suppress && text.trim() != "<silent/>").then_some(text),
-                    target,
-                )
+                let body = if suppress || text.trim() == "<silent/>" {
+                    None
+                } else if user {
+                    Some(text)
+                } else {
+                    Some(render(text)?)
+                };
+                (body, target)
             }
             "report_parts" => {
                 let text: String = tx.query_row(
@@ -142,7 +151,7 @@ impl Store {
                     .map(|run| run_target(&tx, topic, run))
                     .transpose()?
                     .flatten();
-                (Some(format!("交付报告\n{text}")), reply)
+                (Some(format!("交付报告\n{}", render(text)?)), reply)
             }
             "attention" | "proposal_revision" => {
                 let question: String=tx.query_row(
@@ -151,6 +160,7 @@ impl Store {
                      WHERE a.id=CASE WHEN ?3='attention' THEN ?1 ELSE
                        (SELECT attention_id FROM proposal_versions WHERE operation_id=?1) END",
                     params![source,version,kind],|r|r.get(0))?;
+                let question = render(question)?;
                 let text = match version {
                     Some(v) => format!("待你决定 · 方案 v{v}\n{question}\n请在 Tend 审阅此版本。"),
                     None => format!("待你决定\n{question}\n请引用本消息作答。"),

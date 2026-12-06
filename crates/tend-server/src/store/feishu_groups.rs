@@ -362,6 +362,19 @@ impl Binding {
     pub(crate) fn dedicated(&self) -> bool {
         self.creation_key.is_some() && self.review_url.is_none() && self.external_since_ms.is_none()
     }
+
+    fn render_body(&self, db: &Connection, origin: &str, text: String) -> Result<String> {
+        if self.dedicated() {
+            super::issue_links::expand(
+                db,
+                super::issue_links::Scope::Issue(&self.issue),
+                origin,
+                text,
+            )
+        } else {
+            Ok(text)
+        }
+    }
 }
 
 pub(crate) struct Incoming<'a> {
@@ -1198,11 +1211,11 @@ impl Store {
         if matches!(kind.as_str(), "message" | "message_post") {
             let message = self.db.query_row("SELECT coalesce(dispatcher_name,author),CASE WHEN EXISTS(
                 SELECT 1 FROM attentions a WHERE a.withdrawal_operation_id=issue_messages.id)
-                THEN '已撤回待决定问题：' || text ELSE text END FROM issue_messages WHERE id=? AND NOT EXISTS(
+                THEN '已撤回待决定问题：' || text ELSE text END, kind IN ('user','relay') FROM issue_messages WHERE id=? AND NOT EXISTS(
                 SELECT 1 FROM issue_native_replies f WHERE f.message_id=issue_messages.id AND (f.explicit_message_id IS NOT NULL OR f.result_id IS NOT NULL))",
-                [&source],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+                [&source],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?))).optional()?;
             let body = match message {
-                Some((author, text)) => {
+                Some((author, text, user)) => {
                     let author = if author == "user" {
                         "Issue 留言".to_owned()
                     } else {
@@ -1210,6 +1223,11 @@ impl Store {
                     };
                     let link = format!("{link}#message-{source}");
                     if kind == "message_post" {
+                        let text = if user {
+                            text
+                        } else {
+                            binding.render_body(&self.db, origin, text)?
+                        };
                         OutgoingBody::Message { author, text, link }
                     } else {
                         OutgoingBody::Text(Some(format!("{author}\n{text}\n{link}")))
@@ -1330,7 +1348,12 @@ impl Store {
         self.db.execute("UPDATE issue_group_outbox SET retry_at=unixepoch()+10 WHERE seq=? AND provider_id IS NULL",[seq])?;
         Ok(())
     }
-    pub fn group_report(&self, source: &str) -> Result<(String, Vec<Artifact>, bool)> {
+    pub fn group_report(
+        &self,
+        source: &str,
+        binding: &Binding,
+        origin: &str,
+    ) -> Result<(String, Vec<Artifact>, bool)> {
         let (summary, inline) = self.db.query_row(
             "SELECT summary, EXISTS(SELECT 1 FROM investigation_conclusions WHERE message_id=?1) FROM issue_reports WHERE id=?1",
             [source],
@@ -1343,7 +1366,11 @@ impl Store {
         let files = stmt
             .query_map([source], super::artifacts::artifact)?
             .collect::<rusqlite::Result<_>>()?;
-        Ok((summary, files, inline))
+        Ok((
+            binding.render_body(&self.db, origin, summary)?,
+            files,
+            inline,
+        ))
     }
     pub(crate) fn prepare_group_single(&self, seq: i64, content: &str) -> Result<()> {
         self.db.execute(
