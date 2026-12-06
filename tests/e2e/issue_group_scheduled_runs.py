@@ -166,10 +166,54 @@ def exercise(args, root, fds):
     print("PASS native and failed report reuse, opt-out, healthy in-place edit, and genuinely deleted navigation recovery")
 
 
+def navigation_probe_isolation(args, root, fds):
+    root.mkdir()
+    f = Fixture(args, root, TESTS / "fixtures/issue_group_schedule_app_server.py")
+    f.env, provider, config = setup_provider(root, f.address)
+    f.env["PYTHONDONTWRITEBYTECODE"] = "1"
+    (root / "realtime-group-mode").touch()
+
+    def start():
+        return server(args.server, root, f.env, listen=f.address, web_origin=ORIGIN, router_name="Tend",
+                      router_fixture=f.app_fixture, feishu_config=config, github_cli="/bin/false",
+                      codebase_cli="/bin/false", pass_fds=fds)
+
+    def create(title):
+        issue = f.cli("issue", "create", title, "--backlog", "--feishu-group")["issue_id"]
+        [(mid, chat)] = wait_for(lambda: f.sql("""SELECT nav_id,chat_id FROM issue_group_bindings
+            WHERE issue_id=? AND pinned=1 AND synced_title LIKE ?""", issue, f"% {title} · Tend"), bool)
+        return issue, mid, chat
+
+    with start():
+        _, held_nav, held_chat = create("Slow navigation fixture")
+        other, _, other_chat = create("Responsive fixture")
+    gate = root / f"hold-navigation-read-{held_nav}"
+    reading = root / f"navigation-reading-{held_nav}"
+    gate.touch()
+    with start():
+        try:
+            started = float(wait_for(lambda: reading.read_text() if reading.exists() else "", bool))
+            f.cli("issue", "rename", other, "Responsive fixture renamed")
+            # This must reach the provider before the first room's 4s probe
+            # can time out, while the held provider call is still waiting.
+            wait_for(lambda: sql(provider, """SELECT 1 FROM title_history WHERE chat=? AND method='PUT'
+                AND name LIKE '% Responsive fixture renamed · Tend'""", other_chat), bool,
+                timeout=max(.05, started + 3.4 - time.monotonic()))
+            delay = time.monotonic() - started
+            assert delay < 3.4
+        finally:
+            gate.unlink()
+        assert sql(provider, """SELECT p.message_id FROM navigation_pins p JOIN messages m ON m.id=p.message_id
+            WHERE m.chat=?""", held_chat) == [(held_nav,)]
+    print(f"PASS another dedicated room renames after {delay:.2f}s while a healthy navigation probe is held")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("server", "cli", "runner"):
         parser.add_argument(arg, type=lambda path: Path(path).resolve())
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tend-schedule-group-") as directory:
         with fixture_process_lifetime() as pass_fds:
-            exercise(parser.parse_args(), Path(directory), pass_fds)
+            navigation_probe_isolation(args, Path(directory) / "probe", pass_fds)
+            exercise(args, Path(directory), pass_fds)
