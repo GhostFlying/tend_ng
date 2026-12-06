@@ -79,6 +79,68 @@ fn count(db: &Connection, sql: &str) -> Result<i64> {
 }
 
 #[test]
+fn issue_links_in_feishu_depend_on_binding_and_message_kind() -> Result<()> {
+    let (mut store, dedicated) = setup()?;
+    let bound = store.change_group("child", "bind", "bind", Some("oc_public"))?;
+    store.activate_group(bound["binding_id"].as_str().unwrap(), "oc_public")?;
+    let public = store
+        .active_groups()?
+        .into_iter()
+        .find(|b| b.issue == "child")
+        .unwrap();
+    let origin = "https://tend.example";
+    for (binding, expected) in [
+        (
+            &dedicated,
+            "See [#1 Group fixture](https://tend.example/issues/1)",
+        ),
+        (&public, "See #1"),
+    ] {
+        for (kind, author) in [
+            ("agent", "Owner"),
+            ("user", "Display name"),
+            ("relay", "Router"),
+        ] {
+            let id = format!("{}-{kind}", binding.id);
+            store.db.execute(
+                "INSERT INTO issue_messages(id,issue_id,kind,author,text) VALUES(?,?,?,?,'See #1')",
+                params![id, binding.issue, kind, author],
+            )?;
+            if !binding.dedicated() {
+                // External rooms receive only specifically routed deliveries.
+                store.db.execute("INSERT INTO issue_group_outbox(binding,kind,source) VALUES(?,'message_post',?)",
+                    params![binding.id,id])?;
+            }
+            let out = store.group_outgoing(binding, origin)?.unwrap();
+            assert_eq!(
+                text(&out),
+                if kind == "agent" { expected } else { "See #1" }
+            );
+            store.group_outcome(out.seq, Some(&id))?;
+        }
+        let report = format!("{}-report", binding.id);
+        store.db.execute(
+            "INSERT INTO runner_operations(id,runner_id,operation) VALUES(?,'runner','{}')",
+            [&report],
+        )?;
+        store.db.execute(
+            "INSERT INTO issue_reports(id,issue_id,summary) VALUES(?,?,'See #1')",
+            params![report, binding.issue],
+        )?;
+        assert_eq!(store.group_report(&report, binding, origin)?.0, expected);
+        assert_eq!(
+            store.db.query_row(
+                "SELECT summary FROM issue_reports WHERE id=?",
+                [&report],
+                |r| r.get::<_, String>(0)
+            )?,
+            "See #1"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn private_in_memory_stores_do_not_share_room_fences() -> Result<()> {
     let first = Store::test_fixture(Path::new(":memory:"))?;
     let second = Store::test_fixture(Path::new(":memory:"))?;

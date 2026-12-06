@@ -139,7 +139,8 @@ def exercise(root, binary, tg):
         eventually(lambda: bridge.telegram_text("The held turn finished."))
         assert not bridge.feishu_text("The held turn finished.")
     (root / "lark-offline").touch()
-    with server(binary, root, env, main_channels_config=bridge.file) as address:
+    origin = "https://tend.example"
+    with server(binary, root, env, main_channels_config=bridge.file, web_origin=origin) as address:
         api(address, path, {"operation_id": "web-online-while-lark-is-down", "text": "Another chat."})
         eventually(lambda: bridge.telegram_text("The other chat can continue."))
         (root / "lark-unavailable").unlink()
@@ -189,6 +190,22 @@ def exercise(root, binary, tg):
         assert feishu["msg_type"] == "post"
         feishu_body = json.loads(feishu["body"]["content"])["zh_cn"]["content"]
         assert feishu_body == [[{"tag": "md", "text": telegram_fields["rich_message"]["markdown"]}]]
+
+        for number, title in enumerate(["Plan [RFC]", "Another Issue"], start=1):
+            issue = api(address, "/api/v1/issues", {"operation_id": f"issue-{number}", "prompt": title,
+                                                    "title": title, "record_only": True})
+            assert issue["short_number"] == number
+        prompt = "Check delivery for #1."
+        source = json.loads((FIXTURES / "chat.json").read_text())[prompt]["answer"]
+        api(address, path, {"operation_id": "issue-links", "text": prompt}, client="web")
+        expected = rf"PR #2 delivered [#1 Plan \[RFC\]]({origin}/issues/1). See [#1]({origin}/issues/1) again; #2 is external."
+        _, fields = eventually(lambda: bridge.telegram_text("PR #2 delivered"))
+        post = eventually(lambda: bridge.feishu_text("PR #2 delivered"))
+        assert fields["rich_message"]["markdown"] == expected
+        assert json.loads(post["body"]["content"])["zh_cn"]["content"] == [[{"tag": "md", "text": expected}]]
+        assert bridge.telegram_text(prompt)[1]["text"].endswith(prompt)
+        reply = next(m for m in api(address, path)["messages"] if m["text"].startswith("PR #2 delivered"))
+        assert reply["text"] == source
 
 
 if __name__ == "__main__":

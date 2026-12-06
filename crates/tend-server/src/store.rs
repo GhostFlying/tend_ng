@@ -26,6 +26,7 @@ mod handoff;
 pub(crate) mod implementation_usage;
 mod issue_chat;
 mod issue_deliveries;
+mod issue_links;
 mod issue_receipts;
 mod issue_review_receipts;
 mod issue_title;

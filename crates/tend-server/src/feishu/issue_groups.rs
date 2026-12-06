@@ -784,7 +784,7 @@ fn send_outgoing(
         }
         OutgoingBody::ReportCopy(report) => return store.group_report_copy(out.seq, *report),
         OutgoingBody::Report(source) => {
-            let (mut summary, files, inline) = store.group_report(source)?;
+            let (mut summary, files, inline) = store.group_report(source, g, origin)?;
             if let Some(status) = store.scheduled_report_status(out.seq)? {
                 summary = format!("{status}\n\n{summary}");
             }
