@@ -10,7 +10,7 @@ use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
     path::Path,
-    sync::{Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -93,6 +93,11 @@ pub(super) fn load(
 const RECONCILE: Duration = Duration::from_secs(30);
 static WAKE: Wake = Wake::new();
 static HISTORY_WAKE: Wake = Wake::new();
+
+struct MissingNavigation {
+    chat: String,
+    id: String,
+}
 
 struct Wake {
     generation: Mutex<u64>,
@@ -199,23 +204,36 @@ pub(super) fn spawn(
                 WAKE.wait(&mut observed, timeout);
             }
         })?;
+    let probe_store = Store::open(db)?;
+    let probe_reader = reader.clone();
+    let probe_app = app.clone();
+    let missing_navigation = Arc::new(Mutex::new(HashMap::new()));
+    let recovery = Arc::clone(&missing_navigation);
+    thread::Builder::new()
+        .name("feishu-group-navigation-probe".into())
+        .spawn(move || {
+            loop {
+                if let Err(error) =
+                    probe_navigation(&probe_store, &probe_reader, probe_app.as_deref(), &recovery)
+                {
+                    eprintln!("Feishu Issue group navigation probe: {error}");
+                }
+                thread::sleep(RECONCILE);
+            }
+        })?;
     thread::Builder::new()
         .name("feishu-issue-groups".into())
         .spawn(move || {
             let mut observed = 0;
-            let mut reconcile_at = Instant::now();
             loop {
-                let periodic = Instant::now() >= reconcile_at;
-                if periodic {
-                    reconcile_at = Instant::now() + RECONCILE;
-                }
+                let missing = std::mem::take(&mut *missing_navigation.lock().unwrap());
                 let timeout = match fast_cycle(
                     &mut store,
                     &reader,
                     app.as_deref(),
                     &origin,
                     &artifacts,
-                    periodic,
+                    &missing,
                 ) {
                     Ok(timeout) => timeout,
                     Err(error) => {
@@ -223,10 +241,7 @@ pub(super) fn spawn(
                         RECONCILE
                     }
                 };
-                WAKE.wait(
-                    &mut observed,
-                    timeout.min(reconcile_at.saturating_duration_since(Instant::now())),
-                );
+                WAKE.wait(&mut observed, timeout);
             }
         })?;
     Ok(())
@@ -248,13 +263,59 @@ fn verify_identity(
     }
 }
 
+fn probe_navigation(
+    store: &Store,
+    reader: &Reader,
+    app: Option<&str>,
+    recovery: &Mutex<HashMap<String, MissingNavigation>>,
+) -> Result<()> {
+    let bot = OnceCell::new();
+    let verification = OnceCell::new();
+    for g in store.active_groups()? {
+        if !g.active || !g.pinned || !g.dedicated() {
+            continue;
+        }
+        let (Some(chat), Some(id)) = (g.chat, g.nav_id) else {
+            continue;
+        };
+        if verification
+            .get_or_init(|| verify_identity(reader, app, &bot))
+            .is_some()
+        {
+            break;
+        }
+        let Some(app) = app.or_else(|| bot.get_or_init(|| reader.group_bot()).app_id.as_deref())
+        else {
+            break;
+        };
+        if !store.group_profile_matches(&g.id, Some(app), &reader.owner_open_id)? {
+            continue;
+        }
+        // Healthy or inconclusive reads do not wake the writer. It alone
+        // may repair a confirmed loss, after matching the exact observation.
+        if matches!(
+            reader
+                .bounded(Duration::from_secs(4))
+                .owns_group_navigation(&chat, &id, app),
+            Ok(false)
+        ) {
+            recovery
+                .lock()
+                .unwrap()
+                .insert(g.id, MissingNavigation { chat, id });
+            WAKE.notify();
+        }
+    }
+    Ok(())
+}
+
 fn fast_cycle(
     store: &mut Store,
     reader: &Reader,
     app: Option<&str>,
     origin: &str,
     artifacts: &Path,
-    periodic: bool,
+    missing: &HashMap<String, MissingNavigation>,
 ) -> Result<Duration> {
     let bot = OnceCell::new();
     let verification = OnceCell::new();
@@ -287,9 +348,13 @@ fn fast_cycle(
         } else {
             None
         };
+        let replace = missing.get(&g.id).is_some_and(|lost| {
+            g.chat.as_deref() == Some(lost.chat.as_str())
+                && g.nav_id.as_deref() == Some(lost.id.as_str())
+        });
         let navigate = nav_text
             .as_ref()
-            .is_some_and(|text| periodic || !g.pinned || g.nav_text.as_ref() != Some(text));
+            .is_some_and(|text| replace || !g.pinned || g.nav_text.as_ref() != Some(text));
         let rename = desired.is_some() && desired != g.synced_title;
         if g.active && !navigate && !rename && !store.has_fast_group_work(&g.id)? {
             if let Some(retry) = store.group_outbox_retry_delay(&g.id)? {
@@ -386,6 +451,7 @@ fn fast_cycle(
                 &g,
                 chat,
                 profile_app,
+                replace,
             )
         } else {
             Ok(())
@@ -576,19 +642,21 @@ fn sync_navigation(
     g: &Binding,
     chat: &str,
     app: Option<&str>,
+    confirmed_loss: bool,
 ) -> Result<()> {
     if !store.group_live(&g.id)? {
         return Ok(());
     }
     let mut pinned = g.pinned;
-    // The periodic read also detects deletion after startup. It does not edit
-    // or pin a healthy, unchanged message. Keep old IDs in the receipt ledger.
-    let replace = match (&g.nav_id, app) {
-        (Some(id), Some(app)) => !reader
-            .bounded(Duration::from_secs(4))
-            .owns_group_navigation(chat, id, app)?,
-        _ => false,
-    };
+    // An exact background observation needs no second remote read. For
+    // ordinary edits and pin retries keep the original ownership check.
+    let replace = confirmed_loss
+        || match (&g.nav_id, app) {
+            (Some(id), Some(app)) => !reader
+                .bounded(Duration::from_secs(4))
+                .owns_group_navigation(chat, id, app)?,
+            _ => false,
+        };
     if !replace && pinned && g.nav_id.is_some() && g.nav_text.as_deref() == Some(text) {
         return Ok(());
     }

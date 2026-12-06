@@ -505,6 +505,13 @@ elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1
     if path.endswith("mget"):
         assert params["card_msg_content_type"] == "raw_card_content"
         ids = params["message_ids"]
+        for mid in ids:
+            hold = root / f"hold-navigation-read-{mid}"
+            if hold.exists():
+                (root / f"navigation-reading-{mid}").write_text(str(time.monotonic()))
+                until = time.monotonic() + 8
+                while hold.exists() and time.monotonic() < until:
+                    time.sleep(.01)
         rows = [row for i in ids if (row := db.execute("SELECT * FROM messages WHERE id=?", (i,)).fetchone()) is not None]
     else:
         chat = params["container_id"]
