@@ -58,6 +58,23 @@ def read_history(request):
     return {"data": [json.loads(path.read_text())] if path.exists() else [], "nextCursor": None}
 
 
+def async_message(id, text, *, live=True):
+    item = {"id": id, "type": "agentMessage", "phase": "final_answer", "delivery": "async", "text": text}
+    if live:
+        send(method="item/completed", params={"threadId": thread, "turnId": turn, "item": item})
+    return item
+
+
+def hold_async(name):
+    until = time.monotonic() + 60
+    while not (root / name).exists():
+        assert time.monotonic() < until, name
+        if select.select([sys.stdin], [], [], 0.05)[0]:
+            request = read()
+            assert request["method"] == "thread/turns/list", request
+            respond(request, read_history(request))
+
+
 def native_reply(question):
     def complete(item):
         send(method="item/completed", params={"threadId": thread, "turnId": turn, "item": item})
@@ -65,13 +82,20 @@ def native_reply(question):
     progress = {"id": "progress", "type": "agentMessage", "phase": None, "text": "Checking the fixture."}
     answer = {"id": "answer", "type": "agentMessage", "phase": None,
               "text": f"Final for {question}\n\nThe complete fixture answer."}
-    complete(progress)
+    async_items = []
     group_question = question == "OWNER-ANSWER group question"
+    if group_question and (root / "native-reply-mode").exists():
+        item = async_message("native/async:1", "  Live native update.  ")
+        complete(item)
+        async_items.append(item)
+        answer["phase"] = "final_answer"
+        hold_async("finish-async-reply")
+    complete(progress)
     if group_question:
         answer["text"] = (root / "group-answer.md").read_text()
         call("tend_close_issue", {"summary": "Fixture Issue closed."})
     complete(answer)
-    items = [progress, answer]
+    items = [*async_items, progress, answer]
     if group_question:
         blank = {"id": "blank", "type": "agentMessage", "phase": None, "text": " \n"}
         complete(blank)
@@ -404,6 +428,12 @@ items = request["params"]["input"]
 assignment = work_assignment(items, thread)
 inputs = work_context(items)["child_inputs"] if len(items) > 1 else []
 messages = [i for i in inputs if i["kind"] == "issue_message"]
+if (root / "native-reply-mode").exists():
+    assert sys.argv[2:] == [
+        "-c", "features.goals=false", "-c", "features.default_mode_request_user_input=false",
+        "-c", "tools.experimental_request_user_input.enabled=false",
+        "-c", "features.send_message_to_user_async=true",
+    ], sys.argv
 direct_group = (root / "verify-group-source").exists() and (
     not (root / "long-group-attention").exists()
     or "Read group history and mount the fixture repository" in assignment["work"]["objective"]
@@ -448,6 +478,7 @@ if direct_group and not (root / "owner-read-original").exists():
     (root / "owner-read-original").touch()
 terminal = {}
 native_items = []
+interrupt = None
 if assignment["work"]["objective"] == existing_issue_case.SOURCE:
     if not messages:
         evidence = Path("evidence.txt")
@@ -483,6 +514,18 @@ elif (root / "telegram-issue-mode").exists() or (
 elif (root / "realtime-group-mode").exists():
     terminal = realtime_fixture(assignment, messages)
     native_items = terminal.get("items", [])
+elif (root / "native-reply-mode").exists() and assignment["work"]["objective"] == "Async parent fixture":
+    if not inputs:
+        call("tend_delegate_work", {"title": "Async child fixture", "objective": "Async child fixture",
+                                    "category": "implementation"})
+    else:
+        [child_update] = messages
+        assert child_update["message"]["text"] == "Child native update.", inputs
+        (root / "async-parent-received.json").write_text(json.dumps(child_update))
+elif (root / "native-reply-mode").exists() and assignment["work"]["objective"] == "Async child fixture":
+    assert assignment["parent_issue_id"]
+    native_items = [async_message("native/async:1", "Child native update.")]
+    hold_async("finish-async-child")
 elif direct_group:
     terminal, native_items = native_reply("OWNER-NEXT-ANSWER" if messages else "OWNER-FIRST-ANSWER")
 elif (root / "race-group-create").exists():
@@ -587,12 +630,34 @@ elif messages:
         output.write(json.dumps({"issue": assignment["issue_id"], "inputs": messages}) + "\n")
     if (root / "native-reply-mode").exists():
         [message] = messages
-        terminal, native_items = native_reply(message["message"]["text"])
+        if message["message"]["text"] == "Async failed turn fixture":
+            native_items = [async_message("native/async:1", "Update before failure.")]
+            hold_async("fail-async-reply")
+            native_items.append(async_message("native/async:2", "Snapshot-only update.", live=False))
+            terminal = {"status": "failed", "error": {"message": "Fixture turn failed"}}
+        elif message["message"]["text"] == "Async interrupt fixture":
+            native_items = [async_message("ready", "Ready for Stop.")]
+            interrupt = read()
+            while interrupt["method"] == "thread/turns/list":
+                respond(interrupt, read_history(interrupt))
+                interrupt = read()
+            assert interrupt["method"] == "turn/interrupt", interrupt
+            assert interrupt["params"] == {"threadId": thread, "turnId": turn}, interrupt
+            native_items.extend([
+                async_message("interrupt-live", "Live update during interrupt."),
+                async_message("interrupt-snapshot", "Snapshot-only interrupt update.", live=False),
+            ])
+            terminal = {"status": "interrupted"}
+        else:
+            terminal, native_items = native_reply(message["message"]["text"])
     else:
         native_items = [{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": "OWNER-ANSWER"}]
 else:
     (root / "owner-ready").touch()
 finished = {"id": turn, "status": "completed",
             "items": [{"type": "userMessage", "clientId": request["params"]["clientUserMessageId"]}, *native_items]}
+finished.update({key: value for key, value in terminal.items() if key not in {"items", "itemsView"}})
 (root / f"queue-history-{thread}.json").write_text(json.dumps(finished))
 send(method="turn/completed", params={"threadId": thread, "turn": {**finished, **terminal}})
+if interrupt is not None:
+    respond(interrupt, {})

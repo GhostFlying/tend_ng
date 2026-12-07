@@ -1,4 +1,4 @@
-"""Send the native final once to a real Issue and its simulated bound Feishu group."""
+"""Deliver native async messages and finals to Issues and a simulated Feishu group."""
 import argparse
 from hashlib import sha256
 import json
@@ -34,11 +34,23 @@ def run(args, root):
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
-    def timeline():
-        return cli("issue", "messages", "#1")["messages"]
+    def timeline(issue="#1"):
+        return cli("issue", "messages", issue)["messages"]
 
     def native_answers():
         return [m for m in timeline() if m.get("native_reply")]
+
+    def matching(text, issue="#1"):
+        return [m for m in timeline(issue) if m["text"] == text]
+
+    def run_phase(message):
+        [(phase,)] = sql(ledger, "SELECT observation->'phase'->>'state' FROM task_runs WHERE id=?",
+                         message["run_id"])
+        return phase
+
+    def outgoing(message):
+        return sql(ledger, "SELECT kind,send_key,provider_id,skipped FROM issue_group_outbox WHERE source=?",
+                   message["id"])
 
     def check_answer(answer, question_id, expected):
         assert answer["text"] == expected, answer
@@ -72,9 +84,19 @@ def run(args, root):
             group_message = wait_for(lambda: next((m for m in timeline() if m["text"] == group), None),
                                      bool, timeout=45)
             expire_child_window(root, "issue_message")
+            [live] = wait_for(lambda: matching("Live native update."), bool)
+            assert live["kind"] == "agent" and not live.get("reply_to") and not live.get("native_reply"), live
+            [(kind, _, provider_id, skipped)] = wait_for(
+                lambda: outgoing(live), lambda rows: any(row[2] for row in rows), timeout=45)
+            assert (kind, skipped) == ("message_post", 0)
+            [(live_body,)] = sql(provider, "SELECT text FROM messages WHERE id=? AND chat='oc_group'", provider_id)
+            assert "Live native update." in live_body
+            assert run_phase(live) == "started" and native_answers() == [web_answer], live
+            (root / "finish-async-reply").touch()
             answers = wait_for(native_answers, lambda rows: len(rows) >= 2)
             group_answer = next(m for m in answers if m["id"] != web_answer["id"])
             check_answer(group_answer, group_message["id"], group_body)
+            assert group_answer["run_id"] == live["run_id"]
 
         # The provider accepts the group answer but loses its first send receipt.
         with start():
@@ -82,34 +104,79 @@ def run(args, root):
                      lambda error: error == "send_group_message_failed", timeout=45)
         # Reconcile with the original outbox key after Server restart.
         with start():
-            def outgoing(answer):
-                return sql(ledger, "SELECT kind,send_key,provider_id,skipped FROM issue_group_outbox WHERE source=?",
-                           answer["id"])
-
-            for answer, retries in ((web_answer, 1), (group_answer, 2)):
-                [(kind, key, provider_id, skipped)] = wait_for(
-                    lambda: outgoing(answer), lambda rows: any(r[2] for r in rows), timeout=45)
-                assert (kind, skipped) == ("message_post", 0)
-                [(text,)] = sql(provider, "SELECT text FROM messages WHERE id=? AND chat='oc_group'", provider_id)
-                assert text == f"{answer['author']}\n{answer['text']}\nhttps://tend.example/issues/1#message-{answer['id']}"
-                [(content,)] = sql(provider, "SELECT content FROM posts WHERE id=?", provider_id)
-                anchor = f"https://tend.example/issues/1#message-{answer['id']}"
-                node = ({"tag": "md", "text": group_body} if answer == group_answer else
-                        {"tag": "text", "text": answer["text"], "un_escape": False})
-                assert json.loads(content)["zh_cn"] == {
-                    "title": answer["author"], "content": [[node], [{"tag": "a", "text": anchor, "href": anchor}]]}
-                provider_key = sha256(key.encode()).hexdigest()[:48]
-                assert sql(provider, "SELECT key FROM attempts WHERE text=?", text) == [(provider_key,)] * retries
-                assert sql(provider, "SELECT count(*) FROM messages WHERE text=?", text) == [(1,)]
+            # An externally bound room only receives answers scoped to that room.
+            assert not outgoing(web_answer)
+            [(kind, key, provider_id, skipped)] = wait_for(
+                lambda: outgoing(group_answer), lambda rows: any(r[2] for r in rows), timeout=45)
+            assert (kind, skipped) == ("message_post", 0)
+            [(text,)] = sql(provider, "SELECT text FROM messages WHERE id=? AND chat='oc_group'", provider_id)
+            anchor = f"https://tend.example/issues/1#message-{group_answer['id']}"
+            assert text == f"{group_answer['author']}\n{group_body}\n{anchor}"
+            [(content,)] = sql(provider, "SELECT content FROM posts WHERE id=?", provider_id)
+            assert json.loads(content)["zh_cn"] == {
+                "title": group_answer["author"],
+                "content": [[{"tag": "md", "text": group_body}], [{"tag": "a", "text": anchor, "href": anchor}]],
+            }
+            provider_key = sha256(key.encode()).hexdigest()[:48]
+            assert sql(provider, "SELECT key FROM attempts WHERE text=?", text) == [(provider_key,)] * 2
+            assert sql(provider, "SELECT count(*) FROM messages WHERE text=?", text) == [(1,)]
             rows = timeline()
             assert sorted(m["id"] for m in rows if m.get("native_reply")) == sorted([
                 web_answer["id"], group_answer["id"]])
             assert not any("Checking the fixture." in m["text"] for m in rows)
+            assert matching("Live native update.") == [live]
+            assert sql(provider, "SELECT count(*) FROM messages WHERE text LIKE '%Live native update.%'") == [(1,)]
             assert sql(provider, "SELECT count(*) FROM attempts WHERE text LIKE '%Checking the fixture.%'") == [(0,)]
             assert sql(ledger, "SELECT count(*) FROM issue_reports") == [(0,)]
             assert sql(ledger, "SELECT state FROM issues WHERE id=?", group_answer["issue_id"]) == [("closed",)]
 
-    print("PASS native finals: ordinary Issue Chat and Feishu input, complete body once in Issue and group, no report")
+            cli("issue", "message", "#1", "Async failed turn fixture", "fixture-async-failed")
+            [before_failure] = wait_for(lambda: matching("Update before failure."), bool)
+            assert run_phase(before_failure) == "started"
+            (root / "fail-async-reply").touch()
+            [snapshot] = wait_for(lambda: matching("Snapshot-only update."), bool)
+            assert snapshot["run_id"] == before_failure["run_id"]
+            assert matching("Update before failure.") == [before_failure]
+            assert sql(ledger, "SELECT observation->'phase'->>'outcome' FROM task_runs WHERE id=?",
+                       snapshot["run_id"]) == [("failed",)]
+            assert all(answer["run_id"] != snapshot["run_id"] for answer in native_answers())
+
+            parent = cli("issue", "create", "Async parent fixture", "fixture-async-child",
+                         "--category", "implementation")["issue_id"]
+            [(child,)] = wait_for(lambda: sql(ledger, "SELECT id FROM issues WHERE parent_issue_id=?", parent), bool)
+            [child_update] = wait_for(lambda: matching("Child native update.", child), bool)
+            assert run_phase(child_update) == "started"
+            [(parent_task,)] = sql(ledger, """SELECT q.task_id FROM issue_inputs q JOIN tasks t ON t.id=q.task_id
+                WHERE t.issue_id=? AND q.payload->'message'->>'id'=? AND q.run_id IS NULL""", parent, child_update["id"])
+            expire_child_window(root, "issue_message", task=parent_task)
+            (root / "finish-async-child").touch()
+            parent_receipt = root / "async-parent-received.json"
+            seen = wait_for(lambda: json.loads(parent_receipt.read_text()) if parent_receipt.exists() else None, bool)
+            assert seen["message"]["id"] == child_update["id"] and seen["child_issue_id"] == child, seen
+
+            cli("issue", "message", "#1", "Async interrupt fixture", "fixture-async-interrupt")
+            [ready] = wait_for(lambda: matching("Ready for Stop."), bool)
+            assert run_phase(ready) == "started"
+            [(task,)] = sql(ledger, "SELECT task_id FROM task_runs WHERE id=?", ready["run_id"])
+            stop = cli("task", "stop", task, "fixture-stop-during-async")
+            assert stop["state"] == "pending"
+            wait_for(lambda: cli("control", "read", "fixture-stop-during-async"),
+                     lambda control: control["state"] == "stopped")
+            [interrupt_live] = matching("Live update during interrupt.")
+            [interrupt_snapshot] = matching("Snapshot-only interrupt update.")
+            assert {interrupt_live["run_id"], interrupt_snapshot["run_id"]} == {ready["run_id"]}
+            assert all(answer["run_id"] != ready["run_id"] for answer in native_answers())
+            assert sql(ledger, "SELECT observation->'phase'->>'outcome' FROM task_runs WHERE id=?",
+                       ready["run_id"]) == [("cancelled",)]
+            assert sql(root / "runner.sqlite", """SELECT record_kind,
+                       CASE WHEN record_kind='run' THEN observation->'phase'->>'state' ELSE id END
+                       FROM run_outbox WHERE observation->>'run_id'=? AND record_kind IN ('run','operation')
+                       ORDER BY rowid""", ready["run_id"]) == [
+                ("run", "started"), ("operation", ready["id"]), ("operation", interrupt_live["id"]),
+                ("operation", interrupt_snapshot["id"]), ("run", "stopped"),
+            ]
+
+    print("PASS native async delivery while active, distinct finals, failed and interrupted turns, and child-to-parent wake")
 
 
 if __name__ == "__main__":

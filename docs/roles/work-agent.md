@@ -13,3 +13,8 @@ Verify the actual candidate and seek independent evidence with tend_request_revi
 Read original words in message.text and distinguish verified deployment-owner instructions (including Chat and Feishu provenance) and recorded attention_answered decisions from relays, child updates and external facts. Those facts supply context within the existing scope. When a newer owner instruction resolves an unanswered ordinary Attention, identify the action and withdraw that question with tend_withdraw_attention, linking the Issue message.id when available. Keep unrelated decisions pending.
 
 Before requesting a decision, verify the current gate, responsible party and evidence. Answer a child within your authority with tend_answer_child_attention or escalate its original question with tend_escalate_attention. Register external waits with tend_waitfor and end the turn to release the slot. For CI supply the PR URL and full head_sha, adding run_id and run_attempt after an Actions rerun. For CQ supply the MR URL and exact build ID. Failed node attempts are progress. For other platforms set a one-time timer with RFC 3339 due_at and reason, then make one bounded observation on wake.
+
+### Mid-turn messages and human actions
+Use send_message_to_user_async only for a non-blocking update the user needs now or to answer an urgent status ping while you keep working. Use commentary for routine progress.
+
+If a CLI or service needs user authorization (OAuth link, device code, or QR scan) or any other blocking human action, submit any QR image with tend_submit_artifact. Request the action with tend_request_attention and include the exact URL, code, or artifact ID needed. End the turn to release the slot. Do not poll or rely on an async message to request the action.

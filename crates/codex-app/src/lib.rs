@@ -125,6 +125,22 @@ pub struct Answer<'a> {
     pub text: &'a str,
 }
 
+pub struct AsyncUserMessage<'a> {
+    pub item_id: &'a str,
+    pub text: &'a str,
+}
+
+impl<'a> AsyncUserMessage<'a> {
+    pub fn from_item(item: &'a Value) -> Option<Self> {
+        if item["type"] != "agentMessage" || item["delivery"] != "async" {
+            return None;
+        }
+        let item_id = item["id"].as_str().filter(|id| !id.is_empty())?;
+        let text = item["text"].as_str()?.trim();
+        (!matches!(text, "" | "<silent/>")).then_some(Self { item_id, text })
+    }
+}
+
 pub struct TurnInput<'a> {
     pub image_paths: &'a [PathBuf],
     pub thread_id: &'a str,
@@ -362,6 +378,7 @@ impl Turn {
         for item in &self.items {
             // Blank completions must not hide an earlier substantive answer.
             if item["type"] == "agentMessage"
+                && item["delivery"] != "async"
                 && !item["text"]
                     .as_str()
                     .is_some_and(|text| text.trim().is_empty())
@@ -377,6 +394,10 @@ impl Turn {
             finals.extend(legacy);
         }
         finals
+    }
+
+    pub fn async_user_messages(&self) -> impl Iterator<Item = AsyncUserMessage<'_>> {
+        self.items.iter().filter_map(AsyncUserMessage::from_item)
     }
 
     pub fn answers(&self) -> Result<Vec<Answer<'_>>> {
@@ -410,6 +431,20 @@ impl Turn {
 impl Client {
     pub fn connect(command: &mut Command) -> Result<Self> {
         Self::connect_inner(command, None)
+    }
+
+    /// Runner has a durable Attention flow instead of a native input RPC.
+    pub fn connect_runner(command: &mut Command, allow_async_user_message: bool) -> Result<Self> {
+        for feature in ["goals", "default_mode_request_user_input"] {
+            disable_feature(command, feature);
+        }
+        command
+            .args(["-c", "tools.experimental_request_user_input.enabled=false"])
+            .arg("-c")
+            .arg(format!(
+                "features.send_message_to_user_async={allow_async_user_message}"
+            ));
+        Self::connect(command)
     }
 
     /// Keep ordinary assistant tools, but suppress the native image tool for
@@ -1007,16 +1042,7 @@ impl Client {
                 && Instant::now() >= next_control
             {
                 if let Err(error) = handler.controls(self, thread_id, turn) {
-                    // A synchronous control RPC may have already received
-                    // usage before its reply. Preserve those observations
-                    // without waiting for more frames or dispatching tools
-                    // after a control has ended the turn.
-                    for event in self.notifications.drain(..) {
-                        observe_response(&event, thread_id, turn, handler, &mut child_turns);
-                        if let Some(usage) = live_usage(&event, thread_id, turn) {
-                            let _ = handler.usage(thread_id, turn, usage);
-                        }
-                    }
+                    self.drain_control_abort(thread_id, turn, handler, &mut child_turns);
                     return Err(error);
                 }
                 next_control = Instant::now() + Duration::from_millis(250);
@@ -1118,14 +1144,7 @@ impl Client {
                 let output = match handler.active_tool(self, call) {
                     Ok(output) => output,
                     Err(error) => {
-                        // A tool servicing an in-flight control RPC can
-                        // receive usage before that RPC ends the turn.
-                        for event in self.notifications.drain(..) {
-                            observe_response(&event, thread_id, turn_id, handler, &mut child_turns);
-                            if let Some(usage) = live_usage(&event, thread_id, turn_id) {
-                                let _ = handler.usage(thread_id, turn_id, usage);
-                            }
-                        }
+                        self.drain_control_abort(thread_id, turn_id, handler, &mut child_turns);
                         return Err(error);
                     }
                 };
@@ -1191,6 +1210,43 @@ impl Client {
                     }
                     turn.merge_completed_messages(messages);
                     return Ok(turn);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn drain_control_abort(
+        &mut self,
+        thread: &str,
+        turn: &str,
+        handler: &mut impl TurnHandler,
+        child_turns: &mut BTreeSet<(String, String)>,
+    ) {
+        // An interrupt RPC can receive completed messages and usage before
+        // its reply. Preserve those observations without reading more frames
+        // or dispatching tools after the control has ended the turn.
+        for event in self.notifications.drain(..) {
+            observe_response(&event, thread, turn, handler, child_turns);
+            if let Some(usage) = live_usage(&event, thread, turn) {
+                let _ = handler.usage(thread, turn, usage);
+            }
+            let params = &event["params"];
+            if params["threadId"] != thread {
+                continue;
+            }
+            match event["method"].as_str() {
+                Some("item/completed")
+                    if params["turnId"] == turn && params["item"]["type"] == "agentMessage" =>
+                {
+                    handler.completed_agent_message(thread, turn, &params["item"]);
+                }
+                Some("turn/completed") if params["turn"]["id"] == turn => {
+                    for item in params["turn"]["items"].as_array().into_iter().flatten() {
+                        if AsyncUserMessage::from_item(item).is_some() {
+                            handler.completed_agent_message(thread, turn, item);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1438,6 +1494,39 @@ mod answer_tests {
 
     fn message(id: &str, phase: Option<&str>, text: &str) -> Value {
         json!({"id":id, "type":"agentMessage", "phase":phase, "text":text})
+    }
+
+    #[test]
+    fn async_messages_are_ordered_and_never_final_answers() -> Result<()> {
+        let asynchronous = |id, text| json!({"id":id, "type":"agentMessage", "phase":"final_answer", "delivery":"async", "text":text});
+        let first = asynchronous("native/item:1", " First update. \n");
+        let mut second = asynchronous("2", "Second update.");
+        second.as_object_mut().unwrap().remove("phase");
+        let mut turn = completed_turn(vec![
+            first.clone(),
+            asynchronous("blank", " \n"),
+            message("final", Some("final_answer"), "Final answer."),
+            second.clone(),
+            asynchronous("silent", " <silent/> "),
+            asynchronous("", "Missing identity."),
+            json!({"id":"tool","type":"dynamicToolCall","delivery":"async","text":"Not a message"}),
+        ]);
+        assert_eq!(turn.final_reply().as_deref(), Some("Final answer."));
+        assert_eq!(turn.answers()?[0].item_id, "final");
+        for status in [TurnStatus::Failed, TurnStatus::Interrupted] {
+            turn.status = status;
+            assert_eq!(turn.final_reply(), None);
+            assert_eq!(
+                turn.async_user_messages()
+                    .map(|message| (message.item_id, message.text))
+                    .collect::<Vec<_>>(),
+                [("native/item:1", "First update."), ("2", "Second update.")]
+            );
+        }
+        let async_only = completed_turn(vec![first, second]);
+        assert!(async_only.answers()?.is_empty());
+        assert_eq!(async_only.final_reply(), None);
+        Ok(())
     }
 
     #[test]

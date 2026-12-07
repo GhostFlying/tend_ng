@@ -1,11 +1,12 @@
 use super::{Store, run::LocalRun};
 use anyhow::{Result, ensure};
-use codex_app::ToolCall;
+use codex_app::{AsyncUserMessage, ToolCall};
 use protocol::{
     AgentRole, IssueDelivery, IssueInput, IssueInputCause, OwnerHistorySnapshot,
     OwnerMessageHistory, WorkAction, WorkOperation,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
 
 const BACKGROUND_COUNT: i64 = 32;
 const BACKGROUND_BYTES: usize = 64 * 1024;
@@ -1060,15 +1061,95 @@ impl Store {
                 [assignment_id],
             )?;
         }
-        tx.execute(
-            "INSERT INTO run_outbox (id, assignment_id, observation, record_kind)
-             VALUES (?1, ?2, ?3, 'operation')",
-            params![operation.operation_id, operation.assignment_id, serialized],
-        )?;
+        enqueue_operation(&tx, &operation, &serialized)?;
         tx.commit()?;
         self.wake_sync();
         Ok(Some(operation))
     }
+
+    pub fn persist_async_user_message(
+        &mut self,
+        run: &LocalRun,
+        thread: &str,
+        turn: &str,
+        message: AsyncUserMessage<'_>,
+    ) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_runs
+             WHERE id=?1 AND thread_id=?2 AND turn_id=?3 AND state='running')",
+            params![run.id, thread, turn],
+            |row| row.get::<_, bool>(0),
+        )?;
+        let inserted = active && stage_async_user_messages(&tx, run, turn, [message])?;
+        tx.commit()?;
+        if inserted {
+            self.wake_sync();
+        }
+        Ok(())
+    }
+}
+
+fn enqueue_operation(db: &Connection, operation: &WorkOperation, serialized: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO run_outbox (id, assignment_id, observation, record_kind)
+         VALUES (?1, ?2, ?3, 'operation')",
+        params![operation.operation_id, operation.assignment_id, serialized],
+    )?;
+    Ok(())
+}
+
+pub(super) fn stage_async_user_messages<'a>(
+    db: &Connection,
+    run: &LocalRun,
+    turn: &str,
+    messages: impl IntoIterator<Item = AsyncUserMessage<'a>>,
+) -> Result<bool> {
+    let mut messages = messages.into_iter().peekable();
+    if run.assignment.review.is_some() || messages.peek().is_none() {
+        return Ok(false);
+    }
+    let independent =
+        run.assignment.owns_root() && super::server_feature(db, "independent_group_posts")?;
+    let mut inserted = false;
+    for AsyncUserMessage { item_id, text } in messages {
+        let digest = Sha256::digest(format!(
+            "tend-async-user-message\0{}\0{turn}\0{item_id}",
+            run.id
+        ));
+        let operation = WorkOperation {
+            operation_id: format!("async-msg-{digest:x}"),
+            run_id: run.id.clone(),
+            assignment_id: run.assignment.placement.assignment_id.clone(),
+            action: WorkAction::PostIssueMessage {
+                text: text.to_owned(),
+                reply_to: None,
+                independent,
+            },
+            admission: None,
+        };
+        let serialized = serde_json::to_string(&operation)?;
+        let request =
+            serde_json::to_string(&serde_json::json!({"turnId": turn, "itemId": item_id}))?;
+        if db.execute(
+            "INSERT INTO local_work_operations VALUES (?1, ?2, ?3, ?1, ?4, ?5)
+             ON CONFLICT(id) DO NOTHING",
+            params![
+                operation.operation_id,
+                operation.assignment_id,
+                operation.run_id,
+                request,
+                serialized
+            ],
+        )? == 1
+        {
+            enqueue_operation(db, &operation, &serialized)?;
+            inserted = true;
+        }
+    }
+    Ok(inserted)
 }
 
 pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<()> {
@@ -1569,6 +1650,105 @@ mod delivery_tests {
         )?;
         let run = store.load_run("run")?;
         Ok((root, config, store, run))
+    }
+
+    #[test]
+    fn recovered_async_messages_follow_the_first_started_record_and_precede_stop() -> Result<()> {
+        use protocol::{RunOutcome, RunPhase, RunnerRecord};
+        let (root, _, mut store, run) = claimed_owner()?;
+        store.0.execute_batch(
+            "UPDATE local_runs SET state='prepared', turn_id=NULL;
+             INSERT INTO local_server_features(name) VALUES ('independent_group_posts');",
+        )?;
+        let run = store.load_run(&run.id)?;
+        let item = json!({"id":"native/item:1", "type":"agentMessage", "phase":"final_answer", "delivery":"async", "text":" Recovered update. "});
+        let turn = serde_json::from_value(
+            json!({"id":"discovered-turn", "status":"failed", "items":[item, item]}),
+        )?;
+        store.finish(
+            &run,
+            RunOutcome::Failed,
+            None,
+            Some("discovered-turn"),
+            &[],
+            Some(&turn),
+        )?;
+        let records = store.records()?;
+        let [
+            RunnerRecord::Run(started),
+            RunnerRecord::Operation(message),
+            RunnerRecord::Run(stopped),
+        ] = records.as_slice()
+        else {
+            panic!("expected the ordinary Started → PostIssueMessage → Stopped sync order");
+        };
+        assert_eq!(started.run_id, message.run_id);
+        assert_eq!(started.turn_id.as_deref(), Some("discovered-turn"));
+        assert_eq!(started.phase, RunPhase::Started);
+        assert!(protocol::valid_id(&message.operation_id));
+        assert_eq!(
+            message.action,
+            WorkAction::PostIssueMessage {
+                text: "Recovered update.".into(),
+                reply_to: None,
+                independent: true,
+            }
+        );
+        assert!(matches!(
+            stopped.phase,
+            RunPhase::Stopped {
+                outcome: RunOutcome::Failed,
+                ..
+            }
+        ));
+        assert!(stopped.final_reply.is_none());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn live_async_messages_check_native_identity_and_replay_only_once() -> Result<()> {
+        let (root, _, mut store, mut run) = claimed_owner()?;
+        let item = |item_id| AsyncUserMessage {
+            item_id,
+            text: "Update.",
+        };
+        store.persist_async_user_message(&run, "wrong-thread", "turn", item("foreign"))?;
+        store.persist_async_user_message(&run, "thread", "wrong-turn", item("foreign"))?;
+        assert!(store.records()?.is_empty());
+        // No feature acknowledgement yet, so use the legacy shape.
+        store.persist_async_user_message(&run, "thread", "turn", item("legacy"))?;
+        store.0.execute(
+            "INSERT INTO local_server_features(name) VALUES ('independent_group_posts')",
+            [],
+        )?;
+        store.persist_async_user_message(&run, "thread", "turn", item("owner"))?;
+        store.persist_async_user_message(&run, "thread", "turn", item("legacy"))?;
+        run.assignment.parent_issue_id = Some("parent".into());
+        store.persist_async_user_message(&run, "thread", "turn", item("child"))?;
+        run.assignment.review = Some(protocol::TendReview {
+            request_id: "review-request".into(),
+            author_issue_id: "parent".into(),
+            author_task_id: "parent-task".into(),
+            author_workspace: None,
+            candidate: "fixture".into(),
+            scope: "Review fixture".into(),
+        });
+        store.persist_async_user_message(&run, "thread", "turn", item("review"))?;
+        let records = store.records()?;
+        let independent = records
+            .iter()
+            .map(|record| match record {
+                protocol::RunnerRecord::Operation(WorkOperation {
+                    action: WorkAction::PostIssueMessage { independent, .. },
+                    ..
+                }) => *independent,
+                _ => panic!("expected an Issue message"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(independent, [false, true, false]);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
