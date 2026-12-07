@@ -64,10 +64,8 @@ fn board_backlog_upgrade_reprojects_open_rows_without_inventing_entry_times() ->
             SELECT printf('fixture-%03d',i),1,'Unstarted','' FROM n;",
     )?;
 
-    migrate(&mut db, MIGRATIONS)?;
-    migrate(&mut db, MIGRATIONS)?;
+    migrate(&mut db, &MIGRATIONS[..(124 - BASELINE) as usize])?;
     assert_eq!(version(&db)?, 124);
-    assert_eq!(version(&db)?, SCHEMA_VERSION);
     for (id, stage, entered) in [
         ("a-idle", Some("waiting"), None),
         ("child", Some("waiting"), None),
@@ -92,6 +90,9 @@ fn board_backlog_upgrade_reprojects_open_rows_without_inventing_entry_times() ->
         )?;
         assert_eq!(saved, (stage.map(String::from), entered, None), "{id}");
     }
+    migrate(&mut db, MIGRATIONS)?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert_eq!(version(&db)?, SCHEMA_VERSION);
     Ok(())
 }
 
@@ -1250,5 +1251,143 @@ fn v121_scheduled_group_upgrade_preserves_existing_opt_out_and_tree() -> Result<
             ("root".into(), 1),
         )
     );
+    Ok(())
+}
+
+#[test]
+fn v124_upgrade_clears_only_published_stopped_run_questions_on_the_target_issue() -> Result<()> {
+    use crate::store::{attention, issue_chat};
+    use protocol::{
+        AttentionState, ClearedAttention, SendMessage, WithdrawAttention, WorkAction, WorkOperation,
+    };
+
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut db, &MIGRATIONS[..(124 - BASELINE) as usize])?;
+    db.execute_batch(
+        r#"INSERT INTO chat_messages(seq,id,chat_id,text) VALUES
+            (1,'source','main','Work'),(2,'q1','main','First'),(3,'q2','main','Second'),
+            (4,'q3','main','Active'),(5,'q4','main','Child'),(6,'q5','main','Answered');
+        INSERT INTO issues(id,source_seq,title,objective,parent_issue_id) VALUES
+            ('root',1,'Root','',NULL),('child',1,'Child','','root');
+        INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
+        INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities) VALUES
+            ('parent-task','root','implementation','running','[]','[]'),
+            ('child-task','child','implementation','waiting','[]','[]');
+        INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+            VALUES('parent-owner','parent-task','runner','{}','accepted',0);
+        INSERT INTO task_runs(id,assignment_id,task_id,observation) VALUES
+            ('past','parent-owner','parent-task','{"phase":{"state":"stopped"}}'),
+            ('live','parent-owner','parent-task','{"phase":{"state":"started"}}');
+        INSERT INTO runner_operations(id,runner_id,operation) VALUES
+            ('first','runner','{"run_id":"past"}'),('second','runner','{"run_id":"past"}'),
+            ('active','runner','{"run_id":"live"}'),('child-question','runner','{}'),
+            ('answered','runner','{"run_id":"past"}'),('unpublished','runner','{"run_id":"past"}'),
+            ('late-tool','runner','{"run_id":"live"}');
+        INSERT INTO issue_inputs(id,task_id,payload,run_id)
+            VALUES('prior-answer','parent-task','{}','past');
+        INSERT INTO attentions(id,issue_id,task_id,source_seq,request,question_seq,answer_input_id) VALUES
+            ('first','root','parent-task',1,'{"question":"First"}',2,NULL),
+            ('second','root','parent-task',1,'{"question":"Second"}',3,NULL),
+            ('active','root','parent-task',1,'{"question":"Active"}',4,NULL),
+            ('child-question','child','child-task',1,'{"question":"Child"}',5,NULL),
+            ('answered','root','parent-task',1,'{"question":"Answered"}',6,'prior-answer'),
+            ('unpublished','root','parent-task',1,'{"question":"Unpublished"}',NULL,NULL);
+        INSERT INTO main_channel_bindings(id,platform,enabled) VALUES
+            ('tg','telegram',1),('fs','feishu',1);"#,
+    )?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert_eq!(version(&db)?, SCHEMA_VERSION);
+    assert!(
+        !db.prepare("SELECT 1 FROM attentions WHERE cleared_by_message_id IS NOT NULL")?
+            .exists([])?
+    );
+    let send = |operation: &str, text: &str, intake| -> Result<String> {
+        let result = issue_chat::post_message(
+            &db,
+            "root",
+            &SendMessage {
+                operation_id: operation.into(),
+                text: text.into(),
+                reply_to: None,
+                attachment_ids: Vec::new(),
+            },
+            intake,
+        )?;
+        let Some(crate::store::Accepted::Received(receipt)) = result else {
+            anyhow::bail!("expected a saved Issue message");
+        };
+        Ok(receipt.message_id)
+    };
+    let material = send(
+        "suggestion",
+        "Frozen suggestion, not a new instruction.",
+        issue_chat::MessageIntake::FrozenReference,
+    )?;
+    assert!(
+        issue_chat::input_message(&db, &material)?
+            .cleared_attentions
+            .is_empty()
+    );
+    let feedback = send(
+        "feedback",
+        "Next step",
+        issue_chat::MessageIntake::DeploymentOwner,
+    )?;
+    assert_eq!(
+        issue_chat::input_message(&db, &feedback)?.cleared_attentions,
+        [
+            ClearedAttention {
+                attention_id: "first".into(),
+                question: "First".into(),
+            },
+            ClearedAttention {
+                attention_id: "second".into(),
+                question: "Second".into(),
+            },
+        ],
+    );
+    let request = WithdrawAttention {
+        attention_id: "first".into(),
+        reason: None,
+        feedback_message_id: Some(feedback.clone()),
+    };
+    let operation = WorkOperation {
+        operation_id: "late-tool".into(),
+        assignment_id: "parent-owner".into(),
+        run_id: "live".into(),
+        action: WorkAction::WithdrawAttention {
+            request: request.clone(),
+        },
+        admission: None,
+    };
+    attention::withdraw(&db, "root", &operation, &request)?;
+    assert!(!attention::withdrawal_applied(&db, "late-tool")?);
+    let page = attention::on_page(&db, "main", 1, i64::MAX)?;
+    for seq in [2, 3] {
+        let status = &page[&seq];
+        assert_eq!(status.state, AttentionState::Withdrawn);
+        let metadata = status.withdrawal.as_ref().unwrap();
+        assert_eq!(metadata.operation_id, feedback);
+        assert_eq!(
+            metadata.feedback_message_id.as_deref(),
+            Some(feedback.as_str())
+        );
+    }
+    for seq in [4, 5] {
+        assert_eq!(page[&seq].state, AttentionState::AwaitingUser);
+    }
+    assert_eq!(page[&6].state, AttentionState::Answered);
+    let events = db.query_row(
+        "SELECT count(*) FROM main_channel_events WHERE kind='withdrawn' AND message IN ('q1','q2')",
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    assert_eq!(events, 4);
+    assert!(
+        !db.prepare("SELECT 1 FROM issue_messages WHERE kind='agent'")?
+            .exists([])?
+    );
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
     Ok(())
 }

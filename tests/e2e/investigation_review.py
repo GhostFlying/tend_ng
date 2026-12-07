@@ -149,6 +149,8 @@ def exercise(args, root):
             answers = f.cli("issue", "messages", issue)["messages"]
             assert [m["id"] for m in answers if case.V1 in m["text"]] == [first["report"]]
             [relay] = [m for m in answers if m.get("source_message_id") == clarification]
+            assert attention(first["other"], "withdrawn")["withdrawal"]["feedback_message_id"] == relay["id"]
+            attention(first["review"], "awaiting_user")
             assert any(m.get("reply_to") == relay["id"] and m["text"] == case.QUERY_ANSWER for m in answers)
             assert f.sql("SELECT text FROM chat_messages WHERE reply_to=? AND text=?", clarification,
                          case.QUERY_ANSWER) == [(case.QUERY_ANSWER,)]
@@ -179,13 +181,13 @@ def exercise(args, root):
             assert f.sql("SELECT artifact_id FROM chat_artifacts WHERE message_id=?", revised["report"])
             old = attention(first["review"], "withdrawn")
             assert old["answer"] is None
-            attention(first["other"], "awaiting_user")
-            assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", issue)) == 3
+            attention(revised["other"], "awaiting_user")
+            assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", issue)) == 4
             assert revised["report"] != first["report"] and revised["review"] != first["review"]
             formal = f.send(case.FORMAL_QUERY)
             state(issue, "waiting", runs=6)
             assert f.sql("SELECT text FROM chat_messages WHERE reply_to=?", formal) == [(case.FORMAL_ANSWER,)]
-            assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", issue)) == 3
+            assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", issue)) == 4
             f.send(case.ACCEPT)
             closed = state(issue, "completed", runs=7)
             assert closed["issue_state"] == "closed" and closed["task_id"] == task

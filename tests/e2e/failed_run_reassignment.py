@@ -10,8 +10,9 @@ from chat import server, wait_for
 from fixture_sql import sql
 from issue_feishu_groups import fixture_process_lifetime, setup_provider
 from issue_title import Fixture, TESTS
-from failed_run_reassignment_app_server import (FAILURE, NEW_CHILD, PARENT, POISONED, POST_RETIREMENT,
-                                                ROUTER_RETRY, ROUTER_SWITCH, UNPINNED_CHILD)
+from failed_run_reassignment_app_server import (FAIL_AGAIN, FAILURE, NEW_CHILD, OWNER_MESSAGE_FAILURE,
+                                                PARENT, POISONED, POST_RETIREMENT, ROUTER_RETRY,
+                                                ROUTER_SWITCH, UNPINNED_CHILD)
 
 
 def exercise(args, root, pass_fds):
@@ -101,6 +102,26 @@ def exercise(args, root, pass_fds):
         recovered(issue, failed, initial, answered=attention)
         assert "attention" not in card(issue)
         assert not f.sql("SELECT seq FROM chat_messages WHERE chat_id='main'")
+
+        issue = f.cli("issue", "create", OWNER_MESSAGE_FAILURE, "owner-message-failure",
+                      "--model", "fixture-worker")["issue_id"]
+        failed, initial, attention = failure(issue)
+        [(question,)] = f.sql("SELECT request->>'question' FROM attentions WHERE id=?", attention)
+        prompt = "Continue with the same Owner without a formal answer"
+        message = f.cli("issue", "message", issue, prompt, "owner-message-retry")["message_id"]
+        continued = recovered(issue, failed, initial, prompt=prompt)
+        [item] = continued["inputs"]
+        assert item["message"]["id"] == message
+        assert item["message"]["cleared_attentions"] == [{"attention_id": attention, "question": question}]
+        assert f.sql("SELECT cleared_by_message_id, withdrawal_operation_id, answer_input_id "
+                     "FROM attentions WHERE id=?", attention) == [(message, None, None)]
+        assert "attention" not in card(issue)
+
+        # The old, cleared question cannot suppress a later failure question.
+        f.cli("issue", "message", issue, FAIL_AGAIN, "fail-again")
+        _, _, next_attention = failure(issue)
+        assert next_attention != attention
+        assert overview(issue)["decisions"][0]["reply"]["attention_id"] == next_attention
 
         alternate_runner = stack.enter_context(f.run(instance="alternate"))
         stack.enter_context(f.run(instance="remote"))

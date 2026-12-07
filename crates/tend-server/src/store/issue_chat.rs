@@ -56,6 +56,7 @@ fn read_message(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Issu
         short_number: row.get(offset + 11)?,
         native_reply: None,
         attention_withdrawal: None,
+        cleared_attentions: Vec::new(),
         review_comment_receipts: Vec::new(),
         dispatch_provenance: if kind == IssueMessageKind::Dispatch {
             let agent_name = row.get(offset + 13)?;
@@ -80,6 +81,19 @@ pub(super) fn message(db: &Connection, id: &str) -> Result<IssueMessage> {
         [id],
         |row| read_message(row, 0),
     )?)
+}
+
+pub(super) fn input_message(db: &Connection, id: &str) -> Result<IssueMessage> {
+    let mut message = message(db, id)?;
+    message.cleared_attentions = super::attention::cleared_by_message(db, id)?;
+    Ok(message)
+}
+
+pub(super) fn input_summary(message: &IssueMessage, mut summary: String) -> String {
+    if !message.cleared_attentions.is_empty() {
+        summary.push_str(protocol::OWNER_MESSAGE_CLEAR_NOTE);
+    }
+    summary
 }
 
 /// Only follow durable forwarding links. The displayed author/time of a
@@ -374,7 +388,7 @@ pub(super) fn enqueue(
             input_id: protocol::new_id(),
             child_issue_id: message.issue_id.clone(),
             child_task_id: source_task.to_owned(),
-            summary: message.text.clone(),
+            summary: input_summary(message, message.text.clone()),
             cause: IssueInputCause::IssueMessage {
                 // Runner replay compares the persisted delivery payload for equality.
                 message: IssueMessage {
@@ -813,8 +827,12 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = post_message(&tx, issue, request, true)?;
+        let result = post_message(&tx, issue, request, MessageIntake::DeploymentOwner)?;
+        if result.is_none() {
+            return Ok(None);
+        }
         super::board::commit(tx)?;
+        crate::main_channels::wake_outbound();
         Ok(result)
     }
 
@@ -827,8 +845,10 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let user: Option<(String, String)> = tx.query_row(
-            "SELECT user.id, user.text FROM router_attempts r JOIN router_inputs input ON input.seq = r.seq
+        let user: Option<(String, String, bool)> = tx
+            .query_row(
+                "SELECT user.id, user.text, user.operation_id IS NOT NULL
+             FROM router_attempts r JOIN router_inputs input ON input.seq = r.seq
              JOIN chat_messages user ON user.seq = input.message_seq
              JOIN issues i ON i.id = ?4 JOIN chat_messages origin ON origin.seq = i.source_seq
              WHERE r.id = ?1 AND r.thread_id = ?2 AND r.turn_id = ?3 AND input.outcome IS NULL
@@ -836,10 +856,11 @@ impl Store {
                AND (input.chat_id = 'main' OR origin.chat_id = input.chat_id)
                AND NOT EXISTS(SELECT 1 FROM legacy_chat_handoffs h WHERE h.message_id=user.id)
                AND NOT EXISTS(SELECT 1 FROM feishu_todo_deliveries d WHERE d.message_id=user.id)",
-            params![attempt, call.thread_id, call.turn_id, issue],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?;
-        let Some((source, text)) = user else {
+                params![attempt, call.thread_id, call.turn_id, issue],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((source, text, verified_owner)) = user else {
             return Ok(None);
         };
         let prior: Option<String> = tx.query_row(
@@ -847,18 +868,21 @@ impl Store {
             params![issue, source], |row| row.get(0),
         ).optional()?;
         if let Some(prior) = prior {
-            return Ok(Some(message(&tx, &prior)?));
+            return Ok(Some(input_message(&tx, &prior)?));
         }
-        let Some(task) = coordination::target_task(&tx, issue)? else {
-            return Ok(None);
-        };
         let id = protocol::new_id();
         tx.execute(
             "INSERT INTO issue_messages (id, issue_id, kind, author, text, source_message_id)
              VALUES (?1, ?2, 'relay', 'Router', ?3, ?4)",
             params![id, issue, text, source],
         )?;
-        let saved = message(&tx, &id)?;
+        if verified_owner {
+            super::attention::clear_ordinary_for_owner_message(&tx, issue, &id)?;
+        }
+        let Some(task) = coordination::target_task(&tx, issue)? else {
+            return Ok(None);
+        };
+        let saved = input_message(&tx, &id)?;
         enqueue(&tx, &task, &task, &saved)?;
         super::router_feedback::accept_work(
             &tx,
@@ -868,15 +892,24 @@ impl Store {
             "已将这条补充加入 Issue 的处理队列。",
         )?;
         super::board::commit(tx)?;
+        if !saved.cleared_attentions.is_empty() {
+            crate::main_channels::wake_outbound();
+        }
         Ok(Some(saved))
     }
+}
+
+pub(super) enum MessageIntake {
+    DeploymentOwner,
+    QueuedSteer,
+    FrozenReference,
 }
 
 pub(super) fn post_message(
     db: &Connection,
     issue: &str,
     request: &SendMessage,
-    prefer_steer: bool,
+    intake: MessageIntake,
 ) -> Result<Option<Accepted>> {
     let prior: Option<(String, String, String, Option<String>)> = db.query_row(
             "SELECT id, viewed_issue_id, text, reply_to FROM issue_messages WHERE operation_id = ?1",
@@ -911,21 +944,28 @@ pub(super) fn post_message(
     } else {
         issue.to_owned()
     };
+    let message_id = protocol::new_id();
+    if db.execute(
+            "INSERT INTO issue_messages (id, issue_id, kind, author, text, reply_to, operation_id, viewed_issue_id)
+             SELECT ?1, id, 'user', 'user', ?3, ?4, ?5, ?6 FROM issues WHERE id = ?2",
+            params![message_id, target, request.text, request.reply_to, request.operation_id, issue],
+        )? == 0 {
+        return Ok(None);
+    }
+    if !matches!(intake, MessageIntake::FrozenReference) {
+        // Preserve the owner message as evidence before Task recovery can
+        // supersede any failure question that is still open.
+        super::attention::clear_ordinary_for_owner_message(db, &target, &message_id)?;
+    }
     let Some(task) = coordination::target_task(db, &target)? else {
         return Ok(None);
     };
-    let message_id = protocol::new_id();
-    db.execute(
-            "INSERT INTO issue_messages (id, issue_id, kind, author, text, reply_to, operation_id, viewed_issue_id)
-             VALUES (?1, ?2, 'user', 'user', ?3, ?4, ?5, ?6)",
-            params![message_id, target, request.text, request.reply_to, request.operation_id, issue],
-        )?;
     if let Some(reply) = &request.reply_to {
         super::feishu_groups::quote_work_group_reply(db, &message_id, reply, false)?;
     }
     let message = IssueMessage {
         short_number: None,
-        ..message(db, &message_id)?
+        ..input_message(db, &message_id)?
     };
     coordination::enqueue(
         db,
@@ -934,11 +974,11 @@ pub(super) fn post_message(
             input_id: message_id.clone(),
             child_issue_id: target,
             child_task_id: task.clone(),
-            summary: message.text.clone(),
+            summary: input_summary(&message, message.text.clone()),
             cause: IssueInputCause::IssueMessage { message },
         },
     )?;
-    if prefer_steer {
+    if !matches!(intake, MessageIntake::QueuedSteer) {
         coordination::prefer_issue_steer(db, &task, &message_id)?;
     }
     Ok(Some(Accepted::Received(Receipt { message_id })))

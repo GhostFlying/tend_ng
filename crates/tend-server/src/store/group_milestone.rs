@@ -188,7 +188,7 @@ impl super::Store {
              )
              SELECT n.number,i.title,i.state,
                EXISTS(SELECT 1 FROM tree JOIN attentions a ON a.issue_id=tree.id
-                  WHERE a.question_seq IS NOT NULL AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL),
+                  WHERE a.question_seq IS NOT NULL AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL),
                EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=i.id),
                EXISTS(SELECT 1 FROM tree JOIN tasks t ON t.issue_id=tree.id WHERE t.status='running'),
                EXISTS(SELECT 1 FROM tree JOIN tasks t ON t.issue_id=tree.id

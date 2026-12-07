@@ -164,8 +164,11 @@ def exercise(args, root, direct):
             assert report["message"]["run_id"] and report["message"]["created_at"]
             assert "owner_source" not in report["message"]
 
-        # Keep the same original Task under an unanswered proposal. Prove a
+        # Keep the same original Task under an unanswered decision. Prove a
         # replacement can recover the latest words even after background facts.
+        wait_for(lambda: f.sql("SELECT observation->'phase'->>'state' FROM task_runs WHERE id=?",
+                               reused["rpc"]["params"]["clientUserMessageId"]),
+                 lambda rows: rows == [("stopped",)])
         wait_for(lambda: f.cli("issue", "read", issue), lambda x: x["status"] == "waiting")
         f.gate("missing-" + reused["rpc"]["params"]["threadId"])
         generation, count = "runner", 3
@@ -216,9 +219,11 @@ def exercise(args, root, direct):
         assert history[-2]["source"] == source and history[-2]["text"] == sample.CANDIDATE
         [note] = context["current_inputs"]
         assert_issue_source(note, followup, sample.FOLLOWUP, issue)
+        decision_id = proposal["id"]
         assert history[-1] == {"input_id": latest_input[0], "issue_message_id": latest,
                                "source": inputs[-1]["message"]["owner_source"], "text": None if direct else gate}
         if direct:
+            assert not note["message"].get("cleared_attentions")
             ref = context["original_owner_message"]
             assert ref["input_id"] == latest_input[0]
             assert fresh["original_read"] == {"input_id": latest_input[0], "bytes": len(gate.encode()),
@@ -244,14 +249,32 @@ def exercise(args, root, direct):
         assert fresh["rpc"]["params"]["input"][1]["text"].index("prior_owner_messages") < (
             fresh["rpc"]["params"]["input"][1]["text"].rindex('"current_inputs"'))
         if not direct:
-            background = context["recovery"]["prior_inputs_recent_first"]
+            recovery = context["recovery"]
+            background = recovery["prior_inputs_recent_first"]
             assert len(background) <= 32
             assert len(json.dumps(background, ensure_ascii=False, separators=(",", ":")).encode()) <= 64 * 1024
             assert not any(item.get("message", {}).get("id") == child_id for item in background)
+            assert note["message"]["cleared_attentions"] == [
+                {"attention_id": proposal["id"], "question": sample.QUESTION},
+            ]
+            assert not recovery.get("pending_owned_attentions")
+            cleared = f.request(attention)
+            assert cleared["state"] == "withdrawn" and cleared["answer"] is None
+            assert cleared["withdrawal"]["feedback_message_id"] == followup
+            refreshed = f.read("refreshed-attention.json")
+            assert refreshed["prior_id"] == proposal["id"] and refreshed["message_id"] == followup
+            decision_id = refreshed["id"]
+            assert decision_id != proposal["id"]
+            wait_for(lambda: f.sql("SELECT question_seq FROM attentions WHERE id=?", decision_id),
+                     lambda rows: bool(rows and rows[0][0]))
+            published = wait_for(lambda: f.request(f"/api/v1/chats/main/attentions/{decision_id}"),
+                                 lambda item: item["state"] == "awaiting_user")
+            assert published["request"]["question"] == sample.QUESTION
         wait_for(lambda: f.cli("issue", "read", issue), lambda x: x["status"] == "waiting")
-        assert f.sql("SELECT answer_input_id FROM attentions WHERE id=?", proposal["id"]) == [(None,)]
+        assert f.sql("SELECT answer_input_id FROM attentions WHERE id IN (?, ?)",
+                     proposal["id"], decision_id) == [(None,)] * (1 if direct else 2)
         assert not f.sql("SELECT input_id FROM proposal_decisions")
-        direct_answer = f"/api/v1/issues/{issue}/attentions/{proposal['id']}/answer"
+        direct_answer = f"/api/v1/issues/{issue}/attentions/{decision_id}/answer"
         if direct:
             assert f.request(attention)["proposal"]["can_approve"]
             f.request(direct_answer, {"operation_id": "not-a-decision", "text": "批准"}, status=404)
@@ -264,7 +287,7 @@ def exercise(args, root, direct):
         assert decision["attempt"] == "resumed"
         [event] = context["current_inputs"]
         assert event["kind"] == "attention_answered"
-        assert event["attention_id"] == proposal["id"] and "user_text" not in event
+        assert event["attention_id"] == decision_id and "user_text" not in event
         if direct:
             assert event["input_id"] == approved["id"]
             assert "user_source" not in event
@@ -281,7 +304,8 @@ def exercise(args, root, direct):
         assert latest_raw["text"] == sample.FOLLOWUP and latest_raw["source"]["message_id"] == followup
 
     print(f"PASS {'direct Work Owner with a clean successor database' if direct else 'Coordinator on the same Runner'}: "
-          f"turn/start reused, replaced and handled the original Attention, {len(history)} prior messages"
+          f"turn/start reused, replaced and handled the {'original proposal' if direct else 'refreshed Attention'}, "
+          f"{len(history)} prior messages"
           f"{' including a readable oversized original reclaimed after restart' if direct else ''},"
           f" original Task {task}", flush=True)
     return frames

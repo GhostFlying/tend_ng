@@ -12,6 +12,8 @@ from work_turn_input import assignment, context
 FAILURE = "Synthetic provider failure after model start"
 ROUTER_RETRY = "router retry"
 ROUTER_SWITCH = "router switch"
+OWNER_MESSAGE_FAILURE = "owner message after failure"
+FAIL_AGAIN = "Try again with the same simulated provider failure"
 PARENT = "reassignment parent"
 CHILD = "reassignment child"
 POISONED = "poisoned cross-task frontier"
@@ -119,6 +121,8 @@ def worker(params, tools, launch, model):
         return False
     if title == "completed then failed" and any(i.get("message", {}).get("text") == "fail frontier" for i in inputs):
         assert launch == "thread/resume"
+        return True
+    if title == OWNER_MESSAGE_FAILURE and FAIL_AGAIN in messages:
         return True
     return agent == "worker" and not inputs
 

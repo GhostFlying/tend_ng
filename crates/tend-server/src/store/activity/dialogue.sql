@@ -1,3 +1,5 @@
+-- Historical v117 migration. The current Attention filters and triggers are
+-- replaced by owner_message_attention_clear.sql after the new column exists.
 -- A sparse index of current, visible positions in the snapshot ordering.
 -- Closed historical positions still support regular keyset reads, but never
 -- participate in the latest-page dialogue seek.

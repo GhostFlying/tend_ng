@@ -62,7 +62,7 @@ Issue Owner 已持久委派子项后，如果这轮 Run 因 API 等原因失败�
 
 已开始模型回合并停妥为失败的顶层 Task，在 Issue 仍开放、未停放或停止、且无未答 Attention 时，按 Run 登记一条阻塞 Attention。若已有未消费、可投递的部署者留言或经验证的主 Chat 转发，直接交给后继 Task，不再追问。协作者留言和其他后台输入不能代替部署者决定。直接创建的 Issue 沿 Issue 及已绑定的群或话题发布，主 Chat 派发的 Issue 由 Router 在原对话发布。定时发生点和回合开始前的失败保持各自原路径。工作子项失败立即带 Agent、分类、模型、effort 和原错误通知父 Owner。绑定 Review 仍将结构化裁决送到作者。
 
-发布后若原 Task 已失败且仍是 Issue 最新 Task，真实答复进入同一 Issue 的后继 Task。失败前已接受但未消费的原答复不自动转给后继。改派开工撤回旧自动问题，历史仍可查。空闲等待任务改派时，原 Runner 先确认停止及归还工作区，过时等待撤回，未消费的普通输入随新 Task 继续。 [同 Host 改派](agent-selection.md#同-host-改派)
+发布后若原 Task 已失败且仍是 Issue 最新 Task，真实答复进入同一 Issue 的后继 Task。部署者也可在该 Issue 直接留言，已发布的失败问题随之解除，原话交给后继 Task，不记为正式答复。失败前已接受但未消费的原答复不自动转给后继。改派开工撤回仍待答的旧自动问题，历史仍可查。空闲等待任务改派时，原 Runner 先确认停止及归还工作区，过时等待撤回，未消费的普通输入随新 Task 继续。 [同 Host 改派](agent-selection.md#同-host-改派)
 
 ## Run 正常结束时的 Task 结算
 

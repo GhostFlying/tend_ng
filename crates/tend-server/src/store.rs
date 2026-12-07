@@ -461,7 +461,7 @@ impl Store {
         JOIN report_artifacts link ON link.report_id = v.report_id
         JOIN artifacts a ON a.id = link.artifact_id
         WHERE v.attention_id = i.attention_id AND a.published = 0
-    ) AND (a.withdrawal_operation_id IS NULL OR EXISTS(
+    ) AND ((a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL) OR EXISTS(
         SELECT 1 FROM router_attempts original WHERE original.seq = i.seq
     ))";
 

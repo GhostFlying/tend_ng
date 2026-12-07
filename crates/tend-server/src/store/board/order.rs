@@ -93,12 +93,12 @@ pub(crate) fn install_tracking(db: &Connection) -> Result<()> {
              ) ON CONFLICT(id) DO NOTHING;
          END;
          CREATE TEMP TRIGGER board_new_attention AFTER INSERT ON main.attentions
-         WHEN NEW.question_seq IS NOT NULL AND NEW.answer_input_id IS NULL AND NEW.withdrawal_operation_id IS NULL BEGIN
+         WHEN NEW.question_seq IS NOT NULL AND NEW.answer_input_id IS NULL AND NEW.withdrawal_operation_id IS NULL AND NEW.cleared_by_message_id IS NULL BEGIN
              INSERT INTO board_dirty(id) VALUES (NEW.issue_id) ON CONFLICT(id) DO NOTHING;
          END;
-         CREATE TEMP TRIGGER board_attention_status AFTER UPDATE OF question_seq, answer_input_id, withdrawal_operation_id ON main.attentions
-         WHEN (OLD.question_seq IS NOT NULL AND OLD.answer_input_id IS NULL AND OLD.withdrawal_operation_id IS NULL)
-           != (NEW.question_seq IS NOT NULL AND NEW.answer_input_id IS NULL AND NEW.withdrawal_operation_id IS NULL) BEGIN
+         CREATE TEMP TRIGGER board_attention_status AFTER UPDATE OF question_seq, answer_input_id, withdrawal_operation_id, cleared_by_message_id ON main.attentions
+         WHEN (OLD.question_seq IS NOT NULL AND OLD.answer_input_id IS NULL AND OLD.withdrawal_operation_id IS NULL AND OLD.cleared_by_message_id IS NULL)
+           != (NEW.question_seq IS NOT NULL AND NEW.answer_input_id IS NULL AND NEW.withdrawal_operation_id IS NULL AND NEW.cleared_by_message_id IS NULL) BEGIN
              INSERT INTO board_dirty(id) VALUES (NEW.issue_id) ON CONFLICT(id) DO NOTHING;
          END;",
     )?;
@@ -206,7 +206,7 @@ fn project(
 ) -> Result<()> {
     let ids = serde_json::to_string(&affected.iter().map(|(id, _)| id).collect::<Vec<_>>())?;
     let mut progress = read_progress(db, &ids)?;
-    let attentions = read_attentions(db, &ids)?;
+    let attentions = read_attentions(db, &ids, matches!(clock, EntryClock::Live))?;
     let mut facts = db.prepare_cached(
         "SELECT i.state, i.board_stage, i.board_entered_at, i.board_ready_at
          FROM issues i WHERE i.id = ?1",

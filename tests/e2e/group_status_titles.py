@@ -163,8 +163,8 @@ def check(s, tg):
                 assert titles(fc,tt)==([("POST",expected)],[("createForumTopic",expected)])
                 s.cli("issue","cancel",iid,f"Finish {condition} fixture")
 
-            for decision in ("attention","withdraw"):
-                prompt=f"TG {decision} milestone"
+            for decision in ("attention", "clear by Web", "clear by Telegram"):
+                prompt = f"TG {decision} milestone"
                 receipt, fc, tt=both(prompt,backlog=True)
                 num,iid=receipt["short_number"],receipt["issue_id"]
                 normal=f"#{num} {prompt} · Tend"
@@ -175,8 +175,20 @@ def check(s, tg):
                 if decision=="attention":
                     s.cli("issue","answer",iid,aid,"Resolve the fixture question")
                 else:
-                    s.cli("issue","message",iid,"This fixture no longer needs a decision.")
-                    wait_for(lambda:sql(s.db,"SELECT withdrawal_operation_id FROM attentions WHERE id=? AND withdrawal_operation_id IS NOT NULL",aid),bool)
+                    text = "This fixture no longer needs a decision."
+                    if decision == "clear by Telegram":
+                        tg.room_input(tg.forum, 73, thread=tt, owner=False, text="Collaborator suggestion")
+                        wait_for(lambda: sql(s.db, "SELECT local_id FROM telegram_issue_inbox WHERE issue=? AND provider_id=73", iid), bool)
+                        assert sql(s.db, "SELECT cleared_by_message_id FROM attentions WHERE id=?", aid) == [(None,)]
+                        last(fc, tt, "🔴 " + normal)
+                        tg.room_input(tg.forum, 74, thread=tt, text=text)
+                        [(message,)] = wait_for(lambda: sql(
+                            s.db, "SELECT local_id FROM telegram_issue_inbox WHERE issue=? AND provider_id=74", iid), bool)
+                    else:
+                        message = s.cli("issue", "message", iid, text)["message_id"]
+                    assert sql(s.db, "SELECT cleared_by_message_id FROM attentions WHERE id=?", aid) == [(message,)]
+                    wait_for(lambda: sql(s.db, "SELECT status FROM tasks WHERE issue_id=?", iid),
+                             lambda rows: rows == [("completed",)])
                 last(fc,tt,normal)
 
             manual=s.cli("issue","create","Manually bound fixture","--backlog")

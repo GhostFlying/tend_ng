@@ -247,10 +247,8 @@ elif title == "dry-run":
             [message] = [item for item in inputs if item["kind"] == "issue_message"]
             assert message["message"]["author"] == "user"
             assert message["message"]["text"] == "Advance automatically except for review and sizecheck."
-            assert "tend_withdraw_attention" in tools
-            tool("tend_withdraw_attention", attention_id=original["attention"],
-                 reason="The latest verified user clarification makes this question obsolete.",
-                 feedback_message_id=message["message"]["id"])
+            assert message["message"]["cleared_attentions"] == [
+                {"attention_id": original["attention"], "question": "Submit the platform change now?"}]
             (Path.cwd() / "dry-run-submitted.txt").write_text("ordinary submit complete\n")
             tool("tend_waitfor", event="ci", state="success", head_sha="d" * 40,
                  check="dry-run", url="https://github.com/example/guide/pull/83")

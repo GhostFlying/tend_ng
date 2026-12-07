@@ -65,15 +65,25 @@ def finish(params, final=None):
     app.send(method="turn/completed", params={"threadId": app.thread, "turn": history})
 
 
+def reply_history(req):
+    thread = req["params"]["threadId"]
+    path = app.root / f"history-{thread}.json"
+    app.reply(req, {"data": [json.loads(path.read_text())] if path.exists() else [], "nextCursor": None})
+
+
+def reject_steer(req):
+    params = req["params"]
+    assert params["threadId"] == app.thread and params["expectedTurnId"] == app.turn
+    app.send(id=req["id"], error={"code": -32602, "message": "Fixture accepts input at turn start only"})
+
+
 def worker():
     app.root = Path(sys.argv[1])
     app.reply(app.receive("initialize"), {})
     app.receive("initialized")
     req = app.receive()
     if req["method"] == "thread/turns/list":
-        thread = req["params"]["threadId"]
-        path = app.root / f"history-{thread}.json"
-        app.reply(req, {"data": [json.loads(path.read_text())] if path.exists() else [], "nextCursor": None})
+        reply_history(req)
         return
     if req["method"] == "thread/resume":
         app.thread = req["params"]["threadId"]
@@ -82,10 +92,6 @@ def worker():
             app.reply(req, {"thread": {"id": app.thread, "status": {"type": "idle"}}})
             attempt = "resumed"
             req = app.receive()
-            if req["method"] == "thread/turns/list":
-                tail = json.loads((app.root / f"history-{app.thread}.json").read_text())
-                app.reply(req, {"data": [tail], "nextCursor": None})
-                req = app.receive()
         else:
             app.send(id=req["id"], error={"code": -32600, "message": f"no rollout found for thread id {app.thread}"})
             attempt = "missing_then_fresh"
@@ -95,8 +101,11 @@ def worker():
     if req["method"] == "thread/start":
         app.thread = str(uuid.uuid4())
         app.reply(req, {"thread": {"id": app.thread}})
-        req = app.receive("turn/start")
-    assert req["method"] == "turn/start"
+        req = app.receive()
+    while req["method"] == "thread/turns/list":
+        reply_history(req)
+        req = app.receive()
+    assert req["method"] == "turn/start", req
     app.turn = str(uuid.uuid4())
     params = req["params"]
     assert params["threadId"] == app.thread
@@ -158,6 +167,18 @@ def worker():
             decision["watch"] = app.call("tend_waitfor", {"url": PULL, "event": "ci", "state": "success"})["operation_id"]
             app.save("proposal.json", decision)
             app.wait("finish-initial")
+        elif not (app.root / "direct").exists():
+            cleared = [(item["message"], attention) for item in context.get("child_inputs", [])
+                       for attention in item.get("message", {}).get("cleared_attentions", [])]
+            if cleared:
+                [(message, attention)] = cleared
+                prior = json.loads((app.root / "proposal.json").read_text())["id"]
+                assert message["text"] == FOLLOWUP
+                assert attention == {"attention_id": prior, "question": QUESTION}
+                receipt = app.call("tend_request_attention", {"question": attention["question"]},
+                                   on_steer=reject_steer)
+                app.save("refreshed-attention.json", {"prior_id": prior, "message_id": message["id"],
+                                                     "id": receipt["operation_id"]})
     finish(params)
 
 

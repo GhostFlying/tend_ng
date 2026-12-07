@@ -1212,6 +1212,7 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         let mut original: IssueInput = serde_json::from_str(&original)?;
+        let mut restored_clears = false;
         // Mixed versions can omit a read-side projection. The actual
         // message/decision and any provenance known to both must still match.
         let (fill_projection, missing_projection) = match (&mut original.cause, &input.cause) {
@@ -1219,6 +1220,20 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
                 IssueInputCause::IssueMessage { message: saved },
                 IssueInputCause::IssueMessage { message: supplied },
             ) => {
+                // An older Runner could save this exact input after dropping the
+                // unknown field. The unchanged Server note identifies that case.
+                // Once present, the structured list must match every replay.
+                if saved.cleared_attentions.is_empty()
+                    && !supplied.cleared_attentions.is_empty()
+                    && original
+                        .summary
+                        .ends_with(protocol::OWNER_MESSAGE_CLEAR_NOTE)
+                {
+                    saved
+                        .cleared_attentions
+                        .clone_from(&supplied.cleared_attentions);
+                    restored_clears = true;
+                }
                 let source = compare_projection(&mut saved.owner_source, &supplied.owner_source);
                 let quote = compare_projection(
                     &mut saved.feishu_report_quote,
@@ -1275,9 +1290,15 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
             _ => (false, false),
         };
         ensure!(*input == original, "parent input changes its original fact");
-        if fill_projection && !missing_projection {
+        if (fill_projection || restored_clears) && !missing_projection {
             db.execute(
                 "UPDATE local_issue_inputs SET payload = ?2 WHERE id = ?1",
+                params![input.input_id, payload],
+            )?;
+        } else if restored_clears {
+            db.execute(
+                "UPDATE local_issue_inputs SET payload=json_set(payload,'$.message.cleared_attentions',
+                     json(?2)->'$.message.cleared_attentions') WHERE id=?1",
                 params![input.input_id, payload],
             )?;
         }
@@ -1295,6 +1316,9 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
         // reply can arrive after that stream has received a successor and moved
         // this input. Use assignment receipt order, not delivery arrival order.
         if received_order <= prior_order || run_id.is_some() {
+            if restored_clears {
+                record_owner_message_clears(db, input)?;
+            }
             return Ok(());
         }
         db.execute(
@@ -1302,6 +1326,7 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
             params![input.input_id, assignment_id],
         )?;
     }
+    record_owner_message_clears(db, input)?;
     db.execute(
         "UPDATE received_assignments SET execution_state = 'queued'
          WHERE id = ?1 AND (
@@ -1318,6 +1343,36 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
             )
         ],
     )?;
+    Ok(())
+}
+
+fn record_owner_message_clears(db: &Connection, input: &IssueInput) -> Result<()> {
+    let IssueInputCause::IssueMessage { message } = &input.cause else {
+        return Ok(());
+    };
+    let mut fenced = std::collections::BTreeSet::new();
+    for cleared in &message.cleared_attentions {
+        let attention = &cleared.attention_id;
+        db.execute(
+            "INSERT INTO local_attention_withdrawals VALUES (?1, ?2) ON CONFLICT(attention_id) DO NOTHING",
+            params![attention, format!("owner-msg:{}:{attention}", message.id)],
+        )?;
+        if let Some(assignment) = db
+            .query_row(
+                "SELECT f.assignment_id FROM local_task_intents o
+                 JOIN local_attention_stop_fences f ON f.assignment_id = o.assignment_id
+                 WHERE o.id = ?1",
+                [attention],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            fenced.insert(assignment);
+        }
+    }
+    for assignment in fenced {
+        settle_withdrawal_fence(db, &assignment)?;
+    }
     Ok(())
 }
 
@@ -1428,30 +1483,33 @@ pub(super) fn settle_withdrawal_fences(db: &Connection, confirmed: &[String]) ->
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for assignment in assignments {
-        if attention_wait_covered_by_withdrawals(db, &assignment)? {
-            continue;
-        }
-        db.execute(
-            "DELETE FROM local_attention_stop_fences WHERE assignment_id = ?1",
-            [&assignment],
-        )?;
-        let state = if !waiting_for_attention(db, &assignment)? {
-            // The Server no longer treats this stopped assignment as waiting.
-            // Preserve unread inputs for normal successor delivery even if the
-            // response also contains an earlier delivery to this assignment.
-            "finished"
-        } else if has_unread_input(db, &assignment)? {
-            // A no-effect receipt (e.g. an answer won) can leave a live wait
-            // and a real input which was durably received while fenced.
-            "queued"
-        } else {
-            "waiting"
-        };
-        db.execute(
-            "UPDATE received_assignments SET execution_state = ?2 WHERE id = ?1 AND execution_state = 'waiting'",
-            params![assignment, state],
-        )?;
+        settle_withdrawal_fence(db, &assignment)?;
     }
+    Ok(())
+}
+
+fn settle_withdrawal_fence(db: &Connection, assignment: &str) -> Result<()> {
+    if attention_wait_covered_by_withdrawals(db, assignment)? {
+        return Ok(());
+    }
+    db.execute(
+        "DELETE FROM local_attention_stop_fences WHERE assignment_id = ?1",
+        [assignment],
+    )?;
+    let state = if !waiting_for_attention(db, assignment)? {
+        // A stopped assignment whose last wait was removed can finish.
+        // Preserve unread inputs for normal successor delivery.
+        "finished"
+    } else if has_unread_input(db, assignment)? {
+        // A remaining wait can still have an input received while fenced.
+        "queued"
+    } else {
+        "waiting"
+    };
+    db.execute(
+        "UPDATE received_assignments SET execution_state = ?2 WHERE id = ?1 AND execution_state = 'waiting'",
+        params![assignment, state],
+    )?;
     Ok(())
 }
 
@@ -1558,6 +1616,69 @@ mod delivery_tests {
     use crate::{config::Config, tools};
     use serde_json::json;
     use std::path::Path;
+
+    #[test]
+    fn owner_message_clears_fenced_waits_and_replays_after_an_older_receipt() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE received_assignments(id TEXT PRIMARY KEY, execution_state TEXT, contract TEXT DEFAULT '{}');
+             CREATE TABLE local_runs(id TEXT PRIMARY KEY);
+             CREATE TABLE run_outbox(id TEXT, acknowledged INTEGER);
+             CREATE TABLE local_attention_stop_fences(assignment_id TEXT);
+             CREATE TABLE local_attention_withdrawals(attention_id TEXT PRIMARY KEY, operation_id TEXT UNIQUE);
+             INSERT INTO local_runs VALUES('run');
+             INSERT INTO received_assignments(id,execution_state) VALUES('old','waiting'),('next','waiting');
+             INSERT INTO local_attention_stop_fences VALUES('old');",
+        )?;
+        create_tables(&db)?;
+        super::super::issue_steer::create_tables(&db)?;
+        super::super::handoff::migrate(&db)?;
+        migrate_input_order(&db)?;
+        for id in ["one", "two"] {
+            db.execute(
+                "INSERT INTO local_work_operations(id,assignment_id,run_id,call_id,request,operation)
+                 VALUES(?1,'old','run',?1,'{}','{\"action\":{\"kind\":\"ask_attention\"}}')",
+                [id],
+            )?;
+        }
+        assert!(waiting_for_attention(&db, "old")?);
+        let mut encoded = json!({
+            "assignment_id":"next", "input_id":"feedback", "child_issue_id":"issue",
+            "child_task_id":"task", "kind":"issue_message",
+            "summary":format!("Next step{}", protocol::OWNER_MESSAGE_CLEAR_NOTE),
+            "message":{"id":"feedback", "issue_id":"issue", "issue_title":"Fixture",
+                       "kind":"user", "author":"user", "text":"Next step"}
+        });
+        // Old Runner knows the original text but drops the new structured field.
+        accept_input(&db, &serde_json::from_value(encoded.clone())?)?;
+        assert!(waiting_for_attention(&db, "old")?);
+        encoded["message"]["cleared_attentions"] = json!([
+            {"attention_id":"one","question":"One?"}, {"attention_id":"two","question":"Two?"}
+        ]);
+        let current = serde_json::from_value(encoded.clone())?;
+        accept_input(&db, &current)?;
+        accept_input(&db, &current)?;
+        assert!(!waiting_for_attention(&db, "old")?);
+        assert!(
+            !db.prepare("SELECT 1 FROM local_attention_stop_fences")?
+                .exists([])?
+        );
+        assert!(
+            db.prepare(
+                "SELECT 1 FROM received_assignments WHERE id='old' AND execution_state='finished'"
+            )?
+            .exists([])?
+        );
+        let saved: String = db.query_row(
+            "SELECT payload FROM local_issue_inputs WHERE id='feedback'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(saved, serde_json::to_string(&current.input)?);
+        encoded["message"]["cleared_attentions"][0]["question"] = json!("Different?");
+        assert!(accept_input(&db, &serde_json::from_value(encoded)?).is_err());
+        Ok(())
+    }
 
     #[test]
     fn report_quote_projection_can_arrive_after_the_original_input_receipt() -> Result<()> {
