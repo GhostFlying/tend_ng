@@ -31,15 +31,83 @@ fn migrate(db: &mut Connection, steps: &[Migration]) -> Result<()> {
 }
 
 #[test]
+fn board_backlog_upgrade_reprojects_open_rows_without_inventing_entry_times() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut db, &MIGRATIONS[..(123 - BASELINE) as usize])?;
+    assert_eq!(version(&db)?, 123);
+    db.execute_batch(
+        "INSERT INTO chat_messages(id,chat_id,text) VALUES('seed','main','Fixture');
+         INSERT INTO issues(id,source_seq,title,objective,state,board_stage,board_entered_at,parent_issue_id) VALUES
+            ('a-idle',1,'Fixture','','open','backlog',100,NULL),
+            ('child',1,'Fixture','','open',NULL,NULL,'a-idle'),
+            ('unstarted',1,'Fixture','','open','backlog',200,NULL),
+            ('parked',1,'Fixture','','open','backlog',300,NULL),
+            ('scheduled',1,'Fixture','','open','backlog',400,NULL),
+            ('queued',1,'Fixture','','open','todo',450,NULL),
+            ('terminal',1,'Fixture','','closed',NULL,NULL,NULL),
+            ('z-idle',1,'Fixture','','open','backlog',500,NULL);
+         INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities) VALUES
+            ('child-work','child','implementation','failed','[]','[]'),
+            ('parked-work','parked','implementation','completed','[]','[]'),
+            ('scheduled-work','scheduled','implementation','completed','[]','[]'),
+            ('queued-work','queued','implementation','schedule_queued','[]','[]'),
+            ('z-work','z-idle','implementation','completed','[]','[]');
+         INSERT INTO issue_parks(issue_id) VALUES('parked');
+         INSERT INTO issue_schedules(issue_id,name,objective,timezone,rule,notify,creator,creator_ref,state)
+            VALUES ('scheduled','sample','','UTC','hourly','none','router','seed','paused'),
+                   ('queued','sample','','UTC','hourly','none','router','seed','paused');
+         INSERT INTO schedule_occurrences(schedule,planned_ms,manual,task_id,objective,state,notify)
+            SELECT seq,1,1,'queued-work','','queued','none' FROM issue_schedules WHERE issue_id='queued';
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 128)
+         INSERT INTO issues(id,source_seq,title,objective)
+            SELECT printf('fixture-%03d',i),1,'Unstarted','' FROM n;",
+    )?;
+
+    migrate(&mut db, MIGRATIONS)?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert_eq!(version(&db)?, 124);
+    assert_eq!(version(&db)?, SCHEMA_VERSION);
+    for (id, stage, entered) in [
+        ("a-idle", Some("waiting"), None),
+        ("child", Some("waiting"), None),
+        ("unstarted", Some("backlog"), Some(200)),
+        ("parked", Some("backlog"), Some(300)),
+        ("scheduled", Some("backlog"), Some(400)),
+        ("queued", Some("backlog"), None),
+        ("fixture-128", Some("backlog"), None),
+        ("terminal", None, None),
+        ("z-idle", Some("waiting"), None),
+    ] {
+        let saved = db.query_row(
+            "SELECT board_stage,board_entered_at,board_ready_at FROM issues WHERE id=?",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )?;
+        assert_eq!(saved, (stage.map(String::from), entered, None), "{id}");
+    }
+    Ok(())
+}
+
+#[test]
 fn collaborative_upgrade_preserves_delivered_history_and_discards_dormant_only_wake() -> Result<()>
 {
-    let mut db = Connection::open_in_memory()?;
+    let fixture = Fixture::new()?;
+    let path = fixture.0.join("server.sqlite");
+    let mut db = Connection::open(&path)?;
     db.pragma_update(None, "foreign_keys", true)?;
     migrate(&mut db, &MIGRATIONS[..(118 - BASELINE) as usize])?;
     assert_eq!(version(&db)?, 118);
     db.execute_batch(
         r#"INSERT INTO chat_messages(id,chat_id,text) VALUES('root','main','Fixture');
-         INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Fixture','Original work');
+         INSERT INTO issues(id,source_seq,title,objective,board_stage,board_entered_at)
+            VALUES('issue',1,'Fixture','Original work','todo',123);
          INSERT INTO pulls(url,provider,repository,number) VALUES('mr','codebase','lynx/repo',17);
          INSERT INTO issue_group_bindings(id,issue_id,chat_id,review_url,state)
             VALUES('review','issue','oc_group','mr','active');
@@ -58,8 +126,8 @@ fn collaborative_upgrade_preserves_delivered_history_and_discards_dormant_only_w
          INSERT INTO issue_group_outbox(binding,kind,source)
             VALUES('review','message_post','old-pending');"#,
     )?;
-    migrate(&mut db, MIGRATIONS)?;
-    assert_eq!(version(&db)?, SCHEMA_VERSION);
+    // The v119 cutover cancels the wake before board tracking is installed.
+    migrate(&mut db, &MIGRATIONS[..(123 - BASELINE) as usize])?;
     assert!(
         db.prepare(
             "SELECT 1 FROM issue_group_bindings WHERE id='review'
@@ -75,6 +143,43 @@ fn collaborative_upgrade_preserves_delivered_history_and_discards_dormant_only_w
         db.prepare("SELECT 1 FROM tasks WHERE id='wake' AND status='cancelled'")?
             .exists([])?
     );
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM issues WHERE id='issue' AND state='open'
+                    AND board_stage='todo' AND board_entered_at=123"
+        )?
+        .exists([])?
+    );
+
+    drop(db);
+    let store = Store::initialize(&path)?;
+    let db = &store.db;
+    assert_eq!(version(db)?, SCHEMA_VERSION);
+    let saved = db.query_row(
+        "SELECT board_stage,board_entered_at FROM issues WHERE id='issue'",
+        [],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+    )?;
+    assert_eq!(saved, ("waiting".into(), None));
+    let counts = store.issue_board_view("view=counts")?.unwrap();
+    assert_eq!(counts["counts"]["todo"], 0);
+    assert_eq!(counts["counts"]["waiting"], 1);
+    let todo = store.issue_board_view("view=column&stage=todo")?.unwrap();
+    assert!(todo["issues"].as_array().unwrap().is_empty());
+    let waiting = store
+        .issue_board_view("view=column&stage=waiting")?
+        .unwrap();
+    assert_eq!(waiting["issues"][0]["id"], "issue");
+    assert_eq!(waiting["issues"][0]["stage"], "waiting");
+    assert_eq!(waiting["issues"][0]["waiting_for"], "continuation");
+    let search = store.issue_board_view("view=search&q=Fixture")?.unwrap();
+    assert_eq!(search["issues"][0]["id"], "issue");
+    assert_eq!(search["issues"][0]["stage"], "waiting");
+    assert_eq!(
+        store.issue_overview("issue")?.unwrap().stage,
+        protocol::BoardStage::Waiting
+    );
+
     assert!(
         db.prepare("SELECT 1 FROM issue_messages WHERE id='read'")?
             .exists([])?
@@ -327,6 +432,12 @@ fn released_schema_and_populated_database_survive_startup() -> Result<()> {
 
     let store = Store::initialize(&candidate)?;
     assert_eq!(version(&store.db)?, SCHEMA_VERSION);
+    assert!(
+        !store
+            .db
+            .prepare("SELECT 1 FROM main.issues WHERE state='open' AND board_stage IS NULL")?
+            .exists([])?
+    );
     assert_eq!(
         store
             .db
@@ -393,7 +504,9 @@ fn released_schema_and_populated_database_survive_startup() -> Result<()> {
         }
         let columns = store
             .db
-            .prepare("SELECT name FROM pragma_table_info(?1,'released') ORDER BY cid")?
+            .prepare("SELECT name FROM pragma_table_info(?1,'released')
+                      WHERE ?1 != 'issues' OR name NOT IN ('board_stage','board_entered_at','board_ready_at')
+                      ORDER BY cid")?
             .query_map([&name], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .join(",");

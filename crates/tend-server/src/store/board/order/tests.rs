@@ -399,7 +399,7 @@ fn child_window_uses_its_deadline_and_is_replaced_or_cancelled_atomically() -> R
 }
 
 #[test]
-fn idle_open_issue_reenters_backlog_only_after_its_wait_and_work_are_gone() -> Result<()> {
+fn idle_started_issue_waits_for_continuation_until_explicitly_parked() -> Result<()> {
     let mut store = fixture()?;
     write(
         &mut store,
@@ -429,17 +429,22 @@ fn idle_open_issue_reenters_backlog_only_after_its_wait_and_work_are_gone() -> R
         300,
         "UPDATE attentions SET withdrawal_operation_id = 'withdraw' WHERE id = 'ask';",
     )?;
-    assert_eq!(saved(&store, "idle")?, ("backlog".into(), Some(300), None));
+    assert_eq!(saved(&store, "idle")?, ("waiting".into(), Some(200), None));
     assert_eq!(
         front(&store)?,
         [
-            ("idle".into(), BoardStage::Backlog),
+            ("idle".into(), BoardStage::Waiting),
             ("neighbor".into(), BoardStage::Backlog),
         ]
     );
+    let card = store.issue_board(None, None, true)?.issues.remove(0);
+    assert!(matches!(
+        card.waiting_for,
+        Some(protocol::BoardWait::Continuation)
+    ));
     assert_eq!(
         store.issue_overview("idle")?.unwrap().stage,
-        BoardStage::Backlog
+        BoardStage::Waiting
     );
 
     write(
@@ -462,6 +467,120 @@ fn idle_open_issue_reenters_backlog_only_after_its_wait_and_work_are_gone() -> R
         )?;
         assert_eq!(saved(&store, "idle")?, ("todo".into(), Some(400), None));
         assert_eq!(front(&store)?[0], ("idle".into(), BoardStage::Todo));
+    }
+    write(
+        &mut store,
+        800,
+        "UPDATE tasks SET status = 'failed' WHERE id = 'next';",
+    )?;
+    assert_eq!(saved(&store, "idle")?, ("waiting".into(), Some(800), None));
+    write(
+        &mut store,
+        900,
+        "INSERT INTO issue_parks(issue_id) VALUES ('idle');",
+    )?;
+    assert_eq!(saved(&store, "idle")?, ("backlog".into(), Some(900), None));
+    assert_eq!(front(&store)?[0], ("idle".into(), BoardStage::Backlog));
+    Ok(())
+}
+
+#[test]
+fn schedule_writes_reproject_the_child_and_ancestors_without_new_work() -> Result<()> {
+    let mut store = fixture()?;
+    write(
+        &mut store,
+        100,
+        "INSERT INTO issues (id, source_seq, title, objective, parent_issue_id) VALUES
+             ('root', 1, 'Schedule tree', '', NULL), ('child', 1, 'Schedule child', '', 'root');
+         INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities)
+         VALUES ('work', 'child', 'implementation', 'completed', '[]', '[]');",
+    )?;
+    let stages = |store: &Store, stage: BoardStage, time: i64| -> Result<()> {
+        let board = store.issue_board(None, None, false)?;
+        let key = stage_key(stage);
+        let counts = store.issue_board_view("view=counts")?.unwrap();
+        assert_eq!(counts["counts"][key], 1);
+        let column = store
+            .issue_board_view(&format!("view=column&stage={key}"))?
+            .unwrap();
+        assert_eq!(column["issues"][0]["id"], "root");
+        assert_eq!(column["issues"][0]["stage"], key);
+        let search = store
+            .issue_board_view(&format!("view=search&q=Schedule&stage={key}"))?
+            .unwrap();
+        assert_eq!(search["issues"].as_array().unwrap().len(), 2);
+        for card in board.issues {
+            assert_eq!(card.stage, stage);
+            if card.id == "root" {
+                // Own task status is not a proxy for admission across the tree.
+                assert_eq!(card.task_state, "backlog");
+            }
+            assert_eq!(saved(store, &card.id)?, (key.into(), Some(time), None));
+            assert_eq!(store.issue_overview(&card.id)?.unwrap().stage, stage);
+        }
+        Ok(())
+    };
+    stages(&store, BoardStage::Waiting, 100)?;
+    write(
+        &mut store,
+        200,
+        "INSERT INTO issue_schedules
+            (issue_id,name,objective,timezone,rule,notify,creator,creator_ref,state,next_ms)
+          VALUES ('child','sample','','UTC','hourly','none','router','source','active',1000);",
+    )?;
+    stages(&store, BoardStage::Backlog, 200)?;
+    write(
+        &mut store,
+        250,
+        "UPDATE issue_schedules SET state = 'paused', next_ms = NULL;",
+    )?;
+    stages(&store, BoardStage::Backlog, 200)?;
+    write(
+        &mut store,
+        300,
+        "UPDATE issue_schedules SET state = 'finished';",
+    )?;
+    stages(&store, BoardStage::Waiting, 300)?;
+    write(
+        &mut store,
+        400,
+        "UPDATE issue_schedules SET state = 'active', next_ms = 1000;",
+    )?;
+    stages(&store, BoardStage::Backlog, 400)?;
+    write(&mut store, 500, "DELETE FROM issue_schedules;")?;
+    stages(&store, BoardStage::Waiting, 500)?;
+    Ok(())
+}
+
+#[test]
+fn unadmitted_occurrence_does_not_start_an_issue_tree() -> Result<()> {
+    let mut store = fixture()?;
+    write(&mut store, 100,
+        "INSERT INTO issues (id, source_seq, title, objective, parent_issue_id) VALUES
+            ('root', 1, 'Root', '', NULL), ('child', 1, 'Child', '', 'root');
+         INSERT INTO issue_schedules
+            (issue_id,name,objective,timezone,rule,notify,creator,creator_ref,state)
+          VALUES ('child','sample','','UTC','hourly','none','router','source','finished');
+         INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities)
+          VALUES ('queued', 'child', 'implementation', 'schedule_queued', '[]', '[]');
+         INSERT INTO schedule_occurrences(schedule, planned_ms, manual, task_id, objective, state, notify)
+          VALUES (1, 10, 0, 'queued', '', 'queued', 'none');")?;
+    for id in ["root", "child"] {
+        assert_eq!(saved(&store, id)?, ("backlog".into(), Some(100), None));
+        assert_eq!(
+            store.issue_overview(id)?.unwrap().stage,
+            BoardStage::Backlog
+        );
+    }
+    write(
+        &mut store,
+        200,
+        "UPDATE schedule_occurrences SET state = 'admitted', admitted = 1;
+         UPDATE tasks SET status = 'awaiting_assignment' WHERE id = 'queued';",
+    )?;
+    for id in ["root", "child"] {
+        assert_eq!(saved(&store, id)?, ("todo".into(), Some(200), None));
+        assert_eq!(store.issue_overview(id)?.unwrap().stage, BoardStage::Todo);
     }
     Ok(())
 }

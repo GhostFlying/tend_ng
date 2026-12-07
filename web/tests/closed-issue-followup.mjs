@@ -14,9 +14,11 @@ const {
 assert(root && number && url && token && screenshots);
 await mkdir(screenshots, { recursive: true });
 const labels = {
+  backlog: "待安排",
   in_progress: "进行中",
   done: "已完成",
   todo: "待推进",
+  waiting: "等待中",
   cancelled: "已取消",
 };
 const browser = await chromium.launch({ args: ["--no-proxy-server"] });
@@ -46,6 +48,7 @@ try {
     "stopped",
     "reclosed",
     "explicit",
+    "parked",
     "cancelled",
   ]) {
     let stage;
@@ -80,11 +83,14 @@ try {
         );
         if (step === "running")
           assert.equal(await column.getByText("1 项运行中").count(), 1);
+        if (step === "stopped")
+          await column.getByText("等待接续", { exact: true }).waitFor();
         assert.equal(
           await page.evaluate(() => document.documentElement.scrollWidth),
           width,
         );
-        if (["running", "stopped", "reclosed"].includes(step)) {
+        if (["running", "stopped", "reclosed", "parked"].includes(step)) {
+          await column.locator("h2 small").filter({ hasText: /^1$/ }).waitFor();
           await page.evaluate(() => document.fonts.ready);
           await page.screenshot({
             path: join(screenshots, `closed-followup-${width}-${step}.png`),

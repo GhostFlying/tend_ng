@@ -16,7 +16,7 @@ use std::collections::HashMap;
 mod browse;
 mod order;
 
-pub(super) use order::{commit, install_tracking, record_reopen, refresh};
+pub(super) use order::{commit, install_tracking, reconcile_backlog, record_reopen, refresh};
 
 const TREE: &str =
     "WITH RECURSIVE tree(root, issue) AS (
@@ -44,6 +44,8 @@ const CARD_JOINS: &str = "FROM issues i JOIN chat_messages source ON source.seq 
 struct Progress {
     running: u32,
     parked: bool,
+    admitted: bool,
+    scheduled: bool,
     // Earliest time any task can be ready (zero for untimed readiness).
     ready_at: Option<i64>,
     waiting: bool,
@@ -53,15 +55,16 @@ struct Progress {
 }
 
 impl Progress {
-    fn stage(&self, state: &str, task: &str, attention: bool, now: i64) -> BoardStage {
+    fn stage(&self, state: &str, attention: bool, now: i64) -> BoardStage {
         match state {
             "closed" => BoardStage::Done,
             "cancelled" => BoardStage::Cancelled,
             _ if self.running > 0 => BoardStage::InProgress,
-            _ if self.parked || task == "backlog" => BoardStage::Backlog,
+            _ if self.parked || !self.admitted => BoardStage::Backlog,
             _ if self.ready_at.is_some_and(|at| at <= now) => BoardStage::Todo,
             _ if self.waiting || attention => BoardStage::Waiting,
-            _ => BoardStage::Backlog,
+            _ if self.scheduled => BoardStage::Backlog,
+            _ => BoardStage::Waiting,
         }
     }
 
@@ -446,12 +449,7 @@ fn enrich_cards(
         card.attention = attentions.remove(&card.id);
         card.schedule = summaries.remove(&card.id);
         card.running = progress.running;
-        card.stage = progress.stage(
-            &card.issue_state,
-            &card.task_state,
-            card.attention.is_some(),
-            now,
-        );
+        card.stage = progress.stage(&card.issue_state, card.attention.is_some(), now);
         if matches!(card.stage, BoardStage::Waiting) {
             card.waiting_for = Some(progress.reason(card));
         }
@@ -460,20 +458,25 @@ fn enrich_cards(
 }
 
 fn read_progress(db: &Connection, roots: &str) -> Result<HashMap<String, Progress>> {
+    // Match admitted_tasks by excluding occurrences that never entered execution.
+    // A queued one-shot can outlive its schedule's transition to 'finished'.
     let mut query = db.prepare_cached(&format!(
         "{TREE}, work AS (
              SELECT tree.root, t.id, t.status, COALESCE(t.workspace_key, CASE WHEN i.parent_issue_id IS NOT NULL THEN i.root_issue_id END) AS workspace,
                     EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id = i.id) AS parked,
+                    o.task_id IS NOT NULL AS unadmitted,
                     COALESCE(json_extract(r.observation, '$.phase.waiting_for_external'), 0) AS external,
                     COALESCE(json_extract(r.observation, '$.phase.waiting_for_attention'), 0) AS reply,
                     COALESCE(json_extract(r.observation, '$.phase.waiting_for_children'), 0) AS children,
                     COALESCE(json_extract(r.observation, '$.phase.queued_input'), 0) AS queued
-             FROM tree JOIN issues i ON i.id = tree.issue JOIN tasks t ON t.issue_id = tree.issue
+             FROM tree JOIN issues i ON i.id = tree.issue
+             LEFT JOIN tasks t ON t.issue_id = tree.issue
+             LEFT JOIN schedule_occurrences o ON o.task_id = t.id AND o.admitted = 0
              LEFT JOIN task_runs r ON t.status = 'waiting' AND r.rowid = (
                  SELECT rowid FROM task_runs WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1
              )
          )
-         SELECT w.root, SUM(w.status = 'running'),
+         SELECT w.root, SUM(w.status IS 'running'),
                 MIN(CASE WHEN w.status IN ('schedule_queued','awaiting_assignment','reserved','awaiting_receipt','accepted','waiting')
                     AND (w.status!='schedule_queued' OR EXISTS(SELECT 1 FROM ready_schedule_tasks q WHERE q.task_id=w.id))
                     AND NOT w.parked
@@ -484,9 +487,14 @@ fn read_progress(db: &Connection, roots: &str) -> Result<HashMap<String, Progres
                         SELECT COALESCE(wake_at, 0) FROM issue_inputs
                         WHERE task_id = w.id AND run_id IS NULL AND NOT withheld ORDER BY wake_at LIMIT 1
                     ) END END),
-                MAX(w.status = 'waiting' AND NOT w.parked),
+                MAX(w.status IS 'waiting' AND NOT w.parked),
                 MAX(w.external AND NOT w.parked), MAX(w.reply AND NOT w.parked), MAX(w.children AND NOT w.parked),
-                EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id = w.root)
+                EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id = w.root),
+                MAX(w.id IS NOT NULL AND NOT w.unadmitted),
+                MAX(w.status IS 'schedule_queued' AND w.unadmitted) OR EXISTS (
+                    SELECT 1 FROM tree JOIN issue_schedules s ON s.issue_id = tree.issue
+                    WHERE tree.root = w.root AND s.state != 'finished'
+                )
          FROM work w GROUP BY w.root"
     ))?;
     Ok(query
@@ -501,6 +509,8 @@ fn read_progress(db: &Connection, roots: &str) -> Result<HashMap<String, Progres
                     reply: row.get(5)?,
                     children: row.get(6)?,
                     parked: row.get(7)?,
+                    admitted: row.get(8)?,
+                    scheduled: row.get(9)?,
                 },
             ))
         })?

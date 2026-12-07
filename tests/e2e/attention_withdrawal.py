@@ -271,8 +271,9 @@ def exercise(args, root):
         wait_for(lambda: f.cli("issue", "read", issue), lambda row: row["status"] == "completed")
         assert not decisions() and not card().get("attention")
         idle = card()
-        assert (idle["issue_state"], idle["stage"], idle["running"]) == ("open", "backlog", 0)
-        assert overview()["stage"] == "backlog" and overview()["owner_agent_id"] == "worker"
+        assert (idle["issue_state"], idle["stage"], idle["running"]) == ("open", "waiting", 0)
+        assert idle["waiting_for"] == "continuation"
+        assert overview()["stage"] == "waiting" and overview()["owner_agent_id"] == "worker"
         assert f.sql("SELECT count(*) FROM issue_inputs WHERE task_id = ? AND run_id IS NULL", task) == [(0,)]
         assert f.sql("SELECT id FROM tasks WHERE issue_id = ?", issue) == [(task,)]
         assert f.sql("SELECT count(*) FROM task_runs WHERE task_id = ?", task) == [(4,)]
@@ -330,7 +331,7 @@ def exercise(args, root):
         sent = card()
         assert (sent["stage"], sent["task_state"]) == ("todo", "awaiting_receipt")
         assert f.sql("SELECT board_entered_at FROM issues WHERE id = ?", issue) == [(entry,)]
-        print("Public board and overview: awaiting reply, idle backlog, explicit follow-up at full capacity, "
+        print("Public board and overview: awaiting reply, waiting for continuation, explicit follow-up at full capacity, "
               "and real reservation and dispatch without resetting the Todo entry.")
         print("Owner scope, exact replay, offline wait convergence, answer race, unpublished history, "
               "other questions and structured proposal checked.")

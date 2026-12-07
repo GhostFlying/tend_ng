@@ -40,6 +40,16 @@ pub(crate) fn install_tracking(db: &Connection) -> Result<()> {
          CREATE TEMP TRIGGER board_park_delete AFTER DELETE ON main.issue_parks BEGIN
              INSERT INTO board_dirty(id) VALUES (OLD.issue_id) ON CONFLICT(id) DO NOTHING;
          END;
+         CREATE TEMP TRIGGER board_schedule_insert AFTER INSERT ON main.issue_schedules BEGIN
+             INSERT INTO board_dirty(id) VALUES (NEW.issue_id) ON CONFLICT(id) DO NOTHING;
+         END;
+         CREATE TEMP TRIGGER board_schedule_state AFTER UPDATE OF state ON main.issue_schedules
+         WHEN OLD.state IS NOT NEW.state BEGIN
+             INSERT INTO board_dirty(id) VALUES (NEW.issue_id) ON CONFLICT(id) DO NOTHING;
+         END;
+         CREATE TEMP TRIGGER board_schedule_delete AFTER DELETE ON main.issue_schedules BEGIN
+             INSERT INTO board_dirty(id) VALUES (OLD.issue_id) ON CONFLICT(id) DO NOTHING;
+         END;
          CREATE TEMP TRIGGER board_new_task AFTER INSERT ON main.tasks BEGIN
              INSERT INTO board_dirty(id) VALUES (NEW.issue_id) ON CONFLICT(id) DO NOTHING;
          END;
@@ -111,7 +121,7 @@ pub(crate) fn refresh(tx: &Transaction<'_>) -> Result<()> {
 pub(crate) fn record_reopen(db: &Connection, issue: String) -> Result<()> {
     // Preserve this Issue's new entry even if the same receipt batch stops
     // the Run and closes it again. Other cards are projected only at commit.
-    project(db, &[(issue, false)], now(db)?)
+    project(db, &[(issue, false)], now(db)?, EntryClock::Live)
 }
 
 fn refresh_using(
@@ -132,7 +142,7 @@ fn refresh_using(
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !affected.is_empty() {
-        project(tx, &affected, clock()?)?;
+        project(tx, &affected, clock()?, EntryClock::Live)?;
         tx.execute("DELETE FROM temp.board_dirty", [])?;
     }
     Ok(())
@@ -165,14 +175,40 @@ fn stage_key(stage: BoardStage) -> &'static str {
     }
 }
 
-fn project(db: &Connection, affected: &[(String, bool)], now: i64) -> Result<()> {
+enum EntryClock {
+    Live,
+    Legacy,
+}
+
+pub(crate) fn reconcile_backlog(tx: &Transaction<'_>) -> Result<()> {
+    let now = now(tx)?;
+    let mut after = String::new();
+    let mut batch = tx.prepare(
+        "SELECT i.id FROM issues i WHERE i.id > ?1 AND i.state = 'open' ORDER BY i.id LIMIT 128",
+    )?;
+    loop {
+        let affected = batch
+            .query_map([&after], |row| Ok((row.get::<_, String>(0)?, false)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let Some((last, _)) = affected.last() else {
+            return Ok(());
+        };
+        project(tx, &affected, now, EntryClock::Legacy)?;
+        after.clone_from(last);
+    }
+}
+
+fn project(
+    db: &Connection,
+    affected: &[(String, bool)],
+    now: i64,
+    clock: EntryClock,
+) -> Result<()> {
     let ids = serde_json::to_string(&affected.iter().map(|(id, _)| id).collect::<Vec<_>>())?;
     let mut progress = read_progress(db, &ids)?;
     let attentions = read_attentions(db, &ids)?;
     let mut facts = db.prepare_cached(
-        "SELECT i.state, COALESCE((SELECT status FROM tasks WHERE issue_id = i.id
-                    ORDER BY rowid DESC LIMIT 1), 'backlog'),
-                i.board_stage, i.board_entered_at, i.board_ready_at
+        "SELECT i.state, i.board_stage, i.board_entered_at, i.board_ready_at
          FROM issues i WHERE i.id = ?1",
     )?;
     let mut update = db.prepare_cached(
@@ -180,17 +216,16 @@ fn project(db: &Connection, affected: &[(String, bool)], now: i64) -> Result<()>
     )?;
 
     for (id, created) in affected {
-        let (state, task, prior_stage, entered, deadline) = facts.query_row([id], |row| {
+        let (state, prior_stage, entered, deadline) = facts.query_row([id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
                 row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
             ))
         })?;
         let progress = progress.remove(id).unwrap_or_default();
-        let stage = progress.stage(&state, &task, attentions.contains_key(id), now);
+        let stage = progress.stage(&state, attentions.contains_key(id), now);
         let next_deadline = (stage == BoardStage::Waiting)
             .then_some(progress.ready_at)
             .flatten();
@@ -202,10 +237,13 @@ fn project(db: &Connection, affected: &[(String, bool)], now: i64) -> Result<()>
             prior_stage.as_deref()
         };
         let effective_entry = matured.or(entered);
-        let next_entry = if *created || effective_stage.is_some_and(|prior| prior != stage) {
-            Some(now)
-        } else {
-            effective_entry
+        let next_entry = match clock {
+            EntryClock::Live if *created || effective_stage.is_some_and(|prior| prior != stage) => {
+                Some(now)
+            }
+            // A historical entry is evidence only for the stage it describes.
+            EntryClock::Legacy if effective_stage != Some(stage) => None,
+            _ => effective_entry,
         };
         if prior_stage.as_deref() != Some(stage)
             || entered != next_entry

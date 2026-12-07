@@ -31,6 +31,9 @@ def seed(db):
             "VALUES (?, ?, 'implementation', ?, ?, '[]')",
             (f"task-{issue_id}", issue_id, status, json.dumps([repo])),
         )
+        if stage == "backlog":
+            # These fixtures have admitted Tasks, so Backlog requires parking.
+            db.execute("INSERT INTO issue_parks(issue_id) VALUES (?)", (issue_id,))
 
     for n in range(1, 222):
         # Two tied entries across the first page boundary. Number allocation
@@ -99,6 +102,7 @@ def verify(address, token, numbers):
         expected = 221 if n == "all" else int(n)
         found = get(view="column", stage="backlog", limit=n)
         assert len(ids(found)) == expected, (n, len(ids(found)))
+        assert all(card["stage"] == "backlog" for card in found["issues"])
         assert ids(found)[:3] == ["backlog-220", "backlog-221", "backlog-219"]
         assert bool(found["next_before"]) == (n != "all")
     first = get(view="column", stage="backlog")

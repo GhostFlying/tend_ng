@@ -74,22 +74,24 @@ try {
     if (width === 390) {
       await page.getByRole("button", { name: /^待安排/ }).click();
     }
-    const idle = backlog.getByRole("link", { name: /开放但没有后续工作/ });
-    await idle.waitFor();
-    assert.equal(await backlog.locator(".board-card-title").count(), 49);
+    await backlog.getByRole("link", { name: /待安排示例 01/ }).waitFor();
+    assert.equal(await backlog.locator(".board-card-title").count(), 48);
     assert.equal(
-      await page
-        .locator('section[aria-labelledby="board-todo"]')
-        .getByText("开放但没有后续工作")
-        .count(),
+      await backlog.getByRole("link", { name: /开放但没有后续工作/ }).count(),
       0,
     );
     assert.equal(
       await backlog.getByRole("button", { name: "显示更多 Issue" }).count(),
       0,
     );
+    const waiting = page.locator('section[aria-labelledby="board-waiting"]');
+    if (width === 390) {
+      await page.getByRole("button", { name: /^等待中/ }).click();
+    }
+    await waiting.getByRole("link", { name: /开放但没有后续工作/ }).waitFor();
+    await waiting.getByText("等待接续", { exact: true }).waitFor();
     if (screenshots) {
-      await backlog.scrollIntoViewIfNeeded();
+      await waiting.scrollIntoViewIfNeeded();
       await page.evaluate(() => document.fonts.ready);
       await page.screenshot({
         path: join(screenshots, `board-order-${width}-idle.png`),
@@ -102,5 +104,5 @@ try {
   await browser.close();
 }
 console.log(
-  "PASS desktop and mobile board ordering, migrated idle backlog, and independent column contents",
+  "PASS desktop and mobile board ordering, historical idle waiting, and independent column contents",
 );
