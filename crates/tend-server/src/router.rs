@@ -300,14 +300,6 @@ fn router_tools(chat: &str) -> Vec<Value> {
     if chat == "main" {
         tools.extend(issue_controls::tools());
         tools.push(json!({
-            "type":"function","name":"tend_telegram_topic",
-            "description":"Create or check a dedicated Telegram forum topic on an existing Issue by UUID or #number (or bare number). Does not start or create work. Repeat create to reuse the existing topic. Check status for the confirmed topic_url.",
-            "inputSchema":{"type":"object","properties":{
-                "issue_id":{"type":"string"},
-                "action":{"type":"string","enum":["create","status"]}
-            },"required":["issue_id","action"],"additionalProperties":false}
-        }));
-        tools.push(json!({
             "type":"function","name":"tend_correct_dispatch_capabilities",
             "description":"Correct only the capability list of an unsent original Main Chat dispatch. Read the Issue and preserve its objective and every explicit user requirement. Supply the observed Task and exact previous list.",
             "inputSchema":{"type":"object","properties":{
