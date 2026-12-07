@@ -28,10 +28,21 @@ impl std::fmt::Display for Unavailable {
 }
 impl std::error::Error for Unavailable {}
 
+// Telegram's Bot API dialog IDs reserve a distinct range for regular
+// supergroups and channels. Private links carry the underlying MTProto ID.
+const BOT_CHANNEL_OFFSET: i64 = 1_000_000_000_000;
+const MAX_MTPROTO_CHANNEL: i64 = 997_852_516_352;
+
+fn bot_chat_id(internal: i64) -> Option<i64> {
+    (1..=MAX_MTPROTO_CHANNEL)
+        .contains(&internal)
+        .then(|| -(BOT_CHANNEL_OFFSET + internal))
+}
+
 pub(crate) fn topic_link(chat: i64, thread: i64) -> Option<String> {
-    let raw = chat.to_string();
-    let internal = raw.strip_prefix("-100")?;
-    (!internal.is_empty() && thread > 0).then(|| format!("https://t.me/c/{internal}/{thread}"))
+    let internal = chat.checked_neg()?.checked_sub(BOT_CHANNEL_OFFSET)?;
+    (bot_chat_id(internal) == Some(chat) && thread > 0)
+        .then(|| format!("https://t.me/c/{internal}/{thread}"))
 }
 
 fn configured(db: &Connection) -> Result<Option<(String, i64)>> {

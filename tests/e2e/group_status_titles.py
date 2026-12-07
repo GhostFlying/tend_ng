@@ -628,10 +628,11 @@ def telegram_completion_receipts(s):
     print("PASS Telegram lost progress and multipart receipts block only their Topic and reconcile after restart")
 
 
-def telegram_legacy_progress_upgrade(s):
+def telegram_legacy_progress_upgrade(s, *, paused=False):
     tg = s.tg
     description = "TG ordered silent"
     current = s.args.server
+    original_config = s.channels.read_text()
     with s.runner():
         s.args.server = s.args.schema_124_server
         try:
@@ -645,12 +646,36 @@ def telegram_legacy_progress_upgrade(s):
                 [(run, fenced, finished, provider)] = sql(s.db,
                     "SELECT run,fenced,finished,provider_id FROM telegram_issue_progress WHERE issue=?", issue)
                 assert (fenced, finished, provider) == (1, 1, None)
+                if paused:
+                    assert s.cli("issue", "telegram-topic", issue, "stop")["state"] == "stopped"
+            if paused:
+                config = json.loads(original_config)
+                del config["telegram"]["forum_chat_id"]
+                s.channels.write_text(json.dumps(config))
+                # Use the original Server's supported configuration path so
+                # even the persisted Forum is absent at migration time.
+                with s.start():
+                    wait_for(lambda: sql(s.db, "SELECT chat_id FROM telegram_forum"), lambda rows: not rows)
         finally:
             s.args.server = current
+        if paused:
+            with s.start():
+                assert sql(s.db, "PRAGMA user_version") == [(126,)]
+                paused_topic = s.cli("issue", "telegram-topic", issue)
+                assert paused_topic["state"] == "stopped" and "unconfirmed_deliveries" not in paused_topic
+                assert not sql(s.db, "SELECT chat_id FROM telegram_forum")
+                assert sql(s.db, "SELECT send_unconfirmed FROM telegram_issue_progress WHERE run=?", run) == [(1,)]
+                assert not tg.topics[thread]["closed"]
+            s.channels.write_text(original_config)
         with s.start():
-            assert sql(s.db, "PRAGMA user_version") == [(125,)]
+            assert sql(s.db, "PRAGMA user_version") == [(126,)]
+            if paused:
+                restored = s.cli("issue", "telegram-topic", issue, "create")
+                assert restored["state"] == "active" and restored["message_thread_id"] == thread
             topic = s.topic(issue)
             assert topic["message_thread_id"] == thread
+            internal = -tg.forum - 1_000_000_000_000
+            assert topic["topic_url"] == f"https://t.me/c/{internal}/{thread}"
             assert s.cli("issue", "read", issue)["issue_state"] == "open"
             assert topic["unconfirmed_deliveries"][0]["run_id"] == run
             s.marker(issue, "request-" + description).touch()
@@ -658,13 +683,13 @@ def telegram_legacy_progress_upgrade(s):
             wait_for(lambda: s.find("本话题有未确认的消息", thread=thread), bool)
             assert sql(s.db, "SELECT run_id,completed FROM issue_run_closures WHERE issue_id=?", issue) == [(run, 1)]
             assert not tg.topics[thread]["closed"] and not tg.topics[thread]["name"].startswith("✓ ")
-            link = f"https://t.me/c/1234567890/{thread}/{bubble}"
+            link = f"https://t.me/c/{internal}/{thread}/{bubble}"
             assert s.cli("issue", "telegram-topic", issue, "reconcile", "progress", run, "received", link) == {"resolved": True}
             wait_for(lambda: tg.topics[thread]["closed"], bool)
             assert tg.topics[thread]["name"].startswith("✓ ")
             assert s.find("本轮已结束", thread=thread)[0]["message_id"] == bubble
             assert [f["text"] for f in tg.edits if f["message_id"] == bubble] == ["本轮已结束"]
-    print("PASS v124 online Server upgrade preserves uncertain progress of the same live Runner/Run/Topic")
+    print(f"PASS v124 online Server upgrade preserves uncertain progress of the same live Runner/Run/Topic (paused={paused})")
 
 
 def main():
@@ -686,6 +711,9 @@ def main():
     if args.schema_124_server:
         with TemporaryDirectory(prefix="tend-topic-online-upgrade-") as path, telegram() as tg, fixture_process_lifetime() as fds:
             telegram_legacy_progress_upgrade(Scenario(args, Path(path), tg, fds))
+        with TemporaryDirectory(prefix="tend-paused-topic-upgrade-") as path, telegram() as tg, fixture_process_lifetime() as fds:
+            tg.forum = -1_012_345_678_901
+            telegram_legacy_progress_upgrade(Scenario(args, Path(path), tg, fds), paused=True)
 
 
 if __name__ == "__main__":

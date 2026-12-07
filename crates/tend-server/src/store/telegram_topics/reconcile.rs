@@ -1,4 +1,4 @@
-use super::{Store, Topic, params};
+use super::{Store, Topic, bot_chat_id, params};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -58,11 +58,51 @@ fn private_message_link(link: &str) -> Option<(i64, Option<i64>, i64)> {
             return None;
         }
     }
-    Some((
-        format!("-100{chat}").parse().ok()?,
-        path_thread.or(query_thread),
-        message,
-    ))
+    Some((bot_chat_id(chat)?, path_thread.or(query_thread), message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::topic_link, private_message_link};
+
+    #[test]
+    fn forum_urls_round_trip_the_full_supergroup_id_range() {
+        for (internal, chat) in [
+            (1_i64, -1_000_000_000_001),
+            (1_234_567_890, -1_001_234_567_890),
+            (12_345_678_901, -1_012_345_678_901),
+            (997_852_516_352, -1_997_852_516_352),
+        ] {
+            assert_eq!(
+                topic_link(chat, 10),
+                Some(format!("https://t.me/c/{internal}/10"))
+            );
+            assert_eq!(
+                private_message_link(&format!("https://t.me/c/{internal}/10/42")),
+                Some((chat, Some(10), 42))
+            );
+            assert_eq!(
+                private_message_link(&format!("https://t.me/c/{internal}/42?single&thread=10")),
+                Some((chat, Some(10), 42))
+            );
+        }
+        for chat in [
+            -1_000_000_000_000,
+            -1_997_852_516_353,
+            -100222,
+            i64::MIN,
+            i64::MAX,
+        ] {
+            assert_eq!(topic_link(chat, 10), None);
+        }
+        for internal in [0, 997_852_516_353, i64::MAX] {
+            assert_eq!(
+                private_message_link(&format!("https://t.me/c/{internal}/10/42")),
+                None
+            );
+        }
+        assert_eq!(topic_link(-1_012_345_678_901, 0), None);
+    }
 }
 
 const UNKNOWN_PARTS: &str = "
