@@ -177,16 +177,7 @@ pub fn apply(
             || !protocol::valid_id(issue_id)
             || !protocol::valid_id(task_id)
             || !protocol::valid_tend_review(candidate, scope, work)
-            || *rereview
-                && (work.agent.is_some()
-                    || !super::tend_review::can_request_again(
-                        db,
-                        task_id,
-                        issue_id,
-                        &source_task,
-                        candidate,
-                        &operation.run_id,
-                    )?)
+            || *rereview && work.agent.is_some()
             || !work.repo_ids.iter().all(|repo| {
                 db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1
@@ -213,6 +204,30 @@ pub fn apply(
         }
         _ => {}
     }
+    let rereview_author = if let WorkAction::RequestReview {
+        issue_id,
+        task_id,
+        candidate,
+        rereview: true,
+        ..
+    } = &operation.action
+    {
+        let author: TaskAssignment = serde_json::from_str(&contract)?;
+        let Some(ready) = super::tend_review::can_request_again(
+            db,
+            task_id,
+            issue_id,
+            &author,
+            candidate,
+            &operation.run_id,
+        )?
+        else {
+            return Ok(false);
+        };
+        Some((author, ready))
+    } else {
+        None
+    };
     if let WorkAction::RequestReview { candidate, .. } = &operation.action
         && let Some(file) = candidate.strip_prefix("artifact:")
         && (!protocol::valid_id(file) || !db.query_row(
@@ -418,21 +433,41 @@ pub fn apply(
             candidate,
             scope,
             work,
-            rereview,
+            ..
         } => {
             if !super::backlog::old_task(db, &source_task)? {
                 flush_pending(db, &source_task)?;
             }
-            let author: TaskAssignment = serde_json::from_str(&contract)?;
-            let workspace = author.workspace_path();
-            let unavailable = if !rereview {
+            if let Some((author, ready)) = rereview_author {
+                if !super::tend_review::author_can_request(db, operation, task_id, &source_task)? {
+                    super::tend_review::decline_rereview(
+                        db,
+                        operation,
+                        &author,
+                        "Review was not run because its Issue tree or author Task was cancelled, stopping, or no longer assigned to the request's Runner.",
+                    )?;
+                } else if !ready {
+                    super::tend_review::decline_rereview(
+                        db,
+                        operation,
+                        &author,
+                        "Re-review was not run because the latest candidate is unchanged or the previous review has not settled.",
+                    )?;
+                } else {
+                    super::tend_review::request_again(
+                        db, runner, operation, &author, issue_id, task_id, work,
+                    )?;
+                }
+            } else {
+                let author: TaskAssignment = serde_json::from_str(&contract)?;
+                let workspace = author.workspace_path();
                 // N-1 groups handoffs by immediate parent and handles Review questions at the root.
                 let review_parent = if runner.recursive_issue_trees {
                     &source_issue
                 } else {
                     parent_issue.as_ref().unwrap_or(&source_issue)
                 };
-                delegate(
+                let unavailable = delegate(
                     db,
                     runner,
                     operation,
@@ -444,41 +479,39 @@ pub fn apply(
                     "review",
                     workspace.strip_prefix("workspaces/"),
                     work,
-                )?
-            } else {
-                None
-            };
-            super::tend_review::bind(
-                db,
-                &operation.operation_id,
-                &source_issue,
-                &source_task,
-                issue_id,
-                task_id,
-                candidate,
-                scope,
-                &workspace,
-            )?;
-            if let Some(reason) = unavailable {
-                super::tend_review::not_run(db, task_id, operation, &reason)?;
-            } else if !super::tend_review::author_can_request(db, operation, task_id, &source_task)?
-            {
-                if !rereview {
+                )?;
+                super::tend_review::bind(
+                    db,
+                    &operation.operation_id,
+                    &source_issue,
+                    &source_task,
+                    issue_id,
+                    task_id,
+                    candidate,
+                    scope,
+                    &workspace,
+                )?;
+                if let Some(reason) = unavailable {
+                    super::tend_review::not_run(db, task_id, operation, &reason)?;
+                } else if !super::tend_review::author_can_request(
+                    db,
+                    operation,
+                    task_id,
+                    &source_task,
+                )? {
                     db.execute(
                         "UPDATE tasks SET status = 'cancelled' WHERE id = ?1",
                         [task_id],
                     )?;
+                    super::tend_review::not_run(
+                        db,
+                        task_id,
+                        operation,
+                        "Review was not run because its Issue tree or author Task was cancelled, stopping, or no longer assigned to the request's Runner.",
+                    )?;
+                } else {
+                    super::runner::assign_task(db, task_id)?;
                 }
-                super::tend_review::not_run(
-                    db,
-                    task_id,
-                    operation,
-                    "Review was not run because its Issue tree or author Task was cancelled, stopping, or no longer assigned to the request's Runner.",
-                )?;
-            } else if *rereview {
-                super::tend_review::request_again(db, runner, operation, issue_id, task_id, work)?;
-            } else {
-                super::runner::assign_task(db, task_id)?;
             }
         }
         WorkAction::DeliverReview { result, .. } => {

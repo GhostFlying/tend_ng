@@ -109,6 +109,8 @@ impl Store {
                          AND EXISTS (SELECT 1 FROM received_assignments a WHERE a.id = ?1
                             AND coalesce(a.contract->>'agent_role', a.contract->>'$.placement.agent.category') != 'review'))
                        OR (json_extract(o.operation, '$.action.kind') = 'request_review'
+                         AND NOT EXISTS(SELECT 1 FROM local_work_operations c WHERE c.assignment_id = ?1
+                           AND c.rowid > o.rowid AND c.operation->'action'->>'kind' = 'close_issue')
                          AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i WHERE i.assignment_id = ?1
                            AND i.run_id IS NOT NULL AND json_extract(i.payload, '$.kind') = 'review_finished'
                            AND json_extract(i.payload, '$.review.request_id') = o.id))
