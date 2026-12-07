@@ -53,7 +53,7 @@ def exercise(args, root):
             return True
         return False
 
-    def state(issue, status, *, runs=None):
+    def state(issue, status, *, runs=None, issue_state=None):
         def read():
             row = f.cli("issue", "read", issue)
             stopped = f.sql("SELECT r.id FROM local_runs r JOIN received_assignments a "
@@ -61,6 +61,7 @@ def exercise(args, root):
                             row["task_id"], database="runner")
             return row, stopped
         row, _ = wait_for(read, lambda pair: pair[0]["status"] == status and
+                          (issue_state is None or pair[0]["issue_state"] == issue_state) and
                           (runs is None or (len(pair[1]) == runs and pair[1][-1][0] == pair[0]["run"]["run_id"])))
         return row
 
@@ -137,7 +138,7 @@ def exercise(args, root):
             # The only slot can now run a separate investigation with explicit close-on-delivery.
             immediate_source = f.send(case.CLOSE)
             immediate = f.read(case.CLOSE + ".json")["issue_id"]
-            assert state(immediate, "completed")["issue_state"] == "closed"
+            assert state(immediate, "completed", issue_state="closed")["issue_state"] == "closed"
             assert f.sql("SELECT id FROM attentions WHERE issue_id=?", immediate) == []
             wait_for(lambda: f.cli("chat", "read", "main")["messages"],
                      lambda rows: any(m.get("reply_to") == immediate_source and m.get("artifacts") for m in rows))
@@ -189,7 +190,7 @@ def exercise(args, root):
             assert f.sql("SELECT text FROM chat_messages WHERE reply_to=?", formal) == [(case.FORMAL_ANSWER,)]
             assert len(f.sql("SELECT id FROM attentions WHERE issue_id=?", issue)) == 4
             f.send(case.ACCEPT)
-            closed = state(issue, "completed", runs=7)
+            closed = state(issue, "completed", runs=7, issue_state="closed")
             assert closed["issue_state"] == "closed" and closed["task_id"] == task
             assert closed["placement"]["agent"] == initial["placement"]["agent"]
             assert f.sql("SELECT id FROM tasks WHERE issue_id=?", issue) == [(task,)]
@@ -197,9 +198,9 @@ def exercise(args, root):
             parent_source = f.send(case.PARENT)
             parent = f.read(case.PARENT + ".json")["issue_id"]
             [(child,)] = wait_for(lambda: f.sql("SELECT id FROM issues WHERE parent_issue_id=?", parent), bool)
-            assert state(child, "completed")["issue_state"] == "closed"
+            assert state(child, "completed", issue_state="closed")["issue_state"] == "closed"
             expire_child_window(root, "artifact_available")
-            assert state(parent, "completed")["issue_state"] == "closed"
+            assert state(parent, "completed", issue_state="closed")["issue_state"] == "closed"
             wait_for(lambda: f.cli("chat", "read", "main")["messages"],
                      lambda rows: any(m.get("reply_to") == parent_source and m.get("artifacts") for m in rows))
             assert f.sql("SELECT id FROM attentions WHERE issue_id IN (?,?)", parent, child) == []
