@@ -378,8 +378,17 @@ def ordered_completion(s):
               INSERT INTO delivery_order VALUES('title',NEW.chat,NEW.name);
             END""")
         bubble = progress(initial)
+        denied = s.root / "deny-navigation-edit"
+        denied.write_text(bubble)
         request_close(initial)
         s.marker(issue, "stop-" + initial).touch()
+        wait_for((s.root / f"progress-edit-denied-{bubble}").exists, bool)
+        assert state() == "closed" and board_stage() == "done"
+        assert complete_events(bubble) == []
+        assert sql(s.db, "SELECT finished FROM issue_group_progress WHERE provider_id=?", bubble) == [(0,)]
+        assert sql(s.provider, "SELECT text FROM messages WHERE id=?", bubble)[0][0].startswith("⏳ 正在处理")
+        wait_for(lambda: s.tg.topics[topic]["closed"], bool)
+        denied.unlink()
         wait_for(lambda: complete_events(bubble), lambda rows: ("title", chat) in rows)
         assert complete_events(bubble) == [("edit", bubble), ("title", chat)]
         assert [text.strip() for (text,) in sql(s.provider, "SELECT text FROM post_edits WHERE id=?", bubble)] == ["本轮已结束"]
@@ -425,12 +434,156 @@ def ordered_completion(s):
     print("PASS stopped silent closure and reopened reply before each destination's completed title, with Feishu restart retry")
 
 
+def reopened_after_lost_title(s):
+    def start(enabled):
+        return s.start(feishu=enabled, github_cli="/bin/false", codebase_cli="/bin/false")
+
+    def names():
+        return [title for (title,) in sql(s.provider,
+            "SELECT name FROM title_history WHERE chat=? ORDER BY rowid", chat)]
+
+    def ledger():
+        return sql(s.db, "SELECT synced_title,rename_attempt_title FROM issue_group_bindings WHERE chat_id=?", chat)
+
+    with s.runner():
+        with start(True):
+            description = "TG ordered silent"
+            receipt = s.cli("issue", "create", description, "--feishu-group", "--category", "implementation")
+            issue = receipt["issue_id"]
+            chat = wait_for(lambda: s.cli("issue", "feishu-group", issue),
+                            lambda row: row["state"] == "active")["chat_id"]
+            plain = f"#{receipt['short_number']} {description} · Tend"
+            hold = s.root / f"hold-title-after-loss-{chat}"
+            hold.touch()
+            (s.root / f"lose-title-receipt-{chat}").touch()
+            s.marker(issue, "request-" + description).touch()
+            s.marker(issue, "stop-" + description).touch()
+            wait_for((s.root / f"title-loss-applied-{chat}").exists, bool)
+            assert names() == [plain, "✓ " + plain]
+            assert ledger() == [(plain, "✓ " + plain)]
+
+        # The actual follow-up starts while the Feishu worker is unavailable.
+        with start(False):
+            s.cli("issue", "message", issue, "TG ordered close")
+            wait_for(lambda: s.cli("issue", "read", issue)["issue_state"], lambda state: state == "open")
+            assert ledger() == [(plain, "✓ " + plain)]
+        hold.unlink()
+        with start(True):
+            wait_for(ledger, lambda rows: rows == [(plain, None)])
+            assert names() == [plain, "✓ " + plain, plain]
+            assert s.cli("issue", "read", issue)["issue_state"] == "open"
+    print("PASS lost Feishu completion title is undone once after reopen and Server restart")
+
+
+def telegram_completion_receipts(s):
+    tg = s.tg
+
+    def unknown(issue):
+        return s.cli("issue", "telegram-topic", issue)["unconfirmed_deliveries"]
+
+    def pending(thread):
+        wait_for(lambda: s.find("本话题有未确认的消息", thread=thread), bool)
+        assert not tg.topics[thread]["name"].startswith("✓ ")
+        assert not tg.topics[thread]["closed"]
+
+    def complete(thread):
+        wait_for(lambda: tg.topics[thread]["closed"], bool)
+        assert tg.topics[thread]["name"].startswith("✓ ")
+
+    def found(needle, thread):
+        return wait_for(lambda: s.find(needle, thread=thread), bool)[0]["message_id"]
+
+    with s.runner():
+        with s.start():
+            description = "TG ordered silent"
+            tg.drop_text_once.add("Progress before " + description)
+            receipt = s.cli("issue", "create", description, "--telegram-topic", "--category", "implementation")
+            issue = receipt["issue_id"]
+            thread = s.topic(issue)["message_thread_id"]
+            original = found("Progress before " + description, thread)
+            s.marker(issue, "request-" + description).touch()
+            s.marker(issue, "stop-" + description).touch()
+            pending(thread)
+            assert s.cli("issue", "read", issue)["issue_state"] == "closed"
+            [row] = unknown(issue)
+            assert row["kind"] == "progress"
+            run = row["run_id"]
+        with s.start():
+            assert unknown(issue) == [row]
+            pending(thread)
+            args = ("reconcile", "progress", run, "received", str(original), "restore-progress")
+            assert s.cli("issue", "telegram-topic", issue, *args) == {"resolved": True}
+            assert found("本轮已结束", thread) == original
+            complete(thread)
+            assert s.cli("issue", "telegram-topic", issue, *args) == {"resolved": True}
+            assert not unknown(issue)
+            assert [edit["text"] for edit in tg.edits if edit["message_id"] == original] == ["本轮已结束"]
+
+            tg.drop_text_once.add("TG CLOSE FINAL")
+            s.cli("issue", "message", issue, "TG close")
+            found("TG PROGRESS BEFORE CLOSE", thread)
+            s.marker(issue, "close").touch()
+            s.marker(issue, "release-close").touch()
+            final = found("TG CLOSE FINAL", thread)
+            pending(thread)
+            assert s.cli("issue", "read", issue)["issue_state"] == "closed"
+            [part] = unknown(issue)
+            assert part["kind"] == "part" and part["part"] == 0 and "TG CLOSE FINAL" in part["preview"]
+            assert sql(s.db, "SELECT state FROM telegram_issue_parts WHERE seq=? ORDER BY part",
+                       part["delivery_id"]) == [("uncertain",), ("sent",)]
+            other = s.cli("issue", "create", "Another Topic", "--telegram-topic", "--backlog")["issue_id"]
+            other_thread = s.topic(other)["message_thread_id"]
+
+        with s.start():
+            assert unknown(issue) == [part]
+            pending(thread)
+            args = ("reconcile", "part", str(part["delivery_id"]), "0", "received", str(final), "restore-part")
+            denied = subprocess.run([s.args.cli, "issue", "telegram-topic", other, *args],
+                                    env=s.env, capture_output=True, timeout=10)
+            assert denied.returncode != 0 and b"no matching unconfirmed delivery" in denied.stderr, denied.stderr
+            assert s.cli("issue", "telegram-topic", issue, *args) == {"resolved": True}
+            complete(thread)
+            assert not unknown(issue)
+            assert not tg.topics[other_thread]["closed"]
+            assert sql(s.db, "SELECT state FROM telegram_issue_parts WHERE seq=? ORDER BY part",
+                       part["delivery_id"]) == [("sent",), ("sent",)]
+            assert sum("TG CLOSE FINAL" in (text or "") for text in tg.initial_text.values()) == 1
+
+        with s.start():
+            desc = "TG ordered close"
+            tg.drop_before_text_once.update({"Progress before " + desc, "TG ORDERED FINAL"})
+            receipt = s.cli("issue", "create", desc, "--telegram-topic", "--category", "implementation")
+            missing = receipt["issue_id"]
+            thread = s.topic(missing)["message_thread_id"]
+            wait_for(lambda: unknown(missing), bool)
+            s.marker(missing, "request-" + desc).touch()
+            s.marker(missing, "stop-" + desc).touch()
+            progress, part = wait_for(lambda: unknown(missing), lambda rows: len(rows) == 2)
+            pending(thread)
+            assert s.find("Progress before " + desc, thread=thread) is None
+            assert s.find("TG ORDERED FINAL", thread=thread) is None
+            absent = ("reconcile", "progress", progress["run_id"], "absent", "absent-progress")
+            retry = ("reconcile", "part", str(part["delivery_id"]), str(part["part"]), "retry", "retry-part")
+            assert s.cli("issue", "telegram-topic", missing, *absent) == {"resolved": True}
+            assert not tg.topics[thread]["closed"]
+            assert s.cli("issue", "telegram-topic", missing, *retry) == {"resolved": True}
+            found("TG ORDERED FINAL", thread)
+            complete(thread)
+            assert s.cli("issue", "telegram-topic", missing, *retry) == {"resolved": True}
+            assert sum("TG ORDERED FINAL" in (text or "") for text in tg.initial_text.values()) == 1
+    print("PASS Telegram lost progress and multipart receipts block only their Topic and reconcile after restart")
+
+
 def main():
     args=args_for_test(__doc__)
     with TemporaryDirectory(prefix="tend-room-milestones-") as path, telegram() as tg, fixture_process_lifetime() as fds:
         check(Scenario(args,Path(path),tg,fds),tg)
     with TemporaryDirectory(prefix="tend-room-completion-") as path, telegram() as tg, fixture_process_lifetime() as fds:
         ordered_completion(Scenario(args, Path(path), tg, fds))
+    with TemporaryDirectory(prefix="tend-room-lost-title-") as path, telegram() as tg, fixture_process_lifetime() as fds:
+        reopened_after_lost_title(Scenario(args, Path(path), tg, fds))
+    with TemporaryDirectory(prefix="tend-topic-receipts-") as path, telegram() as tg, fixture_process_lifetime() as fds:
+        telegram_completion_receipts(Scenario(args, Path(path), tg, fds))
     with TemporaryDirectory(prefix="tend-feishu-title-race-") as path, telegram() as tg, fixture_process_lifetime() as fds:
         rename_ordered_with_review_discovery(Scenario(args,Path(path),tg,fds,forum=False))
     with TemporaryDirectory(prefix="tend-feishu-owner-bind-") as path, telegram() as tg, fixture_process_lifetime() as fds:

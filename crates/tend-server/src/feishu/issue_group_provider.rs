@@ -20,6 +20,13 @@ pub(super) enum ReviewMembership {
     Joined(Option<u64>),
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum GroupEdit {
+    Applied,
+    Missing,
+    Rejected,
+}
+
 pub(super) struct GroupMessage {
     pub(super) id: String,
     pub(super) author_id: String,
@@ -156,7 +163,9 @@ impl Reader {
             && response["ok"] == false
             && matches!(response["error"]["code"].as_i64(), Some(230072 | 230075))
         {
-            return Ok(Value::Null);
+            // Preserve the difference between a missing original and a post
+            // that still exists but cannot be edited.
+            return Ok(response["error"]["code"].clone());
         }
         ensure!(response["ok"] == true, "Feishu bot request declined");
         ensure!(
@@ -676,14 +685,14 @@ impl Reader {
             Some(text_body(text)),
             true,
         )?;
-        if data.is_null() {
+        if data.is_number() {
             return Ok(false);
         }
         ensure!(data["message_id"] == id, "missing edited Feishu message ID");
         Ok(true)
     }
 
-    pub(super) fn group_edit_post(&self, id: &str, content: &str) -> Result<bool> {
+    pub(super) fn group_edit_post(&self, id: &str, content: &str) -> Result<GroupEdit> {
         ensure!(provider_id(id, "om_"), "invalid Feishu progress message ID");
         let data = self.group_bot_api(
             "PUT",
@@ -692,11 +701,13 @@ impl Reader {
             Some(json!({"msg_type":"post","content":content})),
             true,
         )?;
-        if data.is_null() {
-            return Ok(false);
+        match data.as_i64() {
+            Some(230072) => return Ok(GroupEdit::Missing),
+            Some(230075) => return Ok(GroupEdit::Rejected),
+            _ => (),
         }
         ensure!(data["message_id"] == id, "missing Feishu post edit receipt");
-        Ok(true)
+        Ok(GroupEdit::Applied)
     }
 
     pub(crate) fn group_entry_card(

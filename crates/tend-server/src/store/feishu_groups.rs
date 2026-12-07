@@ -356,6 +356,7 @@ pub(crate) struct Binding {
     pub review_url: Option<String>,
     pub creation_key: Option<String>,
     pub synced_title: Option<String>,
+    pub rename_attempt_title: Option<String>,
 }
 
 impl Binding {
@@ -591,7 +592,7 @@ impl Store {
         }
     }
     pub fn active_groups(&self) -> Result<Vec<Binding>> {
-        let mut stmt=self.db.prepare_cached("SELECT b.id,b.issue_id,b.chat_id,b.state,i.title,n.number,b.since_time,b.cursor,b.nav_id,b.nav_text,b.pinned,b.review_url,b.creation_key,g.first_ms,b.synced_title,b.activated_at_ms
+        let mut stmt=self.db.prepare_cached("SELECT b.id,b.issue_id,b.chat_id,b.state,i.title,n.number,b.since_time,b.cursor,b.nav_id,b.nav_text,b.pinned,b.review_url,b.creation_key,g.first_ms,b.synced_title,b.activated_at_ms,b.rename_attempt_title
             FROM issue_group_bindings b JOIN issues i ON i.id=b.issue_id JOIN issue_short_numbers n ON n.issue_id=i.id LEFT JOIN issue_group_origins g ON g.binding=b.id
             WHERE b.state!='stopped' ORDER BY b.rowid")?;
         Ok(stmt
@@ -613,6 +614,7 @@ impl Store {
                     external_since_ms: r.get(13)?,
                     synced_title: r.get(14)?,
                     activated_at_ms: r.get(15)?,
+                    rename_attempt_title: r.get(16)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -688,14 +690,13 @@ impl Store {
         Ok(())
     }
 
-    pub fn group_title_retry(&self, id: &str, title: &str) -> Result<bool> {
+    pub fn begin_group_title_update(&self, id: &str, title: &str) -> Result<()> {
         // The caller holds the dedicated room's title fence.
-        let first = self.db.execute(
-            "UPDATE issue_group_bindings SET rename_attempt_title=?2
-             WHERE id=?1 AND rename_attempt_title IS NOT ?2",
+        self.db.execute(
+            "UPDATE issue_group_bindings SET rename_attempt_title=?2 WHERE id=?1",
             params![id, title],
-        )? == 1;
-        Ok(!first)
+        )?;
+        Ok(())
     }
     pub fn begin_group_membership_read(&self, binding: &str) -> Result<(i64, i64)> {
         Ok(self.db.query_row(

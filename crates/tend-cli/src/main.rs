@@ -11,7 +11,7 @@ use protocol::{
 };
 use std::{env, io, time::Duration};
 
-const USAGE: &str = "Usage:\n  tend chat send <chat-id> <text> [operation-id] [--reply-to <message-id>] [--attachment <upload-id>]...\n  tend chat upload main <file> [upload-operation-id]\n  tend chat read <chat-id> [before]\n  tend chat channels main [delivery-id retry|received <provider-message-id>...]\n  tend chat list --archived\n  tend maintenance-suggestions --help\n  tend feishu-suggestions --help\n  tend attention list <chat-id>\n  tend attention read <chat-id> <attention-id>\n  tend attention approve <chat-id> <attention-id> <version> [--from-issue]\n  tend notification list <chat-id> [before]\n  tend issue create <prompt> [operation-id] [--title <title>] [--category <category>] [--repo <repo-id>]... [--model MODEL] [--reasoning-effort EFFORT] [--backlog] [--feishu-group] [--telegram-topic]\n  tend issue list\n  tend issue list --scope=all|--scope=roots [board-cursor]\n  tend issue list <chat-id> [board-cursor]\n  tend schedule list\n  tend issue schedules <issue-id|#number>\n  tend issue schedule-history <issue-id|#number> <schedule-id> [before]\n  tend issue read <issue-id|#number>\n  tend issue feishu-group <issue-id|#number> [create|bind <oc_chat_id>|stop [<oc_chat_id>]] [operation-id]\n  tend issue telegram-topic <issue-id|#number> [create|stop] [operation-id]\n  tend issue rename <issue-id|#number> <title> [operation-id]\n  tend issue title-history <issue-id|#number> [before]\n  tend report backfill <old-report-id> <new-report-id> [operation-id] [--old-message <message-id>] [--new-message <message-id>]\n  tend issue assign <issue-id|#number> [operation-id] [--agent AGENT] [--category CATEGORY] [--model MODEL] [--reasoning-effort EFFORT] [--prompt TEXT] [--no-start]\n  tend issue start <issue-id|#number> [operation-id] [--agent AGENT] [--category CATEGORY] [--model MODEL] [--reasoning-effort EFFORT]\n  tend issue backlog <issue-id|#number> [operation-id]\n  tend issue answer <issue-id|#number> <attention-id> <text> [operation-id]\n  tend issue attention-replies <issue-id|#number> [before]\n  tend issue reviews <issue-id|#number>\n  tend issue token-usage <issue-id|#number>\n  tend token-usage --help\n  tend issue cancel <issue-id|#number> <reason> [operation-id]\n  tend issue reopen <issue-id|#number> <reason> [operation-id]\n  tend pr link <issue-id|#number> <url> [operation-id]\n  tend pr list <issue-id|#number>\n  tend pr watches <issue-id|#number>\n  tend pr require <message-id> <condition-json> [operation-id]\n  tend pr find <issue-id|#number> <task-id> [operation-id]\n  tend pr discoveries <issue-id|#number> [operation-id]\n  tend issue activity <issue-id|#number> [before]\n  tend issue messages <issue-id|#number> [before]\n  tend issue message <issue-id|#number> <text> [operation-id] [--reply-to <message-id>]\n  tend agent list\n  tend agent categories\n  tend agent implementation-usage --help\n  tend agent candidates <category> [requirements-json]\n  tend runner list\n  tend runner activity\n  tend runner replace <predecessor-id> <successor-id> [--predecessor-workspace-root <absolute-path>]\n  tend runner retire <runner-id>\n  tend runner retirement <runner-id>\n  tend server upgrade-check <target-protocol>\n  tend workspace reclaim <issue-id|#number> [operation-id]\n  tend workspace status <operation-id>\n  tend workspace preview <issue-id|#number>\n  tend workspace stats\n  tend task stop <task-id> [operation-id]\n  tend run steer <run-id> <text> [operation-id]\n  tend control read <operation-id>\n  tend control queue <operation-id>\n  tend run rollout <run-id>\n  tend artifact download <file-id>\n\nTEND_URL sets the Server address. TEND_TOKEN authenticates the request.";
+const USAGE: &str = "Usage:\n  tend chat send <chat-id> <text> [operation-id] [--reply-to <message-id>] [--attachment <upload-id>]...\n  tend chat upload main <file> [upload-operation-id]\n  tend chat read <chat-id> [before]\n  tend chat channels main [delivery-id retry|received <provider-message-id>...]\n  tend chat list --archived\n  tend maintenance-suggestions --help\n  tend feishu-suggestions --help\n  tend attention list <chat-id>\n  tend attention read <chat-id> <attention-id>\n  tend attention approve <chat-id> <attention-id> <version> [--from-issue]\n  tend notification list <chat-id> [before]\n  tend issue create <prompt> [operation-id] [--title <title>] [--category <category>] [--repo <repo-id>]... [--model MODEL] [--reasoning-effort EFFORT] [--backlog] [--feishu-group] [--telegram-topic]\n  tend issue list\n  tend issue list --scope=all|--scope=roots [board-cursor]\n  tend issue list <chat-id> [board-cursor]\n  tend schedule list\n  tend issue schedules <issue-id|#number>\n  tend issue schedule-history <issue-id|#number> <schedule-id> [before]\n  tend issue read <issue-id|#number>\n  tend issue feishu-group <issue-id|#number> [create|bind <oc_chat_id>|stop [<oc_chat_id>]] [operation-id]\n  tend issue telegram-topic <issue-id|#number> [create|stop] [operation-id]\n  tend issue telegram-topic <issue-id|#number> reconcile progress <run-id> received <message-id>|absent [operation-id]\n  tend issue telegram-topic <issue-id|#number> reconcile part <delivery-id> <part> received <message-id>|retry [operation-id]\n  tend issue rename <issue-id|#number> <title> [operation-id]\n  tend issue title-history <issue-id|#number> [before]\n  tend report backfill <old-report-id> <new-report-id> [operation-id] [--old-message <message-id>] [--new-message <message-id>]\n  tend issue assign <issue-id|#number> [operation-id] [--agent AGENT] [--category CATEGORY] [--model MODEL] [--reasoning-effort EFFORT] [--prompt TEXT] [--no-start]\n  tend issue start <issue-id|#number> [operation-id] [--agent AGENT] [--category CATEGORY] [--model MODEL] [--reasoning-effort EFFORT]\n  tend issue backlog <issue-id|#number> [operation-id]\n  tend issue answer <issue-id|#number> <attention-id> <text> [operation-id]\n  tend issue attention-replies <issue-id|#number> [before]\n  tend issue reviews <issue-id|#number>\n  tend issue token-usage <issue-id|#number>\n  tend token-usage --help\n  tend issue cancel <issue-id|#number> <reason> [operation-id]\n  tend issue reopen <issue-id|#number> <reason> [operation-id]\n  tend pr link <issue-id|#number> <url> [operation-id]\n  tend pr list <issue-id|#number>\n  tend pr watches <issue-id|#number>\n  tend pr require <message-id> <condition-json> [operation-id]\n  tend pr find <issue-id|#number> <task-id> [operation-id]\n  tend pr discoveries <issue-id|#number> [operation-id]\n  tend issue activity <issue-id|#number> [before]\n  tend issue messages <issue-id|#number> [before]\n  tend issue message <issue-id|#number> <text> [operation-id] [--reply-to <message-id>]\n  tend agent list\n  tend agent categories\n  tend agent implementation-usage --help\n  tend agent candidates <category> [requirements-json]\n  tend runner list\n  tend runner activity\n  tend runner replace <predecessor-id> <successor-id> [--predecessor-workspace-root <absolute-path>]\n  tend runner retire <runner-id>\n  tend runner retirement <runner-id>\n  tend server upgrade-check <target-protocol>\n  tend workspace reclaim <issue-id|#number> [operation-id]\n  tend workspace status <operation-id>\n  tend workspace preview <issue-id|#number>\n  tend workspace stats\n  tend task stop <task-id> [operation-id]\n  tend run steer <run-id> <text> [operation-id]\n  tend control read <operation-id>\n  tend control queue <operation-id>\n  tend run rollout <run-id>\n  tend artifact download <file-id>\n\nTEND_URL sets the Server address. TEND_TOKEN authenticates the request.";
 
 fn main() -> Result<()> {
     let mut args: Vec<_> = env::args().skip(1).collect();
@@ -549,6 +549,47 @@ fn main() -> Result<()> {
                 &path,
                 &auth,
                 &serde_json::json!({"operation_id":operation_id,"action":action}),
+            )?
+            .into_json()?;
+            println!("{receipt}");
+        }
+        ("issue", "telegram-topic", [action, target, args @ ..]) if action == "reconcile" => {
+            let (mut resolution, absence_verb, verdict) = match (target.as_str(), args) {
+                ("progress", [run_id, rest @ ..]) if protocol::valid_id(run_id) => (
+                    serde_json::json!({"kind":"progress","run_id":run_id}),
+                    "absent",
+                    rest,
+                ),
+                ("part", [delivery_id, part, rest @ ..]) => (
+                    serde_json::json!({
+                        "kind":"part","delivery_id":delivery_id.parse::<i64>()?,"part":part.parse::<u32>()?
+                    }),
+                    "retry",
+                    rest,
+                ),
+                _ => bail!("{USAGE}"),
+            };
+            let (observation, operation) = match verdict {
+                [verb, message, rest @ ..] if verb == "received" && rest.len() <= 1 => {
+                    let id: i64 = message.parse()?;
+                    ensure!(id > 0, "invalid Telegram message ID");
+                    (
+                        serde_json::json!({"outcome":"received","provider_id":id}),
+                        rest,
+                    )
+                }
+                [verb, rest @ ..] if verb == absence_verb && rest.len() <= 1 => {
+                    (serde_json::json!({"outcome":"not_received"}), rest)
+                }
+                _ => bail!("{USAGE}"),
+            };
+            resolution["observation"] = observation;
+            let operation_id = operation.first().cloned().unwrap_or_else(protocol::new_id);
+            let receipt: serde_json::Value = send(
+                &http,
+                &path,
+                &auth,
+                &serde_json::json!({"operation_id":operation_id,"action":action,"resolution":resolution}),
             )?
             .into_json()?;
             println!("{receipt}");

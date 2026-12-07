@@ -23,6 +23,7 @@ class Telegram:
         self.polling = 0
         self.max_polling = 0
         self.drop_text_once = set()
+        self.drop_before_text_once = set()
         self.reject_text_once = set()
         self.reply_failures = {}
         self.reject_edits = set()
@@ -244,6 +245,11 @@ def telegram():
                         self.response(400, {"ok":False,"error_code":400,"description":"TOPIC_CLOSED"})
                         return
                 text = fields.get("text") or fields.get("rich_message", {}).get("markdown", "")
+                for needle in tuple(state.drop_before_text_once):
+                    if needle in text:
+                        state.drop_before_text_once.remove(needle)
+                        self.close_connection = True
+                        return
                 for needle in tuple(state.reject_text_once):
                     if needle in text:
                         state.reject_text_once.remove(needle)

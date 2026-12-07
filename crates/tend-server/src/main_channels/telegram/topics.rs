@@ -4,7 +4,7 @@ use super::{
 };
 use crate::Store;
 use crate::main_channels::{EditUnavailable, NewSession, RoomInput};
-use crate::store::telegram_topics::{Delivery, Hydration, RoomNoticeOutcome, Topic};
+use crate::store::telegram_topics::{Delivery, Hydration, RoomNoticeOutcome, TOPIC_SEND, Topic};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -266,7 +266,7 @@ impl Telegram {
             }
             Err(error) if existing.is_some() => match error.downcast_ref::<ApiRejection>() {
                 Some(e) if e.unmodified => Ok(existing.unwrap()),
-                Some(e) if e.code == 400 && !e.topic_closed => Err(EditUnavailable.into()),
+                Some(e) if e.code == 400 && !e.topic_closed => Err(error.context(EditUnavailable)),
                 _ => Err(error),
             },
             Err(error) => Err(error),
@@ -537,6 +537,7 @@ impl Telegram {
                     }
                 }
             }
+            let _send = TOPIC_SEND.lock().unwrap();
             if !store.fence_telegram_delivery(topic, &out)? {
                 break;
             }
@@ -570,16 +571,20 @@ impl Telegram {
                         .next()
                         .unwrap_or_default()
                 };
+                let _send = TOPIC_SEND.lock().unwrap();
                 if progress.provider.is_some()
                     || store.begin_telegram_progress(topic, &mut progress)?
                 {
                     match self.topic_text(topic, progress.reply, progress.provider, &text, false) {
                         Ok(id) => store.telegram_progress_sent(topic, &progress, id)?,
                         Err(error) if error.is::<DeliveryUncertain>() => (),
-                        Err(error) if error.is::<EditUnavailable>() => {
+                        Err(error) if edit_target_missing(&error) => {
                             store.finish_telegram_progress(topic, &progress.run)?
                         }
                         Err(error) => {
+                            if progress.provider.is_none() {
+                                store.telegram_progress_not_sent(topic, &progress.run)?;
+                            }
                             if record_closed_topic(store, topic, &error)? {
                                 return Ok(());
                             }
@@ -597,7 +602,7 @@ impl Telegram {
             };
             match self.topic_text(topic, None, Some(id), text, true) {
                 Ok(_) => store.finish_telegram_progress(topic, &run)?,
-                Err(error) if error.is::<EditUnavailable>() => {
+                Err(error) if edit_target_missing(&error) => {
                     store.finish_telegram_progress(topic, &run)?
                 }
                 Err(error) => {
@@ -626,6 +631,11 @@ impl Telegram {
                     text.push('\n');
                     text.push_str(&pull.url);
                 }
+                if let Some(run) = &status.completion_run
+                    && store.telegram_completion_unknown(topic, run)?
+                {
+                    text.push_str("\n本话题有未确认的消息，请在原话题核对后通过 Tend CLI 对账。");
+                }
                 if let Err(error) = self.sync_nav(store, topic, &text) {
                     eprintln!("Telegram topic navigation: {error}");
                 }
@@ -649,13 +659,16 @@ impl Telegram {
     }
 
     fn sync_topic_title(&self, store: &Store, topic: &mut Topic, desired: String) -> Result<()> {
-        if topic.title.as_deref() != Some(&desired) {
+        if topic.title.as_deref() != Some(&desired) || topic.rename_pending {
             let mut args = topic_args(topic);
             args["name"] = json!(desired);
+            store.begin_telegram_title_update(topic, &desired)?;
+            topic.rename_pending = true;
             match self.topic_state("editForumTopic", args, false) {
                 Ok(()) => {
                     store.sync_telegram_title(topic, &desired)?;
                     topic.title = Some(desired);
+                    topic.rename_pending = false;
                 }
                 Err(error) => eprintln!("Telegram topic title: {error}"),
             }
@@ -746,6 +759,13 @@ fn record_closed_topic(store: &Store, topic: &Topic, error: &anyhow::Error) -> R
         store.sync_telegram_closed(topic, true)?;
     }
     Ok(closed)
+}
+
+fn edit_target_missing(error: &anyhow::Error) -> bool {
+    error.is::<EditUnavailable>()
+        && error
+            .downcast_ref::<ApiRejection>()
+            .is_some_and(|e| e.edit_missing)
 }
 
 fn ensure_true(result: Value) -> Result<()> {

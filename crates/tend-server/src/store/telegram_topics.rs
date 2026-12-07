@@ -6,8 +6,10 @@ use serde_json::{Value, json};
 
 mod delivery;
 pub(super) mod intake;
+mod reconcile;
 pub(crate) use delivery::{Delivery, Reaction};
 pub(crate) use intake::{Hydration, RoomAttachment, RoomNoticeOutcome};
+pub(crate) use reconcile::{DeliveryResolution, TOPIC_SEND};
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(include_str!("telegram_topics.sql"))?;
@@ -81,6 +83,7 @@ pub(crate) struct Topic {
     pub dedicated: bool,
     pub create_state: String,
     pub title: Option<String>,
+    pub rename_pending: bool,
     pub closed: bool,
     pub nav_id: Option<i64>,
     pub nav_text: Option<String>,
@@ -195,7 +198,11 @@ impl Store {
         {
             return Ok(None);
         }
-        Ok(Some(status(&self.db, issue)?))
+        let mut result = status(&self.db, issue)?;
+        if result["state"] == "active" && result["dedicated"] == true {
+            result["unconfirmed_deliveries"] = json!(reconcile::unconfirmed(&self.db, issue)?);
+        }
+        Ok(Some(result))
     }
 
     pub fn include_telegram_topic(&self, issue: &str, body: &mut Value) -> Result<()> {
@@ -309,13 +316,13 @@ impl Store {
     pub fn telegram_topics(&self, channel: &str, forum: Option<i64>) -> Result<Vec<Topic>> {
         Ok(self.db.prepare_cached(
             "SELECT issue_id,chat_id,thread,dedicated,create_state,synced_title,synced_closed,
-                nav_id,nav_text,nav_pinned,nav_uncertain
+                nav_id,nav_text,nav_pinned,nav_uncertain,rename_attempt_title IS NOT NULL
              FROM telegram_issue_topics WHERE channel=?1 AND NOT stopped AND (NOT dedicated OR chat_id=?2)
              ORDER BY rowid",
         )?.query_map(params![channel,forum], |r| Ok(Topic {
             issue:r.get(0)?, chat:r.get(1)?, thread:r.get(2)?, dedicated:r.get(3)?,
             create_state:r.get(4)?, title:r.get(5)?, closed:r.get(6)?, nav_id:r.get(7)?,
-            nav_text:r.get(8)?, nav_pinned:r.get(9)?, nav_uncertain:r.get(10)?,
+            nav_text:r.get(8)?, nav_pinned:r.get(9)?, nav_uncertain:r.get(10)?, rename_pending:r.get(11)?,
         }))?.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -372,7 +379,15 @@ impl Store {
 
     pub fn sync_telegram_title(&self, topic: &Topic, title: &str) -> Result<()> {
         self.db.execute(
-            "UPDATE telegram_issue_topics SET synced_title=?2 WHERE issue_id=?1 AND dedicated",
+            "UPDATE telegram_issue_topics SET synced_title=?2,rename_attempt_title=NULL WHERE issue_id=?1 AND dedicated",
+            params![topic.issue, title],
+        )?;
+        Ok(())
+    }
+
+    pub fn begin_telegram_title_update(&self, topic: &Topic, title: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE telegram_issue_topics SET rename_attempt_title=?2 WHERE issue_id=?1 AND dedicated",
             params![topic.issue, title],
         )?;
         Ok(())
