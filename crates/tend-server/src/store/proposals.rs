@@ -33,7 +33,7 @@ pub(super) fn register(
             params![proposal.report_id, issue, task, proposal.artifact_id],
             |row| row.get::<_, bool>(0),
         )?;
-    let id = if let Some(id) = &proposal.replaces {
+    let (id, backfilled) = if let Some(id) = &proposal.replaces {
         let revisable = valid && db.query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM attentions a JOIN issues i ON i.id = a.issue_id
@@ -53,7 +53,10 @@ pub(super) fn register(
             );
             return Ok(());
         }
-        id
+        (
+            id,
+            super::reports::enqueue_for_router(db, source, &proposal.report_id)?,
+        )
     } else {
         let fallback;
         let request = if valid {
@@ -69,11 +72,13 @@ pub(super) fn register(
             };
             &fallback
         };
+        let backfilled =
+            valid && super::reports::enqueue_for_router(db, source, &proposal.report_id)?;
         attention::register(db, &op.operation_id, issue, task, source, parent, request)?;
         if !valid {
             return Ok(());
         }
-        &op.operation_id
+        (&op.operation_id, backfilled)
     };
     db.execute(
         "INSERT INTO proposal_versions
@@ -82,6 +87,69 @@ pub(super) fn register(
         params![id, proposal.version, op.operation_id, proposal.report_id, proposal.artifact_id,
                 request.question, proposal.title, serde_json::to_string(&proposal.highlights)?, proposal.action],
     )?;
+    // A foreground turn can publish an Attention outside the input queue.
+    // First publication needs the report even when it was queued earlier.
+    if backfilled
+        || db
+            .prepare_cached(
+                "SELECT 1 FROM attention_report_dependencies WHERE attention_id=?1
+                 UNION ALL
+                 SELECT 1 FROM router_inputs report JOIN attentions a ON a.id=?1
+                 WHERE report.report_id=?2 AND a.question_seq IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM issue_report_publications p WHERE p.report_id=report.report_id)",
+            )?
+            .exists(params![id, proposal.report_id])?
+    {
+        attention::depend_on_report(db, id, &proposal.report_id)?;
+    }
+    publish_waiting_question(db, &proposal.report_id)
+}
+
+pub(super) fn publish_waiting_question_for_input(db: &Connection, input: i64) -> Result<()> {
+    let report = db
+        .prepare_cached(
+            "SELECT v.report_id FROM router_inputs routed
+             JOIN proposal_versions v ON v.attention_id=routed.attention_id
+             WHERE routed.seq=? ORDER BY v.version DESC LIMIT 1",
+        )?
+        .query_row([input], |row| row.get::<_, String>(0))
+        .optional()?;
+    if let Some(report) = report {
+        publish_waiting_question(db, &report)?;
+    }
+    Ok(())
+}
+
+// Proposal registration, report publication, and Router settlement can arrive
+// in any order. Recover the question when all three facts are present.
+pub(super) fn publish_waiting_question(db: &Connection, report: &str) -> Result<()> {
+    let question = db
+        .query_row(
+            "SELECT a.id, routed.chat_id, source.id, v.question FROM proposal_versions v
+             JOIN attentions a ON a.id=v.attention_id
+             JOIN issues i ON i.id=a.issue_id
+             JOIN router_inputs routed ON routed.attention_id=a.id
+             JOIN chat_messages source ON source.seq=routed.message_seq
+             WHERE v.report_id=? AND i.state='open' AND routed.outcome IS NOT NULL
+               AND a.question_seq IS NULL AND a.answer_input_id IS NULL
+               AND a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM proposal_versions latest
+                               WHERE latest.attention_id=a.id AND latest.version>v.version)
+               AND EXISTS (SELECT 1 FROM issue_report_publications p WHERE p.report_id=v.report_id)",
+            [report],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((id, chat, source, text)) = question {
+        attention::insert_question(db, &id, &chat, &source, &text)?;
+    }
     Ok(())
 }
 

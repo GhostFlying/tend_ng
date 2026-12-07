@@ -198,6 +198,27 @@ pub(super) const REPORT_DELIVERED: &str = "NOT EXISTS (
     )
 )";
 
+pub(super) fn depend_on_report(db: &Connection, id: &str, report: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO attention_report_dependencies (attention_id, report_id) VALUES (?1, ?2)
+         ON CONFLICT(attention_id) DO UPDATE SET report_id=excluded.report_id",
+        params![id, report],
+    )?;
+    // The report and Attention can land in two sync batches.
+    // A report already settled without a reply now has a dependent.
+    if let Some(input) = db
+        .query_row(
+            "SELECT seq FROM router_inputs WHERE report_id=? AND outcome IS NOT NULL",
+            [report],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        super::reports::publish_fallback(db, input)?;
+    }
+    Ok(())
+}
+
 // The live-target guard used by structured approvals and direct Issue replies.
 // Ordinary Chat replies keep their existing Router validation and semantics.
 pub(super) const LIVE_TARGET: &str =

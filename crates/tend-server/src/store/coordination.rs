@@ -668,6 +668,9 @@ pub fn apply(
             proposal: None,
         }
         | WorkAction::AskStageAttention { request, .. } => {
+            if let WorkAction::AskStageAttention { report_id, .. } = &operation.action {
+                super::reports::enqueue_for_router(db, source_message, report_id)?;
+            }
             super::attention::register(
                 db,
                 &operation.operation_id,
@@ -678,10 +681,7 @@ pub fn apply(
                 request,
             )?;
             if let WorkAction::AskStageAttention { report_id, .. } = &operation.action {
-                db.execute(
-                    "INSERT INTO attention_report_dependencies (attention_id, report_id) VALUES (?1, ?2)",
-                    params![operation.operation_id, report_id],
-                )?;
+                super::attention::depend_on_report(db, &operation.operation_id, report_id)?;
                 if matches!(
                     operation.action,
                     WorkAction::AskStageAttention {
@@ -697,14 +697,6 @@ pub fn apply(
                         )? == 1,
                         "The saved investigation already has its review"
                     );
-                }
-                // The report and Attention can land in two sync batches.
-                // A report already settled without a reply now has a dependent.
-                if let Some(input) = db.query_row(
-                    "SELECT seq FROM router_inputs WHERE report_id = ?1 AND outcome IS NOT NULL",
-                    [report_id], |row| row.get::<_, i64>(0),
-                ).optional()? {
-                    super::reports::publish_fallback(db, input)?;
                 }
             }
         }

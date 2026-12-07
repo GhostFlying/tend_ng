@@ -32,6 +32,10 @@ pub enum ScheduleChange {
         timezone: String,
         rule: String,
     },
+    SetNotify {
+        schedule_id: String,
+        notify: ScheduleNotify,
+    },
     SetGroupNotify {
         schedule_id: String,
         group_notify: bool,
@@ -57,21 +61,26 @@ pub enum ScheduleNotify {
 }
 
 impl ScheduleChange {
-    pub fn changes_group_notifications(&self) -> bool {
-        matches!(
-            self,
+    pub fn owner_notification_error(&self) -> Option<&'static str> {
+        match self {
+            Self::SetNotify { .. } => Some(
+                "Schedule notification mode changes require the deployer's direct main Chat request",
+            ),
             Self::SetGroupNotify { .. }
-                | Self::Create {
-                    group_notify: true,
-                    ..
-                }
-        )
+            | Self::Create {
+                group_notify: true, ..
+            } => Some(
+                "Feishu schedule notifications require the deployer's direct main Chat request",
+            ),
+            _ => None,
+        }
     }
 
     pub fn id(&self) -> Option<&str> {
         match self {
             Self::Create { schedule_id, .. }
             | Self::Reschedule { schedule_id, .. }
+            | Self::SetNotify { schedule_id, .. }
             | Self::SetGroupNotify { schedule_id, .. }
             | Self::Pause { schedule_id }
             | Self::Resume { schedule_id }
@@ -88,13 +97,16 @@ pub fn schedule_tool(router: bool) -> Value {
         "objective":{"type":"string","description":"Required for create. Freeze the authorized work and its stopping point."},
         "timezone":{"type":"string","description":"Required for create and reschedule. IANA time zone."},
         "rule":{"type":"string","description":"Required for create and reschedule. Five-field cron, hourly, daily, weekdays, weekly, or a one-time RFC 3339 timestamp."},
-        "notify":{"type":"string","enum":["each","exceptions"],"description":"Required for create. Controls the existing Chat notification feed."}
+        "notify":{"type":"string","enum":["each","exceptions"],"description":format!(
+            "Required for {}. 'each' reports every occurrence. 'exceptions' keeps ordinary scheduled reports and messages in the Issue and its dedicated rooms while keeping Main Chat quiet except for failures, overlaps, cancellations and Attentions.",
+            if router { "create and set_notify" } else { "create" }
+        )}
     },"required":["action"],"additionalProperties":false});
     if router {
         schema["properties"]["action"]["enum"]
             .as_array_mut()
             .expect("schedule action enum")
-            .push(json!("set_group_notify"));
+            .extend([json!("set_notify"), json!("set_group_notify")]);
         schema["properties"]["group_notify"] = json!({"type":"boolean","description":"Opt in to terminal Run messages in the dedicated Feishu work group. Defaults to false at creation. Required for set_group_notify, which applies to future occurrences only."});
         schema["properties"]["issue_id"] =
             json!({"type":"string","description":"Existing Issue ID or displayed number."});
