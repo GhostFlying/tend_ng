@@ -61,6 +61,57 @@ fn direct(store: &mut Store) -> Result<protocol::CreateIssueReceipt> {
 }
 
 #[test]
+fn dedicated_topic_creation_preserves_an_external_binding() -> Result<()> {
+    let mut store = Store::test_fixture(Path::new(":memory:"))?;
+    let issue = direct(&mut store)?.issue_id;
+    store.configure_main_channels(&[("telegram", "fixture".into())])?;
+    store.configure_telegram_forum(Some(("fixture", -100123)))?;
+    store.fixture_db().execute(
+        "INSERT INTO telegram_issue_topics(issue_id,channel,chat_id,thread,dedicated,stopped,create_state)
+         VALUES(?,'fixture',-100456,17,0,1,'confirmed')",
+        [&issue],
+    )?;
+    let tool = "tend_manage_telegram_topic";
+    assert!(
+        !router_tools("main")
+            .iter()
+            .any(|entry| entry["name"] == "tend_telegram_topic")
+    );
+    let mut h = turn(&mut store, "main", "Create a dedicated Telegram topic")?;
+    let status = run(&mut h, tool, json!({"issue_id":issue,"action":"status"}))?;
+    assert_eq!(status["state"], "stopped");
+    assert_eq!(status["dedicated"], false);
+    assert!(status.get("operation_id").is_none());
+    let denied = h.tool(call(
+        tool,
+        json!({"issue_id":issue,"action":"create_dedicated"}),
+    ))?;
+    assert!(!denied.success);
+    assert_eq!(denied.body["state"], status["state"]);
+    assert_eq!(denied.body["chat_id"], status["chat_id"]);
+    assert_eq!(
+        denied.body["message_thread_id"],
+        status["message_thread_id"]
+    );
+    assert_eq!(h.store.issue_telegram_topic(&issue)?, Some(status));
+    assert_eq!(
+        h.store.fixture_db().query_row(
+            "SELECT count(*) FROM telegram_topic_operations",
+            [],
+            |row| row.get::<_, u32>(0),
+        )?,
+        0
+    );
+
+    let mut h = turn(&mut store, "main", "Resume Telegram sync for this Issue")?;
+    let resumed = run(&mut h, tool, json!({"issue_id":issue,"action":"create"}))?;
+    assert_eq!(resumed["state"], "active");
+    assert_eq!(resumed["dedicated"], false);
+    assert_eq!(resumed["message_thread_id"], 17);
+    Ok(())
+}
+
+#[test]
 fn read_and_stop_a_linked_feishu_review_room() -> Result<()> {
     let mut store = Store::test_fixture(Path::new(":memory:"))?;
     let issue = direct(&mut store)?.issue_id;

@@ -132,7 +132,10 @@ pub(super) fn manage(store: &mut Store, attempt: &str, call: ToolCall) -> Result
             };
             if action == "status" {
                 return Ok(match store.issue_telegram_topic(&issue)? {
-                    Some(body) => ToolOutput { success: true, body },
+                    Some(body) => ToolOutput {
+                        success: true,
+                        body,
+                    },
                     None => tool_error("Issue not found"),
                 });
             }
