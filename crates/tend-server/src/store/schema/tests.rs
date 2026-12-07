@@ -34,21 +34,23 @@ fn migrate(db: &mut Connection, steps: &[Migration]) -> Result<()> {
 fn completion_upgrade_preserves_only_live_legacy_progress_uncertainty() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    migrate(&mut db, &MIGRATIONS[..(124 - BASELINE) as usize])?;
+    migrate(&mut db, &MIGRATIONS[..(125 - BASELINE) as usize])?;
+    assert_eq!(version(&db)?, 125);
     db.execute_batch(
         r#"INSERT INTO chat_messages(id,chat_id,text) VALUES('seed','main','Fixture');
         INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
-        INSERT INTO main_channel_bindings(id,platform,enabled) VALUES('telegram','telegram',1);
+        INSERT INTO main_channel_bindings(id,platform,enabled) VALUES('telegram','telegram',1),('old-telegram','telegram',0);
         INSERT INTO telegram_forum(channel,chat_id) VALUES('telegram',-100123);
         CREATE TEMP TABLE sample(id TEXT, phase TEXT, dedicated INTEGER, stopped INTEGER, provider INTEGER);
         INSERT INTO sample VALUES
             ('live','started',1,0,NULL),('received','started',1,0,1001),
             ('historical','stopped',1,0,NULL),('external','started',0,0,NULL),
             ('disabled','started',1,1,NULL),('replaced','started',1,0,NULL),
-            ('synthetic','stopped',1,0,NULL);
+            ('synthetic','stopped',1,0,NULL),('no-forum','started',1,0,NULL);
         INSERT INTO issues(id,source_seq,title,objective) SELECT id,1,id,'' FROM sample;
         INSERT INTO telegram_issue_topics(issue_id,channel,chat_id,thread,dedicated,stopped,create_state)
-          SELECT id,'telegram',CASE WHEN dedicated THEN -100123 ELSE -100456 END,rowid,dedicated,stopped,'confirmed' FROM sample;
+          SELECT id,CASE WHEN id='no-forum' THEN 'old-telegram' ELSE 'telegram' END,
+            CASE WHEN dedicated THEN -100123 ELSE -100456 END,rowid,dedicated,stopped,'confirmed' FROM sample;
         INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
           SELECT id,id,'implementation',CASE phase WHEN 'started' THEN 'running' ELSE 'completed' END,'[]','[]' FROM sample;
         INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
@@ -62,10 +64,10 @@ fn completion_upgrade_preserves_only_live_legacy_progress_uncertainty() -> Resul
     migrate(&mut db, MIGRATIONS)?;
     migrate(&mut db, MIGRATIONS)?;
     let unresolved = db
-        .prepare("SELECT run FROM telegram_issue_progress WHERE send_unconfirmed")?
+        .prepare("SELECT run FROM telegram_issue_progress WHERE send_unconfirmed ORDER BY run")?
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    assert_eq!(unresolved, ["live"]);
+    assert_eq!(unresolved, ["disabled", "live", "no-forum"]);
     assert_eq!(
         db.query_row(
             "SELECT provider_id FROM telegram_issue_progress WHERE run='received'",
@@ -80,7 +82,7 @@ fn completion_upgrade_preserves_only_live_legacy_progress_uncertainty() -> Resul
             [],
             |r| r.get::<_, i64>(0)
         )?,
-        7
+        8
     );
     assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
     Ok(())

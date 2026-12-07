@@ -26,14 +26,16 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     // fence for a separate final. The latter is written after native stop.
     // Only unresolved progress of currently started Runs can affect a future
     // ordered close. Historical fences and known receipts remain unchanged.
+    // A paused room or changed Forum configuration can be restored later.
+    // Neither changes the outcome of a send in the original confirmed room.
     tx.execute_batch(
         "UPDATE telegram_issue_progress AS p SET send_unconfirmed=1
          WHERE p.fenced AND p.finished AND p.provider_id IS NULL AND p.item IS NULL AND p.edit_after=0
            AND NOT EXISTS(SELECT 1 FROM issue_native_replies n WHERE n.run_id=p.run)
-           AND EXISTS(SELECT 1 FROM telegram_issue_topics b JOIN telegram_forum f ON f.channel=b.channel AND f.chat_id=b.chat_id
+           AND EXISTS(SELECT 1 FROM telegram_issue_topics b
               JOIN issues i ON i.id=b.issue_id
               JOIN tasks t ON t.issue_id=i.id JOIN task_runs r ON r.task_id=t.id AND r.assignment_id=t.current_assignment
-              WHERE b.issue_id=p.issue AND b.dedicated AND NOT b.stopped AND b.create_state='confirmed'
+              WHERE b.issue_id=p.issue AND b.dedicated AND b.create_state='confirmed'
                 AND i.state='open' AND t.status='running' AND r.id=p.run AND r.observation->>'$.phase.state'='started')",
     )?;
     Ok(())
