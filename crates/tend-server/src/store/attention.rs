@@ -60,6 +60,51 @@ pub(super) fn withdrawal_applied(db: &Connection, id: &str) -> Result<bool> {
     )?)
 }
 
+// Record the same public withdrawal history as an Owner withdrawal. This
+// operation belongs to Server and is attached to the original failed Run.
+pub(super) fn withdraw_failed_runs(db: &Connection, issue: &str) -> Result<()> {
+    withdraw_superseded(db, issue, None)
+}
+
+pub(super) fn withdraw_idle_wait(db: &Connection, issue: &str, task: &str) -> Result<()> {
+    withdraw_superseded(db, issue, Some(task))
+}
+
+fn withdraw_superseded(db: &Connection, issue: &str, idle: Option<&str>) -> Result<()> {
+    let mut query = db.prepare_cached(
+        "SELECT a.id, r.id, r.assignment_id, assigned.runner_id, a.request->>'question'
+         FROM attentions a JOIN runner_operations op ON op.id=a.id
+         JOIN task_runs r ON r.id=op.operation->>'run_id' AND r.task_id=a.task_id
+         JOIN runner_assignments assigned ON assigned.id=r.assignment_id
+         WHERE a.issue_id=?1 AND ((?2 IS NULL AND op.operation->'action'->>'kind'='register_failed_run_attention') OR a.task_id=?2)
+           AND NOT EXISTS(SELECT 1 FROM proposal_versions v WHERE v.attention_id=a.id)
+           AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL",
+    )?;
+    let pending = query
+        .query_map(params![issue, idle], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (attention, run, assignment, runner, question) in pending {
+        let id = protocol::new_id();
+        let operation = serde_json::json!({"operation_id": id, "run_id": run, "assignment_id": assignment,
+            "action": {"kind":"withdraw_superseded_attention", "request":{"reason":"An explicit Issue action superseded this Task's question"}}});
+        db.execute(
+            "INSERT INTO runner_operations(id,runner_id,operation) VALUES(?1,?2,?3)",
+            params![id, runner, operation.to_string()],
+        )?;
+        db.execute("INSERT INTO issue_messages(id,issue_id,kind,author,text,run_id) VALUES (?1,?2,'agent','Tend',?3,?4)", params![id,issue,question,run])?;
+        db.execute("UPDATE attentions SET withdrawal_operation_id=?2,pending_parent_issue_id=NULL WHERE id=?1",params![attention,id])?;
+    }
+    Ok(())
+}
+
 pub(super) fn withdrawal_removes_last_wait(db: &Connection, task: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM attentions WHERE task_id = ?1 AND withdrawal_operation_id IS NOT NULL)
@@ -110,7 +155,11 @@ pub(super) const REPORT_DELIVERED: &str = "NOT EXISTS (
 // The live-target guard used by structured approvals and direct Issue replies.
 // Ordinary Chat replies keep their existing Router validation and semantics.
 pub(super) const LIVE_TARGET: &str =
-    "i.state = 'open' AND t.status IN ('accepted','waiting','running')
+    "i.state = 'open' AND (t.status IN ('accepted','waiting','running') OR (
+        t.status='failed' AND t.id=(SELECT latest.id FROM admitted_tasks latest
+            WHERE latest.issue_id=i.id ORDER BY latest.rowid DESC LIMIT 1)
+        AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=i.id)
+        AND NOT EXISTS(SELECT 1 FROM proposal_versions v WHERE v.attention_id=a.id)))
     AND t.current_assignment IS NOT NULL AND a.question_seq IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM task_controls c WHERE c.assignment_id = t.current_assignment
                     AND c.state = 'pending' AND json_extract(c.action, '$.kind') = 'stop')";
@@ -132,11 +181,15 @@ pub fn register(
     // expect the original Attention request shape in their durable input.
     let mut request = request.clone();
     request.reply_to = None;
-    db.execute(
-        "INSERT INTO attentions (id, issue_id, task_id, source_seq, request, pending_parent_issue_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    let inserted = db.execute(
+        "INSERT INTO attentions (id, issue_id, task_id, source_seq, request, pending_parent_issue_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO NOTHING",
         params![id, issue, task, source, serde_json::to_string(&request)?, parent],
     )?;
-    notify_upstream(db, id, id, issue, task, parent, request)
+    if inserted != 0 {
+        notify_upstream(db, id, id, issue, task, parent, request)?;
+    }
+    Ok(())
 }
 
 fn notify_upstream(
@@ -253,6 +306,17 @@ pub(super) fn answer_task(
     answer: &str,
     source: Option<&UserInput>,
 ) -> Result<()> {
+    let successor;
+    let task = if db
+        .prepare_cached("SELECT 1 FROM tasks WHERE id=? AND status='failed'")?
+        .exists([task])?
+        && coordination::latest_task(db, issue)?.as_deref() == Some(task)
+    {
+        successor = coordination::target_answer_task(db, issue)?;
+        successor.as_deref().unwrap_or(task)
+    } else {
+        task
+    };
     coordination::enqueue(
         db,
         task,
@@ -663,13 +727,18 @@ impl Store {
         if existing.user_message_id.as_deref() == Some(&user.id) {
             return Ok(Some(existing));
         }
-        let posted: Option<i64> = tx.query_row(
-            "SELECT question_seq FROM attentions WHERE id = ?1",
+        let (posted, can_receive): (Option<i64>, bool) = tx.query_row(
+            &format!(
+                "SELECT a.question_seq, (t.status!='failed' OR ({LIVE_TARGET}))
+                      FROM attentions a JOIN tasks t ON t.id=a.task_id
+                      JOIN issues i ON i.id=a.issue_id WHERE a.id = ?1"
+            ),
             [id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if existing.status.proposal.is_some()
             || existing.status.state != AttentionState::AwaitingUser
+            || !can_receive
             || posted.is_none_or(|seq| seq >= user.seq)
             || user
                 .reply_to

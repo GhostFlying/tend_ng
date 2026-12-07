@@ -42,6 +42,8 @@ for line in sys.stdin:
             respond(request, {})
         case "initialized":
             pass
+        case "model/list":
+            respond(request, {"data": [], "nextCursor": None})
         case "config/read":
             settings = root / "history-settings.json"
             config = json.loads(settings.read_text()) if settings.exists() else {

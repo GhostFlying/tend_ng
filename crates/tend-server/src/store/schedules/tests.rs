@@ -161,6 +161,44 @@ fn direct_turn_authorization_and_idempotence() -> Result<()> {
 }
 
 #[test]
+fn occurrence_keeps_the_latest_explicit_pin_before_it_has_an_accepted_offer() -> Result<()> {
+    let mut s = Store::test_fixture(std::path::Path::new(":memory:"))?;
+    seed(&s)?;
+    s.db.execute_batch(r#"
+        INSERT INTO runners(id,host_id,profile,last_seen) VALUES('peer','host',
+          '{"runner_id":"peer","host_id":"host","repos":[],"agents":[{"id":"next","category":"implementation","revision":"one"}],"slot_limit":1,"running_slots":0,"available_for_assignment":1,"direct_issue_owners":true}',unixepoch());
+        INSERT INTO handoff_roots VALUES ('ci','fixture-full-implementation');
+        INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities,workspace_key) VALUES
+          ('prior','ci','implementation','completed','[]','[]','ci');
+        INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at) VALUES
+          ('old','prior','fixture-full-implementation','{"placement":{"agent":{"id":"owner"}}}','accepted',0);
+        INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities,workspace_key,
+                          pinned_runner_id,pinned_agent_id,previous_task_id,requested_agent) VALUES
+          ('switched','ci','implementation','cancelled','[]','[]','ci','peer','next','prior',
+           '{"id":"next","reassignment":"prior"}');
+    "#)?;
+    let now = ms("2026-12-04T09:00:00+08:00");
+    manage(
+        &s.db,
+        "ci",
+        "router",
+        "source",
+        "create",
+        &create("digest", "weekdays"),
+        now - 1000,
+    )?;
+    s.release_schedules_at(now + 1)?;
+    let assignment = s.db.query_row(
+        "SELECT a.runner_id, a.contract->'$.placement.agent'->>'id' FROM runner_assignments a
+           JOIN schedule_occurrences o ON o.task_id=a.task_id WHERE o.admitted=1",
+        [],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    assert_eq!(assignment, ("peer".into(), "next".into()));
+    Ok(())
+}
+
+#[test]
 fn reschedule_and_notification_preferences_apply_to_future_occurrences() -> Result<()> {
     let mut s = Store::test_fixture(std::path::Path::new(":memory:"))?;
     seed(&s)?;

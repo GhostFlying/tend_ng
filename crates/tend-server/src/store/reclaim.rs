@@ -82,7 +82,7 @@ impl Store {
         {
             let mut query = tx.prepare(
                 "SELECT DISTINCT t.workspace_key FROM tasks t JOIN issues i ON i.id = t.issue_id
-                 WHERE i.root_issue_id = ?1 AND t.workspace_key != ?1 ORDER BY t.workspace_key",
+                 WHERE i.root_issue_id = ?1 AND t.workspace_key != ?1 AND t.workspace_key NOT GLOB 'tasks/*' ORDER BY t.workspace_key",
             )?;
             keys.extend(
                 query

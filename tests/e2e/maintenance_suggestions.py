@@ -191,6 +191,12 @@ def run(args, root, *, restart_age=None):
             ("failed-task", "failed"), ("queue-task", "awaiting_assignment"),
             ("waiting-task", "waiting"), ("working-task", "running"),
         ]
+        # The failed Run's own Attention is independent of the maintenance
+        # actions below. Settle its Router input before snapshotting the queues.
+        until(lambda: sql(db, """SELECT r.outcome, a.question_seq IS NOT NULL
+              FROM router_inputs r JOIN attentions a ON a.id=r.attention_id
+              WHERE a.id='run-failed-index-run'"""),
+              lambda rows: rows == [("completed", 1)])
 
     mode("stalled")
     with server(args.server, root, env, feishu_config=config, **options):

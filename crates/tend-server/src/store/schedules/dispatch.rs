@@ -106,7 +106,10 @@ fn admit(db: &Connection, task: &str, issue: &str) -> Result<()> {
             "UPDATE tasks SET requested_model=NULL, requested_effort=NULL, (category,repo_ids,required_capabilities,pinned_runner_id,pinned_agent_id,
                 previous_task_id,workspace_key,base_refs,requested_agent) = (
               SELECT prior.category,prior.repo_ids,prior.required_capabilities,
-                coalesce(a.runner_id,prior.pinned_runner_id),coalesce(a.contract->>'$.placement.agent.id',prior.pinned_agent_id),
+                coalesce(CASE WHEN prior.requested_agent->>'reassignment' IS NOT NULL THEN prior.pinned_runner_id END,
+                    a.runner_id,prior.pinned_runner_id),
+                coalesce(CASE WHEN prior.requested_agent->>'reassignment' IS NOT NULL THEN prior.pinned_agent_id END,
+                    a.contract->>'$.placement.agent.id',prior.pinned_agent_id),
                 prior.id,prior.workspace_key,prior.base_refs,prior.requested_agent FROM tasks prior
               LEFT JOIN runner_assignments a ON a.id=(SELECT a2.id FROM tasks t2 JOIN runner_assignments a2 ON a2.task_id=t2.id
                     WHERE t2.issue_id=prior.issue_id AND a2.state='accepted' ORDER BY t2.rowid DESC,a2.rowid DESC LIMIT 1)

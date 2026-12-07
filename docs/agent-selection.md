@@ -127,3 +127,11 @@ Agents 的「追加后重新委派」是独立的领取指标。Server 从原 Ru
 Server 以 `--router-config` 指定本机文件，Router 以其中的 `router.app_server` 选择 `app_servers`；Runner 的 Agent 继续从 Runner 配置作同样选择。两端共用启动定义的解析与相对路径规则，各自保管凭据。主 Chat 在原生配置捕获与 thread 准备成功后发布目录身份，启动期间无已接受配置时 `router` 为空。SIGHUP 验证期间继续显示上次接受的身份。后台 provider、模型与 effort 可以在多个 launcher 间相同。原生 thread 沿原配置兼容指纹接续。
 
 主 Chat 的原生回复及 Router 主动进展、受理回执携带该 attempt 的公开署名。悬停显示本轮选择的 ID、模型和 effort；点击进入当前目录。在途旧回合和恢复后补写的回复保留原来源。没有当轮来源的历史消息保留已有署名。Issue 时间线的具名 Router 派发仍按 #285 查看现行定义。[部署说明](router-ark-cutover.md)
+
+## 同 Host 改派
+
+`tend issue assign #N --agent <agent-id> --category <category> --model <model> --reasoning-effort <effort>` 可选择其中所需条件。`--prompt` 记录新指令，`--no-start` 仅保存安排。已停放 Issue 在不带新指令时默认只保存安排，显式开工可用 `tend issue start #N --agent <agent-id> --category <category>`。主 Chat Router 和直属父 Owner 分别用 `tend_assign_issue` 和 `tend_assign_child_issue`。
+
+未领取时按当前可用候选更新准入。已领取时限定原 Host 与原工作区，复用仓库、能力和起点；另一 Runner 必须登记相同的工作区根路径。重新选择 Agent 或分类时，不继承不再适用的模型及 effort。只改模型或 effort 时保留当前 Agent 和分类。开工创建新 Task，旧 Task 和原 Run 不变。执行、领取或停止尚未确认时返回冲突，等待停妥后可重试。已取消 Issue 和绑定 Review 不接受改派。关闭的 Issue 等后继实际开工时按原规则重开。
+
+共用目录仍按原占用排队，不让两个 Runner 同时执行。历史顶层协调 Task 若使用 `tasks/<id>` 目录，只由能识别该续接绑定的 Runner 领取，不在新目录悄悄重开。

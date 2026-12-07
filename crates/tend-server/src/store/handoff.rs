@@ -187,16 +187,27 @@ pub(super) fn verified_native_thread(
         .optional()?;
     let Some(latest) = latest else {
         // An intermediate generation which never launched can relay exactly
-        // what the Server already placed in its accepted assignment.
-        return Ok(assignment
+        // what the Server already placed in its accepted assignment, unless
+        // the original Run proves a pre-upgrade binding was for a failed turn.
+        let inherited = assignment
             .handoff
             .as_ref()
             .and_then(|handoff| handoff.native_thread.as_ref())
-            == Some(native));
+            == Some(native);
+        return Ok(inherited && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_runs WHERE task_id=?1 AND observation->>'run_id'=?2
+                          AND observation->'phase'->>'outcome' IN ('failed','cancelled'))",
+            params![proof.task_id,native.run_id], |row| row.get::<_,bool>(0),
+        )?);
     };
     let latest: protocol::RunObservation = serde_json::from_str(&latest)?;
-    Ok(matches!(latest.phase, protocol::RunPhase::Stopped { .. })
-        && latest.run_id == native.run_id
+    Ok(matches!(
+        latest.phase,
+        protocol::RunPhase::Stopped {
+            outcome: protocol::RunOutcome::Completed,
+            ..
+        }
+    ) && latest.run_id == native.run_id
         && latest.thread_id.as_ref() == Some(&native.thread_id)
         && latest.turn_id.as_ref() == Some(&native.turn_id))
 }
@@ -237,14 +248,15 @@ pub fn apply(db: &Connection, runner: &str, proof: &HandoffProof) -> Result<Proo
     }
     let original = db.query_row(
         "SELECT i.root_issue_id, t.status, t.current_assignment,
-                json_extract(a.contract, '$.placement.agent.id'), a.contract
+                json_extract(a.contract, '$.placement.agent.id'), a.contract,
+                t.requested_agent->>'reassignment' IS NOT NULL
            FROM runner_assignments a JOIN tasks t ON t.id = a.task_id JOIN issues i ON i.id = t.issue_id
            WHERE a.id = ?1 AND a.runner_id = ?2 AND a.task_id = ?3 AND a.state = 'accepted'",
         params![proof.assignment_id, runner, proof.task_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                  row.get::<_, Option<String>>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?)),
+                  row.get::<_, Option<String>>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, bool>(5)?)),
     ).optional()?;
-    let Some((root, status, current, owner, contract)) = original else {
+    let Some((root, status, current, owner, contract, local_affinity)) = original else {
         return Ok(Rejected);
     };
     let is_current = current.as_deref() == Some(&proof.assignment_id);
@@ -281,12 +293,14 @@ pub fn apply(db: &Connection, runner: &str, proof: &HandoffProof) -> Result<Proo
         // upload requests in this sync so the original instance can finish.
         return Ok(AwaitingOriginals);
     }
-    db.execute(
-        "INSERT INTO handoff_roots VALUES (?1, ?2)
+    if !local_affinity {
+        db.execute(
+            "INSERT INTO handoff_roots VALUES (?1, ?2)
            ON CONFLICT(root_id) DO UPDATE SET runner_id = excluded.runner_id
            WHERE handoff_roots.runner_id = ?3",
-        params![root, proof.successor, runner],
-    )?;
+            params![root, proof.successor, runner],
+        )?;
+    }
     if !stopping && transfer {
         let mut context = serde_json::to_value(&proof.context)?;
         if requeue_finished_review {
@@ -378,6 +392,11 @@ mod native_tests {
         };
         save(&observation)?;
         assert!(!verified_native_thread(&db, &proof, &contract.to_string())?);
+        for outcome in ["failed", "cancelled"] {
+            observation["phase"] = json!({"state":"stopped", "outcome":outcome});
+            save(&observation)?;
+            assert!(!verified_native_thread(&db, &proof, &contract.to_string())?);
+        }
         observation["phase"] = json!({"state":"stopped", "outcome":"completed"});
         save(&observation)?;
         assert!(verified_native_thread(&db, &proof, &contract.to_string())?);
@@ -684,6 +703,7 @@ mod budget_tests {
             timer_waits: false,
             dynamic_categories: false,
             task_model_requirements: false,
+            task_workspace_continuation: false,
             recursive_issue_trees: false,
             terminal_usage: false,
             repo_guidance: false,

@@ -9,19 +9,6 @@ BRIEF = "brief"
 QUIET = "quiet"
 
 
-def receive(method=None):
-    while True:
-        request = original_receive()
-        if request.get("method") == "model/list":
-            app.reply(request, {"data": []})
-        else:
-            assert method is None or request["method"] == method, request
-            return request
-
-
-original_receive = app.receive
-
-
 def router():
     if app.text == TITLE:
         issue = app.call("tend_record_issue", {
@@ -76,7 +63,6 @@ def worker(assignment):
 
 
 if __name__ == "__main__":
-    app.receive = receive
     app.serve_router = router
     app.serve_worker = worker
     app.main()

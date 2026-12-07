@@ -174,9 +174,12 @@ impl Store {
 fn stopped_thread(db: &Connection, assignment: &str) -> Result<Option<NativeThreadBinding>> {
     let latest = db
         .query_row(
-            "SELECT id, thread_id, turn_id, native_execution,
-                state = 'stopped' AND native_terminal = 1
-           FROM local_runs WHERE assignment_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            &format!(
+                "SELECT id, thread_id, turn_id, native_execution,
+                {} AND native_terminal = 1
+           FROM local_runs r WHERE assignment_id = ?1 ORDER BY rowid DESC LIMIT 1",
+                super::run::COMPLETED_NATIVE_TURN
+            ),
             [assignment],
             |row| {
                 Ok((

@@ -15,6 +15,28 @@ pub(super) fn parked(db: &Connection, issue: &str) -> Result<bool> {
     )?)
 }
 
+pub(super) fn can_unpark(db: &Connection, issue: &str) -> Result<bool> {
+    let ancestor_parked: bool = db.query_row(
+        "WITH RECURSIVE parents(id) AS (
+           SELECT parent_issue_id FROM issues WHERE id=?1
+           UNION ALL SELECT i.parent_issue_id FROM issues i JOIN parents p ON p.id=i.id
+         ) SELECT EXISTS(SELECT 1 FROM parents JOIN issue_parks p ON p.issue_id=parents.id)",
+        [issue],
+        |r| r.get(0),
+    )?;
+    Ok(!ancestor_parked
+        && !db.query_row(
+            &format!(
+                "{TREE} SELECT EXISTS(SELECT 1 FROM tasks t JOIN tree ON tree.id=t.issue_id
+           LEFT JOIN parked_tasks p ON p.task_id=t.id LEFT JOIN task_controls c ON c.id=p.control_id
+           WHERE (t.status NOT IN ('completed','failed','cancelled') AND
+              (t.status!='schedule_queued' OR p.task_id IS NOT NULL)) OR c.state='pending')"
+            ),
+            [issue],
+            |r| r.get::<_, bool>(0),
+        )?)
+}
+
 pub(super) fn old_task(db: &Connection, task: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM parked_tasks WHERE task_id = ?1)",
@@ -49,7 +71,7 @@ fn saved_requirements(
         .transpose()
 }
 
-fn original(
+pub(super) fn original(
     db: &Connection,
     actor: &str,
     operation: &str,
@@ -73,7 +95,7 @@ fn original(
     })
 }
 
-fn save(
+pub(super) fn save(
     db: &Connection,
     actor: &str,
     operation: &str,
@@ -95,7 +117,7 @@ fn save(
     Ok(())
 }
 
-fn state(db: &Connection, issue: &str, chat: Option<&str>) -> Result<Option<String>> {
+pub(super) fn state(db: &Connection, issue: &str, chat: Option<&str>) -> Result<Option<String>> {
     Ok(db
         .query_row(
             "SELECT i.state FROM issues i JOIN chat_messages m ON m.seq = i.source_seq
@@ -202,6 +224,7 @@ impl Store {
             }
         }
         let receipt = json!({"issue_id": issue, "operation_id": operation, "state": "backlog", "stop_control_ids": controls});
+        super::attention::withdraw_failed_runs(&tx, issue)?;
         save(&tx, actor, operation, issue, "backlog", None, &receipt)?;
         super::board::commit(tx)?;
         Ok(ResultState::Found(receipt))
@@ -234,20 +257,11 @@ impl Store {
             return Ok(result);
         }
         let detail = if parked(&tx, issue)? {
-            if requested.is_some() || operation.is_none() || state != "open" || tx.query_row(
-                "WITH RECURSIVE parents(id) AS (
-                   SELECT parent_issue_id FROM issues WHERE id = ?1
-                   UNION ALL SELECT i.parent_issue_id FROM issues i JOIN parents p ON p.id = i.id
-                 ) SELECT EXISTS(SELECT 1 FROM parents JOIN issue_parks p ON p.issue_id = parents.id)",
-                [issue], |r| r.get::<_, bool>(0),
-            )? || tx.query_row(&format!(
-                "{TREE} SELECT EXISTS(SELECT 1 FROM tasks t JOIN tree ON tree.id = t.issue_id
-                 LEFT JOIN parked_tasks p ON p.task_id = t.id
-                 LEFT JOIN task_controls c ON c.id = p.control_id
-                 WHERE (t.status NOT IN ('completed','failed','cancelled') AND
-                    (t.status!='schedule_queued' OR p.task_id IS NOT NULL)) OR c.state='pending')"),
-                [issue], |r| r.get::<_, bool>(0),
-            )? {
+            if requested.is_some()
+                || operation.is_none()
+                || state == "cancelled"
+                || !can_unpark(&tx, issue)?
+            {
                 return Ok(ResultState::Conflict);
             }
             let Some(previous) = super::coordination::latest_task(&tx, issue)? else {
@@ -283,6 +297,7 @@ impl Store {
             super::runner::freeze_task_agents(&tx, &task)?;
             super::coordination::move_pending(&tx, &previous, &task)?;
             tx.execute("DELETE FROM issue_parks WHERE issue_id = ?1", [issue])?;
+            super::attention::withdraw_failed_runs(&tx, issue)?;
             super::runner::assign_task(&tx, &task)?;
             IssueDetail::Dispatched(Box::new(tx.query_row(
                 &format!("{} WHERE t.id = ?1", work::DISPATCH_QUERY),

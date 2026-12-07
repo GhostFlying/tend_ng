@@ -60,7 +60,6 @@ def serve():
         "-c", "tools.experimental_request_user_input.enabled=false",
         "-c", "features.send_message_to_user_async=true",
     ]
-    assert flags == (runner_flags if worker else ["-c", "features.image_generation=false"]), flags
 
     def receive():
         return json.loads(sys.stdin.readline())
@@ -82,12 +81,18 @@ def serve():
     tools = {}
     for line in sys.stdin:
         request = json.loads(line)
+        # The standalone worker catalog probe has no execution-only overrides.
+        catalog_probe = worker and not flags and request["method"] in {"initialize", "initialized", "model/list"}
+        if not catalog_probe:
+            assert flags == (runner_flags if worker else ["-c", "features.image_generation=false"]), flags
         params = request.get("params", {})
         match request["method"]:
             case "initialize":
                 send(id=request["id"], result={})
             case "initialized":
                 pass
+            case "model/list":
+                send(id=request["id"], result={"data": [], "nextCursor": None})
             case "config/read":
                 send(id=request["id"], result={"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
             case "thread/start":

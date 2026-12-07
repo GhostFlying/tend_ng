@@ -892,6 +892,30 @@ impl Foreground {
                     )?)?,
                 ));
             }
+            Issue(issue_id, I::Assign { start }) => {
+                let Some(bytes) = request_bytes(request)? else {
+                    return Ok(api_error(413, "request too large"));
+                };
+                let Ok(input) = serde_json::from_slice::<protocol::AssignIssue>(&bytes) else {
+                    return Ok(api_error(
+                        400,
+                        "Expected an operation ID and assignment changes",
+                    ));
+                };
+                if !protocol::valid_id(&input.operation_id) || !input.change.valid() {
+                    return Ok(api_error(
+                        400,
+                        "Specify a valid operation ID and an Agent, category, model, reasoning effort, or prompt",
+                    ));
+                }
+                issue_assignment_response(store.assign_issue(
+                    issue_id,
+                    false,
+                    &input.operation_id,
+                    &input.change,
+                    start,
+                ))
+            }
             Issue(issue_id, I::Admission { backlog }) => {
                 let issue_id = issue_id.to_owned();
                 let Some(bytes) = request_bytes(request)? else {
@@ -918,6 +942,25 @@ impl Foreground {
                         "model and reasoning_effort must be nonempty first-start requirements",
                     ));
                 }
+                if let Ok(explicit) = serde_json::from_slice::<protocol::AssignIssue>(&bytes)
+                    && (explicit.change.agent_id.is_some() || explicit.change.category.is_some())
+                {
+                    if backlog
+                        || !explicit.change.valid()
+                        || !protocol::valid_id(&explicit.operation_id)
+                        || explicit.change.prompt.is_some()
+                        || explicit.change.start_now.is_some()
+                    {
+                        return Ok(api_error(400, "Invalid Agent or category for Issue start"));
+                    }
+                    return issue_assignment_response(store.assign_issue(
+                        &issue_id,
+                        false,
+                        &explicit.operation_id,
+                        &explicit.change,
+                        true,
+                    ));
+                }
                 let result = if backlog {
                     let Some(operation) = &input.operation_id else {
                         return Ok(api_error(400, "a valid operation ID is required"));
@@ -930,6 +973,21 @@ impl Foreground {
                         input.operation_id.as_deref(),
                         &input.requirements,
                     ) {
+                        Ok(store::control::ResultState::Conflict)
+                            if input.requirements.requested() && input.operation_id.is_some() =>
+                        {
+                            let change = protocol::IssueAssignmentChange {
+                                requirements: input.requirements,
+                                ..Default::default()
+                            };
+                            return issue_assignment_response(store.assign_issue(
+                                &issue_id,
+                                false,
+                                input.operation_id.as_deref().unwrap(),
+                                &change,
+                                true,
+                            ));
+                        }
                         Ok(result) => result,
                         Err(error) if error.is::<protocol::SelectionError>() => {
                             return Ok((
@@ -1598,6 +1656,24 @@ fn request_control(
         protocol::ControlAction::Steer { text }
     };
     control_response(store.new_control(&input.operation_id, id, &action)?)
+}
+
+fn issue_assignment_response(
+    result: Result<store::control::ResultState<Value>>,
+) -> Result<(u16, Value)> {
+    use store::control::ResultState;
+    Ok(match result {
+        Ok(ResultState::Found(receipt)) => (200, receipt),
+        Ok(ResultState::Missing) => api_error(404, "Issue not found"),
+        Ok(ResultState::Conflict) => api_error(409, store::reassign::CONFLICT),
+        Err(error) if error.is::<protocol::SelectionError>() => {
+            (409, json!(error.downcast_ref::<protocol::SelectionError>()))
+        }
+        Err(error) => match error.downcast::<store::categories::Unavailable>() {
+            Ok(error) => api_error(409, &error.0),
+            Err(error) => return Err(error),
+        },
+    })
 }
 
 fn control_response<T: serde::Serialize>(

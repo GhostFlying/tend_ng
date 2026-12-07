@@ -10,6 +10,8 @@ Owner 的 `tend_waitfor` / `tend_subscribe` 也支持已协商的 Codebase `cq`�
 
 ## 调用接口
 
+直属父 Owner 可用 `tend_assign_child_issue` 为已停妥子项改派。传原 `child_issue_id`，指定所需的 `agent_id`、`category`、`model`、`reasoning_effort` 或 `prompt`。工具持久受理后按原操作同步；Server 核对直属归属、停妥状态和同 Host 可用候选，并将拒绝原因直接递回父 Issue。操作不会另建子 Issue，也不授权跨 Host 搬迁。
+
 主 Chat Router 按部署者的当次直接请求管理任意来源的 Issue。按 UUID 或编号调用 `tend_set_issue_state` 取消或重开，`tend_backlog_issue` 停放开放工作，`tend_rename_issue` 改名。`tend_manage_feishu_group` 可建群、绑定或停止同步，`tend_manage_telegram_topic` 可创建、查询或停止 Topic 同步，`tend_reclaim_workspace` 向 Runner 提交回收请求。Server 用原消息、动作、Issue 和规范化参数关联操作回执，同一输入重试只办理一次。飞书待办转交和后台回报保留各自的授权范围。
 
 顶层调查 Owner 用 `tend_request_attention(after_report_id, report_review=true)` 登记该版报告的收件验收。Runner 在同一 Task 的同一报告上复用首次验收回执（含其原回复位置），其他问题沿各自的调用身份受理。修订版上报并登记新验收后，Owner 通过 `tend_withdraw_attention` 撤回过时的待答验收；其余问题继续等待。

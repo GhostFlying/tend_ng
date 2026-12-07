@@ -523,6 +523,7 @@ def out_of_order_delivery(args, root):
         assert local_delivery() == [(new_assignment, None)]
         assert f.sql("SELECT task_id, run_id FROM issue_inputs WHERE payload->>'$.message.id' = ?",
                      feedback) == [(new_task, None)]
+        assert not f.sql("SELECT id FROM attentions WHERE task_id = ? AND id GLOB 'run-failed-*'", task)
         assert f.sql("SELECT execution_state FROM received_assignments WHERE id = ?",
                      new_assignment, database="runner") == [("queued",)]
         with lose_first_response(f.address, drop_when=lambda _: False,

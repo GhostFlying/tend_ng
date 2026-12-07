@@ -66,6 +66,7 @@ mod token_usage;
 pub(crate) use token_usage::range::Window as TokenUsageWindow;
 pub(crate) use token_usage::system as agent_metering;
 pub(crate) mod group_source;
+pub(crate) mod reassign;
 pub(crate) mod web_sessions;
 mod work;
 pub(crate) use work::DispatchRequest;

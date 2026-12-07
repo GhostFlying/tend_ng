@@ -243,6 +243,8 @@ for request in iter(read, None):
         respond(request, {})
     elif method == "initialized":
         pass
+    elif method == "model/list":
+        respond(request, {"data": [], "nextCursor": None})
     elif method == "config/read":
         respond(request, {"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
     elif method == "thread/start":

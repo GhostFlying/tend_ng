@@ -47,9 +47,6 @@ def main():
     app.reply(app.receive("initialize"), {})
     app.receive("initialized")
     request = app.receive()
-    if request["method"] == "model/list":
-        app.reply(request, {"data": []})
-        return
     if request["method"] == "thread/start":
         app.thread = str(uuid.uuid4())
         tools = {entry["name"]: entry["inputSchema"]["properties"] for entry in request["params"]["dynamicTools"]}

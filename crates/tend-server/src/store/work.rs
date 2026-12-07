@@ -111,7 +111,8 @@ pub(super) const DISPATCH_QUERY: &str =
             i.state,
             (SELECT json_remove(run.observation, '$.stopped_execution') FROM task_runs run
               WHERE run.task_id = t.id ORDER BY run.rowid DESC LIMIT 1),
-            i.parent_issue_id, t.base_refs, t.requested_agent, n.number, t.requested_model, t.requested_effort,
+            i.parent_issue_id, t.base_refs, CASE WHEN t.requested_agent->>'id' IS NOT NULL THEN t.requested_agent END,
+            n.number, t.requested_model, t.requested_effort,
             CASE WHEN t.status='awaiting_assignment' AND (t.requested_model IS NOT NULL OR t.requested_effort IS NOT NULL)
                  THEN EXISTS(SELECT 1 FROM task_agent_versions v WHERE v.task_id=t.id) END, t.resolved_effort
        FROM tasks t
@@ -639,7 +640,7 @@ pub(super) fn accepted_owner(
         .optional()?)
 }
 
-fn receipt(db: &Connection, operation: &str) -> Result<IssueDetail> {
+pub(super) fn receipt(db: &Connection, operation: &str) -> Result<IssueDetail> {
     let task: Option<String> = db.query_row(
         "SELECT task_id FROM issue_admissions WHERE operation_id=?1",
         [operation],

@@ -320,6 +320,73 @@ pub fn apply(
         )?;
     }
     match &operation.action {
+        WorkAction::AssignChildIssue {
+            child_issue_id,
+            change,
+        } => {
+            if !owner
+                || depth >= protocol::MAX_ISSUE_DEPTH
+                || !change.valid()
+                || super::backlog::old_task(db, &source_task)?
+                || !db
+                    .prepare_cached(
+                        "SELECT 1 FROM tasks t JOIN issues i ON i.id=t.issue_id
+                    WHERE t.id=?1 AND t.current_assignment=?2 AND i.state!='cancelled'",
+                    )?
+                    .exists(params![source_task, operation.assignment_id])?
+            {
+                return Ok(true);
+            }
+            let assigned: TaskAssignment = serde_json::from_str(&contract)?;
+            let result = super::reassign::apply(
+                db,
+                child_issue_id,
+                super::reassign::Actor::Parent {
+                    issue: &source_issue,
+                    agent: &assigned.placement.agent.id,
+                },
+                &operation.operation_id,
+                change,
+                false,
+            );
+            use super::control::ResultState;
+            let reason = match result {
+                Ok(ResultState::Found(_)) => None,
+                Ok(ResultState::Missing) => {
+                    Some("Only a direct child Issue can be reassigned".to_owned())
+                }
+                Ok(ResultState::Conflict) => Some(super::reassign::CONFLICT.to_owned()),
+                Err(error)
+                    if error.is::<protocol::SelectionError>()
+                        || error.is::<super::categories::Unavailable>() =>
+                {
+                    Some(error.to_string())
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(reason) = reason
+                && let Some(target) = target_task(db, &source_issue)?
+            {
+                enqueue(
+                    db,
+                    &target,
+                    IssueInput {
+                        input_id: operation.operation_id.clone(),
+                        child_issue_id: child_issue_id.clone(),
+                        child_task_id: latest_task(db, child_issue_id)?.unwrap_or_default(),
+                        cause: IssueInputCause::NoCandidate {
+                            missing_repo_ids: vec![],
+                            category: change.category.clone().unwrap_or_default(),
+                            required_capabilities: vec![],
+                            agent_id: change.agent_id.clone(),
+                        },
+                        summary: format!(
+                            "Could not reassign child Issue {child_issue_id}. {reason}"
+                        ),
+                    },
+                )?;
+            }
+        }
         WorkAction::Delegate {
             issue_id,
             task_id,
@@ -916,11 +983,14 @@ fn delegate(
     db.execute(
         "INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities,
                             pinned_runner_id, workspace_key, base_refs, requested_agent, pinned_agent_id, requested_model, requested_effort)
-         VALUES (?1, ?2, ?3, 'awaiting_assignment', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         SELECT ?1, ?2, ?3, 'awaiting_assignment', ?4, ?5, ?6, ?7, ?8,
+                CASE WHEN source.requested_agent->>'reassignment' IS NOT NULL THEN
+                    json_set(coalesce(?9,'{}'), '$.reassignment', source.requested_agent->>'reassignment')
+                ELSE ?9 END, ?10, ?11, ?12 FROM tasks source WHERE source.id=?13",
         params![task_id, issue_id, requested, serde_json::to_string(&work.repo_ids)?,
                 serde_json::to_string(&work.required_capabilities)?, runner_id, workspace_key,
                 serde_json::to_string(&work.base_refs)?, work.agent.as_ref().map(serde_json::to_string).transpose()?,
-                work.agent.as_ref().map(|agent| &agent.id), work.requirements.model, work.requirements.reasoning_effort],
+                work.agent.as_ref().map(|agent| &agent.id), work.requirements.model, work.requirements.reasoning_effort, source_task],
     )?;
     db.execute(
         "INSERT INTO child_dispatches (task_id, operation_id) VALUES (?1, ?2)",
@@ -1071,7 +1141,11 @@ pub(super) fn review_reports_directly(
     )?)
 }
 
-pub(super) fn report_task_stop(db: &Connection, observation: &RunObservation) -> Result<()> {
+pub(super) fn report_task_stop(
+    db: &Connection,
+    observation: &RunObservation,
+    pending_owner: &[String],
+) -> Result<()> {
     let RunPhase::Stopped {
         outcome,
         error,
@@ -1085,7 +1159,7 @@ pub(super) fn report_task_stop(db: &Connection, observation: &RunObservation) ->
     };
     let waiting =
         *waiting_for_attention || *waiting_for_children || *waiting_for_external || *queued_input;
-    if waiting && !observation.failed_before_turn() {
+    if waiting && *outcome != RunOutcome::Failed {
         return Ok(());
     }
     let child = db.query_row(
@@ -1101,7 +1175,9 @@ pub(super) fn report_task_stop(db: &Connection, observation: &RunObservation) ->
         },
     )?;
     let (child_issue_id, parent_issue, state) = child;
-    if let Some(request) = super::tend_review::request_for_run(db, &observation.run_id)? {
+    if (!waiting || observation.failed_before_turn())
+        && let Some(request) = super::tend_review::request_for_run(db, &observation.run_id)?
+    {
         super::tend_review::finish(
             db,
             &observation.task_id,
@@ -1114,11 +1190,25 @@ pub(super) fn report_task_stop(db: &Connection, observation: &RunObservation) ->
                 .unwrap_or("Review Task stopped without a structured conclusion."),
         )?;
     }
-    if !waiting && *outcome != RunOutcome::Cancelled
+    if !pending_owner.is_empty() {
+        if let Some(successor) = target_due_task(db, &child_issue_id)?
+            && successor != observation.task_id
+        {
+            // An already queued owner instruction can recover the Issue even
+            // if intake had batched it with ordinary background messages.
+            db.execute(
+                "UPDATE issue_inputs SET wake_at=NULL WHERE task_id=?1
+                 AND id IN (SELECT value FROM json_each(?2))",
+                params![successor, serde_json::to_string(pending_owner)?],
+            )?;
+        }
+    } else if !waiting && *outcome != RunOutcome::Cancelled
         && db.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM issue_inputs WHERE task_id = ?1 AND run_id IS NULL AND NOT withheld
                 AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.input_id = issue_inputs.id)
                 AND NOT EXISTS (SELECT 1 FROM issue_attention_replies r WHERE r.input_id = issue_inputs.id)
+                AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.task_id=issue_inputs.task_id
+                    AND a.id GLOB 'run-failed-*' AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL)
                 AND ({})
                 AND (wake_at IS NULL OR wake_at <= CAST(unixepoch('subsec') * 1000 AS INTEGER)))", super::external::CAN_FOLLOW_TASK),
             [&observation.task_id],
@@ -1156,9 +1246,13 @@ pub(super) fn report_task_stop(db: &Connection, observation: &RunObservation) ->
                 run_id: observation.run_id.clone(),
                 outcome: *outcome,
             },
-            summary: error
-                .clone()
-                .unwrap_or_else(|| "The child Task completed. Its Issue is still open.".to_owned()),
+            summary: if *outcome == RunOutcome::Failed {
+                super::run::failure_details(db, observation)?
+            } else {
+                error.clone().unwrap_or_else(|| {
+                    "The child Task completed. Its Issue is still open.".to_owned()
+                })
+            },
         },
     )
 }
@@ -1177,14 +1271,23 @@ pub(super) fn latest_task(db: &Connection, issue: &str) -> Result<Option<String>
 }
 
 pub(super) fn target_task(db: &Connection, issue: &str) -> Result<Option<String>> {
-    find_target_task(db, issue, true)
+    find_target_task(db, issue, true, true)
+}
+
+pub(super) fn target_answer_task(db: &Connection, issue: &str) -> Result<Option<String>> {
+    find_target_task(db, issue, true, false)
 }
 
 pub(super) fn target_due_task(db: &Connection, issue: &str) -> Result<Option<String>> {
-    find_target_task(db, issue, false)
+    find_target_task(db, issue, false, false)
 }
 
-fn find_target_task(db: &Connection, issue: &str, barrier: bool) -> Result<Option<String>> {
+fn find_target_task(
+    db: &Connection,
+    issue: &str,
+    barrier: bool,
+    withdraw_failure: bool,
+) -> Result<Option<String>> {
     let original = db
         .query_row(
             &format!(
@@ -1240,12 +1343,14 @@ fn find_target_task(db: &Connection, issue: &str, barrier: bool) -> Result<Optio
         release_pending(db, &previous)?;
     }
     let task = protocol::new_id();
+    // Copy requested_agent with the pin so a reassigned Owner and its newly
+    // delegated children keep their Runner affinity on ordinary follow-ups.
     db.execute(
         "INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities,
                             pinned_runner_id, pinned_agent_id, previous_task_id, workspace_key, base_refs, requested_agent, requested_model, requested_effort, resolved_effort)
          SELECT ?1, issue_id, category, 'awaiting_assignment', repo_ids,
                 CASE WHEN ?5 THEN '[]' ELSE required_capabilities END,
-                coalesce(?3,pinned_runner_id), coalesce(?4,pinned_agent_id), id, workspace_key, base_refs, requested_agent, requested_model, requested_effort, resolved_effort
+                coalesce(?3,pinned_runner_id), coalesce(?4,pinned_agent_id), id, coalesce(workspace_key,?6), base_refs, requested_agent, requested_model, requested_effort, resolved_effort
          FROM tasks WHERE id = ?2",
         params![
             task,
@@ -1253,12 +1358,16 @@ fn find_target_task(db: &Connection, issue: &str, barrier: bool) -> Result<Optio
             prior.as_ref().map(|p| &p.placement.runner_id),
             prior.as_ref().map(|p| &p.placement.agent.id),
             prior.as_ref().is_some_and(|p| p.role() == Some(AgentRole::Coordinator)),
+            prior.as_ref().filter(|p| status == "failed" && p.workspace_key().is_none()).map(TaskAssignment::workspace_path),
         ],
     )?;
     if prior.is_none() {
         super::runner::freeze_task_agents(db, &task)?;
     }
     move_pending(db, &previous, &task)?;
+    if withdraw_failure && status == "failed" {
+        super::attention::withdraw_failed_runs(db, issue)?;
+    }
     Ok(Some(task))
 }
 
@@ -1413,6 +1522,8 @@ fn due_terminal() -> String {
        AND NOT EXISTS (SELECT 1 FROM tend_reviews v WHERE v.review_task_id = t.id)
        AND NOT {CANCELLED_TREE}
        AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id = t.issue_id)
+       AND NOT EXISTS(SELECT 1 FROM attentions a WHERE a.task_id=t.id AND a.id GLOB 'run-failed-*'
+                       AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL)
        AND NOT EXISTS(SELECT 1 FROM task_controls c WHERE c.task_id = t.id AND c.state = 'pending'
          AND json_extract(c.action, '$.kind') = 'stop') LIMIT 32", super::external::CAN_FOLLOW_TASK)
 }

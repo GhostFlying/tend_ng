@@ -904,6 +904,7 @@ impl TurnHandler for DispatchHandler<'_> {
                 })
             }
             "tend_set_issue_state"
+            | "tend_assign_issue"
             | "tend_rename_issue"
             | "tend_manage_feishu_group"
             | "tend_manage_telegram_topic"

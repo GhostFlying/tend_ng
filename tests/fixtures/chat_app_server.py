@@ -281,6 +281,8 @@ for line in sys.stdin:
             respond(request, {})
         case "initialized":
             pass
+        case "model/list":
+            respond(request, {"data": [], "nextCursor": None})
         case "config/read":
             assert params["cwd"]
             if not routing_only:
@@ -347,6 +349,14 @@ for line in sys.stdin:
                     assert attention["request"]["options"] == ["确认结案", "需要修改"]
                     case = {"attention": attention, "question": STAGE_QUESTION, "answer": "TEND_NO_UPDATE"}
                 elif attention["original_request"] == ISSUE_ATTENTION_REQUEST:
+                    case = {"attention": attention, "question": attention["request"]["question"],
+                            "answer": "TEND_NO_UPDATE"}
+                elif attention["attention_id"].startswith("run-failed-"):
+                    run_id = attention["attention_id"].removeprefix("run-failed-")
+                    assert attention["request"]["context"].startswith(f"Run {run_id} failed (")
+                    if run_id == "index-run":
+                        assert attention["original_request"] == "合成验证 · 后台发布索引"
+                        assert "index-run failed (FixtureAgent" in attention["request"]["context"]
                     case = {"attention": attention, "question": attention["request"]["question"],
                             "answer": "TEND_NO_UPDATE"}
                 else:

@@ -49,6 +49,9 @@ root = Path(sys.argv[1])
 respond(line(), {})
 assert line()["method"] == "initialized"
 start = line()
+if start["method"] == "model/list":
+    respond(start, {"data": [], "nextCursor": None})
+    sys.exit(0)
 if start["method"] == "thread/resume":
     thread = start["params"]["threadId"]
     send(id=start["id"], error={"code": -32600, "message": f"no rollout found for thread id {thread}"})

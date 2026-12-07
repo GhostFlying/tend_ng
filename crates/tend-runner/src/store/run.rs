@@ -500,9 +500,11 @@ impl Store {
         let previous = self
             .0
             .query_row(
-                "SELECT state, thread_id, turn_id, native_context FROM local_runs
+                &format!(
+                    "SELECT {COMPLETED_NATIVE_TURN}, thread_id, native_context FROM local_runs r
              WHERE assignment_id = ?1 AND id != ?2 AND (NOT ?3 OR turn_id IS NOT NULL)
-             ORDER BY rowid DESC LIMIT 1",
+             ORDER BY rowid DESC LIMIT 1"
+                ),
                 params![
                     run.assignment.placement.assignment_id,
                     run.id,
@@ -510,16 +512,15 @@ impl Store {
                 ],
                 |row| {
                     Ok((
-                        row.get::<_, String>(0)?,
+                        row.get::<_, bool>(0)?,
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, Option<String>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
             .optional()?;
-        Ok(previous.and_then(|(state, thread, turn, context)| {
-            (state == "stopped" && turn.is_some() && context.as_deref() == Some(native_context))
+        Ok(previous.and_then(|(completed, thread, context)| {
+            (completed && context.as_deref() == Some(native_context))
                 .then_some(thread)
                 .flatten()
         }))
@@ -563,36 +564,48 @@ impl Store {
         {
             return Ok(Vec::new());
         }
-        let mut local = self.0.prepare_cached(
-            "SELECT r.native_execution FROM local_runs r
-             JOIN received_assignments a ON a.id = r.assignment_id
-             WHERE r.id = ?1 AND r.thread_id = ?2 AND r.turn_id = ?3
-               AND r.state = 'stopped' AND r.native_terminal = 1
-               AND json_extract(a.contract, '$.issue_id') = ?4
-               AND json_extract(a.contract, '$.placement.agent.id') = ?5",
-        )?;
+        let mut local = self.0.prepare_cached(&format!(
+            "SELECT r.id, r.turn_id, r.native_execution, {COMPLETED_NATIVE_TURN}, r.native_terminal
+             FROM local_runs r JOIN received_assignments a ON a.id = r.assignment_id
+             WHERE r.thread_id = ?1 AND r.id != ?2
+               AND json_extract(a.contract, '$.issue_id') = ?3
+               AND json_extract(a.contract, '$.placement.agent.id') = ?4
+             ORDER BY r.rowid DESC LIMIT 1",
+        ))?;
         let mut bindings = Vec::new();
         for candidate in &followup.native_candidates {
-            let execution = match &candidate.execution {
-                Some(execution) => Some(execution.clone()),
-                None => {
-                    // A pre-upgrade stop receipt carries no stamp. Accept
-                    // only the exact, natively stopped original on this Runner.
-                    let raw: Option<String> = local
-                        .query_row(
-                            params![
-                                candidate.run_id,
-                                candidate.thread_id,
-                                candidate.turn_id,
-                                run.assignment.issue_id,
-                                run.assignment.placement.agent.id,
-                            ],
-                            |row| row.get::<_, Option<String>>(0),
-                        )
-                        .optional()?
-                        .flatten();
-                    raw.as_deref().map(serde_json::from_str).transpose()?
+            let local_frontier = local
+                .query_row(
+                    params![
+                        candidate.thread_id,
+                        run.id,
+                        run.assignment.issue_id,
+                        run.assignment.placement.agent.id
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, bool>(3)?,
+                            row.get::<_, bool>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let execution = match local_frontier {
+                Some((id, turn, raw, true, true))
+                    if id == candidate.run_id && turn.as_ref() == Some(&candidate.turn_id) =>
+                {
+                    match &candidate.execution {
+                        Some(execution) => Some(execution.clone()),
+                        None => raw.as_deref().map(serde_json::from_str).transpose()?,
+                    }
                 }
+                // The current frontier may be on a predecessor, but never
+                // override local evidence that this candidate failed or is stale.
+                Some(_) => None,
+                None => candidate.execution.clone(),
             };
             if let Some(execution) = execution {
                 bindings.push(protocol::NativeThreadBinding {
@@ -1075,6 +1088,14 @@ fn discussion_final(
     }
     Ok((!text.is_empty()).then_some(text))
 }
+
+// ACK retains the original outbox rows for full reconciliation. Native
+// terminal evidence proves the process stopped, not that its turn succeeded.
+pub(super) const COMPLETED_NATIVE_TURN: &str = "(r.state='stopped' AND r.turn_id IS NOT NULL
+    AND EXISTS(SELECT 1 FROM run_outbox e WHERE e.assignment_id=r.assignment_id
+        AND e.record_kind='run' AND e.observation->>'run_id'=r.id
+        AND e.observation->'phase'->>'state'='stopped'
+        AND e.observation->'phase'->>'outcome'='completed'))";
 
 fn save_event(
     db: &Connection,

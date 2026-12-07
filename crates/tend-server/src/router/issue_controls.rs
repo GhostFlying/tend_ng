@@ -17,6 +17,12 @@ pub(super) fn tools() -> Vec<Value> {
     };
     vec![
         tool(
+            "tend_assign_issue",
+            "Change the Agent, category, model or effort of a settled Issue on its bound Host. Optionally start immediately with instructions. Inspect tend_agent_candidates for live options first.",
+            json!({"issue_id":issue,"agent_id":string,"category":string,"model":string,"reasoning_effort":string,"prompt":string,"start_now":{"type":"boolean"}}),
+            &["issue_id"],
+        ),
+        tool(
             "tend_set_issue_state",
             "Cancel an Issue or explicitly reopen it. Use tend_backlog_issue to park open work.",
             json!({"issue_id":issue,"state":{"type":"string","enum":["cancelled","open"]},"reason":string}),
@@ -72,6 +78,21 @@ pub(super) fn manage(store: &mut Store, attempt: &str, call: ToolCall) -> Result
     };
     let operation = |arguments| operation_id(&source, &call.tool, &issue, arguments);
     let (id, mut body) = match call.tool.as_str() {
+        "tend_assign_issue" => {
+            let change = match serde_json::from_value::<protocol::IssueAssignmentChange>(args) {
+                Ok(change) if change.valid() => change,
+                _ => {
+                    return Ok(tool_error(
+                        "Specify an Agent, category, model, reasoning effort, or prompt",
+                    ));
+                }
+            };
+            let id = operation(json!(change));
+            let (_, body) = crate::issue_assignment_response(
+                store.assign_issue(&issue, true, &id, &change, false),
+            )?;
+            (id, body)
+        }
         "tend_set_issue_state" => {
             let state = args["state"].as_str().unwrap_or_default();
             let reason = args["reason"].as_str().unwrap_or_default().trim();

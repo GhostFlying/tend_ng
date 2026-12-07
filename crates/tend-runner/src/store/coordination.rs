@@ -946,6 +946,9 @@ impl Store {
             WorkAction::ManageSchedule { .. } => {
                 Some(("issue_schedules", &run.assignment.issue_id))
             }
+            WorkAction::AssignChildIssue { .. } => {
+                Some(("issue_reassignment", &run.assignment.issue_id))
+            }
             WorkAction::RenameIssue { issue_id, .. } => Some(("issue_rename", issue_id)),
             WorkAction::ManageFeishuGroup { .. } => {
                 Some(("issue_feishu_group", &run.assignment.issue_id))

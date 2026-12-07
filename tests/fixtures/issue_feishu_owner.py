@@ -401,6 +401,9 @@ def read_large_publication(target):
 respond(read(), {})
 assert read()["method"] == "initialized"
 start = read()
+if start["method"] == "model/list":
+    respond(start, {"data": [], "nextCursor": None})
+    sys.exit(0)
 if start["method"] == "thread/turns/list":
     respond(start, read_history(start))
     sys.exit(0)
