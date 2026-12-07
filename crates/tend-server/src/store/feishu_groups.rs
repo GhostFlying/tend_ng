@@ -682,10 +682,20 @@ impl Store {
     }
     pub fn group_title_synced(&self, id: &str, title: &str) -> Result<()> {
         self.db.execute(
-            "UPDATE issue_group_bindings SET synced_title=?2 WHERE id=?1",
+            "UPDATE issue_group_bindings SET synced_title=?2,rename_attempt_title=NULL WHERE id=?1",
             params![id, title],
         )?;
         Ok(())
+    }
+
+    pub fn group_title_retry(&self, id: &str, title: &str) -> Result<bool> {
+        // The caller holds the dedicated room's title fence.
+        let first = self.db.execute(
+            "UPDATE issue_group_bindings SET rename_attempt_title=?2
+             WHERE id=?1 AND rename_attempt_title IS NOT ?2",
+            params![id, title],
+        )? == 1;
+        Ok(!first)
     }
     pub fn begin_group_membership_read(&self, binding: &str) -> Result<(i64, i64)> {
         Ok(self.db.query_row(

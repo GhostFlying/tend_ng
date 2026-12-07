@@ -227,6 +227,10 @@ impl Reader {
         Ok(())
     }
 
+    pub(super) fn group_has_title(&self, chat: &str, title: &str) -> Result<bool> {
+        Ok(self.group_details(chat)?["name"].as_str() == Some(title))
+    }
+
     fn group_details(&self, chat: &str) -> Result<Value> {
         ensure!(provider_id(chat, "oc_"), "invalid Feishu group ID");
         self.access()
@@ -886,7 +890,7 @@ impl Reader {
         }
     }
 
-    pub(super) fn group_message_location(&self, chat: &str, id: &str) -> Result<GroupPostLocation> {
+    fn group_message(&self, chat: &str, id: &str) -> Result<Value> {
         ensure!(provider_id(id, "om_"), "invalid Feishu message ID");
         let data = self.group_bot_api(
             "GET",
@@ -895,12 +899,27 @@ impl Reader {
             None,
             false,
         )?;
-        let message = data["items"]
+        data["items"]
             .as_array()
             .and_then(|rows| rows.as_slice().first().filter(|_| rows.len() == 1))
             .filter(|m| m["message_id"] == id && m["chat_id"] == chat && m["deleted"] != true)
-            .context("Feishu message location unavailable")?;
-        group_message_location(message)
+            .cloned()
+            .context("Feishu message unavailable")
+    }
+
+    pub(super) fn group_has_post(&self, chat: &str, id: &str, content: &str) -> Result<bool> {
+        let message = self.group_message(chat, id)?;
+        let Some(body) = message["body"]["content"].as_str() else {
+            return Ok(false);
+        };
+        let current: Value = serde_json::from_str(body)?;
+        let desired: Value = serde_json::from_str(content)?;
+        Ok(message["msg_type"] == "post"
+            && current.get("zh_cn").unwrap_or(&current) == desired.get("zh_cn").unwrap_or(&desired))
+    }
+
+    pub(super) fn group_message_location(&self, chat: &str, id: &str) -> Result<GroupPostLocation> {
+        group_message_location(&self.group_message(chat, id)?)
     }
 
     pub(super) fn find_own_message(

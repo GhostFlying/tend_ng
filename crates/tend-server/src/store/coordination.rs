@@ -560,39 +560,14 @@ pub fn apply(
                 title,
             )?;
         }
-        WorkAction::CloseIssue { summary } => {
-            if super::backlog::old_task(db, &source_task)? {
-                return Ok(true);
-            }
-            flush_pending(db, &source_task)?;
-            super::timer::withdraw(db, &source_task)?;
-            super::timer::discard_unread(db, &source_task)?;
-            db.execute(
-                "UPDATE external_watches SET state='withdrawn' WHERE task_id=?1
-                 AND mode='wait' AND state='active' AND (condition->>'event'='cq' OR condition->>'run_attempt' IS NOT NULL)",
-                [&source_task],
+        WorkAction::CloseIssue { .. } => {
+            super::issue_completion::request(
+                db,
+                &source_issue,
+                &source_task,
+                &operation.run_id,
+                &operation.operation_id,
             )?;
-            let changed = db.execute(
-                "UPDATE issues SET state = 'closed' WHERE id = ?1 AND state = 'open'",
-                [&source_issue],
-            )?;
-            if changed != 0
-                && let Some(parent_issue) = parent_issue
-                && !review_reports_directly(db, &source_task, &parent_issue)?
-                && let Some(parent_task) = latest_task(db, &parent_issue)?
-            {
-                enqueue(
-                    db,
-                    &parent_task,
-                    IssueInput {
-                        input_id: operation.operation_id.clone(),
-                        child_issue_id: source_issue,
-                        child_task_id: source_task,
-                        cause: IssueInputCause::IssueClosed,
-                        summary: summary.clone(),
-                    },
-                )?;
-            }
         }
         WorkAction::SubmitArtifact { name, bytes } => {
             db.execute(
@@ -1254,9 +1229,14 @@ pub(super) fn report_task_stop(
     let Some(parent_issue) = parent_issue else {
         return Ok(());
     };
-    // A successful close already carries the owner's outcome. A stopped
-    // Task with the Issue still open, or an actual failure, carries its own fact.
-    if *outcome == RunOutcome::Completed && state == "closed"
+    // A successful close carries the owner's outcome, including when it is
+    // waiting for this Run's original files. Don't send a second Task fact
+    // that tells the parent the child intentionally stayed open.
+    if *outcome == RunOutcome::Completed
+        && (state == "closed"
+            || db
+                .prepare_cached("SELECT 1 FROM issue_run_closures WHERE run_id=?")?
+                .exists([&observation.run_id])?)
         || review_reports_directly(db, &observation.task_id, &parent_issue)?
     {
         return Ok(());

@@ -271,6 +271,10 @@ elif path.rsplit("/", 1)[0] == "/open-apis/im/v1/chats" and method == "PUT":
     # addressed to the manually attached, external, or review rooms.
     with db:
         db.execute("INSERT INTO title_history VALUES(?,?,?)", (chat, method, body["name"]))
+    lost = root / f"lose-title-receipt-{chat}"
+    if body["name"].startswith("✓ ") and lost.exists():
+        lost.unlink()
+        sys.exit(1)
     data = {}
 elif path.rsplit("/", 1)[0] == "/open-apis/im/v1/chats" and path.rsplit("/", 1)[1] in chats:
     assert method == "GET"
@@ -281,6 +285,10 @@ elif path.rsplit("/", 1)[0] == "/open-apis/im/v1/chats" and path.rsplit("/", 1)[
         emit({"identity": identity, "ok": True, "data": {"chat_mode":mode}})
     assert identity == "user"
     data = {"chat_mode": "group", "chat_type": "private"}
+    record = db.execute("SELECT name FROM title_history WHERE chat=? ORDER BY rowid DESC LIMIT 1",
+                        (chat,)).fetchone()
+    if record:
+        data["name"] = record["name"]
     if realtime:
         data["user_count"] = 2 if chat in {"oc_multi", "oc_rebind"} else 1
     if (root / "group-counts.json").exists():
@@ -403,6 +411,10 @@ elif method == "PUT" and path.startswith("/open-apis/im/v1/messages/om_"):
     mid = path.split("/")[-1]
     content = json.loads(body["content"])
     text = render_post(content) if body["msg_type"] == "post" else content["text"]
+    if (root / f"fail-progress-edit-{mid}").exists() and "TG ORDERED FINAL" in text:
+        (root / f"progress-edit-rejected-{mid}").touch()
+        print(json.dumps({"identity":identity,"ok":False,"error":{"code":230001}}), file=sys.stderr)
+        sys.exit(1)
     denied = root / "deny-navigation-edit"
     if denied.exists() and mid == denied.read_text():
         print(json.dumps({"identity":identity,"ok":False,"error":{"code":230075}}), file=sys.stderr)
@@ -421,6 +433,10 @@ elif method == "PUT" and path.startswith("/open-apis/im/v1/messages/om_"):
             assert db.execute("UPDATE posts SET content=? WHERE id=?", (body["content"],mid)).rowcount == 1
             db.execute("INSERT INTO post_edits VALUES(?,?,?)",(mid,text,time.monotonic()))
     assert changed == 1
+    lost = root / f"lose-progress-edit-receipt-{mid}"
+    if lost.exists() and "TG ORDERED FINAL" in text:
+        lost.unlink()
+        sys.exit(1)
     data = {"message_id": mid}
 elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")):
     parent = path.split("/")[-2] if path.endswith("/reply") else None
@@ -545,7 +561,10 @@ elif method == "GET" and identity == "bot" and path.startswith("/open-apis/im/v1
     row = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
     if row is None:
         sys.exit(1)
-    data = {"items": [dm_raw(row)]}
+    item = dm_raw(row)
+    if content := db.execute("SELECT content FROM posts WHERE id=?", (mid,)).fetchone():
+        item.update(msg_type="post", body={"content": content["content"]})
+    data = {"items": [item]}
 elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bot":
     if (root / "hold-dm-history").exists() and params.get("container_id") == "oc_main" and "start_time" in params:
         sys.exit(1)

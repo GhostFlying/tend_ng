@@ -30,16 +30,11 @@ def stage_delivery(root, read, cli, sql):
     [request] = [row for row in messages if row["id"] == source]
     [parent] = request["issue_ids"]
     task = read("issue", "read", parent)["task_id"]
+    (root / "finish-stage-child").touch()
     # Mature the window after both original facts are durable.
     wait_for(lambda: sql("server", "SELECT count(*) FROM issue_inputs WHERE task_id = ?", task),
              lambda rows: rows == [(2,)])
     expire_child_window(root, "artifact_available", task=task)
-    # Let the child finish only when both inputs can be consumed by one parent Run.
-    wait_for(lambda: sql("runner", "SELECT json_extract(i.payload, '$.kind') FROM local_issue_inputs i "
-                                   "JOIN received_assignments a ON i.assignment_id = a.id "
-                                   "WHERE a.task_id = ? AND i.run_id IS NULL ORDER BY 1", task),
-             lambda rows: rows == [("artifact_available",), ("issue_closed",)])
-    (root / "finish-stage-child").touch()
 
     page = wait_for(lambda: read("chat", "read", "main")["messages"],
                     lambda rows: any(row.get("attention") for row in rows)

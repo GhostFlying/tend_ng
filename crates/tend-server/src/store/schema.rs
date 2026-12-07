@@ -53,6 +53,7 @@ const MIGRATIONS: &[Migration] = &[
     super::feishu::board_scan::migrate_peer_dm,
     super::board::reconcile_backlog,
     owner_message_attention_clear,
+    super::issue_completion::migrate,
 ];
 
 fn owner_message_attention_clear(tx: &Transaction<'_>) -> Result<()> {

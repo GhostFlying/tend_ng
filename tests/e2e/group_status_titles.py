@@ -20,6 +20,7 @@ def check(s, tg):
     groups.update(app_id="cli_group", intake={"bot_open_id":"ou_tend","verification_token":"fixture-token"})
     s.feishu.write_text(json.dumps(groups))
     (s.root/"realtime-group-mode").touch()
+    sql(s.provider, "CREATE TABLE post_edits(id,text,time)")
 
     def feishu_callback(chat, text):
         moment = int(time.time()*1000)
@@ -121,16 +122,19 @@ def check(s, tg):
             bubble_id=bubble["message_id"]
             tg.hold_settlement.add(bubble_id)
             s.marker(issue,"close").touch()
-            wait_for(lambda:sql(s.db,"SELECT state FROM issues WHERE id=? AND state='closed'",issue),bool)
-            last(chat,thread,"✓ "+renamed)
+            wait_for(lambda:sql(s.db,"SELECT 1 FROM issue_run_closures WHERE issue_id=? AND NOT completed",issue),bool)
+            assert s.cli("issue","read",issue)["issue_state"] == "open"
             assert not tg.topics[thread]["closed"]
             s.marker(issue,"release-close").touch()
             wait_for(lambda:s.find("TG CLOSE FINAL",thread=thread),bool)
             wait_for(lambda:bubble_id in tg.settlement_attempts,bool)
+            assert s.cli("issue","read",issue)["issue_state"] == "closed"
+            assert titles(chat,thread)[1][-1][1] == renamed
             assert not tg.topics[thread]["closed"]
             tg.hold_settlement.remove(bubble_id)
             wait_for(lambda:s.find("本轮已结束",thread=thread),bool)
             wait_for(lambda:tg.topics[thread]["closed"],bool)
+            last(chat,thread,"✓ "+renamed)
             assert ("closeForumTopic",thread,None) in tg.topic_calls
 
             # Replay a late report arrival at the Server ledger boundary,
@@ -320,10 +324,113 @@ def owner_rebind_waits_for_title(s):
     print("PASS acknowledged Owner bind resumes under its original ID, and a contended CLI bind can retry")
 
 
+def ordered_completion(s):
+    (s.root / "realtime-group-mode").touch()
+    s.feishu.write_text(json.dumps({**json.loads(s.feishu.read_text()), "app_id": "cli_group",
+                                    "intake": {"mode": "webhook", "bot_open_id": "ou_tend",
+                                               "verification_token": "fixture-token"}}))
+    with sqlite3.connect(s.provider) as db:
+        db.executescript("""
+            CREATE TABLE post_edits(id,text,time);
+            CREATE TABLE delivery_order(kind, target, text);
+            CREATE TRIGGER record_edit AFTER INSERT ON post_edits BEGIN
+              INSERT INTO delivery_order VALUES('edit',NEW.id,NEW.text);
+            END;
+        """)
+
+    def start():
+        return s.start(feishu=True, github_cli="/bin/false", codebase_cli="/bin/false")
+
+    def state():
+        return s.cli("issue", "read", issue)["issue_state"]
+
+    def board_stage():
+        req = Request(f"http://{s.address}/api/v1/issues/{issue}/overview",
+                      headers={"Authorization": f"Bearer {s.env['TEND_TOKEN']}"})
+        with urlopen(req, timeout=5) as response:
+            return json.load(response)["stage"]
+
+    def progress(description):
+        return wait_for(lambda: sql(s.provider, "SELECT id FROM messages WHERE chat=? AND text LIKE ?",
+                                    chat, f"%Progress before {description}%"), bool)[0][0]
+
+    def request_close(description):
+        s.marker(issue, "request-" + description).touch()
+        wait_for(lambda: sql(s.db, "SELECT run_id FROM issue_run_closures WHERE issue_id=? AND NOT completed",
+                             issue), bool)
+        assert state() == "open" and board_stage() == "in_progress"
+
+    def complete_events(message):
+        return sql(s.provider, """SELECT kind,target FROM delivery_order
+                          WHERE (target=? AND kind='edit') OR (kind='title' AND target=?)
+                          ORDER BY rowid""", message, chat)
+
+    with start(), s.runner():
+        initial = "TG ordered silent"
+        receipt = s.cli("issue", "create", initial, "--feishu-group", "--telegram-topic",
+                        "--category", "implementation")
+        issue = receipt["issue_id"]
+        chat = wait_for(lambda: s.cli("issue", "feishu-group", issue),
+                        lambda row: row["state"] == "active")["chat_id"]
+        topic = s.topic(issue)["message_thread_id"]
+        sql(s.provider, """CREATE TRIGGER record_completion AFTER INSERT ON title_history
+            WHEN NEW.method='PUT' AND NEW.name LIKE '✓ %' BEGIN
+              INSERT INTO delivery_order VALUES('title',NEW.chat,NEW.name);
+            END""")
+        bubble = progress(initial)
+        request_close(initial)
+        s.marker(issue, "stop-" + initial).touch()
+        wait_for(lambda: complete_events(bubble), lambda rows: ("title", chat) in rows)
+        assert complete_events(bubble) == [("edit", bubble), ("title", chat)]
+        assert [text.strip() for (text,) in sql(s.provider, "SELECT text FROM post_edits WHERE id=?", bubble)] == ["本轮已结束"]
+        assert state() == "closed" and board_stage() == "done"
+
+        followup = "TG ordered close"
+        s.cli("issue", "message", issue, followup)
+        bubble = progress(followup)
+        wait_for(lambda: sql(s.provider, "SELECT name FROM title_history WHERE chat=? ORDER BY rowid DESC LIMIT 1",
+                             chat), lambda rows: not rows[0][0].startswith("✓ "))
+        request_close(followup)
+        assert not any("TG ORDERED FINAL" in m["text"]
+                       for m in s.cli("issue", "messages", issue)["messages"])
+        blocked = s.root / f"fail-progress-edit-{bubble}"
+        blocked.touch()
+        s.marker(issue, "stop-" + followup).touch()
+        wait_for((s.root / f"progress-edit-rejected-{bubble}").exists, bool)
+        assert state() == "closed" and board_stage() == "done"
+        assert any("TG ORDERED FINAL" in m["text"]
+                   for m in s.cli("issue", "messages", issue)["messages"])
+        wait_for(lambda: s.find("TG ORDERED FINAL", thread=topic), bool)
+        assert complete_events(bubble) == [("title", chat)]
+
+    # The destination gate survives a Server restart and the retry edits the
+    # original message once. Other destinations and the board were not blocked.
+    with start():
+        assert state() == "closed" and board_stage() == "done"
+        assert complete_events(bubble) == [("title", chat)]
+        (s.root / f"lose-progress-edit-receipt-{bubble}").touch()
+        (s.root / f"lose-title-receipt-{chat}").touch()
+        blocked.unlink()
+        final_title = wait_for(lambda: complete_events(bubble),
+                               lambda rows: len(rows) == 3, timeout=28)
+        assert final_title == [("title", chat), ("edit", bubble), ("title", chat)]
+        wait_for(lambda: sql(s.db, """SELECT rename_attempt_title,synced_title FROM issue_group_bindings
+                                      WHERE issue_id=? AND state='active'""", issue),
+                 lambda rows: rows and rows[0][0] is None and rows[0][1].startswith("✓ "))
+        assert complete_events(bubble) == [("title", chat), ("edit", bubble), ("title", chat)]
+        assert len(sql(s.provider, "SELECT id FROM messages WHERE chat=? AND text LIKE '%TG ORDERED FINAL%'",
+                       chat)) == 1
+        assert sql(s.db, """SELECT count(*) FROM issue_activity
+                             WHERE issue_id=? AND task_id IS NULL AND current='closed'""", issue) == [(2,)]
+    print("PASS stopped silent closure and reopened reply before each destination's completed title, with Feishu restart retry")
+
+
 def main():
     args=args_for_test(__doc__)
     with TemporaryDirectory(prefix="tend-room-milestones-") as path, telegram() as tg, fixture_process_lifetime() as fds:
         check(Scenario(args,Path(path),tg,fds),tg)
+    with TemporaryDirectory(prefix="tend-room-completion-") as path, telegram() as tg, fixture_process_lifetime() as fds:
+        ordered_completion(Scenario(args, Path(path), tg, fds))
     with TemporaryDirectory(prefix="tend-feishu-title-race-") as path, telegram() as tg, fixture_process_lifetime() as fds:
         rename_ordered_with_review_discovery(Scenario(args,Path(path),tg,fds,forum=False))
     with TemporaryDirectory(prefix="tend-feishu-owner-bind-") as path, telegram() as tg, fixture_process_lifetime() as fds:

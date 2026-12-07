@@ -268,6 +268,7 @@ def main():
                                       if row["id"] == message), None), bool,
                     )
                     task = cli("issue", "read", proposal_issue)["task_id"]
+                    (root / "finish-stage-child").touch()
                     with sqlite3.connect(root / "server.sqlite") as db:
                         # The isolated fixture may release its child-result batch
                         # early without waiting for the five-minute window.
@@ -275,12 +276,6 @@ def main():
                             return db.execute("SELECT count(*) FROM issue_inputs WHERE task_id = ?", (task,)).fetchone()[0]
                         wait_for(child_inputs, lambda count: count == 4)
                     expire_child_window(root, "artifact_available", task=task)
-                    with sqlite3.connect(root / "runner.sqlite") as db:
-                        wait_for(lambda: db.execute(
-                            """SELECT count(*) FROM local_issue_inputs i JOIN received_assignments a
-                               ON a.id = i.assignment_id WHERE a.task_id = ? AND i.run_id IS NULL""",
-                            (task,)).fetchone()[0], lambda count: count == 4)
-                    (root / "finish-stage-child").touch()
                     proposal_path = f"/api/v1/issues/{proposal_issue}/overview"
                     def ready_version(version):
                         return wait_for(

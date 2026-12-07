@@ -637,6 +637,22 @@ impl Store {
             || !self.group_settled_progress(binding)?.is_empty())
     }
 
+    pub(crate) fn feishu_completion_pending(&self, binding: &str, run: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT 1 FROM issue_group_progress WHERE binding=?1 AND run_id=?2 AND NOT finished
+             UNION ALL
+             SELECT 1 FROM issue_group_outbox o
+             LEFT JOIN issue_messages m ON m.id=o.source
+             LEFT JOIN runner_operations op ON op.id=o.source
+             WHERE o.binding=?1 AND o.provider_id IS NULL AND NOT o.skipped
+               AND (m.run_id=?2 OR op.operation->>'run_id'=?2
+                    OR (o.kind='scheduled_run' AND o.source=?2)) LIMIT 1",
+            )?
+            .exists(params![binding, run])?)
+    }
+
     // One in-flight send per binding/Run. Preserve the exact first post across
     // lost receipts, then advance to the latest bounded commentary item.
     pub(crate) fn next_group_progress(&self, binding: &str) -> Result<Option<Progress>> {
@@ -859,6 +875,17 @@ impl Store {
         feishu_groups::repair_outgoing_parent(&tx, seq, provider)?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn group_final_edit_retry(&self, binding: &str, run: &str) -> Result<bool> {
+        // Under the original room's outbound fence. Set this before the
+        // provider call so a lost ACK or process exit can be read back.
+        let first = self.db.execute(
+            "UPDATE issue_group_progress SET finish_started=1
+             WHERE binding=?1 AND run_id=?2 AND NOT finished AND NOT finish_started",
+            params![binding, run],
+        )? == 1;
+        Ok(!first)
     }
 
     pub(crate) fn group_progress_finished(&self, binding: &str, run: &str) -> Result<()> {
