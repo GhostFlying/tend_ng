@@ -239,7 +239,11 @@ for line in sys.stdin:
             response = {"changes": [{"id": "quota", "expected_revision": revisions.get("quota", 0),
                                      "title": "测试应用扩容", "background": "核对测试容量", "progress": "等待申请" if state == "waiting" else "待确认",
                                      "state": state, "todos": todos, "evidence_ids": cited}]}
-            if context["chat_id"] == "oc_dm_request" and context["trigger_causes"] == ["source_changed"]:
+            if trigger_ids == ["om_legacy_owner_reply"]:
+                assert context["trigger_causes"] == ["ordinary"]
+                assert len(existing) == 1 and messages["messages"][0]["source"]["author_id"] == context["owner"]["id"]
+                response = {"changes": []}
+            elif context["chat_id"] == "oc_dm_request" and context["trigger_causes"] == ["source_changed"]:
                 assert trigger_ids == ["om_dm_request"]
                 [source] = messages["messages"]
                 assert source["source"]["withdrawn"]

@@ -176,6 +176,81 @@ def verify_peer_dm_discovery(binary, cli, root):
     print("PASS peer DM discovery and retries, no-action assessment, and cited withdrawal after a read gap")
 
 
+def verify_peer_dm_legacy_queue(binary, cli, root):
+    _, db, env, options = board_fixture(root)
+
+    def use(*words):
+        return json.loads(subprocess.check_output([cli, "feishu-suggestions", *words], env=env, timeout=6))
+
+    def publish(state):
+        (root / "feishu-scenario.json").write_text(json.dumps(state, ensure_ascii=False))
+
+    def settle(count):
+        wait_for(lambda: sql(db, "SELECT state FROM feishu_board_runs ORDER BY rowid"),
+                 lambda rows: rows == [("done",)] * count, timeout=25)
+
+    state = {"members": 2, "rows": []}
+    publish(state)
+    with server(binary, root, env, **options):
+        floor = wait_for(lambda: use("list")["scan"].get("peer_dm", {}),
+                         lambda scan: scan.get("checkpoint_at") is not None)["start_at"]
+
+    # Before the P2P index identifies the room, an @ wakes the original group
+    # path. Its user_count is 2 and the assessment opens a personal action.
+    chat_a, chat_b = "oc_dm_legacy", "oc_dm_unrelated"
+    state["rows"].append({"id": "om_legacy_seed", "chat": chat_a, "at": floor, "mention": True,
+                          "text": "@_user_1 请核对一份样例清单。"})
+    publish(state)
+    with server(binary, root, env, **options):
+        settle(1)
+        assert [b["chat_id"] for b in use("list")["boards"]] == [chat_a]
+
+    # Admit one ordinary owner reply through normal history while A is still
+    # tracked as a group. B runs once so A is the oldest due conversation.
+    noop = "无需你处理，仅同步样例状态。"
+    state["rows"] += [
+        {"id": "om_legacy_owner_reply", "chat": chat_a, "at": floor + 1, "sender": "ou_fixture_owner",
+         "text": "我明天核对。"},
+        {"id": "om_dm_queue_b_prior", "chat": chat_b, "at": floor, "text": noop},
+    ]
+    state["peer_dm"] = {chat_b: ["user", "ou_peer"]}
+    publish(state)
+    with server(binary, root, env, **options):
+        state_query = "SELECT cause,state FROM feishu_board_inputs WHERE message_id=?"
+        wait_for(lambda: sql(db, state_query, "om_legacy_owner_reply"), lambda rows: rows == [("ordinary", "queued")])
+        wait_for(lambda: sql(db, state_query, "om_dm_queue_b_prior"), lambda rows: rows == [("peer_dm", "queued")])
+        sql(db, "UPDATE feishu_board_inputs SET due_at=0 WHERE message_id='om_dm_queue_b_prior'")
+        settle(2)
+        assessments = dict(sql(db, "SELECT chat_id,last_assessed_at FROM feishu_boards"))
+        assert assessments[chat_a] < assessments[chat_b]
+
+    # Confirm A from the same incoming seed without duplicating its @ input.
+    # Another owner message should not be admitted after classification.
+    state["peer_dm"][chat_a] = ["user", "ou_peer"]
+    state["rows"] += [
+        {"id": "om_dm_queue_b_new", "chat": chat_b, "at": floor + 1, "text": noop},
+        {"id": "om_legacy_owner_new", "chat": chat_a, "at": floor + 1, "sender": "ou_fixture_owner",
+         "text": "也会检查样例编号。"},
+    ]
+    publish(state)
+    with server(binary, root, env, **options):
+        wait_for(lambda: sql(db, "SELECT is_peer_dm FROM feishu_boards WHERE chat_id=?", chat_a),
+                 lambda rows: rows == [(1,)])
+        wait_for(lambda: sql(db, state_query, "om_dm_queue_b_new"), lambda rows: rows == [("peer_dm", "queued")])
+        assert use("threshold", "1")["member_threshold"] == 1
+        assert sql(db, "SELECT chat_id FROM feishu_small_groups WHERE chat_id=?", chat_a) == []
+        assert sql(db, state_query, "om_legacy_owner_new") == []
+        assert sql(db, state_query, "om_legacy_seed") == [("mention", "done")]
+        # Only bypass the fixture's normal five-minute batching delay.
+        sql(db, "UPDATE feishu_board_inputs SET due_at=0 WHERE state='queued'")
+        settle(4)
+        assert sql(db, state_query, "om_legacy_owner_reply") == [("ordinary", "done")]
+        assert sql(db, state_query, "om_dm_queue_b_new") == [("peer_dm", "done")]
+        assert not sql(db, "SELECT 1 FROM issues")
+        assert not (root / "unexpected-dm-provider-call").exists()
+    print("PASS classified DM drains legacy ordinary input and does not block unrelated DM after a threshold change")
+
+
 def verify_responsibility(binary, cli, root):
     _, db, env, options = board_fixture(root)
     at = int(time.time()) - 60
@@ -662,6 +737,8 @@ if __name__ == "__main__":
         run(args.server, args.cli, Path(directory), args.screenshots)
     with tempfile.TemporaryDirectory(prefix="feishu-peer-dm-discovery-") as directory:
         verify_peer_dm_discovery(args.server, args.cli, Path(directory))
+    with tempfile.TemporaryDirectory(prefix="feishu-peer-dm-legacy-queue-") as directory:
+        verify_peer_dm_legacy_queue(args.server, args.cli, Path(directory))
     with tempfile.TemporaryDirectory(prefix="feishu-assessment-responsibility-") as directory:
         verify_responsibility(args.server, args.cli, Path(directory))
     with tempfile.TemporaryDirectory(prefix="feishu-session-recovery-") as directory:
