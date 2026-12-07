@@ -133,9 +133,20 @@ fn small_group(db: &Connection, owner: &str, chat: &str) -> Result<bool> {
     )?)
 }
 
+pub(in crate::store) fn is_peer_dm(db: &Connection, owner: &str, chat: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT is_peer_dm FROM feishu_boards WHERE owner_identity=?1 AND chat_id=?2",
+        )?
+        .query_row(params![owner, chat], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
 impl Store {
     pub fn board_scannable(&self, owner: &str, chat: &str) -> Result<bool> {
-        Ok(small_group(&self.db, owner, chat)?
+        Ok(!is_peer_dm(&self.db, owner, chat)?
+            && small_group(&self.db, owner, chat)?
             && !feishu::chat_rule(&self.db, owner, chat)?.blocked)
     }
 
@@ -275,13 +286,18 @@ impl Store {
                     .created_millis
                     .unwrap_or(message.created_at.saturating_mul(1000))
             };
+            // Private discovery is independent of tracking. The tracked path
+            // for a DM is only for version changes to already cited evidence.
             let watching:bool=tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM feishu_small_groups s
-                 JOIN feishu_board_members m USING(owner_identity,chat_id)
-                 JOIN feishu_boards b USING(owner_identity,chat_id)
-                 WHERE s.owner_identity=?1 AND s.chat_id=?2 AND ?3>=max(m.ordinary_from_ms,b.observe_from*1000)
-                 AND EXISTS(SELECT 1 FROM feishu_personal_todos t WHERE t.owner_identity=s.owner_identity AND t.chat_id=s.chat_id))",
-                params![owner,chat,source_ms],|r|r.get(0))?;
+                "SELECT EXISTS(SELECT 1 FROM feishu_boards b
+                 WHERE b.owner_identity=?1 AND b.chat_id=?2
+                 AND EXISTS(SELECT 1 FROM feishu_personal_todos t WHERE t.owner_identity=b.owner_identity AND t.chat_id=b.chat_id)
+                 AND CASE WHEN b.is_peer_dm THEN ?4 ELSE EXISTS(
+                     SELECT 1 FROM feishu_small_groups g JOIN feishu_board_members m USING(owner_identity,chat_id)
+                     WHERE g.owner_identity=b.owner_identity AND g.chat_id=b.chat_id
+                     AND ?3>=max(m.ordinary_from_ms,b.observe_from*1000)
+                 ) END)",
+                params![owner,chat,source_ms,changed_source],|r|r.get(0))?;
             if !watching || (!changed_source && referenced.is_some()) {
                 timing::commit(tx, clock)?;
                 return Ok(());
@@ -357,7 +373,7 @@ impl Store {
             FROM feishu_board_inputs p JOIN feishu_boards b USING(owner_identity,chat_id)
             LEFT JOIN feishu_board_rules g ON g.owner=b.owner_identity AND g.chat_id=b.chat_id
             WHERE p.owner_identity=?1 AND p.chat_id=?3 AND p.state='queued' AND p.due_at<=?2 AND p.source_at<?2 AND b.retry_at<=?2 AND NOT coalesce(g.blocked,0)
-            AND (p.cause IN ('mention','peer_dm') OR EXISTS(SELECT 1 FROM feishu_small_groups s WHERE s.owner_identity=p.owner_identity AND s.chat_id=p.chat_id))
+            AND (p.cause IN ('mention','peer_dm') OR (b.is_peer_dm AND p.cause='source_changed') OR EXISTS(SELECT 1 FROM feishu_small_groups s WHERE s.owner_identity=p.owner_identity AND s.chat_id=p.chat_id))
             AND NOT EXISTS(SELECT 1 FROM feishu_board_runs r WHERE r.owner_identity=b.owner_identity AND r.chat_id=b.chat_id AND r.state='running')
             ORDER BY COALESCE(b.last_assessed_at,0),p.due_at,p.seq LIMIT 1",params![owner,now,chat],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,
                 r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,i64>(6)?,r.get::<_,Option<String>>(7)?))).optional()?;
@@ -382,8 +398,11 @@ impl Store {
         };
         let mut batch = tx
             .prepare_cached(
-                "SELECT seq,message_id,cause FROM feishu_board_inputs
-            WHERE owner_identity=?1 AND chat_id=?2 AND state='queued' AND source_at<?3 AND run_id IS ?4 AND due_at<=?3 AND (cause IN ('mention','peer_dm') OR EXISTS(SELECT 1 FROM feishu_small_groups WHERE owner_identity=?1 AND chat_id=?2)) ORDER BY seq LIMIT 64",
+                "SELECT p.seq,p.message_id,p.cause FROM feishu_board_inputs p JOIN feishu_boards b USING(owner_identity,chat_id)
+            WHERE p.owner_identity=?1 AND p.chat_id=?2 AND p.state='queued' AND p.source_at<?3 AND p.run_id IS ?4 AND p.due_at<=?3
+            AND (p.cause IN ('mention','peer_dm') OR (b.is_peer_dm AND p.cause='source_changed')
+                OR EXISTS(SELECT 1 FROM feishu_small_groups WHERE owner_identity=?1 AND chat_id=?2))
+            ORDER BY p.seq LIMIT 64",
             )?
             .query_map(params![owner, chat_id, now, previous], |r| {
                 Ok((

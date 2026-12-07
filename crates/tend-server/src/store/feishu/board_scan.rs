@@ -166,7 +166,11 @@ impl Store {
             "SELECT s.chat_id,s.message_id FROM feishu_board_sources s
              LEFT JOIN feishu_board_rules r ON r.owner=s.owner_identity AND r.chat_id=s.chat_id
              WHERE s.owner_identity=?1 AND (s.chat_id,s.message_id)>(?2,?3)
-               AND NOT coalesce(r.blocked,0) AND EXISTS(SELECT 1 FROM feishu_small_groups g WHERE g.owner_identity=s.owner_identity AND g.chat_id=s.chat_id) AND EXISTS(SELECT 1 FROM feishu_personal_todos t WHERE t.owner_identity=s.owner_identity AND t.chat_id=s.chat_id) AND (
+               AND NOT coalesce(r.blocked,0)
+               AND (EXISTS(SELECT 1 FROM feishu_small_groups g WHERE g.owner_identity=s.owner_identity AND g.chat_id=s.chat_id)
+                 OR EXISTS(SELECT 1 FROM feishu_boards b WHERE b.owner_identity=s.owner_identity AND b.chat_id=s.chat_id AND b.is_peer_dm))
+               AND EXISTS(SELECT 1 FROM feishu_personal_todos t WHERE t.owner_identity=s.owner_identity AND t.chat_id=s.chat_id)
+               AND (
                  r.observe_from_ms IS NULL OR
                  COALESCE(json_extract(s.body,'$.source.created_millis'),1000*json_extract(s.body,'$.created_at')) >= r.observe_from_ms)
              ORDER BY s.chat_id,s.message_id LIMIT ?4",
