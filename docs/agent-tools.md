@@ -140,7 +140,9 @@ Server 前沿之后如果存在本地已送入但来源仍未核实的旧转达�
 
 ### 管理 Issue 定时
 
-主 Chat 的 `tend_manage_schedule` 接受已有 Issue 的 ID 或编号，核对当前直接部署者输入及其原生 turn。Owner 的同名工具由已领取的 Run 调用，目标由所属 Issue 决定，Server 对账时验证当前 Owner。Runner 本地受理后同步。Issue 动态以同一操作 ID 记录 Server 已生效或拒绝的原因，包括 Owner 已变更的情况。绑定候选的独立 Review Issue 只接受原有的复审轮次，不接受普通定时 Task。创建保留具名创建者及来源消息或 assignment 身份。排程管理支持 create、reschedule、pause、resume、pause_all、resume_all 和 run_now。create 使用 Issue 内稳定的 schedule_id、固定 objective、timezone、rule 和 notify。通知可选每次完成或仅异常，失败、取消、周期重叠进入通知流。主 Chat 通过 tend_read_issue 查看定义。
+主 Chat 的 `tend_manage_schedule` 接受已有 Issue 的 ID 或编号，核对当前直接部署者输入及其原生 turn。Owner 的同名工具由已领取的 Run 调用，目标由所属 Issue 决定，Server 对账时验证当前 Owner。Runner 本地受理后同步。Issue 动态以同一操作 ID 记录 Server 已生效或拒绝的原因，包括 Owner 已变更的情况。绑定候选的独立 Review Issue 只接受原有的复审轮次，不接受普通定时 Task。创建保留具名创建者及来源消息或 assignment 身份。排程管理支持 create、reschedule、pause、resume、pause_all、resume_all 和 run_now。create 使用 Issue 内稳定的 schedule_id、固定 objective、timezone、rule 和 notify。主 Chat 通过 tend_read_issue 查看定义。
+
+`notify: "each"` 保留每次正式报告向主 Chat 的投递；`notify: "exceptions"` 将普通报告和留言留在 Issue 及其专属群或话题，不为普通报告启动 Router。失败、取消和周期重叠仍进入通知流，Attention 仍沿原路径投递，并先补发其依赖的报告。部署者可在主 Chat 要求 `set_notify`，提供 `schedule_id` 和新的 `notify`。该动作仅主 Chat 开放，同时更新排程定义及已排队或已准入的发生点，不撤回已入队的报告或改写已结束的发生点。
 
 部署者可在主 Chat 明确要求把某条排程的 Run 状态同步到该 Issue 专属飞书工作群，Router 在 `create` 传 `group_notify: true`，或在 `set_group_notify` 传 `schedule_id` 和 `group_notify` 更新已有排程。默认关闭，只影响后续发生点，不改变原 Chat 的 `notify` 设置。此出站订阅选项不在 Owner 的 Runner 工具中开放，已有 Owner 排程动作不受影响。主 Chat 查询与 CLI 的排程详情返回 `group_notify`。
 

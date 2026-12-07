@@ -961,10 +961,9 @@ impl Store {
             }
         }
         attention::publish_board_review_fallback(&tx, seq)?;
+        proposals::publish_waiting_question_for_input(&tx, seq)?;
         main_processing::finished(&tx, seq, &final_replies, error.is_some())?;
-        tx.commit()?;
-        crate::feishu::wake_issue_groups();
-        Ok(())
+        board::commit(tx)
     }
 }
 

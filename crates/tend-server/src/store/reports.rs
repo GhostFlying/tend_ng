@@ -127,12 +127,39 @@ pub fn enqueue(
     {
         return deliver_child_report(db, &operation.operation_id);
     }
-    db.execute(
-        "INSERT INTO router_inputs (chat_id, message_seq, report_id)
-         SELECT chat_id, seq, ?2 FROM chat_messages WHERE seq = ?1",
-        params![source, operation.operation_id],
-    )?;
+    if !db
+        .prepare_cached(
+            "SELECT 1 FROM task_runs run JOIN schedule_occurrences o ON o.task_id=run.task_id
+             WHERE run.id=? AND o.notify='exceptions'",
+        )?
+        .exists([&operation.run_id])?
+    {
+        enqueue_for_router(db, source, &operation.operation_id)?;
+    }
     Ok(())
+}
+
+// A report can be required later, even if its occurrence kept Chat quiet.
+// Investigation corrections reference the previous published message, so
+// restore any missing predecessors in publication order as well.
+pub(super) fn enqueue_for_router(db: &Connection, source: i64, report: &str) -> Result<bool> {
+    Ok(db.execute(
+        "WITH RECURSIVE required(report_id, depth) AS (
+            VALUES(?2, 0)
+            UNION ALL
+            SELECT c.corrects, r.depth+1 FROM required r
+            JOIN investigation_conclusions c ON c.message_id=r.report_id
+            WHERE c.corrects IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM issue_report_publications p WHERE p.report_id=r.report_id)
+              AND NOT EXISTS (SELECT 1 FROM router_inputs i WHERE i.report_id=r.report_id)
+         )
+         INSERT INTO router_inputs (chat_id, message_seq, report_id)
+         SELECT m.chat_id, m.seq, r.report_id FROM required r JOIN chat_messages m ON m.seq=?1
+         WHERE NOT EXISTS (SELECT 1 FROM issue_report_publications p WHERE p.report_id=r.report_id)
+           AND NOT EXISTS (SELECT 1 FROM router_inputs i WHERE i.report_id=r.report_id)
+         ORDER BY r.depth DESC",
+        params![source, report],
+    )? != 0)
 }
 
 // Report intake and file publication can arrive in either order. Both settle the
@@ -263,12 +290,15 @@ pub(super) fn publish_fallback(db: &Connection, input: i64) -> Result<()> {
 }
 
 pub fn attach(db: &Connection, message: &str, input: i64) -> Result<()> {
-    db.execute(
-        "INSERT INTO issue_report_publications (message_id, report_id)
-         SELECT ?1, report_id FROM router_inputs WHERE seq = ?2 AND report_id IS NOT NULL
-         ON CONFLICT DO NOTHING",
-        params![message, input],
-    )?;
+    let published = db
+        .query_row(
+            "INSERT INTO issue_report_publications (message_id, report_id)
+             SELECT ?1, report_id FROM router_inputs WHERE seq = ?2 AND report_id IS NOT NULL
+             ON CONFLICT DO NOTHING RETURNING report_id",
+            params![message, input],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
     db.execute(
         "INSERT INTO chat_artifacts (message_id, artifact_id)
          SELECT ?1, r.artifact_id FROM router_inputs i
@@ -280,6 +310,9 @@ pub fn attach(db: &Connection, message: &str, input: i64) -> Result<()> {
          ) ORDER BY r.rowid",
         params![message, input],
     )?;
+    if let Some(report) = published {
+        super::proposals::publish_waiting_question(db, &report)?;
+    }
     Ok(())
 }
 
@@ -746,6 +779,624 @@ mod tests {
     use crate::store::Store;
     use codex_app::Answer;
     use std::path::Path;
+
+    fn scheduled_report_store() -> Result<Store> {
+        scheduled_report_store_at(Path::new(":memory:"))
+    }
+
+    fn scheduled_report_store_at(path: &Path) -> Result<Store> {
+        let store = Store::test_fixture(path)?;
+        store.register_full_fixture_runner("implementation")?;
+        store.db.execute_batch(
+            r#"INSERT INTO chat_messages(seq,id,chat_id,text) VALUES(1,'source','main','Schedule the check');
+            INSERT INTO issues(id,source_seq,title,objective) VALUES('root',1,'Check','Keep checking');
+            INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+                VALUES('task','root','implementation','running','[]','[]');
+            INSERT INTO issue_schedules(seq,issue_id,name,objective,timezone,rule,notify,creator,creator_ref,state,next_ms)
+                VALUES(1,'root','check','Check','UTC','daily','exceptions','router','source','active',1000);
+            INSERT INTO schedule_occurrences(schedule,planned_ms,manual,task_id,objective,state,notify,admitted)
+                VALUES(1,0,0,'task','Check','admitted','exceptions',1);
+            INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+                VALUES('lease','task','fixture-full-implementation','{"placement":{"agent":{"id":"owner"}}}','accepted',0);
+            UPDATE tasks SET current_assignment='lease' WHERE id='task';
+            INSERT INTO task_runs(id,assignment_id,task_id,observation)
+                VALUES('run','lease','task','{"turn_id":"turn"}');
+            INSERT INTO issue_group_bindings(id,issue_id,chat_id,state,creation_key)
+                VALUES('binding','root','oc_room','active','room-created');
+            INSERT INTO main_channel_bindings(id,platform,enabled) VALUES('telegram','telegram',1);
+            INSERT INTO telegram_issue_topics(issue_id,channel,chat_id,thread,dedicated,create_state)
+                VALUES('root','telegram',-100,1,1,'confirmed');"#,
+        )?;
+        Ok(store)
+    }
+
+    fn apply(store: &mut Store, id: &str, action: protocol::WorkAction) -> Result<()> {
+        let tx = store.db.transaction()?;
+        let runner = tx.query_row(
+            "SELECT profile FROM runners WHERE id='fixture-full-implementation'",
+            [],
+            |r| r.get::<_, String>(0),
+        )?;
+        let operation = WorkOperation {
+            operation_id: id.into(),
+            assignment_id: "lease".into(),
+            run_id: "run".into(),
+            action,
+            admission: None,
+        };
+        assert!(super::super::coordination::apply(
+            &tx,
+            &serde_json::from_str(&runner)?,
+            &operation,
+            &Default::default()
+        )?);
+        super::super::board::commit(tx)
+    }
+
+    fn ordinary_report(artifact_ids: Vec<String>) -> protocol::WorkAction {
+        protocol::WorkAction::ReportIssue {
+            summary: "Scheduled check complete".into(),
+            artifact_ids,
+            reply_to: None,
+        }
+    }
+
+    fn decision() -> protocol::AttentionRequest {
+        protocol::AttentionRequest {
+            question: "Continue with the findings?".into(),
+            context: "Scheduled check".into(),
+            options: vec![],
+            priority: None,
+            due_at: None,
+            reply_to: None,
+        }
+    }
+
+    #[test]
+    fn scheduled_report_keeps_issue_and_both_room_deliveries_in_exception_mode() -> Result<()> {
+        let mut store = scheduled_report_store()?;
+        store.db.execute_batch(
+            "INSERT INTO runner_operations(id,runner_id,operation) VALUES('file','fixture-full-implementation','{}');
+             INSERT INTO artifacts(id,issue_id,task_id,runner_id,name,bytes)
+                VALUES('file','root','task','fixture-full-implementation','file.md',10);",
+        )?;
+        apply(&mut store, "quiet", ordinary_report(vec!["file".into()]))?;
+        for query in [
+            "SELECT 1 FROM issue_reports WHERE id='quiet' AND summary='Scheduled check complete'",
+            "SELECT 1 FROM report_artifacts WHERE report_id='quiet' AND artifact_id='file'",
+            "SELECT 1 FROM issue_group_outbox WHERE source='quiet' AND binding='binding' AND kind='report_parts'",
+            "SELECT 1 FROM telegram_issue_outbox WHERE source='quiet' AND issue='root' AND kind='report_parts'",
+        ] {
+            assert!(store.db.prepare(query)?.exists([])?, "{query}");
+        }
+        let activity = store.activity_page("root", i64::MAX, None, None)?.unwrap();
+        assert!(activity.delivery_entries.iter().flatten().any(|entry| {
+            entry.event.as_ref().is_some_and(|event| {
+                event.fact["report"] == "quiet"
+                    && event.fact["summary"] == "Scheduled check complete"
+            })
+        }));
+        assert!(store.pending_chats()?.is_empty());
+        assert!(
+            !store
+                .db
+                .prepare("SELECT 1 FROM router_inputs")?
+                .exists([])?
+        );
+        assert!(
+            !store
+                .db
+                .prepare("SELECT 1 FROM chat_messages WHERE id!='source'")?
+                .exists([])?
+        );
+        store
+            .db
+            .execute("UPDATE schedule_occurrences SET notify='each'", [])?;
+        apply(&mut store, "loud", ordinary_report(vec![]))?;
+        let report = store.next_input("main")?.unwrap();
+        assert_eq!(report.report_id.as_deref(), Some("loud"));
+        Ok(())
+    }
+
+    #[test]
+    fn investigation_review_restores_quiet_conclusions_in_order_and_does_not_delay_plain_attention()
+    -> Result<()> {
+        let mut store = scheduled_report_store()?;
+        use protocol::WorkAction::{AskAttention, AskStageAttention, PublishInvestigation};
+        for (id, corrects) in [("initial", None), ("updated", Some("initial".into()))] {
+            apply(
+                &mut store,
+                id,
+                PublishInvestigation {
+                    text: format!("Conclusion {id}"),
+                    corrects,
+                    artifact_ids: vec![],
+                },
+            )?;
+            assert!(store.db.prepare(
+                "SELECT 1 FROM investigation_conclusions c JOIN issue_messages m ON m.id=c.message_id WHERE m.id=?"
+            )?.exists([id])?);
+        }
+        assert!(store.next_input("main")?.is_none());
+        apply(
+            &mut store,
+            "plain",
+            AskAttention {
+                request: decision(),
+                proposal: None,
+            },
+        )?;
+        let input = store.next_input("main")?.unwrap();
+        assert_eq!(input.attention_id.as_deref(), Some("plain"));
+        store.finish(input.seq, &[], None)?;
+        for (ask, review) in [("review", true), ("also", false)] {
+            apply(
+                &mut store,
+                ask,
+                AskStageAttention {
+                    request: decision(),
+                    report_id: "updated".into(),
+                    investigation_review: review,
+                },
+            )?;
+        }
+        for id in ["initial", "updated"] {
+            let input = store.next_input("main")?.unwrap();
+            assert_eq!(input.report_id.as_deref(), Some(id));
+            assert!(store.publish_investigation(input.seq, id)?);
+        }
+        for (id, parent) in [("initial", "source"), ("updated", "initial")] {
+            assert!(
+                store
+                    .db
+                    .prepare("SELECT 1 FROM chat_messages WHERE id=? AND reply_to=?")?
+                    .exists([id, parent])?
+            );
+        }
+        for id in ["review", "also"] {
+            let input = store.next_input("main")?.unwrap();
+            assert_eq!(input.attention_id.as_deref(), Some(id));
+            store.finish(input.seq, &[], None)?;
+        }
+        assert!(store.next_input("main")?.is_none());
+        Ok(())
+    }
+
+    fn submit_candidate_report(
+        store: &mut Store,
+        version: u32,
+        stage_prequeues: bool,
+    ) -> Result<()> {
+        let artifact = format!("file-{version}");
+        let report = format!("report-{version}");
+        store.db.execute(
+            "INSERT INTO runner_operations(id,runner_id,operation) VALUES(?,'fixture-full-implementation','{}')",
+            [&artifact],
+        )?;
+        store.db.execute(
+            "INSERT INTO artifacts(id,issue_id,task_id,runner_id,name,bytes,published)
+             VALUES(?,'root','task','fixture-full-implementation','plan.md',10,1)",
+            [&artifact],
+        )?;
+        apply(store, &report, ordinary_report(vec![artifact]))?;
+        if stage_prequeues {
+            apply(
+                store,
+                &format!("stage-{version}"),
+                protocol::WorkAction::AskStageAttention {
+                    request: decision(),
+                    report_id: report,
+                    investigation_review: false,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn register_proposal_version(store: &mut Store, version: u32) -> Result<()> {
+        let operation = if version == 1 {
+            "proposal".into()
+        } else {
+            format!("revision-{version}")
+        };
+        apply(
+            store,
+            &operation,
+            protocol::WorkAction::AskAttention {
+                request: protocol::AttentionRequest {
+                    question: format!("Approve v{version}?"),
+                    ..decision()
+                },
+                proposal: Some(protocol::ProposalRequest {
+                    replaces: (version > 1).then(|| "proposal".into()),
+                    version,
+                    report_id: format!("report-{version}"),
+                    artifact_id: format!("file-{version}"),
+                    title: "Check".into(),
+                    action: "Continue".into(),
+                    highlights: vec!["Findings".into()],
+                }),
+            },
+        )
+    }
+
+    fn finish_proposal_report(store: &mut Store, version: u32) -> Result<i64> {
+        let input = store.next_input("main")?.unwrap();
+        let report = format!("report-{version}");
+        assert_eq!(input.report_id.as_deref(), Some(report.as_str()));
+        store.finish(input.seq, &[], None)?;
+        assert!(
+            store
+                .db
+                .prepare("SELECT 1 FROM issue_report_publications WHERE report_id=?")?
+                .exists([report])?
+        );
+        Ok(input.seq)
+    }
+
+    fn finish_stage_input(store: &mut Store, version: u32) -> Result<()> {
+        let input = store.next_input("main")?.unwrap();
+        assert_eq!(input.attention_id, Some(format!("stage-{version}")));
+        store.finish(input.seq, &[], None)
+    }
+
+    fn start_proposal(store: &mut Store, stage_prequeues: bool) -> Result<i64> {
+        submit_candidate_report(store, 1, stage_prequeues)?;
+        register_proposal_version(store, 1)?;
+        let report = finish_proposal_report(store, 1)?;
+        if stage_prequeues {
+            finish_stage_input(store, 1)?;
+        }
+        let question = store.next_input("main")?.unwrap();
+        assert_eq!(question.attention_id.as_deref(), Some("proposal"));
+        assert!(report < question.seq);
+        Ok(question.seq)
+    }
+
+    fn start_question_attempt(store: &Store, seq: i64) -> Result<codex_app::ToolCall> {
+        store.db.execute(
+            "INSERT INTO router_attempts(seq,number,id,thread_id,turn_id)
+             VALUES(?,1,'attempt','thread','turn')",
+            [seq],
+        )?;
+        Ok(codex_app::ToolCall {
+            tool: "tend_publish_attention".into(),
+            call_id: "call".into(),
+            namespace: None,
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            arguments: json!({}),
+        })
+    }
+
+    fn start_foreground_turn(store: &Store) -> Result<(i64, codex_app::ToolCall)> {
+        let seq = store.db.query_row(
+            "INSERT INTO router_inputs(chat_id,message_seq) VALUES ('main',1) RETURNING seq",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((seq, start_question_attempt(store, seq)?))
+    }
+
+    fn assert_revised_question_followed_report(store: &Store, version: u32) -> Result<()> {
+        assert!(
+            store
+                .db
+                .prepare(
+                    "SELECT 1 FROM attentions a JOIN chat_messages q ON q.seq=a.question_seq
+                 JOIN issue_report_publications p ON p.report_id=?1
+                 JOIN chat_messages m ON m.id=p.message_id
+                 WHERE a.id='proposal' AND q.text=?2 AND q.seq>m.seq"
+                )?
+                .exists(params![
+                    format!("report-{version}"),
+                    format!("Approve v{version}?")
+                ])?,
+            "the revised question must reach Main Chat after the report"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_proposal_revision_delivers_its_report_before_the_original_attention_input()
+    -> Result<()> {
+        for stage_prequeues in [false, true] {
+            let mut store = scheduled_report_store()?;
+            let question = start_proposal(&mut store, stage_prequeues)?;
+            submit_candidate_report(&mut store, 2, stage_prequeues)?;
+            register_proposal_version(&mut store, 2)?;
+            assert!(finish_proposal_report(&mut store, 2)? > question);
+            assert_eq!(store.next_input("main")?.unwrap().seq, question);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_proposal_revision_publishes_a_question_that_was_in_flight() -> Result<()> {
+        for stage_prequeues in [false, true] {
+            let mut store = scheduled_report_store()?;
+            let question = start_proposal(&mut store, stage_prequeues)?;
+            let call = start_question_attempt(&store, question)?;
+            submit_candidate_report(&mut store, 2, stage_prequeues)?;
+            register_proposal_version(&mut store, 2)?;
+            assert!(
+                store
+                    .publish_attention("attempt", &call, "proposal", "Original question")?
+                    .is_none()
+            );
+            store.finish(question, &[], None)?;
+            assert!(finish_proposal_report(&mut store, 2)? > question);
+            assert_revised_question_followed_report(&store, 2)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_recovery_order_updates_board_after_standalone_task_stop() -> Result<()> {
+        for stage_prequeued_earlier in [true, false] {
+            let temp = crate::store::feishu_usage::tests::TempDir::new()?;
+            let path = temp.0.join("server.sqlite");
+            let mut store = scheduled_report_store_at(&path)?;
+            let question_seq = if stage_prequeued_earlier {
+                submit_candidate_report(&mut store, 1, true)?;
+                submit_candidate_report(&mut store, 2, true)?;
+                // Report v2 synced before its artifact upload. Its earlier queue
+                // entry is blocked, so the Router can start the v1 question.
+                store
+                    .db
+                    .execute("UPDATE artifacts SET published=0 WHERE id='file-2'", [])?;
+                register_proposal_version(&mut store, 1)?;
+                finish_proposal_report(&mut store, 1)?;
+                finish_stage_input(&mut store, 1)?;
+                let question = store.next_input("main")?.unwrap();
+                assert_eq!(question.attention_id.as_deref(), Some("proposal"));
+                question.seq
+            } else {
+                start_proposal(&mut store, false)?
+            };
+            let call = start_question_attempt(&store, question_seq)?;
+            if !stage_prequeued_earlier {
+                submit_candidate_report(&mut store, 2, false)?;
+            }
+            register_proposal_version(&mut store, 2)?;
+            assert!(
+                store
+                    .publish_attention("attempt", &call, "proposal", "Show")?
+                    .is_none()
+            );
+            if stage_prequeued_earlier {
+                store
+                    .db
+                    .execute("UPDATE artifacts SET published=1 WHERE id='file-2'", [])?;
+            }
+
+            // Replay the terminal native question turn only after restart and
+            // after report v2 has made the original input eligible for recovery.
+            drop(store);
+            let mut store = Store::open(&path)?;
+            let report = finish_proposal_report(&mut store, 2)?;
+            assert_eq!(report < question_seq, stage_prequeued_earlier);
+            let mut owner = Store::open(&path)?;
+            let mut native = protocol::RunObservation {
+                event_id: "owner-start".into(),
+                assignment_id: "lease".into(),
+                task_id: "task".into(),
+                run_id: "run".into(),
+                thread_id: Some("owner-thread".into()),
+                turn_id: Some("turn".into()),
+                input_ids: vec![],
+                branches: vec![],
+                resolved_effort: None,
+                started_at: None,
+                startup_retry: None,
+                started_ms: None,
+                stopped_ms: None,
+                final_reply: None,
+                stopped_execution: None,
+                phase: protocol::RunPhase::Started,
+            };
+            // Upgrade the fixture's abbreviated start observation so the real
+            // stop receipt can settle this already-running Owner Run.
+            owner.db.execute(
+                "UPDATE task_runs SET observation=? WHERE id='run'",
+                [serde_json::to_string(&native)?],
+            )?;
+            assert!(
+                matches!(owner.new_control("manual-stop", "task", &protocol::ControlAction::Stop)?, super::super::control::ResultState::Found(view) if view.state == "pending")
+            );
+            native.event_id = "owner-stop".into();
+            native.phase = protocol::RunPhase::Stopped {
+                outcome: protocol::RunOutcome::Cancelled,
+                error: None,
+                waiting_for_children: false,
+                waiting_for_attention: false,
+                queued_input: false,
+                waiting_for_external: false,
+            };
+            let tx = owner.db.transaction()?;
+            assert!(super::super::run::apply(
+                &tx,
+                "fixture-full-implementation",
+                &native
+            )?);
+            assert!(super::super::control::acknowledge(
+                &tx,
+                "fixture-full-implementation",
+                &protocol::ControlAck {
+                    event_id: "manual-stop-ack".into(),
+                    id: "manual-stop".into(),
+                    assignment_id: "lease".into(),
+                    state: protocol::ControlState::Stopped,
+                }
+            )?);
+            super::super::board::commit(tx)?;
+            assert_eq!(
+                owner.issue_overview("root")?.unwrap().stage,
+                protocol::BoardStage::Backlog
+            );
+            assert_eq!(
+                owner.issue_board_view("view=counts")?.unwrap()["counts"]["backlog"],
+                1
+            );
+            let recovered = store.next_input("main")?.unwrap();
+            assert_eq!(recovered.seq, question_seq);
+            assert_eq!(recovered.attempt.as_ref().unwrap().id, "attempt");
+            crate::router::finish(
+                &mut store,
+                &recovered,
+                codex_app::Turn {
+                    id: "turn".into(),
+                    status: codex_app::TurnStatus::Completed,
+                    items_view: None,
+                    items: vec![
+                        json!({"type":"agentMessage","id":"final","phase":"final_answer","text":"TEND_NO_UPDATE"}),
+                    ],
+                    error: None,
+                },
+            )?;
+            assert_revised_question_followed_report(&store, 2)?;
+            let reader = Store::open(&path)?;
+            assert_eq!(
+                reader.issue_overview("root")?.unwrap().stage,
+                protocol::BoardStage::Waiting
+            );
+            let counts = reader.issue_board_view("view=counts&decision=1")?.unwrap();
+            assert_eq!(
+                counts["counts"]["waiting"], 1,
+                "staged earlier={stage_prequeued_earlier}; {counts}"
+            );
+            assert_eq!(
+                counts["counts"]["backlog"], 0,
+                "staged earlier={stage_prequeued_earlier}; {counts}"
+            );
+            if stage_prequeued_earlier {
+                finish_stage_input(&mut store, 2)?;
+            }
+            assert!(store.next_input("main")?.is_none());
+        }
+        Ok(())
+    }
+
+    fn settle_question_with_pending_revision(store: &mut Store) -> Result<i64> {
+        let question = start_proposal(store, true)?;
+        let call = start_question_attempt(store, question)?;
+        submit_candidate_report(store, 2, false)?;
+        // v2 replaced the candidate during the question turn, but its file
+        // has not arrived yet. Settlement must not publish either question.
+        store
+            .db
+            .execute("UPDATE artifacts SET published=0 WHERE id='file-2'", [])?;
+        register_proposal_version(store, 2)?;
+        assert!(
+            store
+                .publish_attention("attempt", &call, "proposal", "Show")?
+                .is_none()
+        );
+        store.finish(question, &[], None)?;
+        assert!(
+            store
+                .db
+                .prepare("SELECT 1 FROM attentions WHERE id='proposal' AND question_seq IS NULL")?
+                .exists([])?
+        );
+        Ok(question)
+    }
+
+    #[test]
+    fn quiet_proposal_revision_recovers_a_settled_question_when_the_report_arrives_later()
+    -> Result<()> {
+        let mut store = scheduled_report_store()?;
+        let question = settle_question_with_pending_revision(&mut store)?;
+        submit_candidate_report(&mut store, 3, true)?;
+        register_proposal_version(&mut store, 3)?;
+        assert!(finish_proposal_report(&mut store, 3)? > question);
+        assert_revised_question_followed_report(&store, 3)
+    }
+
+    #[test]
+    fn quiet_proposal_revision_recovers_a_settled_question_with_an_already_published_report()
+    -> Result<()> {
+        let mut store = scheduled_report_store()?;
+        let question = settle_question_with_pending_revision(&mut store)?;
+        submit_candidate_report(&mut store, 3, true)?;
+        assert!(finish_proposal_report(&mut store, 3)? > question);
+        register_proposal_version(&mut store, 3)?;
+        assert_revised_question_followed_report(&store, 3)?;
+        assert!(store.db.prepare(
+            "SELECT 1 FROM attention_report_dependencies WHERE attention_id='proposal' AND report_id='report-3'"
+        )?.exists([])?);
+        finish_stage_input(&mut store, 3)?;
+        store
+            .db
+            .execute("UPDATE artifacts SET published=1 WHERE id='file-2'", [])?;
+        finish_proposal_report(&mut store, 2)?;
+        assert_revised_question_followed_report(&store, 3)?;
+        assert!(store.next_input("main")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_proposal_cannot_publish_in_a_foreground_turn_before_its_prequeued_report() -> Result<()>
+    {
+        let mut store = scheduled_report_store()?;
+        let (foreground, call) = start_foreground_turn(&store)?;
+        submit_candidate_report(&mut store, 1, true)?;
+        register_proposal_version(&mut store, 1)?;
+        assert!(
+            store
+                .publish_attention("attempt", &call, "proposal", "Publish now")?
+                .is_none()
+        );
+        store.finish(foreground, &[], None)?;
+        finish_proposal_report(&mut store, 1)?;
+        finish_stage_input(&mut store, 1)?;
+        assert_eq!(
+            store.next_input("main")?.unwrap().attention_id.as_deref(),
+            Some("proposal")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_proposal_revision_cannot_bypass_a_report_prequeued_before_the_original_question()
+    -> Result<()> {
+        let mut store = scheduled_report_store()?;
+        let (foreground, call) = start_foreground_turn(&store)?;
+        submit_candidate_report(&mut store, 1, true)?;
+        submit_candidate_report(&mut store, 2, true)?;
+        register_proposal_version(&mut store, 1)?;
+        register_proposal_version(&mut store, 2)?;
+        assert!(
+            store
+                .db
+                .prepare(
+                    "SELECT 1 FROM router_inputs q JOIN router_inputs r
+             ON r.report_id='report-2' AND r.seq<q.seq WHERE q.attention_id='proposal'"
+                )?
+                .exists([])?
+        );
+        assert!(
+            store
+                .router_attentions("attempt", &call)?
+                .iter()
+                .any(|a| a.status.id == "proposal")
+        );
+        assert!(
+            store
+                .publish_attention("attempt", &call, "proposal", "Publish now")?
+                .is_none()
+        );
+        store.finish(foreground, &[], None)?;
+        finish_proposal_report(&mut store, 1)?;
+        finish_stage_input(&mut store, 1)?;
+        finish_proposal_report(&mut store, 2)?;
+        finish_stage_input(&mut store, 2)?;
+        assert_eq!(
+            store.next_input("main")?.unwrap().attention_id.as_deref(),
+            Some("proposal")
+        );
+        Ok(())
+    }
 
     #[test]
     fn report_text_parts_reassemble_multibyte_and_escaped_content() -> Result<()> {

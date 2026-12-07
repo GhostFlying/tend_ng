@@ -1450,10 +1450,17 @@ pub(crate) fn finish(store: &mut Store, input: &Input, turn: Turn) -> Result<()>
                 || input.report_id.is_some()
                 || (answers
                     .iter()
-                    .any(|answer| answer.text.trim() == "TEND_NO_UPDATE")
+                    .any(|answer| strip_no_update(answer.text).is_some())
                     && store.has_work_acceptance(input.seq)?)
             {
-                answers.retain(|answer| answer.text.trim() != "TEND_NO_UPDATE");
+                answers.retain_mut(|answer| {
+                    if let Some(text) = strip_no_update(answer.text) {
+                        answer.text = text;
+                        !text.is_empty()
+                    } else {
+                        true
+                    }
+                });
             }
             store.finish(input.seq, &answers, None)
         }
@@ -1468,9 +1475,74 @@ pub(crate) fn finish(store: &mut Store, input: &Input, turn: Turn) -> Result<()>
     }
 }
 
+fn strip_no_update(text: &str) -> Option<&str> {
+    let text = text.trim_end();
+    let (body, line) = text.rsplit_once('\n').unwrap_or(("", text));
+    (line.trim() == "TEND_NO_UPDATE").then(|| body.trim_end())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_standalone_no_update_suffixes_are_removed() {
+        assert_eq!(strip_no_update(" \tTEND_NO_UPDATE\n "), Some(""));
+        assert_eq!(
+            strip_no_update("First\n\nSecond \r\n \tTEND_NO_UPDATE \t\r\n"),
+            Some("First\n\nSecond")
+        );
+        for text in [
+            "Mention TEND_NO_UPDATE",
+            "Text\n`TEND_NO_UPDATE`",
+            "TEND_NO_UPDATE\nA real answer",
+        ] {
+            assert_eq!(strip_no_update(text), None);
+        }
+    }
+
+    #[test]
+    fn finish_strips_control_lines_on_accepted_turns_only() -> Result<()> {
+        for accepted in [false, true] {
+            let mut store = Store::test_fixture(std::path::Path::new(":memory:"))?;
+            let db = store.fixture_db();
+            db.execute_batch(
+                "INSERT INTO chat_messages(seq,id,chat_id,text) VALUES (1,'request','main','Run the check');
+                 INSERT INTO router_inputs(seq,chat_id,message_seq) VALUES (1,'main',1);",
+            )?;
+            if accepted {
+                db.execute_batch(
+                    "INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Check','Check');
+                     INSERT INTO chat_messages(seq,id,chat_id,text,reply_to) VALUES (2,'accepted','main','Accepted','request');
+                     INSERT INTO router_chat_feedback(message_seq,issue_id) VALUES (2,'issue');",
+                )?;
+            }
+            let input = store.next_input("main")?.unwrap();
+            let text = "Checking.\n TEND_NO_UPDATE ";
+            finish(
+                &mut store,
+                &input,
+                Turn {
+                    id: "turn".into(),
+                    status: TurnStatus::Completed,
+                    items_view: None,
+                    items: vec![
+                        json!({"type":"agentMessage","id":"final","phase":"final_answer","text":text}),
+                    ],
+                    error: None,
+                },
+            )?;
+            assert_eq!(
+                store.fixture_db().query_row(
+                    "SELECT text FROM chat_messages WHERE native_item_id='final'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                if accepted { "Checking." } else { text }
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn router_delimits_selection_and_requires_an_explicit_category() {

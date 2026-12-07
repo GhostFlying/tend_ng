@@ -33,6 +33,85 @@ fn count(db: &Connection, table: &str) -> i64 {
 }
 
 #[test]
+fn only_verified_main_chat_can_switch_notifications_for_unfinished_occurrences() -> Result<()> {
+    let mut s = Store::test_fixture(std::path::Path::new(":memory:"))?;
+    seed(&s)?;
+    let start = ms("2026-12-04T07:00:00Z");
+    let mut digest = create("digest", "daily");
+    if let ScheduleChange::Create {
+        notify,
+        group_notify,
+        ..
+    } = &mut digest
+    {
+        *notify = ScheduleNotify::Each;
+        *group_notify = true;
+    }
+    manage(&s.db, "ci", "router", "source", "create", &digest, start)?;
+    s.db.execute_batch(
+        r#"INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+            VALUES('old','ci','implementation','completed','[]','[]'),
+                  ('in-flight','ci','implementation','running','[]','[]'),
+                  ('next','ci','implementation','schedule_queued','[]','[]');
+           INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+            VALUES('lease','in-flight','fixture-full-implementation','{"placement":{"agent":{"id":"owner"}}}','accepted',0);
+           INSERT INTO schedule_occurrences(schedule,planned_ms,manual,task_id,objective,state,notify,admitted,group_notify)
+            VALUES(1,1,0,'old','Check','completed','each',1,1),
+                  (1,2,0,'in-flight','Check','admitted','each',1,1),
+                  (1,3,0,'next','Check','queued','each',0,1);"#,
+    )?;
+    let read = |store: &Store| -> Result<Vec<(String, bool)>> {
+        Ok(store
+            .db
+            .prepare("SELECT notify,group_notify FROM schedule_occurrences ORDER BY seq")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    let change = |notify| ScheduleChange::SetNotify {
+        schedule_id: "digest".into(),
+        notify,
+    };
+    let mut call = ToolCall {
+        tool: protocol::SCHEDULE_TOOL.into(),
+        namespace: None,
+        thread_id: "thread".into(),
+        turn_id: "wrong-turn".into(),
+        call_id: "set".into(),
+        arguments: json!({}),
+    };
+    let quiet = change(ScheduleNotify::Exceptions);
+    assert!(s.router_schedule("attempt", &call, "ci", &quiet)?.is_none());
+    owner(&s.db, "ci", "lease", "rejected", &quiet)?;
+    assert_eq!(read(&s)?, vec![("each".into(), true); 3]);
+    assert_eq!(
+        s.db.query_row(
+            "SELECT result->>'error' FROM schedule_operations WHERE id='rejected'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "Schedule notification mode changes require the deployer's direct main Chat request"
+    );
+    call.turn_id = "turn".into();
+    assert_eq!(
+        s.router_schedule("attempt", &call, "ci", &quiet)?.unwrap()["updated"],
+        1
+    );
+    assert_eq!(s.schedules(Some("ci"))?[0]["notify"], "exceptions");
+    assert_eq!(
+        read(&s)?,
+        ["each", "exceptions", "exceptions"].map(|mode| (mode.into(), true))
+    );
+    assert_eq!(
+        s.router_schedule("attempt", &call, "ci", &change(ScheduleNotify::Each))?
+            .unwrap()["updated"],
+        1
+    );
+    assert_eq!(s.schedules(Some("ci"))?[0]["notify"], "each");
+    assert_eq!(read(&s)?, vec![("each".into(), true); 3]);
+    Ok(())
+}
+
+#[test]
 fn catchup_restart_overlap_fifo_and_terminal() -> Result<()> {
     let dir = TempDir::new()?;
     let path = dir.0.join("schedules.db");

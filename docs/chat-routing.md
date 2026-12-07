@@ -292,4 +292,4 @@ Web 和 CLI 共用 `/api/v1/feishu-suggestions/boards/<group>/items/<item>/todos
 
 顶层调查通过 `tend_publish_investigation` 在 Issue 讨论中发表完整正文。原 Chat 收到同 ID 的正文，工作群按原绑定和线程收到正式报告投递。评阅引用原结论。普通追问在原渠道直接答复，追加或续跑沿用既有登记。
 
-主 Chat 在部署者直接要求时可管理已有 Issue 的定时。普通后台输入、历史转交和飞书建议投递沿用各自的授权范围。Server 到期直接向原 Issue 安排工作，每次结果按排程通知偏好投影到通知流。 [排程管理](agent-tools.md#管理-issue-定时)
+主 Chat 在部署者直接要求时可管理已有 Issue 的定时。普通后台输入、历史转交和飞书建议投递沿用各自的授权范围。Server 到期直接向原 Issue 安排工作。`each` 沿原路径向主 Chat 投递正式报告，`exceptions` 将普通报告和留言保留在 Issue 及其专属飞书群或 Telegram 话题，不为普通报告唤醒 Router。失败、重叠和取消仍进入通知流，Attention 沿原对话投递；若它依赖留在 Issue 的报告，先补发该报告。 [排程管理](agent-tools.md#管理-issue-定时)

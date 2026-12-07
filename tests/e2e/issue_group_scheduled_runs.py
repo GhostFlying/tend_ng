@@ -72,6 +72,11 @@ def exercise(args, root, fds):
         assert flags == {sample.BRIEF: True, sample.QUIET: False}, flags
         f.cli("pr", "link", issue, PULL, "fixture-pr")
         binding = f.cli("issue", "feishu-group", issue, "create", "fixture-room")["binding_id"]
+        # Inspect the durable Telegram outbox alongside the live Feishu fixture.
+        with sqlite3.connect(root / "server.sqlite") as db:
+            db.execute("INSERT INTO main_channel_bindings(id,platform,enabled) VALUES('tg','telegram',1)")
+            db.execute("""INSERT INTO telegram_issue_topics(issue_id,channel,chat_id,thread,dedicated,create_state)
+                          VALUES(?,'tg',-100,17,1,'confirmed')""", (issue,))
         first, _, _ = wait_for(nav, lambda row: row[1:] == (stable, 1), timeout=30)
         assert tuple(map(len, nav_writes())) == (1, 0, 1), nav_writes()
         wait_for(lambda: f.sql("""SELECT 1 FROM issue_group_outbox WHERE binding=?
@@ -93,6 +98,14 @@ def exercise(args, root, fds):
             prior = room_posts()
             f.settled_router(f.send("Run " + case))
             task = f.read(f"{case}-assignment.json")["task_id"]
+            if case == "report":
+                assert f.sql("SELECT state,notify FROM schedule_occurrences WHERE task_id=?", task) == [
+                    ("admitted", "each")]
+                f.settled_router(f.send("Notify exceptions"))
+                assert f.sql("SELECT notify FROM schedule_occurrences WHERE task_id=?", task) == [
+                    ("exceptions",)]
+                chat_before_report = f.sql("SELECT id FROM chat_messages WHERE chat_id='main' ORDER BY seq")
+                f.gate("allow-report")
             if case in ("report", "failed-report"):
                 report = f.read(f"{case}-report.json")
                 wait_for(lambda: f.sql("SELECT provider_id FROM issue_group_outbox WHERE source=?", report),
@@ -115,6 +128,19 @@ def exercise(args, root, fds):
                 assert done == [(1, None)], done
                 wait_for(lambda: f.sql("SELECT provider_id FROM issue_group_outbox WHERE source=?", report),
                          lambda rows: rows[0][0])
+                assert f.sql("""SELECT kind FROM telegram_issue_outbox WHERE issue=? AND source=?""",
+                             issue, report) == [("report_parts",)]
+                if case == "report":
+                    entries = f.cli("issue", "activity", issue)["delivery_entries"]
+                    assert any(e["event"]["fact"].get("report") == report
+                               and e["event"]["fact"]["summary"] == expected for e in entries if e.get("event"))
+                    assert not f.sql("SELECT 1 FROM router_inputs WHERE report_id=?", report)
+                    assert f.sql("SELECT id FROM chat_messages WHERE chat_id='main' ORDER BY seq") == chat_before_report
+                else:
+                    expected_reply = "Business report · failed-report · inline `TEND_NO_UPDATE` stays."
+                    wait_for(lambda: f.sql("""SELECT m.text FROM issue_report_publications p
+                                               JOIN chat_messages m ON m.id=p.message_id WHERE p.report_id=?""",
+                                           report), lambda rows: rows == [(expected_reply,)])
             elif case == "native":
                 assert done == [(1, None)], done
                 wait_for(lambda: len(room_posts()), lambda n: n > len(prior))
@@ -137,6 +163,8 @@ def exercise(args, root, fds):
         three = room_posts()[len(before):]
         assert len(three) == 3 and first_run in three[0][2] and failed_run in three[1][2], three
         print("PASS nine old IDs, one conversion, three independent Runs, failed outcome, result reuse, and lost/replayed receipts")
+        f.settled_router(f.send("Notify each"))
+        assert {s["id"]: s["notify"] for s in f.cli("issue", "schedules", issue)}[sample.BRIEF] == "each"
         round_("failed-report", "本轮 Run 执行失败")
         assert "Business report · failed-report" in room_posts()[-1][2]
         round_("native", "Native scheduled result.")
@@ -164,6 +192,47 @@ def exercise(args, root, fds):
         assert recovered[0] == updated[0] + [(found,)]
         assert recovered[1] == updated[1] and len(recovered[2]) == len(updated[2]) + 1
     print("PASS native and failed report reuse, opt-out, healthy in-place edit, and genuinely deleted navigation recovery")
+    with start(), f.run():
+        f.owners_ready()
+        def question(id_):
+            return f.sql("""SELECT a.question_seq FROM attentions a JOIN chat_messages m ON m.seq=a.question_seq
+                            WHERE a.id=? AND m.chat_id='main'""", id_)
+
+        f.settled_router(f.send("Notify exceptions"))
+        f.settled_router(f.send("Run " + sample.QUIET_FAILURE))
+        failed = f.read(f"{sample.QUIET_FAILURE}-assignment.json")["task_id"]
+        [(run_id,)] = wait_for(lambda: f.sql("""SELECT id FROM task_runs
+            WHERE task_id=? AND observation->>'turn_id' IS NOT NULL""", failed), bool)
+        f.gate(f"finish-{sample.QUIET_FAILURE}")
+        wait_for(lambda: f.sql("SELECT state,notify FROM schedule_occurrences WHERE task_id=?", failed),
+                 lambda rows: rows == [("failed", "exceptions")])
+        [(activity_seq,)] = f.sql("""SELECT seq FROM issue_activity
+                                     WHERE issue_id=? AND task_id=? AND current='failed'""", issue, failed)
+        notices = f.request("/api/v1/chats/main/notifications")["activities"]
+        assert any(a["seq"] == activity_seq and a["task_id"] == failed and a["current"] == "failed"
+                   for a in notices)
+        wait_for(lambda: room_posts(), lambda posts: any(
+            run_id in text and "本轮 Run 执行失败" in text for _, _, text in posts))
+
+        def no_automatic_attention():
+            assert not f.sql("SELECT 1 FROM attentions WHERE id=?", f"run-failed-{run_id}")
+            assert not f.sql("SELECT 1 FROM router_inputs WHERE attention_id=?", f"run-failed-{run_id}")
+
+        no_automatic_attention()
+
+        f.settled_router(f.send("Run decisions"))
+        facts = f.read("decisions.json")
+        assert f.read("decisions-assignment.json")["task_id"] != failed
+        no_automatic_attention()
+        f.gate("finish-decisions")
+        wait_for(lambda: question(facts["plain"]), bool)
+        for report, attention in (facts["stage"], facts["proposal"]):
+            [(question_seq,)] = wait_for(lambda: question(attention), bool)
+            assert f.sql("""SELECT m.seq< ? FROM issue_report_publications p JOIN chat_messages m ON m.id=p.message_id
+                            WHERE p.report_id=? AND m.chat_id='main'""", question_seq, report) == [(1,)]
+            assert f.sql("""SELECT report.seq<question.seq FROM router_inputs report,router_inputs question
+                            WHERE report.report_id=? AND question.attention_id=?""", report, attention) == [(1,)]
+    print("PASS live notify changes, quiet room/Issue reports, and report-dependent Main Chat Attentions")
 
 
 def navigation_probe_isolation(args, root, fds):

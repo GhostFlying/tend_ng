@@ -75,6 +75,13 @@ fn clock(db: &Connection) -> Result<i64> {
     )?)
 }
 
+fn notify_mode(notify: ScheduleNotify) -> &'static str {
+    match notify {
+        ScheduleNotify::Each => "each",
+        ScheduleNotify::Exceptions => "exceptions",
+    }
+}
+
 impl Store {
     pub fn router_schedule(
         &mut self,
@@ -104,9 +111,10 @@ pub(super) fn owner(
     operation: &str,
     change: &ScheduleChange,
 ) -> Result<()> {
+    let notification_error = change.owner_notification_error();
     if let Some((current, Some(agent))) = work::accepted_owner(db, issue)?
         && current == assignment
-        && !change.changes_group_notifications()
+        && notification_error.is_none()
     {
         manage(db, issue, &agent, assignment, operation, change, clock(db)?)?;
     } else {
@@ -120,11 +128,9 @@ pub(super) fn owner(
                 issue,
                 assignment,
                 serde_json::to_string(change)?,
-                json!({"error": if change.changes_group_notifications() {
-                    "Feishu schedule notifications require the deployer's direct main Chat request"
-                } else {
+                json!({"error": notification_error.unwrap_or(
                     "The source assignment is no longer the current Issue Owner"
-                }})
+                )})
                 .to_string()
             ],
         )?;
@@ -198,7 +204,7 @@ fn apply_change(
             };
             db.execute("INSERT INTO issue_schedules(issue_id,name,objective,timezone,rule,notify,creator,creator_ref,state,next_ms,group_notify)
                 VALUES(?,?,?,?,?,?,?,?,'active',?,?) ON CONFLICT(issue_id,name) DO NOTHING",
-                params![issue,name,objective,timezone,rule,match notify {ScheduleNotify::Each=>"each",ScheduleNotify::Exceptions=>"exceptions"},actor,actor_ref,next,group_notify])?
+                params![issue,name,objective,timezone,rule,notify_mode(*notify),actor,actor_ref,next,group_notify])?
         }
         Reschedule { timezone, rule, .. } => {
             let next = match Calendar::parse(rule, timezone).and_then(|c| c.next(now)) {
@@ -207,6 +213,20 @@ fn apply_change(
             };
             db.execute("UPDATE issue_schedules SET timezone=?3,rule=?4,state=CASE WHEN state='paused' THEN 'paused' ELSE 'active' END,
                 next_ms=CASE WHEN state!='paused' THEN ?5 END WHERE issue_id=?1 AND name=?2",params![issue,name,timezone,rule,next])?
+        }
+        SetNotify { notify, .. } => {
+            let settings = params![issue, name, notify_mode(*notify)];
+            let updated = db.execute(
+                "UPDATE issue_schedules SET notify=?3 WHERE issue_id=?1 AND name=?2",
+                settings,
+            )?;
+            db.execute(
+                "UPDATE schedule_occurrences SET notify=?3
+                 WHERE schedule=(SELECT seq FROM issue_schedules WHERE issue_id=?1 AND name=?2)
+                   AND state IN ('queued','admitted')",
+                settings,
+            )?;
+            updated
         }
         SetGroupNotify { group_notify, .. } => db.execute(
             "UPDATE issue_schedules SET group_notify=?3 WHERE issue_id=?1 AND name=?2",

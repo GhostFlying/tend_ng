@@ -900,10 +900,9 @@ pub fn action(
             if call.namespace.is_none() && run.assignment.uses_owner_input() =>
         {
             let change: protocol::ScheduleChange = serde_json::from_value(call.arguments.clone())?;
-            ensure!(
-                !change.changes_group_notifications(),
-                "Configure Feishu schedule notifications with the deployer's direct main Chat request"
-            );
+            if let Some(error) = change.owner_notification_error() {
+                anyhow::bail!(error);
+            }
             Ok(WorkAction::ManageSchedule { change })
         }
         RENAME if call.namespace.is_none() => {
