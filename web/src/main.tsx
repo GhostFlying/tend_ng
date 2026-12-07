@@ -446,7 +446,11 @@ function App() {
             <Suspense
               fallback={<main className="resource-page" aria-busy="true" />}
             >
-              <GlobalTokenUsage onReachable={setReachable} />
+              <GlobalTokenUsage
+                key={search}
+                query={query}
+                onReachable={setReachable}
+              />
             </Suspense>
           ) : path === "/more" ? (
             <MoreResources

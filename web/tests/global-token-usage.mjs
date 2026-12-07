@@ -199,6 +199,11 @@ try {
     const all = await selectRange("all");
     await total("127,200 Token");
     await tab("按 Issue").click();
+    assert.equal(
+      await button("仅本 Issue").getAttribute("aria-pressed"),
+      "true",
+    );
+    await button("含全部子 Issue").click();
     await title(empty).waitFor();
     assert.equal(await tree.locator(":scope > li").count(), 30);
     await button("加载更多").click();
@@ -239,6 +244,8 @@ try {
     await page.locator(".token-section > summary").click();
     await text("86,000", page.locator(".token-total")).waitFor();
     await page.goto(`${url}/token-usage`);
+    await tab("按 Issue").and(page.locator('[aria-selected="true"]')).waitFor();
+    await tab("总览").click();
     await total("127,200 Token");
     await page.route(
       (target) =>

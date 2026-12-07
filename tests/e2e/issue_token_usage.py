@@ -293,6 +293,8 @@ def test_tree(args):
                                 str(nodes[missing]["number"]), str(nodes[metered]["number"]),
                                 str(empty_node["number"]), parent], cwd=WEB, env=env,
                                check=True, timeout=80)
+                subprocess.run(["node", "tests/global-token-usage-filters.mjs", str(number)],
+                               cwd=WEB, env=env, check=True, timeout=80)
 
             # Prepare the settled predecessor boundary directly; this section
             # isolates drain receipts, not handoff execution or collection.

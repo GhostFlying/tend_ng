@@ -5,7 +5,6 @@ import type {
   TokenBreakdown,
   TokenOverviewIssue,
   TokenOverviewPage,
-  TokenRange,
   TokenUsageSource,
   TokenWindow,
 } from "./api";
@@ -22,20 +21,17 @@ import {
   shortTokens,
   tokens,
 } from "./tokenDisplay";
+import {
+  ranges,
+  readTokenUsageFilters,
+  rememberTokenUsageFilter,
+  scopes,
+  tabs,
+} from "./tokenUsageFilters";
+import type { TokenUsageFilters } from "./tokenUsageFilters";
 import "./global-token-usage.css";
 
-const tabs = ["总览", "按来源", "按 Issue"] as const;
-type Tab = (typeof tabs)[number];
-type Scope = "subtree" | "direct";
-const ranges: [TokenRange, string][] = [
-  ["24h", "最近 24 小时"],
-  ["today", "今天"],
-  ["7d", "最近 7 天"],
-  ["this_week", "本周"],
-  ["30d", "最近 30 天"],
-  ["this_month", "本月"],
-  ["all", "全部"],
-];
+type Scope = TokenUsageFilters["scope"];
 const sources: Record<string, string> = {
   runner: "Issue Agent",
   router: "主对话 Router",
@@ -495,16 +491,19 @@ function WindowDates({
 
 function WindowView({
   tab,
+  scope,
+  setScope,
   window,
   onReachable,
 }: {
-  tab: Tab;
+  tab: TokenUsageFilters["tab"];
+  scope: Scope;
+  setScope: (value: Scope) => void;
   window: TokenWindow;
   onReachable: (value: boolean) => void;
 }) {
   const read = useUsagePage(window, undefined, onReachable);
   const { page } = read;
-  const [scope, setScope] = useState<Scope>("subtree");
   const filtered = window.range !== "all";
   const runner = page?.sources?.find((row) => row.source === "runner")?.usage;
   return (
@@ -514,9 +513,9 @@ function WindowView({
         <p role="status">所选时段内没有已记录请求。</p>
       ) : (
         page?.total &&
-        (tab === "总览" ? (
+        (tab === "overview" ? (
           <Overview usage={page.total} filtered={filtered} />
-        ) : tab === "按来源" ? (
+        ) : tab === "sources" ? (
           <Sources
             rows={page.sources ?? []}
             total={page.total}
@@ -534,13 +533,13 @@ function WindowView({
                 )}
               </small>
               <div className="ut-scope">
-                {(["subtree", "direct"] as const).map((key) => (
+                {scopes.map(([key, label]) => (
                   <button
                     key={key}
                     aria-pressed={scope === key}
                     onClick={() => setScope(key)}
                   >
-                    {key === "subtree" ? "含全部子 Issue" : "仅本 Issue"}
+                    {label}
                   </button>
                 ))}
               </div>
@@ -565,22 +564,29 @@ function WindowView({
           </section>
         ))
       )}
-      <LoadState read={read} more={tab === "按 Issue"} />
+      <LoadState read={read} more={tab === "issues"} />
     </>
   );
 }
 
 export function GlobalTokenUsage({
+  query,
   onReachable,
 }: {
+  query: URLSearchParams;
   onReachable: (value: boolean) => void;
 }) {
   const [revision, setRevision] = useState(0);
-  const [range, setRange] = useState<TokenRange>("7d");
-  const [tab, setTab] = useState<Tab>("总览");
+  const [{ range, tab, scope }, setFilters] = useState(() =>
+    readTokenUsageFilters(query),
+  );
   const [zone] = useState(
     () => Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai",
   );
+  function choose(change: Partial<TokenUsageFilters>) {
+    setFilters((previous) => ({ ...previous, ...change }));
+    rememberTokenUsageFilter(change);
+  }
   function navigate(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     const target = {
       ArrowLeft: (index + 2) % 3,
@@ -590,7 +596,7 @@ export function GlobalTokenUsage({
     }[event.key];
     if (target === undefined) return;
     event.preventDefault();
-    setTab(tabs[target]);
+    choose({ tab: tabs[target][0] });
     document.getElementById(`usage-tab-${target}`)?.focus();
   }
   return (
@@ -598,16 +604,16 @@ export function GlobalTokenUsage({
       <div className="usage-page-inner">
         <div className="ut-toolbar">
           <div className="ut-tabs" role="tablist" aria-label="用量视图">
-            {tabs.map((name, index) => (
+            {tabs.map(([value, name], index) => (
               <button
-                key={name}
+                key={value}
                 id={`usage-tab-${index}`}
                 role="tab"
                 aria-controls="usage-panel"
-                aria-selected={tab === name}
-                tabIndex={tab === name ? 0 : -1}
+                aria-selected={tab === value}
+                tabIndex={tab === value ? 0 : -1}
                 onKeyDown={(event) => navigate(event, index)}
-                onClick={() => setTab(name)}
+                onClick={() => choose({ tab: value })}
               >
                 {name}
               </button>
@@ -621,7 +627,10 @@ export function GlobalTokenUsage({
             <select
               aria-label="时间范围"
               value={range}
-              onChange={(event) => setRange(event.target.value as TokenRange)}
+              onChange={(event) => {
+                const value = ranges.find(([id]) => id === event.target.value);
+                if (value) choose({ range: value[0] });
+              }}
             >
               {ranges.map(([value, label]) => (
                 <option key={value} value={value}>
@@ -634,11 +643,13 @@ export function GlobalTokenUsage({
         <div
           id="usage-panel"
           role="tabpanel"
-          aria-labelledby={`usage-tab-${tabs.indexOf(tab)}`}
+          aria-labelledby={`usage-tab-${tabs.findIndex(([value]) => value === tab)}`}
         >
           <WindowView
             key={`${range}-${revision}`}
             tab={tab}
+            scope={scope}
+            setScope={(value) => choose({ scope: value })}
             window={{ range, time_zone: zone }}
             onReachable={onReachable}
           />
