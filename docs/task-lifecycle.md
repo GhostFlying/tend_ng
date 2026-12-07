@@ -34,6 +34,8 @@ Work Agent 可以随时提交阶段或最终产物，也可以显式结算自己
 
 结案指引要求顶层 Owner 对照原用户目标说明实际交付、尚存风险和有影响的子项后续安排。产物、Task 结算和 Issue 结案沿原操作持久化，界面按 Server 已应用的事实显示。 [Agent 角色](design.md#agent-角色)
 
+活跃 Run 的 CloseIssue 先保存结案意图。该 Run 正常停妥，原生终答和正式交付在 Tend 可读后，Server 才把 Issue 置为已完成并发布同一条完成事实。正常静默回合不需要额外消息。已停妥、交付齐备的空闲 Issue 可立即结案。失败、取消、停放或后续 Run 不继承旧结案意图。各渠道独立等自己的出站结果就绪后再展示完成，不阻塞 Server 或 Web。 [结案顺序](plans/issue-completion-order.md)
+
 用户明确要求当前 Issue 交付计划、报告或附件后原地等待确认或审阅时，顶层 Owner 用 `tend_report_result` 上报阶段结果和原件，再用 `tend_request_attention` 的 `after_report_id` 引用该次报告操作，登记一个具体、可作答的选择。原 Chat 实际发布该报告后，才可以发布关联问题。独立 Attention 不使用这项依赖。结束当前 Run，停妥后归还 slot，Issue 保持开放。报告或附件回执不等于结案。答复唤醒原 Task 后，Issue Owner 决定继续还是结案。顶层独立调查以报告为约定交付时默认等待评阅，明确要求交报告就关或不用等时照办。子调查向父 Owner 交付，由父 Owner 验收。其他工作无明确等待要求时，Owner 仍可在目标达成后上报并结案。用户只指定阶段终点、未要求原地等待时，不按阶段交付提问；到达终点后再按实际门槛处理。 [结果怎样回来](chat-routing.md#结果怎样回来) · [当前步骤审批门槛](plans/owner-approval-gate-guidance.md) · [等待期间的用户输入](#等待期间的用户输入)
 
 ## 父子 Issue 的等待与唤醒

@@ -303,6 +303,20 @@ impl Store {
         )?)
     }
 
+    pub fn telegram_completion_pending(&self, topic: &Topic, run: &str) -> Result<bool> {
+        Ok(self.db.prepare_cached(
+            "SELECT 1 FROM telegram_issue_progress WHERE issue=?1 AND run=?2 AND NOT finished
+             UNION ALL
+             SELECT 1 FROM telegram_issue_outbox o
+             LEFT JOIN issue_messages m ON m.id=o.source
+             LEFT JOIN runner_operations op ON op.id=o.source
+             WHERE o.issue=?1 AND (m.run_id=?2 OR op.operation->>'run_id'=?2)
+               AND NOT EXISTS(SELECT 1 FROM telegram_issue_silent_deliveries s WHERE s.seq=o.seq)
+               AND (NOT o.prepared OR EXISTS(SELECT 1 FROM telegram_issue_parts p WHERE p.seq=o.seq
+                    AND p.state IN ('pending','uncertain'))) LIMIT 1",
+        )?.exists(params![topic.issue, run])?)
+    }
+
     pub fn telegram_run_active(&self, topic: &Topic) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks t JOIN task_runs r ON r.task_id=t.id

@@ -207,6 +207,7 @@ pub(super) fn apply_receipt(
     }
     if observation.phase == RunPhase::Started {
         super::issue_chat::record_run(db, &observation.run_id)?;
+        super::issue_completion::supersede_on_start(db, &observation.task_id, &observation.run_id)?;
         if let Some(issue) =
             super::notification::reopen_on_start(db, &observation.task_id, &observation.run_id)?
         {
@@ -215,6 +216,7 @@ pub(super) fn apply_receipt(
     } else {
         super::native_replies::record(db, effective)?;
         super::feishu_groups::scheduled_runs::enqueue(db, &observation.run_id)?;
+        super::issue_completion::settle(db, &observation.run_id)?;
     }
     db.execute(
         "INSERT INTO runner_run_events (id, runner_id, observation) VALUES (?1, ?2, ?3)",

@@ -216,12 +216,18 @@ def exercise(root, addr, pid):
     reply = call("POST", sync_path, batch)
     assert reply["confirmed_receipts"] == ["claim"] and reply["confirmed_runs"] == ["started", "stopped"]
     assert reply["confirmed_operations"] == ["file", "report", "close"] and reply["uploads"] == ["file"]
+    with closing(sqlite3.connect(root / "server.sqlite")) as db:
+        assert db.execute("SELECT state FROM issues WHERE id='issue'").fetchone() == ("open",)
+        assert db.execute("SELECT status FROM tasks WHERE id='task'").fetchone() == ("completed",)
+    assert call("PUT", "/api/v1/runners/fixture/artifacts/file", contents) == {"id": "file"}
+    assert call("POST", sync_path, batch)["confirmed_runs"] == ["started", "stopped"]
     assert call("PUT", "/api/v1/runners/fixture/artifacts/file", contents) == {"id": "file"}
     assert (root / "server.artifacts" / "file").read_bytes() == contents
     with closing(sqlite3.connect(root / "server.sqlite")) as db:
         assert db.execute("SELECT state FROM issues WHERE id='issue'").fetchone() == ("closed",)
         assert db.execute("SELECT status FROM tasks WHERE id='task'").fetchone() == ("completed",)
         assert db.execute("SELECT report_id,artifact_id FROM report_artifacts").fetchall() == [("report", "file")]
+        assert db.execute("SELECT count(*) FROM issue_activity WHERE issue_id='issue' AND current='closed'").fetchone() == (1,)
     print("PASS historical Coordinator synced the original artifact, report and Issue closure")
 
 

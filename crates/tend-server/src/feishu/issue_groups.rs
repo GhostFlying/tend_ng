@@ -337,7 +337,10 @@ fn fast_cycle(
         } else {
             None
         };
-        let desired = dedicated.then(|| status.as_ref().unwrap().title(60));
+        let desired = status
+            .as_ref()
+            .map(|status| feishu_group_title(store, &g.id, status))
+            .transpose()?;
         let nav_text = if let Some(status) = &status {
             let mut text = status.navigation_entry(origin);
             for pull in store.issue_pulls(&g.issue)?.unwrap_or_default() {
@@ -457,15 +460,28 @@ fn fast_cycle(
             Ok(())
         };
         let title = (|| -> Result<()> {
-            if let Some(title) = desired.as_deref()
-                && g.synced_title.as_deref() != Some(title)
-            {
+            if dedicated {
                 let room = store.group_room_fence(chat);
                 let title_guard = room.lock().unwrap();
                 let result = (|| -> Result<()> {
-                    if store.can_update_group_title(&g.id, chat)? {
-                        reader.group_rename(chat, title)?;
-                        store.group_title_synced(&g.id, title)?;
+                    // The outbox may just have received the final edit ACK,
+                    // or a new Run may have started during provider I/O.
+                    let status = store.group_milestone(&g.issue)?;
+                    let title = feishu_group_title(store, &g.id, &status)?;
+                    if g.synced_title.as_deref() != Some(&title)
+                        && store.can_update_group_title(&g.id, chat)?
+                    {
+                        let recovered = title.starts_with("✓ ")
+                            && status.completion_run.is_some()
+                            && store.group_title_retry(&g.id, &title)?
+                            && reader
+                                .bounded(Duration::from_secs(2))
+                                .group_has_title(chat, &title)
+                                .is_ok_and(|matches| matches);
+                        if !recovered {
+                            reader.group_rename(chat, &title)?;
+                        }
+                        store.group_title_synced(&g.id, &title)?;
                     }
                     Ok(())
                 })();
@@ -490,8 +506,10 @@ fn fast_cycle(
             store.group_error(&g.id, Some("pin_navigation_failed"))?;
         } else if title.is_err() {
             store.group_error(&g.id, Some("update_group_title_failed"))?;
+            timeout = timeout.min(Duration::from_secs(2));
         } else if progress.is_err() || settle.is_err() {
             store.group_error(&g.id, Some("update_group_progress_failed"))?;
+            timeout = timeout.min(Duration::from_secs(2));
         } else if retry.is_none() {
             store.group_clear_outbound_error(&g.id)?;
         }
@@ -527,6 +545,19 @@ fn fast_cycle(
         }
     }
     Ok(timeout)
+}
+
+fn feishu_group_title(
+    store: &Store,
+    binding: &str,
+    status: &crate::store::group_milestone::GroupStatus,
+) -> Result<String> {
+    if let Some(run) = &status.completion_run
+        && store.feishu_completion_pending(binding, run)?
+    {
+        return Ok(status.title_before_completion(60));
+    }
+    Ok(status.title(60))
 }
 
 fn reconcile(store: &mut Store, reader: &Reader, app: Option<&str>) -> Result<()> {
@@ -900,7 +931,15 @@ fn send_outgoing(
                                 return Ok(());
                             }
                             let edited = group_write(store, g, chat, || {
-                                if !reader.group_edit_post(id, content)? {
+                                if !edit_final_progress(
+                                    store,
+                                    reader,
+                                    &g.id,
+                                    chat,
+                                    &progress.run,
+                                    id,
+                                    content,
+                                )? {
                                     return Ok(false);
                                 }
                                 store.group_progress_final_sent(
@@ -1372,9 +1411,39 @@ fn settle_progress(store: &Store, reader: &Reader, g: &Binding) -> Result<()> {
             return Ok(());
         };
         group_write(store, g, chat, || {
-            reader.group_edit_post(&p.provider, &post::post("", &[post::literal(p.status)]))?;
+            edit_final_progress(
+                store,
+                reader,
+                &g.id,
+                chat,
+                &p.run,
+                &p.provider,
+                &post::post("", &[post::literal(p.status)]),
+            )?;
             store.group_progress_finished(&g.id, &p.run)
         })?;
     }
     Ok(())
+}
+
+fn edit_final_progress(
+    store: &Store,
+    reader: &Reader,
+    binding: &str,
+    chat: &str,
+    run: &str,
+    message: &str,
+    content: &str,
+) -> Result<bool> {
+    if store.group_final_edit_retry(binding, run)?
+        && reader
+            .bounded(Duration::from_secs(2))
+            .group_has_post(chat, message, content)
+            .is_ok_and(|matches| matches)
+    {
+        return Ok(true);
+    }
+    // The fallback is an absolute edit of the original provider identity.
+    // It cannot create a second message even if read-back is unavailable.
+    reader.group_edit_post(message, content)
 }

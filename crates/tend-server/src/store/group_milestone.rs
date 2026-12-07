@@ -10,6 +10,7 @@ pub(crate) struct GroupStatus {
     pub number: i64,
     pub title: String,
     pub closed: bool,
+    pub completion_run: Option<String>,
     prefix: &'static str,
     summary: Option<&'static str>,
     pulls: Vec<(PullProvider, i64)>,
@@ -18,6 +19,10 @@ pub(crate) struct GroupStatus {
 impl GroupStatus {
     pub fn title(&self, limit: usize) -> String {
         format_status_title(self.prefix, self.number, &self.title, &self.pulls, limit)
+    }
+
+    pub fn title_before_completion(&self, limit: usize) -> String {
+        format_status_title("", self.number, &self.title, &self.pulls, limit)
     }
 
     pub fn navigation_entry(&self, origin: &str) -> String {
@@ -176,7 +181,7 @@ fn format_pull_segment(pulls: &[(PullProvider, i64)], budget: usize) -> String {
 
 impl super::Store {
     pub(crate) fn group_milestone(&self, issue: &str) -> Result<GroupStatus> {
-        let (number, title, closed, prefix, summary, pulls) = self.db.query_row(
+        let (number, title, closed, prefix, summary, pulls, completion_run) = self.db.query_row(
             "WITH RECURSIVE tree(id) AS (
                 SELECT ?1 UNION ALL SELECT i.id FROM issues i JOIN tree ON tree.id=i.parent_issue_id
              ), linked AS (
@@ -195,8 +200,11 @@ impl super::Store {
                   WHERE t.status IN ('awaiting_assignment','reserved','awaiting_receipt','accepted')),
                EXISTS(SELECT 1 FROM tree JOIN tasks t ON t.issue_id=tree.id WHERE t.status='waiting'),
                (SELECT json_group_array(json_array(provider, number)
-                    ORDER BY own_rowid IS NULL, coalesce(own_rowid, first_rowid)) FROM linked)
-             FROM issues i JOIN issue_short_numbers n ON n.issue_id=i.id WHERE i.id=?1",
+                    ORDER BY own_rowid IS NULL, coalesce(own_rowid, first_rowid)) FROM linked),
+               c.run_id
+             FROM issues i JOIN issue_short_numbers n ON n.issue_id=i.id
+             LEFT JOIN issue_run_closures c ON c.issue_id=i.id AND c.completed AND i.state='closed'
+             WHERE i.id=?1",
             params![issue],
             |r| {
                 let state: String = r.get(2)?;
@@ -211,13 +219,14 @@ impl super::Store {
                     _ => ("", None),
                 };
                 Ok((r.get(0)?, r.get(1)?, matches!(state.as_str(), "closed" | "cancelled"),
-                    prefix, summary, r.get::<_, String>(8)?))
+                    prefix, summary, r.get::<_, String>(8)?, r.get(9)?))
             },
         )?;
         Ok(GroupStatus {
             number,
             title,
             closed,
+            completion_run,
             prefix,
             summary,
             pulls: serde_json::from_str(&pulls)?,

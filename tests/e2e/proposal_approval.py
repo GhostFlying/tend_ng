@@ -113,14 +113,10 @@ def main():
                 task = read("issue", "read", issue)["task_id"]
                 path = f"/api/v1/issues/{issue}"
 
+                (root / "finish-stage-child").touch()
                 wait_for(lambda: sql("server", "SELECT count(*) FROM issue_inputs WHERE task_id = ?", task),
                          lambda rows: rows == [(4,)])
                 expire_child_window(root, "artifact_available", task=task)
-                wait_for(lambda: sql("runner", "SELECT count(*) FROM local_issue_inputs i "
-                                     "JOIN received_assignments a ON a.id = i.assignment_id "
-                                     "WHERE a.task_id = ? AND i.run_id IS NULL", task),
-                         lambda rows: rows == [(4,)])
-                (root / "finish-stage-child").touch()
 
                 def overview():
                     status, view = http(f"{path}/overview")

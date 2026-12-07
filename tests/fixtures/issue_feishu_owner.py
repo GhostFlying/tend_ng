@@ -233,6 +233,14 @@ def telegram_fixture(assignment, inputs, messages):
         call("tend_waitfor", condition)
         marker("waited").touch()
         return {}
+    if description in {"TG ordered close", "TG ordered silent"}:
+        progress("first", f"Progress before {description}")
+        hold("request-" + description)
+        call("tend_close_issue", {"summary": description})
+        hold("stop-" + description)
+        if description == "TG ordered silent":
+            return {}
+        return native_reply("TG ORDERED FINAL")[0]
     if description == "TG close":
         progress("first", "TG PROGRESS BEFORE CLOSE")
         hold("close")

@@ -455,7 +455,11 @@ impl Telegram {
             && let Some(status) = &milestone
             && store.begin_telegram_topic_create(topic)?
         {
-            let initial = status.title(128);
+            let initial = if topic_completion_pending(store, topic, status)? {
+                status.title_before_completion(128)
+            } else {
+                status.title(128)
+            };
             let result = api_response(
                 self.http
                     .post(&self.endpoint("createForumTopic"))
@@ -486,18 +490,19 @@ impl Telegram {
             return Ok(());
         }
         if let Some(status) = &milestone {
-            let desired = status.title(128);
-            if topic.title.as_deref() != Some(&desired) {
-                let mut args = topic_args(topic);
-                args["name"] = json!(desired);
-                match self.topic_state("editForumTopic", args, false) {
-                    Ok(()) => store.sync_telegram_title(topic, &desired)?,
-                    Err(error) => eprintln!("Telegram topic title: {error}"),
-                }
+            let completion_pending = topic_completion_pending(store, topic, status)?;
+            if completion_pending {
+                self.sync_topic_title(store, topic, status.title_before_completion(128))?;
+            } else if status.completion_run.is_none() {
+                self.sync_topic_title(store, topic, status.title(128))?;
             }
             // A Runner report or artifact may arrive after the provider close
             // receipt. Reopen only the original topic to drain that work.
-            if topic.closed && (!status.closed || store.telegram_deliveries_pending(topic)?) {
+            if topic.closed
+                && (!status.closed
+                    || completion_pending
+                    || store.telegram_deliveries_pending(topic)?)
+            {
                 self.topic_state("reopenForumTopic", topic_args(topic), false)
                     .context("reopen Telegram topic for delivery")?;
                 store.sync_telegram_closed(topic, false)?;
@@ -603,11 +608,20 @@ impl Telegram {
                 }
             }
         }
-        if let Some(status) = milestone {
+        if milestone.is_some() {
+            let status = store.group_milestone(&topic.issue)?;
+            let completion_pending = topic_completion_pending(store, topic, &status)?;
+            if !completion_pending {
+                self.sync_topic_title(store, topic, status.title(128))?;
+            }
             if let Some(origin) = origin
                 && store.telegram_topic_live(topic)?
             {
-                let mut text = status.telegram_navigation(origin);
+                let mut text = if completion_pending {
+                    status.navigation_entry(origin)
+                } else {
+                    status.telegram_navigation(origin)
+                };
                 for pull in store.issue_pulls(&topic.issue)?.unwrap_or_default() {
                     text.push('\n');
                     text.push_str(&pull.url);
@@ -619,6 +633,7 @@ impl Telegram {
             // Neither a live Run nor an unfinished settlement should be
             // made unwritable by closing the topic.
             if status.closed
+                && !completion_pending
                 && !topic.closed
                 && store.telegram_topic_live(topic)?
                 && !store.telegram_deliveries_pending(topic)?
@@ -628,6 +643,21 @@ impl Telegram {
                     Ok(()) => store.sync_telegram_closed(topic, true)?,
                     Err(error) => eprintln!("Telegram close topic: {error}"),
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_topic_title(&self, store: &Store, topic: &mut Topic, desired: String) -> Result<()> {
+        if topic.title.as_deref() != Some(&desired) {
+            let mut args = topic_args(topic);
+            args["name"] = json!(desired);
+            match self.topic_state("editForumTopic", args, false) {
+                Ok(()) => {
+                    store.sync_telegram_title(topic, &desired)?;
+                    topic.title = Some(desired);
+                }
+                Err(error) => eprintln!("Telegram topic title: {error}"),
             }
         }
         Ok(())
@@ -721,6 +751,17 @@ fn record_closed_topic(store: &Store, topic: &Topic, error: &anyhow::Error) -> R
 fn ensure_true(result: Value) -> Result<()> {
     ensure!(result == true, "missing Telegram operation receipt");
     Ok(())
+}
+
+fn topic_completion_pending(
+    store: &Store,
+    topic: &Topic,
+    status: &crate::store::group_milestone::GroupStatus,
+) -> Result<bool> {
+    match &status.completion_run {
+        Some(run) => store.telegram_completion_pending(topic, run),
+        None => Ok(false),
+    }
 }
 
 fn topic_args(topic: &Topic) -> Value {

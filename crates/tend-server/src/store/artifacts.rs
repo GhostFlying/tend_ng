@@ -191,6 +191,7 @@ impl Store {
     }
 
     pub fn finish_artifact(&mut self, artifact: Artifact) -> Result<()> {
+        let artifact_id = artifact.id.clone();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -236,6 +237,7 @@ impl Store {
                 )?;
             }
         }
+        super::issue_completion::artifact_available(&tx, &artifact_id)?;
         // Publish availability before waking the outbound workers, including
         // Telegram report parts that were waiting for this original.
         super::board::commit(tx)?;

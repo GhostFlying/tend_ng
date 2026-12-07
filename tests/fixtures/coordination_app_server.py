@@ -452,7 +452,7 @@ elif role == "child":
     elif scenario == "stage-delivery":
         tool("tend_submit_artifact", {"path": "repos/example/guide.txt"}, "submit", "delivery")
         tool("tend_close_issue", {"summary": "The draft guide is ready."}, "close-child", "child-close")
-        # Keep the only slot until both facts are queued for the original parent Task.
+        # A close request is visible now, but its parent input requires this stop.
         gate("finish-stage-child")
     if scenario in {"explicit-close", "late-close", "parent-failed", "delivery", "pull-board", "codebase-pull", "pull-discovery", "native-review"}:
         tool("tend_close_issue", {"summary": "The requested guide is ready."}, "close-child", "child-close")
