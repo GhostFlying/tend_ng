@@ -37,6 +37,8 @@ for line in sys.stdin:
             result(request, {})
         case "initialized":
             pass
+        case "model/list":
+            result(request, {"data": [], "nextCursor": None})
         case "config/read":
             result(request, {"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
         case "thread/start":

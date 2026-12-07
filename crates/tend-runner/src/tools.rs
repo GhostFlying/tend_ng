@@ -8,6 +8,16 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const DELEGATE: &str = "tend_delegate_work";
+const ASSIGN_CHILD: &str = "tend_assign_child_issue";
+
+pub fn assign_child_tool() -> Value {
+    json!({"type":"function", "name":ASSIGN_CHILD,
+        "description":"Reassign a stopped direct child Issue on its current Host and keep its workspace. Returns a Runner-local receipt. The Server checks whether the Issue can switch and sends any conflict back to this Issue.",
+        "inputSchema":{"type":"object","properties":{
+            "child_issue_id":{"type":"string"},"agent_id":{"type":"string"},"category":{"type":"string"},
+            "model":{"type":"string"},"reasoning_effort":{"type":"string"},"prompt":{"type":"string"}},
+            "required":["child_issue_id"],"additionalProperties":false}})
+}
 const REQUEST_REVIEW: &str = "tend_request_review";
 const DELIVER_REVIEW: &str = "tend_deliver_review";
 const MANAGE_FEISHU_GROUP: &str = "tend_manage_feishu_group";
@@ -789,6 +799,23 @@ pub fn action(
             Ok(WorkAction::ForwardIssueMessage {
                 child_issue_id: forward.child_issue_id,
                 message_id: forward.message_id,
+            })
+        }
+        ASSIGN_CHILD if run.assignment.can_delegate() => {
+            let child = call.arguments["child_issue_id"]
+                .as_str()
+                .filter(|id| protocol::valid_id(id))
+                .ok_or_else(|| anyhow::anyhow!("Specify the direct child Issue ID"))?;
+            let mut change: protocol::IssueAssignmentChange =
+                serde_json::from_value(call.arguments.clone())?;
+            ensure!(
+                change.valid() && change.start_now.is_none(),
+                "Specify a valid Agent, category, model, reasoning effort, or prompt"
+            );
+            change.start_now = Some(true);
+            Ok(WorkAction::AssignChildIssue {
+                child_issue_id: child.to_owned(),
+                change,
             })
         }
         DELEGATE if run.assignment.uses_owner_input() => {

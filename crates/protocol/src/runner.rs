@@ -182,6 +182,8 @@ pub struct RunnerProfile {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub task_model_requirements: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub task_workspace_continuation: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recursive_issue_trees: bool,
 }
 
@@ -320,9 +322,17 @@ impl TaskAssignment {
             .as_deref()
             .or(self.root_issue_id.as_deref())
             .or(self.parent_issue_id.as_deref())
+            .filter(|key| !key.starts_with("tasks/"))
     }
 
     pub fn workspace_path(&self) -> String {
+        // A legacy top-level coordinator used a Task-scoped directory. A
+        // successor can explicitly preserve that binding without relocating files.
+        if let Some(path) = &self.workspace_key
+            && path.starts_with("tasks/")
+        {
+            return path.clone();
+        }
         match self.workspace_key() {
             Some(key) => format!("workspaces/{key}"),
             None => format!("tasks/{}", self.task_id),
@@ -448,6 +458,8 @@ pub struct RunnerSyncReply {
     pub confirmed_commentary: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub issue_schedules: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub issue_reassignment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_categories: Option<Vec<AgentCategory>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -568,6 +580,10 @@ pub enum WorkAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         additional_work_reason: Option<String>,
         work: DispatchIssue,
+    },
+    AssignChildIssue {
+        child_issue_id: String,
+        change: crate::IssueAssignmentChange,
     },
     RequestReview {
         issue_id: String,

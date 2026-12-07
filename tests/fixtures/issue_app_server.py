@@ -19,6 +19,9 @@ root = Path(sys.argv[1])
 respond(request("initialize"), {})
 request("initialized")
 start = json.loads(sys.stdin.readline())
+if start["method"] == "model/list":
+    respond(start, {"data": [], "nextCursor": None})
+    sys.exit(0)
 if start["method"] == "thread/turns/list":
     assert start["params"]["threadId"] == "fixture-issue-thread"
     saved = json.loads((root / "issue-turn.json").read_text())

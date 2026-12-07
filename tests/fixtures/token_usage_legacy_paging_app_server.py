@@ -31,6 +31,8 @@ for line in sys.stdin:
             reply(request)
         case "initialized":
             pass
+        case "model/list":
+            reply(request, data=[], nextCursor=None)
         case "thread/start":
             reply(request, thread={"id": thread, "path": str(rollout)})
         case "turn/start":

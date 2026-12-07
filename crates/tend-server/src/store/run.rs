@@ -226,11 +226,99 @@ pub(super) fn apply_receipt(
     if observation.failed_before_turn() {
         enqueue_failed_start(db, observation)?;
     }
-    super::coordination::report_task_stop(db, effective)?;
+    let pending_owner = if status == "failed" && observation.turn_id.is_some() {
+        let pending = super::issue_chat::pending_owner_instructions(db, &observation.task_id)?;
+        if pending.is_empty() {
+            register_failed_turn(db, effective)?;
+        }
+        pending
+    } else {
+        Vec::new()
+    };
+    super::coordination::report_task_stop(db, effective, &pending_owner)?;
     if previous.is_some() && observation.stopped_execution.is_some() {
         newly_stopped.push(observation.run_id.clone());
     }
     Ok(true)
+}
+
+pub(super) fn failure_details(db: &Connection, observation: &RunObservation) -> Result<String> {
+    let (agent, category, model, effort): (String, String, String, String) = db.query_row(
+        "SELECT coalesce(a.contract->'$.placement.agent'->>'id','unknown'), t.category,
+                coalesce(a.contract->'$.placement.agent'->>'model','native default'),
+                coalesce(a.contract->'$.placement'->>'reasoning_effort',t.resolved_effort,
+                         a.contract->'$.placement.agent'->>'reasoning_effort','native default')
+         FROM tasks t JOIN runner_assignments a ON a.task_id=t.id WHERE a.id=?1",
+        [&observation.assignment_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let reason = match &observation.phase {
+        RunPhase::Stopped { error, .. } => error.as_deref(),
+        _ => None,
+    }
+    .unwrap_or("No error detail was reported.");
+    Ok(format!(
+        "Run {} failed ({agent}, category {category}, model {model}, effort {effort}). {reason}",
+        observation.run_id
+    ))
+}
+
+fn register_failed_turn(db: &Connection, observation: &RunObservation) -> Result<()> {
+    let target = db.query_row(
+        "SELECT i.id,i.source_seq FROM tasks t JOIN issues i ON i.id=t.issue_id
+         WHERE t.id=?1 AND i.parent_issue_id IS NULL AND i.state='open'
+           AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=i.id)
+           AND NOT EXISTS(SELECT 1 FROM tend_reviews v WHERE v.review_task_id=t.id)
+           AND NOT EXISTS(SELECT 1 FROM schedule_occurrences x WHERE x.task_id=t.id)
+           AND NOT EXISTS(SELECT 1 FROM attentions a WHERE a.issue_id=i.id
+                           AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL)
+           AND t.id=(SELECT latest.id FROM admitted_tasks latest WHERE latest.issue_id=i.id ORDER BY latest.rowid DESC LIMIT 1)",
+        [&observation.task_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    ).optional()?;
+    if let Some((issue, source)) = target
+        && !super::control::stop_on_current(db, &observation.task_id, "pending")?
+    {
+        let context = failure_details(db, observation)?;
+        let detail: String = context.chars().take(480).collect();
+        let question = format!(
+            "{detail}{} How would you like to continue?",
+            if detail.len() < context.len() {
+                "…"
+            } else {
+                ""
+            }
+        );
+        let id = format!("run-failed-{}", observation.run_id);
+        let operation = serde_json::json!({"operation_id":id, "run_id":observation.run_id,
+            "assignment_id":observation.assignment_id, "action":{"kind":"register_failed_run_attention"}});
+        db.execute(
+            "INSERT INTO runner_operations(id,runner_id,operation)
+            SELECT ?1,runner_id,?2 FROM runner_assignments WHERE id=?3 ON CONFLICT(id) DO NOTHING",
+            params![id, operation.to_string(), observation.assignment_id],
+        )?;
+        super::attention::register(
+            db,
+            &id,
+            &issue,
+            &observation.task_id,
+            source,
+            None,
+            &protocol::AttentionRequest {
+                reply_to: None,
+                question,
+                context,
+                options: vec![
+                    "Retry in a clean session".into(),
+                    "Switch Agent or model on the same Host".into(),
+                    "Park the Issue in backlog".into(),
+                ],
+                priority: None,
+                due_at: None,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn enqueue_failed_start(db: &Connection, observation: &RunObservation) -> Result<()> {

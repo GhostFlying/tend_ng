@@ -635,6 +635,9 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
     if run.assignment.uses_owner_input() && store.server_feature("issue_schedules")? {
         tools.push(protocol::schedule_tool(false));
     }
+    if run.assignment.can_delegate() && store.server_feature("issue_reassignment")? {
+        tools.push(tools::assign_child_tool());
+    }
     let native_default = run
         .assignment
         .work

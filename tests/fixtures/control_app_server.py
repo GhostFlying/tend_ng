@@ -14,6 +14,9 @@ turn = "fixture-second-turn" if secondary else "fixture-original-turn"
 
 def read(method):
     value = json.loads(sys.stdin.readline())
+    if value["method"] == "model/list":
+        respond(value, {"data": [], "nextCursor": None})
+        sys.exit(0)
     assert value["method"] == method, value
     return value
 

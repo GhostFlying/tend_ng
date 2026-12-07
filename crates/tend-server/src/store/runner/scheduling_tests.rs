@@ -54,6 +54,7 @@ fn runner(id: &str, limit: u32, available: u32) -> RunnerProfile {
         timer_waits: true,
         dynamic_categories: false,
         task_model_requirements: false,
+        task_workspace_continuation: false,
         recursive_issue_trees: false,
         terminal_usage: false,
         repo_guidance: false,

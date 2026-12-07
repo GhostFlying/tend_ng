@@ -140,6 +140,14 @@ impl Store {
             "Runner database belongs to a different Runner or Host"
         );
         tx.commit()?;
+        // A new Task can keep an existing legacy tasks/<id> workspace. The
+        // persisted view need not change for upgraded Runner databases.
+        database.execute_batch(
+            "CREATE TEMP VIEW local_workspace_claims AS
+            SELECT id,task_id,execution_state,retains_workspace,author_task,own_path,bound_path,
+                   replace(path,'workspaces/tasks/','tasks/') AS path,pending_review
+              FROM main.local_workspace_claims",
+        )?;
         Ok(Self(database, None))
     }
 
@@ -251,6 +259,7 @@ impl Store {
                 ("issue_rename", reply.issue_rename),
                 ("run_commentary", reply.run_commentary),
                 ("issue_schedules", reply.issue_schedules),
+                ("issue_reassignment", reply.issue_reassignment),
                 ("attention_withdrawal", reply.attention_withdrawal),
                 ("issue_feishu_group", reply.issue_feishu_group),
                 ("review_group_replies", reply.review_group_replies),

@@ -65,7 +65,10 @@ fn delegation(target: &str, isolated: bool) -> Value {
 }
 
 fn root() -> Result<(Store, RunnerProfile, TaskAssignment)> {
-    let mut store = fixture(Path::new(":memory:"))?;
+    root_in(fixture(Path::new(":memory:"))?)
+}
+
+fn root_in(mut store: Store) -> Result<(Store, RunnerProfile, TaskAssignment)> {
     let mut profile = runner("tree-runner", 8, 8);
     profile.recursive_issue_trees = true;
     announce(&mut store, profile.clone(), 2)?;
@@ -347,6 +350,85 @@ fn handoff_shared_wait_and_reclaim_use_the_full_tree() -> Result<()> {
     ));
     let jobs = reclaim::pending(&store.db, &successor.runner_id)?;
     assert_eq!(jobs[0].keys, [root.issue_id, "isolated".into()]);
+    Ok(())
+}
+
+#[test]
+fn task_local_handoff_keeps_the_workspace_until_the_wait_stops() -> Result<()> {
+    let store = fixture(Path::new(":memory:"))?;
+    // Keep both Runner heartbeats fresh independently of test wall time.
+    store.set_test_now(1_000)?;
+    let (mut store, predecessor, root) = root_in(store)?;
+    let successor = runner("local-successor", 8, 8);
+    announce(&mut store, successor.clone(), 2)?;
+    store.db.execute(
+        "UPDATE tasks SET status='awaiting_assignment',current_assignment=NULL,pinned_runner_id=?2,
+            requested_agent=json_object('reassignment','origin'),
+            handoff=json_object('phase','waiting_external','operations',json_array()) WHERE id=?1",
+        params![root.task_id, successor.runner_id],
+    )?;
+    // The handoff itself carries the wait across the unclaimed interval.
+    store.db.execute(
+        "UPDATE task_runs SET observation=json_set(observation,'$.phase',
+            json_object('state','stopped','outcome','completed')) WHERE task_id=?",
+        [&root.task_id],
+    )?;
+    for (id, runner) in [
+        ("shared-old", &predecessor.runner_id),
+        ("shared-local", &successor.runner_id),
+        ("isolated-old", &predecessor.runner_id),
+    ] {
+        child(&store, &root.issue_id, id, "implementation", runner)?;
+    }
+    store.db.execute(
+        "UPDATE tasks SET workspace_key='isolated-old' WHERE id='isolated-old'",
+        [],
+    )?;
+    for task in ["shared-old", "shared-local"] {
+        assign_task(&store.db, task)?;
+        assert!(placement(&store, task)?.is_none());
+    }
+    assign_task(&store.db, "isolated-old")?;
+    assert_eq!(
+        placement(&store, "isolated-old")?,
+        Some(predecessor.runner_id.clone())
+    );
+
+    assign_task(&store.db, &root.task_id)?;
+    assert_eq!(
+        placement(&store, &root.task_id)?,
+        Some(successor.runner_id.clone())
+    );
+    store.db.execute(
+        "UPDATE runner_assignments SET state='accepted'
+            WHERE id=(SELECT current_assignment FROM tasks WHERE id=?)",
+        [&root.task_id],
+    )?;
+    store.db.execute(
+        "UPDATE tasks SET status='waiting' WHERE id=?",
+        [&root.task_id],
+    )?;
+    assign_task(&store.db, "shared-local")?;
+    assert_eq!(
+        placement(&store, "shared-local")?,
+        Some(successor.runner_id.clone())
+    );
+    assign_task(&store.db, "shared-old")?;
+    assert!(placement(&store, "shared-old")?.is_none());
+
+    finish(&store, "shared-local")?;
+    finish(&store, &root.task_id)?;
+    assign_task(&store.db, "shared-old")?;
+    assert_eq!(
+        placement(&store, "shared-old")?,
+        Some(predecessor.runner_id)
+    );
+    assert!(
+        !store
+            .db
+            .prepare("SELECT 1 FROM handoff_roots")?
+            .exists([])?
+    );
     Ok(())
 }
 

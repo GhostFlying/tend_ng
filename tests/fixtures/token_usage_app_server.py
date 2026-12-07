@@ -12,6 +12,9 @@ from provider_pricing import GROUPS as PRICING_GROUPS, samples as pricing_sample
 
 def read(method):
     call = json.loads(sys.stdin.readline())
+    if call["method"] == "model/list":
+        respond(call, {"data": [], "nextCursor": None})
+        sys.exit(0)
     assert call["method"] == method, call
     return call
 

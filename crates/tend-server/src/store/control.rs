@@ -198,12 +198,19 @@ pub fn acknowledge(db: &Connection, runner: &str, ack: &ControlAck) -> Result<bo
     }
     match (&action, ack.state) {
         (ControlAction::Stop, ControlState::Stopped) => {
+            let successor = if let Some(id) = ack.id.strip_prefix("supersede-") {
+                db.query_row("SELECT next.id FROM tasks next JOIN parked_tasks p ON p.task_id=next.previous_task_id
+                    WHERE next.id=?1 AND next.previous_task_id=?2 AND p.control_id=?3
+                      AND next.requested_agent->>'reassignment'=?2", params![id,task,ack.id], |r| r.get::<_,String>(0)).optional()?
+            } else {
+                None
+            };
             let changed = db.execute(
                 "UPDATE tasks SET status = 'cancelled' WHERE id = ?1 AND current_assignment = ?2
                         AND status NOT IN ('completed', 'failed', 'cancelled')",
                 params![task, ack.assignment_id],
             )?;
-            if changed > 0 {
+            if changed > 0 && successor.is_none() {
                 report_unstarted_stop(db, &task, &ack.id)?;
             }
             super::external::clear_waits(db, &task)?;
@@ -212,6 +219,11 @@ pub fn acknowledge(db: &Connection, runner: &str, ack: &ControlAck) -> Result<bo
                    FROM tasks WHERE id = ?1", params![task, ack.assignment_id], |r| r.get::<_, bool>(0),
             )? {
                 super::external::route_stopped_required(db, &task)?;
+            }
+            if let Some(successor) = successor {
+                super::coordination::move_pending(db, &task, &successor)?;
+                // The stopped Task no longer holds the workspace. Its accepted
+                // assignment remains historical evidence for Runner drain.
             }
         }
         (

@@ -140,6 +140,9 @@ def run(args, root):
             assert sql(ledger, "SELECT observation->'phase'->>'outcome' FROM task_runs WHERE id=?",
                        snapshot["run_id"]) == [("failed",)]
             assert all(answer["run_id"] != snapshot["run_id"] for answer in native_answers())
+            failed_attention = "run-failed-" + snapshot["run_id"]
+            wait_for(lambda: sql(ledger, "SELECT question_seq FROM attentions WHERE id=?", failed_attention),
+                     lambda rows: bool(rows and rows[0][0]), timeout=30)
 
             parent = cli("issue", "create", "Async parent fixture", "fixture-async-child",
                          "--category", "implementation")["issue_id"]

@@ -46,6 +46,9 @@ def respond(call, result):
 respond(read(), {})
 assert read()["method"] == "initialized"
 start = read()
+if start["method"] == "model/list":
+    respond(start, {"data": [], "nextCursor": None})
+    sys.exit(0)
 reused = False
 if start["method"] == "thread/resume":
     thread = start["params"]["threadId"]

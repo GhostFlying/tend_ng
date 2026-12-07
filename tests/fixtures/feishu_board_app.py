@@ -126,6 +126,8 @@ for line in sys.stdin:
             result(request, {"codexHome": str(home)})
         case "initialized":
             pass
+        case "model/list":
+            result(request, {"data": [], "nextCursor": None})
         case "config/read":
             result(request, {"config": {"approval_policy": "never", "web_search": "disabled",
                                        "agents": {"enabled": False}, "mcp_servers": {}, "features": {

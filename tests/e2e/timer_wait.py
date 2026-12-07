@@ -31,8 +31,8 @@ def exercise(root, server_bin, cli_bin, runner_bin):
     (root / "deadline").write_text(deadline.isoformat())
     (root / "ttp-status").write_text("pending")
 
-    def serve():
-        return server(server_bin, root, env, listen=address)
+    def serve(**options):
+        return server(server_bin, root, env, listen=address, **options)
 
     @contextmanager
     def runner(name, url=None):
@@ -219,7 +219,16 @@ def exercise(root, server_bin, cli_bin, runner_bin):
         wait_for(lambda: cli("control", "read", "stop-timer"), lambda result: result["state"] == "stopped")
         assert timer_states() == [("fired",), ("fired",), ("withdrawn",), ("withdrawn",)]
         assert sql("next", "SELECT retains_workspace FROM received_assignments WHERE task_id=?", task) == [(0,)]
-    with serve(), runner("next"):
+    # The last restart must finish its Router and Runner startup before the
+    # fixture directory is removed. Both App Servers can still be opening it.
+    restart_log = root / "restart.log"
+    with (
+        serve(log_file=restart_log),
+        lose_first_response(address, drop_when=lambda _: False) as (proxy, posted),
+        runner("next", f"http://{proxy}"),
+    ):
+        wait_for(restart_log.read_text, lambda log: "Main Router configuration reloaded" in log)
+        wait_for(lambda: posted, lambda replies: any(status == 200 for _, status, _ in replies))
         assert len(cli("pr", "watches", issue)) == 4
         assert sql("server", "SELECT count(*) FROM task_runs WHERE task_id=?", task) == [(5,)]
         assert len(turns()) == 5

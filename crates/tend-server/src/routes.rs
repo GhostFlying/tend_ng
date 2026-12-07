@@ -65,6 +65,7 @@ pub enum Issue<'a> {
     Answer(&'a str),
     Replies,
     Admission { backlog: bool },
+    Assign { start: bool },
     Delivery(Delivery<'a>),
 }
 
@@ -210,6 +211,12 @@ impl<'a> User<'a> {
                     ["token-usage"] => (I::Usage, get),
                     ["attention-replies"] => (I::Replies, get),
                     ["attentions", att, "answer"] if valid_id(att) => (I::Answer(att), post),
+                    ["assign" | "start-with-assignment"] => (
+                        I::Assign {
+                            start: tail[0] != "assign",
+                        },
+                        post,
+                    ),
                     ["start" | "start-with-requirements" | "backlog"] => (
                         I::Admission {
                             backlog: tail[0] == "backlog",

@@ -134,7 +134,8 @@ pub(super) fn project_message_source(db: &Connection, message: &mut IssueMessage
              SELECT m.id, m.issue_id, m.author, m.created_at, m.kind,
                     f.provider_id, f.chat, f.author_id, f.is_owner,
                     c.id, c.chat_id, c.created_at,
-                    EXISTS(SELECT 1 FROM legacy_chat_handoffs h WHERE h.message_id = c.id),
+                    (EXISTS(SELECT 1 FROM legacy_chat_handoffs h WHERE h.message_id = c.id)
+                     OR EXISTS(SELECT 1 FROM feishu_todo_deliveries d WHERE d.message_id = c.id)),
                     c.text = ?2, c.operation_id IS NOT NULL
                FROM chain root JOIN issue_messages m ON m.id = root.id
                LEFT JOIN issue_group_inbox f ON f.local_id = m.id
@@ -200,6 +201,30 @@ pub(super) fn project_message_source(db: &Connection, message: &mut IssueMessage
         .optional()?
         .flatten();
     Ok(())
+}
+
+pub(super) fn pending_owner_instructions(db: &Connection, task: &str) -> Result<Vec<String>> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT p.id, {MESSAGE_COLUMNS} FROM issue_inputs p
+         JOIN tasks t ON t.id=p.task_id
+         JOIN issue_messages m ON m.id=p.payload->'message'->>'id' AND m.issue_id=t.issue_id
+         JOIN issues i ON i.id=m.issue_id
+         JOIN issue_short_numbers n ON n.issue_id=i.id
+         WHERE p.task_id=?1 AND p.run_id IS NULL AND NOT p.withheld
+           AND i.parent_issue_id IS NULL
+           AND p.payload->>'kind'='issue_message' AND m.kind IN ('user','relay')
+           AND NOT EXISTS(SELECT 1 FROM proposal_decisions d WHERE d.input_id=p.id)
+           AND NOT EXISTS(SELECT 1 FROM issue_attention_replies r WHERE r.input_id=p.id)"
+    ))?;
+    let mut owner = Vec::new();
+    for row in query.query_map([task], |row| Ok((row.get(0)?, read_message(row, 1)?)))? {
+        let (input, mut message) = row?;
+        project_message_source(db, &mut message)?;
+        if message.owner_instruction_source().is_some() {
+            owner.push(input);
+        }
+    }
+    Ok(owner)
 }
 
 // Only previously delivered messages for this Issue. Timeline descendants,
@@ -336,7 +361,12 @@ pub fn forward(
     Ok(())
 }
 
-fn enqueue(db: &Connection, target: &str, source_task: &str, message: &IssueMessage) -> Result<()> {
+pub(super) fn enqueue(
+    db: &Connection,
+    target: &str,
+    source_task: &str,
+    message: &IssueMessage,
+) -> Result<()> {
     coordination::enqueue(
         db,
         target,
@@ -981,6 +1011,52 @@ mod tests {
         assert_eq!(user.source.message_id.as_deref(), Some("direct"));
         assert_eq!(user.source.created_at, Some(102));
         assert!(OwnerMessageHistory::from_input(&source("altered")?).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_owner_instructions_require_verified_intake() -> Result<()> {
+        let store = Store::test_fixture(Path::new(":memory:"))?;
+        let db = &store.db;
+        db.execute_batch(
+            "INSERT INTO chat_messages(id,chat_id,text,operation_id) VALUES
+               ('chat','main','Continue','chat-op'),
+               ('handoff','main','Continue','handoff-op'),
+               ('todo','main','Continue','todo-op');
+             INSERT INTO legacy_chat_handoffs VALUES('handoff',0);
+             INSERT INTO feishu_todo_deliveries VALUES('owner','group','item',1,'todo','sync','todo','{}');
+             INSERT INTO issues(id,source_seq,title,objective)
+               SELECT 'issue',seq,'Fixture','Original' FROM chat_messages WHERE id='chat';
+             INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+               VALUES('task','issue','implementation','failed','[]','[]');
+             INSERT INTO issue_messages(id,issue_id,kind,author,text,source_message_id) VALUES
+               ('native','issue','user','user','Continue',NULL),
+               ('withheld','issue','user','user','Continue',NULL),
+               ('relay','issue','relay','Router','Continue','chat'),
+               ('legacy','issue','relay','Router','Continue','handoff'),
+               ('sync','issue','relay','Router','Continue','todo'),
+               ('feishu-owner','issue','user','飞书 · 你','Continue',NULL),
+               ('telegram-owner','issue','user','Telegram · 你','Continue',NULL),
+               ('feishu-participant','issue','user','飞书 · 你','Continue',NULL),
+               ('telegram-participant','issue','user','Telegram · 你','Continue',NULL);
+             INSERT INTO issue_group_bindings(id,issue_id,chat_id,state) VALUES('group','issue','oc_group','active');
+             INSERT INTO issue_group_inbox(chat,provider_id,binding,local_id,author_id,is_owner) VALUES
+               ('oc_group','om_owner','group','feishu-owner','ou_owner',1),
+               ('oc_group','om_participant','group','feishu-participant','ou_participant',0);
+             INSERT INTO main_channel_bindings(id,platform,enabled) VALUES('tg','telegram',1);
+             INSERT INTO telegram_issue_topics(issue_id,channel,chat_id,dedicated) VALUES('issue','tg',-1,1);
+             INSERT INTO telegram_issue_inbox(issue,provider_id,local_id,author_id,owner) VALUES
+               ('issue',1,'telegram-owner',1,1),('issue',2,'telegram-participant',2,0);
+             INSERT INTO issue_inputs(id,task_id,payload,withheld,wake_at)
+               SELECT id,'task',json_object('kind','issue_message','message',json_object('id',id)),
+                      id='withheld',9999999999999 FROM issue_messages;",
+        )?;
+        let mut pending = pending_owner_instructions(db, "task")?;
+        pending.sort();
+        assert_eq!(
+            pending,
+            ["feishu-owner", "native", "relay", "telegram-owner"]
+        );
         Ok(())
     }
 }

@@ -78,3 +78,42 @@ pub struct IssueAdmission {
     // Optional only for the original first-start API.
     pub operation_id: Option<String>,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IssueAssignmentChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(flatten)]
+    pub requirements: crate::ModelRequirements,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_now: Option<bool>,
+}
+
+impl IssueAssignmentChange {
+    pub fn valid(&self) -> bool {
+        self.agent_id.as_deref().is_none_or(crate::valid_id)
+            && self
+                .category
+                .as_deref()
+                .is_none_or(crate::valid_category_id)
+            && self.requirements.valid()
+            && (self.agent_id.is_some()
+                || self.category.is_some()
+                || self.requirements.requested()
+                || self
+                    .prompt
+                    .as_ref()
+                    .is_some_and(|text| !text.trim().is_empty()))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AssignIssue {
+    pub operation_id: String,
+    #[serde(flatten)]
+    pub change: IssueAssignmentChange,
+}

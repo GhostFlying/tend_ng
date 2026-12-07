@@ -153,7 +153,8 @@ fn idle(db: &Connection, workspace: &Workspace) -> Result<std::result::Result<Id
             SELECT 1 FROM retention_bindings b JOIN tasks t ON t.issue_id=b.issue_id
             JOIN issues i ON i.id=t.issue_id WHERE b.workspace_id=?1 AND t.current_assignment IS NULL
               AND t.status NOT IN ('completed','failed','cancelled')
-              AND coalesce('workspaces/'||coalesce(t.workspace_key, CASE WHEN i.parent_issue_id IS NOT NULL THEN i.root_issue_id END),'tasks/'||t.id)=?2)
+              AND coalesce(CASE WHEN t.workspace_key GLOB 'tasks/*' THEN t.workspace_key END,
+                  'workspaces/'||coalesce(t.workspace_key, CASE WHEN i.parent_issue_id IS NOT NULL THEN i.root_issue_id END),'tasks/'||t.id)=?2)
          OR EXISTS(
             SELECT 1 FROM retention_bindings b JOIN issues i ON i.id=b.issue_id
             JOIN workspace_reclaims w ON w.issue_id=i.root_issue_id

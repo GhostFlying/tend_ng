@@ -11,6 +11,8 @@ Tend 托管的每个新会话都向 Codex App Server 请求持久化的原生 th
 
 ## 同机换代续接
 
+只有成功完成的原生回合能提供 `thread/resume` 绑定。最新 Run 失败或取消时，该 thread 的早期完成记录也不再作为候选。停妥、原生 rollout 和实际诊断仍按原 Run 保存及查阅；下一次执行在原工作区用 Issue 事实创建干净 thread。没有已确认失败证据的通信未知仍沿原恢复策略处理。
+
 交接 binding 是可选执行证据，不是目录选择或新派发授权。前驱在已证明原 turn 终止、App Server 退出并完成同步后移交。后继分别核对 workspace 与服务 home 的规范路径、device/inode、具名 Agent 及执行上下文兼容键，并在 native 历史核对原停妥 turn，再用新 Run ID 开始新 turn。绝对路径相同、thread ID 相同或已收到了 terminal 通知都不足以证明可安全写入。未开始执行的中间代只能转交 Server 已验证的原 binding。
 
 缺少证据的旧合同正常走原业务接续。已证实的配置不兼容或原 thread 不存在允许回退，并记录原因。启动、传输、resume 应答或 native 状态暂时未知时不放弃原业务 thread。已验证 idle 但无法读取前沿时，保留原 Run 重试且允许 Stop 停妥尚未提交的后继 Run。仅在已允许 fallback 后，若只发出 thread/start 而不知是否分配了空 thread，确认原分配进程退出且从未提交 turn 后可用同一准备 Run 再分配。若新 turn 有可能已提交，按该 Run client ID 或已确认 turn ID 查证，不重发 turn/start，不把原 turn 或已落盘工具操作当作新执行。无法证明时保留原 Run 与独占权供继续查证。跨代的显式复审沿已有新轮次契约，从原审阅历史和新候选开工。

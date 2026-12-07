@@ -31,7 +31,8 @@
 - 用户直接委托的顶层独立调查默认在原讨论发表完整结论、依据链接和未证实的边界，以已保存消息的原 ID 登记正式结论并等用户评阅。普通追问在原讨论作答；有新证据推翻结论时引用旧消息更正，按需修订独立材料。Router 将等待写进持久目标，Owner 交付后登记关联该版报告的普通 Attention，停妥归还 slot。明确要求交付即关或无需等待时照办。子调查由父 Owner 验收。
 - Issue Owner 在确认本 Issue 不再需要某个普通决定时，可以撤回原未答 Attention。普通留言不自动作答或撤回。Owner 结合原话、可信作者、刚问的问题和当前分工理解未引用的回复；部署者已明确下一步时，说明对象和动作，用原 Attention ID 和 Issue 留言 ID 撤回对应问题并在授权内推进。其他群成员不能代替部署者决定。撤回不替代批准或改变授权。 [Owner 工具](docs/agent-tools.md#调用接口)
 - Server 和 Runner 各自运行和持久化。已领取任务可以离线推进，按原 Task、Run 和操作身份全量对账或增量同步。工具写操作先在执行实例持久受理。业务状态、操作结果与待投递记录在所属实例的同一短事务提交，响应丢失时沿原身份查证。 [同步 API](docs/server-runner.md#一期同步-api) · [写入与故障边界](docs/storage.md#写入与故障边界)
-- 部署可热更新 Runner 的分类、能力目录与具名 Agent。派发方从决策输入选择登记能力，技术和验收要求保留在目标中。新 Task 按当前登记配置精确匹配显式模型和本次 effort，并沿用已有选择策略；已绑定的 Task 在排队、重试、复审和同 Host 接替时保留原具名 Agent、CLI、模型及 effort。 [部署分类目录](docs/agent-selection.md#部署分类目录)
+- 部署可热更新 Runner 的分类、能力目录与具名 Agent。派发方从决策输入选择登记能力，技术和验收要求保留在目标中。新 Task 按当前登记配置精确匹配显式模型和本次 effort；已绑定的 Task 在排队、复审和同 Host 接替时保留原绑定。已停妥的 Issue 可显式同 Host 改派，在原工作区新建后继 Task，更换 Agent、分类、模型或 effort。 [同 Host 改派](docs/agent-selection.md#同-host-改派)
+- 只有成功完成的最新 Run 能提供原生续接候选。失败或取消的回合保留原件和停妥证据，下次从原 Issue 事实续作。已开始回合的顶层 Task 失败后，如无既有待答问题，沿原来源提出阻塞 Attention；工作子项故障立即带诊断回给父 Owner，审阅保持原裁决路径。 [执行失败后的接手](docs/task-lifecycle.md#执行失败后的接手)
 - 按实际停妥证据归还 slot。原 Task 在 `waitfor` 期间继续独占 workspace。绑定审阅只在作者 Run 实际停妥后复用原目录，审阅 Run 停妥后作者才续跑。每一层的 `waitfor` 命中后，经负责原 Task 接续的 Runner 直接送给登记等待的 Agent。同 Host 接替时，前驱负责旧 Run 停妥，后继取得接续权后可在原 workspace 启动下一次 Run。同 Host 保留原件和原 Codex home，可凭停妥、已同步且相容的执行绑定续用原 native thread，新 Run 开启新 turn。未知状态按原身份查证。前驱私有数据的清理以 Server 最终同步确认、实际退出和已验证的共享原件与历史读取绑定为前提。 [等待与续跑](docs/task-lifecycle.md#命中事件与续跑) · [同机 Run 交接](docs/server-runner.md#同机接替时的-run-交接)
 - Runner 常规升级默认使用 main-build 的 `bin/tend-runner-upgrade` 同机接替。两代共用 Server 持久记录的前驱原 slot 预算，前驱自然停妥并实际退出后再退役。用同一 Runner ID 和库重启只用于本机恢复。 [常规升级](README.md#runner-常规升级默认同机新旧代交接)
 

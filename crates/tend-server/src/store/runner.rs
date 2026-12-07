@@ -176,6 +176,81 @@ fn available_runners(db: &Connection, include_full: bool) -> Result<Vec<Availabl
     .collect()
 }
 
+// The reassignment marker carries locality through follow-ups, schedules and
+// new child dispatches. Resolve those pins through their own replacement chain
+// without moving the remaining tree off its original handoff root.
+const TASK_RUNNER: &str = "CASE WHEN t.requested_agent->>'reassignment' IS NOT NULL THEN
+    (WITH RECURSIVE route(id, depth) AS (
+        SELECT t.pinned_runner_id, 0 UNION ALL
+        SELECT r.successor, route.depth+1 FROM runner_replacements r JOIN route ON r.predecessor=route.id
+      ) SELECT id FROM route ORDER BY depth DESC LIMIT 1)
+    ELSE coalesce(h.runner_id,t.pinned_runner_id) END";
+
+pub(super) struct ReassignScope<'a> {
+    pub host: Option<&'a str>,
+    pub runner: Option<&'a str>,
+    pub workspace_root: Option<&'a str>,
+    pub depth: u32,
+    pub task_workspace: bool,
+}
+
+pub(super) fn reassignment_candidate(
+    db: &Connection,
+    category: &str,
+    work: &protocol::DispatchIssue,
+    named: Option<&str>,
+    scope: ReassignScope<'_>,
+) -> Result<(RunnerProfile, protocol::AgentProfile)> {
+    protocol::check_capabilities(&categories::capabilities(db)?, &work.required_capabilities)?;
+    let catalogue = categories::read(db)?;
+    let top_level = scope.depth == 0;
+    let entry = protocol::check_agent_category(&catalogue, category, Some(top_level))
+        .map_err(categories::Unavailable)?;
+    let required = Requirements {
+        category: entry,
+        catalogue: &catalogue,
+        repos: &work.repo_ids,
+        capabilities: &work.required_capabilities,
+        placement: &work.requirements,
+        named,
+        top_level,
+        guidance: super::repo_guidance::required_for_new(
+            db,
+            &work.repo_ids,
+            protocol::can_mount_registered_repo(entry.role, top_level),
+        )?,
+    };
+    let mut runners = available_runners(db, false)?;
+    runners.sort_by_key(|r| Some(r.profile.runner_id.as_str()) != scope.runner);
+    for r in runners {
+        if scope.host.is_some_and(|host| host != r.profile.host_id)
+            || (scope.depth > 1 && !r.profile.recursive_issue_trees)
+            || (scope.task_workspace && !r.profile.task_workspace_continuation)
+            || (scope.host.is_some()
+                && Some(r.profile.runner_id.as_str()) != scope.runner
+                && (scope.workspace_root.is_none()
+                    || scope.workspace_root != r.profile.workspace_root.as_deref()))
+        {
+            continue;
+        }
+        if let Some(agent) = required.matches(&r.profile, r.protocol).first() {
+            let agent = (*agent).clone();
+            return Ok((r.profile, agent));
+        }
+    }
+    let mut error = work.requirements.selection_error(category);
+    if let Some(host) = scope.host {
+        error.error.push_str(&format!(
+            ". No available matching Runner on bound Host {host} can use this workspace"
+        ));
+    } else {
+        error
+            .error
+            .push_str(". No matching Runner is currently available");
+    }
+    Err(error.into())
+}
+
 #[derive(Clone, Copy)]
 struct RunnerLoad {
     occupied: u64,
@@ -216,7 +291,7 @@ pub(super) fn validate_task_requirements(db: &Connection, task: &str) -> Result<
         read_dispatch,
     )?;
     let (runner, named): (Option<String>, Option<String>) = db.query_row(
-        "SELECT coalesce(h.runner_id,t.pinned_runner_id), t.pinned_agent_id FROM tasks t JOIN issues i ON i.id=t.issue_id LEFT JOIN handoff_roots h ON h.root_id=i.root_issue_id WHERE t.id=?1",
+        &format!("SELECT {TASK_RUNNER}, t.pinned_agent_id FROM tasks t JOIN issues i ON i.id=t.issue_id LEFT JOIN handoff_roots h ON h.root_id=i.root_issue_id WHERE t.id=?1"),
         [task], |r| Ok((r.get(0)?,r.get(1)?)))?;
     check_new_work(
         db,
@@ -246,7 +321,7 @@ pub(super) fn freeze_task_agents(db: &Connection, task: &str) -> Result<()> {
         return Ok(());
     };
     let (pinned_runner, named): (Option<String>, Option<String>) = db.query_row(
-        "SELECT coalesce(h.runner_id,t.pinned_runner_id), t.pinned_agent_id FROM tasks t JOIN issues i ON i.id=t.issue_id LEFT JOIN handoff_roots h ON h.root_id=i.root_issue_id WHERE t.id=?1",
+        &format!("SELECT {TASK_RUNNER}, t.pinned_agent_id FROM tasks t JOIN issues i ON i.id=t.issue_id LEFT JOIN handoff_roots h ON h.root_id=i.root_issue_id WHERE t.id=?1"),
         [task],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -339,7 +414,7 @@ fn task_agent(
     let bound: Option<String> = db.query_row(
         "SELECT json_extract(a.contract, '$.placement.agent') FROM tasks t
          JOIN runner_assignments a ON a.task_id = t.id OR
-             (a.task_id = t.previous_task_id AND NOT EXISTS (
+             (a.task_id = t.previous_task_id AND t.requested_agent->>'reassignment' IS NOT t.previous_task_id AND NOT EXISTS (
                  SELECT 1 FROM parked_tasks p WHERE p.task_id = t.previous_task_id))
          WHERE t.id = ?1 AND a.state = 'accepted' AND json_extract(a.contract, '$.placement.host_id') = ?2
          ORDER BY (a.task_id = t.id) DESC, a.rowid DESC LIMIT 1",
@@ -417,6 +492,8 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
     }
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks t JOIN issue_parks p ON p.issue_id = t.issue_id WHERE t.id = ?1)
+         OR EXISTS(SELECT 1 FROM tasks t JOIN task_controls c ON c.task_id=t.previous_task_id
+             WHERE t.id=?1 AND c.state='pending' AND c.action->>'kind'='stop')
          OR EXISTS(SELECT 1 FROM tasks t JOIN issues i ON i.id = t.issue_id
              JOIN workspace_reclaims w ON w.issue_id = i.root_issue_id AND w.receipt IS NULL
              WHERE t.id = ?1)",
@@ -430,11 +507,11 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
         return Ok(());
     };
     let (pinned, named, previous, workspace_key, continuation, root_issue_id, depth) = db.query_row(
-        "SELECT coalesce(h.runner_id, t.pinned_runner_id), t.pinned_agent_id, t.previous_task_id, t.workspace_key, t.handoff,
+        &format!("SELECT {TASK_RUNNER}, t.pinned_agent_id, t.previous_task_id, t.workspace_key, t.handoff,
                 CASE WHEN i.parent_issue_id IS NOT NULL THEN i.root_issue_id END, i.depth
          FROM tasks t JOIN issues i ON i.id = t.issue_id
          LEFT JOIN handoff_roots h ON h.root_id = i.root_issue_id
-         WHERE t.id = ?1",
+         WHERE t.id = ?1"),
         [&dispatch.task_id],
         |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?,
                   row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?,
@@ -462,6 +539,10 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
         let profile = &available.profile;
         if !profile.supports_category(category, top_level)
             || depth > 1 && review.is_none() && !profile.recursive_issue_trees
+            || workspace_key
+                .as_ref()
+                .is_some_and(|key| key.starts_with("tasks/"))
+                && !profile.task_workspace_continuation
         {
             continue;
         }
@@ -492,21 +573,28 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
                 continue;
             }
         }
+        // A task-local handoff can carry the wait's workspace hold without
+        // changing the tree binding. Once claimed on this Runner, its local
+        // scheduler enforces that hold.
         if db.query_row(
             "SELECT EXISTS(
                SELECT 1 FROM tasks candidate JOIN issues c ON c.id = candidate.issue_id
-               JOIN handoff_roots h ON h.root_id = c.root_issue_id
                JOIN issues i ON i.root_issue_id = c.root_issue_id
                JOIN tasks holder ON holder.issue_id = i.id AND holder.id != candidate.id
                LEFT JOIN runner_assignments a ON a.id = holder.current_assignment
                WHERE candidate.id = ?1
-                 AND coalesce(holder.workspace_key, CASE WHEN i.parent_issue_id IS NOT NULL THEN i.root_issue_id END) = coalesce(candidate.workspace_key, CASE WHEN c.parent_issue_id IS NOT NULL THEN c.root_issue_id END)
+                 AND coalesce(holder.workspace_key, CASE WHEN i.parent_issue_id IS NOT NULL THEN i.root_issue_id END,'tasks/'||holder.id)
+                    = coalesce(candidate.workspace_key, CASE WHEN c.parent_issue_id IS NOT NULL THEN c.root_issue_id END,'tasks/'||candidate.id)
                  AND holder.status NOT IN ('completed','failed','cancelled')
                  AND (a.runner_id IS NULL OR a.runner_id != ?2 OR a.state != 'accepted')
-                 AND ((SELECT json_extract(r.observation, '$.phase.waiting_for_external')
-                      FROM task_runs r WHERE r.task_id = holder.id ORDER BY r.rowid DESC LIMIT 1) = 1
-                     OR EXISTS(SELECT 1 FROM tend_reviews v LEFT JOIN issue_inputs p ON p.id = v.result_input_id
-                               WHERE v.author_task_id = holder.id AND p.run_id IS NULL))
+                 AND (((candidate.requested_agent->>'reassignment' IS NOT NULL OR holder.requested_agent->>'reassignment' IS NOT NULL)
+                       AND a.runner_id != ?2 AND a.state IN ('reserved','issued','accepted'))
+                    OR ((holder.handoff IS NOT NULL OR EXISTS(SELECT 1 FROM handoff_roots h WHERE h.root_id=c.root_issue_id))
+                       AND ((a.state IS NOT 'accepted' AND holder.handoff->>'phase' = 'waiting_external')
+                         OR (SELECT json_extract(r.observation, '$.phase.waiting_for_external')
+                             FROM task_runs r WHERE r.task_id = holder.id ORDER BY r.rowid DESC LIMIT 1) = 1
+                         OR EXISTS(SELECT 1 FROM tend_reviews v LEFT JOIN issue_inputs p ON p.id = v.result_input_id
+                                   WHERE v.author_task_id = holder.id AND p.run_id IS NULL))))
             )",
             params![dispatch.task_id, profile.runner_id], |row| row.get::<_, bool>(0),
         )? { continue; }
@@ -514,6 +602,7 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
             .as_ref()
             .and_then(|review| review.author_workspace.clone())
             .unwrap_or_else(|| match workspace_key.as_ref().or(root_issue_id.as_ref()) {
+                Some(key) if key.starts_with("tasks/") => key.clone(),
                 Some(key) => format!("workspaces/{key}"),
                 None => format!("tasks/{}", dispatch.task_id),
             });
@@ -847,10 +936,10 @@ impl Store {
         }
         let pending = {
             let mut statement = self.db.prepare(
-                "SELECT t.rowid, t.id, coalesce(h.runner_id, t.pinned_runner_id), t.pinned_agent_id
+                &format!("SELECT t.rowid, t.id, {TASK_RUNNER}, t.pinned_agent_id
                  FROM tasks t JOIN issues i ON i.id = t.issue_id LEFT JOIN handoff_roots h ON h.root_id = i.root_issue_id
                  WHERE t.status = 'awaiting_assignment' AND t.rowid > ?1
-                 ORDER BY t.rowid LIMIT ?2",
+                 ORDER BY t.rowid LIMIT ?2"),
             )?;
             statement
                 .query_map(params![*after, PAGE_SIZE], |row| {
@@ -1014,6 +1103,7 @@ impl Store {
                 run_commentary: true,
                 confirmed_commentary: Vec::new(),
                 issue_schedules: true,
+                issue_reassignment: true,
                 execution_slot_limit: super::handoff::execution_slot_limit(&snapshot, profile)?,
                 drain_acknowledged: None,
                 proposal_approval: true,
@@ -1395,6 +1485,7 @@ impl Store {
             run_commentary: true,
             confirmed_commentary,
             issue_schedules: true,
+            issue_reassignment: true,
             execution_slot_limit,
             drain_acknowledged,
             proposal_approval: true,
@@ -1572,6 +1663,7 @@ mod tests {
                 timer_waits: false,
                 dynamic_categories: false,
                 task_model_requirements: false,
+                task_workspace_continuation: false,
                 recursive_issue_trees: false,
                 terminal_usage: false,
                 repo_guidance: false,

@@ -28,15 +28,16 @@ def boundary_title(index):
 
 
 def receive(method=None):
-    line = sys.stdin.readline()
-    if not line:
-        sys.exit(0)
-    request = json.loads(line)
-    if request.get("method") == "config/read":
-        reply(request, {"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
-        return receive(method)
-    assert method is None or request["method"] == method, request
-    return request
+    for line in sys.stdin:
+        request = json.loads(line)
+        if request.get("method") == "config/read":
+            reply(request, {"config": {"model": "fixture-model", "model_provider": "fixture", "model_reasoning_effort": "low"}})
+        elif request.get("method") == "model/list":
+            reply(request, {"data": [], "nextCursor": None})
+        else:
+            assert method is None or request["method"] == method, request
+            return request
+    sys.exit(0)
 
 
 def send(**message):
