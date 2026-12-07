@@ -85,7 +85,7 @@ pub fn catalogue(
     });
     let submit = json!({
             "type": "function", "name": SUBMIT,
-            "description": "Save an immutable delivery copy of a regular file in this workspace. Returns an operation_id that is also the file ID.",
+            "description": "Save an immutable copy of a regular workspace file. Use only for user-requested deliverables, required review or proposal originals, or concrete verification evidence such as screenshots, logs proving a check, or blocking QR images. Keep internal working plans, scratch notes, and routine execution logs local unless requested for delivery. Returns an operation_id that is also the file ID.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string" } },
@@ -321,12 +321,12 @@ pub fn catalogue(
         let report = json!({
             "type": "function",
             "name": REPORT,
-            "description": "Return a result to the parent Issue, or to the original discussion for a top-level Issue. Reference immutable delivery file IDs submitted by this Issue or received in child inputs.",
+            "description": "Send a formal result to the parent Issue or, for a top-level Issue, the original discussion. Report against the Issue's overall objective and current title even on a follow-up. Use the turn's native final_reply for conversational follow-ups, explanations, or isolated sub-steps unless the turn owes a formal handoff, a user-requested file, or a revised proposal or stage deliverable.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "summary": { "type": "string" },
-                    "artifact_ids": { "type": "array", "items": { "type": "string" } }
+                    "summary": { "type": "string", "description": "State what was delivered, where the main goal stands, and any remaining open tracks or unverified gates." },
+                    "artifact_ids": { "type": "array", "items": { "type": "string" }, "description": "Immutable file IDs submitted by this Issue or received in child inputs. Include only user-requested deliverables, required review or proposal originals, or originals needed as concrete verification evidence." }
                 },
                 "required": ["summary"],
                 "additionalProperties": false
@@ -1203,6 +1203,79 @@ mod tests {
                         .iter()
                         .all(|t| !t["description"].as_str().unwrap().contains(rule.trim()))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn owner_catalogue_distinguishes_formal_reports_from_turn_replies() {
+        for (category, role, parent) in [
+            ("implementation", AgentRole::Work, None),
+            ("implementation", AgentRole::Work, Some("parent")),
+            ("issue-router", AgentRole::Coordinator, None),
+        ] {
+            let (instructions, tools) = instructions_and_tools(category, role, parent);
+            for rule in [
+                "native final_reply in the Issue or bound group",
+                "Do not replace the latest formal report with a sub-step recap",
+                "open tracks or unverified gates",
+                "Use tend_rename_issue",
+                "when the user confirms a change to the overall objective",
+            ] {
+                assert!(instructions.contains(rule), "{role:?} omitted {rule}");
+            }
+
+            let report = tools.iter().find(|tool| tool["name"] == REPORT).unwrap();
+            let description = report["description"].as_str().unwrap();
+            assert!(description.contains("formal result"));
+            assert!(description.contains("native final_reply"));
+            for rule in [
+                "overall objective and current title even on a follow-up",
+                "conversational follow-ups, explanations, or isolated sub-steps",
+                "unless the turn owes a formal handoff",
+                "a user-requested file",
+                "a revised proposal or stage deliverable",
+            ] {
+                assert!(instructions.contains(rule), "{role:?} omitted {rule}");
+                assert!(description.contains(rule), "{role:?} report omitted {rule}");
+            }
+            let properties = &report["inputSchema"]["properties"];
+            let summary = properties["summary"]["description"].as_str().unwrap();
+            assert!(summary.contains("what was delivered, where the main goal stands"));
+            assert!(summary.contains("open tracks or unverified gates"));
+            let artifacts = properties["artifact_ids"]["description"].as_str().unwrap();
+            for rule in [
+                "only user-requested deliverables",
+                "required review or proposal originals",
+                "originals needed as concrete verification evidence",
+            ] {
+                assert!(
+                    artifacts.contains(rule),
+                    "{role:?} artifact_ids omitted {rule}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn owner_catalogue_keeps_internal_work_out_of_delivery_artifacts() {
+        for (category, role) in [
+            ("implementation", AgentRole::Work),
+            ("issue-router", AgentRole::Coordinator),
+        ] {
+            let (instructions, tools) = instructions_and_tools(category, role, None);
+            let submit = tools.iter().find(|tool| tool["name"] == SUBMIT).unwrap();
+            let description = submit["description"].as_str().unwrap();
+            for rule in [
+                "only for user-requested deliverables",
+                "required review or proposal originals",
+                "concrete verification evidence",
+                "blocking QR images",
+                "internal working plans, scratch notes, and routine execution logs",
+                "unless requested for delivery",
+            ] {
+                assert!(instructions.contains(rule), "{role:?} omitted {rule}");
+                assert!(description.contains(rule), "{role:?} submit omitted {rule}");
             }
         }
     }
