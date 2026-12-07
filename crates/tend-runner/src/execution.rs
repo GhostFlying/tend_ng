@@ -1371,38 +1371,14 @@ impl TurnHandler for Handler<'_> {
                 .read_issue(&self.run.assignment.placement, call.arguments));
         }
         if call.tool == "tend_read_group_source" && call.namespace.is_none() {
-            let placement = &self.run.assignment.placement;
-            let source = call.arguments["source"].as_str().unwrap_or_default();
-            let before = call
-                .arguments
-                .get("before")
-                .map_or(Some(i64::MAX), Value::as_i64);
-            let offset = call.arguments.get("offset").map_or(Some(0), Value::as_u64);
-            let page = if self.run.assignment.uses_owner_input()
-                && matches!(source, "discussion" | "history")
-                && let Some(before) = before.filter(|n| *n > 0)
-                && let Some(offset) = offset
-            {
-                let query: Vec<_> = ["chat_id", "thread_id", "page_token"]
-                    .into_iter()
-                    .filter_map(|key| call.arguments[key].as_str().map(|value| (key, value)))
-                    .collect();
-                self.server.read_owner_input_query::<Value>(
-                    &format!(
-                        "/api/v1/runners/{}/group-source/{}/{source}/{before}/{offset}",
-                        placement.runner_id, placement.assignment_id
-                    ),
-                    &query,
-                    Duration::from_secs(20),
-                )
+            return Ok(if self.run.assignment.uses_owner_input() {
+                self.server
+                    .read_group_source(&self.run.assignment.placement, call.arguments)
             } else {
-                None
-            };
-            return Ok(ToolOutput {
-                success: page.is_some(),
-                body: page.unwrap_or_else(
-                    || json!({"error":"Feishu group source unavailable. If this Run has just started or Server sync is reconnecting, retry after the assignment is acknowledged."}),
-                ),
+                ToolOutput {
+                    success: false,
+                    body: json!({"code":"invalid_request","error":"Feishu reads require an Owner assignment."}),
+                }
             });
         }
         if call.tool == "tend_agent_candidates"

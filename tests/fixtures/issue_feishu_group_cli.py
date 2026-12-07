@@ -14,10 +14,10 @@ from feishu_event_stream import consume
 root = Path(__file__).resolve().parent
 args = sys.argv[1:]
 profile = args[-1]
-assert args[-2] == "--profile" and profile in {"fixture-user", "fixture-groups"} and not os.environ.get("TEND_TOKEN")
-app = "cli_newgroup" if profile == "fixture-groups" else "cli_group"
+assert args[-2] == "--profile" and profile in {"fixture-user", "fixture-groups", "fixture-source"} and not os.environ.get("TEND_TOKEN")
+app = {"fixture-groups": "cli_newgroup", "fixture-source": "cli_source"}.get(profile, "cli_group")
 args = args[:-2]
-owner = "ou_newowner" if profile == "fixture-groups" else "ou_owner"
+owner = {"fixture-groups": "ou_newowner", "fixture-source": "ou_source"}.get(profile, "ou_owner")
 chats = {"oc_group", "oc_group2", "oc_group3"}
 
 if args[:2] == ["event", "consume"]:
@@ -40,7 +40,8 @@ def arg(flag):
 
 
 if args == ["whoami"]:
-    emit({"brand": "feishu", "identity": "user", "available": True, "onBehalfOf": {"openId": owner}})
+    available = not (root / "source-user-expired").exists()
+    emit({"brand": "feishu", "identity": "user", "available": available, "onBehalfOf": {"openId": owner}})
 if args == ["whoami", "--as", "bot"]:
     quick = root / "quick-card-sent"
     if quick.exists() and time.time() - quick.stat().st_mtime < 0.6:
@@ -90,6 +91,107 @@ def dm_raw(row):
     return item
 
 
+def explicit_source_read():
+    """Independent provider pages used only by the Owner read fixture."""
+    if not (root / "open-feishu-reads").exists():
+        return
+    messages = "/open-apis/im/v1/messages"
+    ids = params.get("message_ids", [])
+    container = params.get("container_id")
+    relevant = (
+        (path == messages and container in {"oc_source", "oc_bot_visible", "oc_source_token",
+                                           "oc_source_denied", "oc_source_failure", "oc_scope_missing",
+                                           "omt_not_in_group", "omt_sparse", "omt_empty"})
+        or (path == messages and container == "omt_denied" and identity == "user")
+        or (identity == "bot" and path == messages + "/om_source_deleted")
+        or (path == messages + "/mget" and ids and "card_msg_content_type" not in params)
+        or (path == messages + "/search" and isinstance(params.get("page_size"), int))
+    )
+    if not relevant:
+        return
+    with (root / "explicit-source-calls.jsonl").open("a") as log:
+        log.write(json.dumps([profile, identity, method, path, params, body]) + "\n")
+
+    def reject(code):
+        # Live lark-cli writes structured failures to stderr and exits nonzero.
+        print(json.dumps({"ok": False, "identity": identity,
+                          "error": {"code": code, "message": "fixture-provider-secret"}}), file=sys.stderr)
+        sys.exit(1)
+
+    if identity == "bot":
+        if path == messages + "/om_source_deleted":
+            reject(230110)
+        if container != "oc_bot_visible":
+            reject(230002)
+    else:
+        assert profile == "fixture-source"
+        if container == "oc_source_token":
+            reject(99991677)
+        if container == "oc_source_denied":
+            reject(99991679)
+        if container == "oc_scope_missing":
+            reject(230027)
+        if container == "oc_source_failure":
+            reject(230999)
+
+    if path.endswith("/mget"):
+        assert 1 <= len(ids) <= 20 and params["with_sender_name"]
+        items = [source_raw(row) for mid in reversed(ids)
+                 if (row := db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone())]
+    elif path.endswith("/search"):
+        assert identity == "user"
+        filters = body["filter"]
+        ts = filters.get("time_range", {})
+        start, end = [int(datetime.fromisoformat(ts[k]).timestamp()) * 1000 if k in ts else default
+                      for k, default in [("start_time", 0), ("end_time", 2**63 - 1)]]
+        rows = db.execute("SELECT * FROM messages WHERE created>=? AND created<? ORDER BY created DESC",
+                          (start, end))
+        items = [{"meta_data": {"message_id": row["id"], "chat_id": row["chat"]}}
+                 for row in rows if body["query"] in row["text"]
+                 and ("chat_ids" not in filters or row["chat"] in filters["chat_ids"])]
+    elif container == "omt_denied":
+        assert params["container_id_type"] == "thread" and params["with_sender_name"]
+        items = [{"message_id": "om_bound_fallback", "chat_id": "oc_group", "thread_id": container,
+                  "msg_type": "text", "body": {"content": '{"text":"Visible to the user only."}'}}]
+    elif container in {"omt_sparse", "omt_empty"}:
+        assert params["container_id_type"] == "thread" and params["with_sender_name"]
+        items = [] if container == "omt_empty" else [
+            {"message_id": "om_sparse_chat", "chat_id": "oc_source"},
+            {"message_id": "om_sparse_missing"},
+            {"message_id": "om_sparse_null", "chat_id": None},
+        ]
+    else:
+        if identity == "user":
+            assert params["with_sender_name"]
+        thread = params["container_id_type"] == "thread"
+        assert thread == (container == "omt_not_in_group")
+        rows = db.execute("SELECT * FROM messages WHERE chat=? AND created>=? AND created<? ORDER BY created DESC",
+                          ("oc_source" if thread else container, int(params.get("start_time", 0)) * 1000,
+                           int(params["end_time"]) * 1000 if "end_time" in params else 2**63 - 1))
+        items = [source_raw(row) for row in rows]
+        if thread:
+            items = [item for item in items if item.get("thread_id") == container]
+        if params["sort_type"] == "ByCreateTimeAsc":
+            items.reverse()
+    size = int(params.get("page_size", 50))
+    offset = int(params.get("page_token", "fixture-0").removeprefix("fixture-"))
+    more = offset + size < len(items)
+    emit({"ok": True, "identity": identity,
+          "data": {"has_more": more, "items": items[offset:offset + size],
+                   "page_token": f"fixture-{offset + size}" if more else None}})
+
+
+def source_raw(row):
+    item = dm_raw(row)
+    item["sender"]["sender_name"] = row["name"]
+    if row["parent"]:
+        item["root_id"] = row["parent"]
+    if row["id"] == "om_source_root":
+        item["msg_type"] = "interactive"
+        item["body"]["content"] = '{"title":"Deployment card","elements":[]}'
+    return item
+
+
 def render_post(content):
     post = content["zh_cn"]
     assert isinstance(post["title"], str)
@@ -122,6 +224,7 @@ def history_rows(params):
                       (container, int(params["start_time"]) * 1000, end * 1000)).fetchall()
 
 
+explicit_source_read()
 review = root / "review-members.json"
 if review.exists():
     members = json.loads(review.read_text())
@@ -493,7 +596,7 @@ elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bo
                 "sender":{"id":"ou_other"}, "body":{"content":"Only change the fixture parser."}}]}
     else:
         assert container == "oc_group" and params["container_id_type"] == "chat"
-        if params.get("page_token") == "older":
+        if params.get("page_token") in {"older", "external-token"}:
             data = {"has_more": False, "items": [{"message_id": "om_prejoin", "sender":{"id":"ou_historic"}, "body":{"content":"exact second-page evidence"}}]}
         else:
             data = {"has_more": True, "page_token": "older", "items": [

@@ -51,7 +51,7 @@ pnpm --dir web build
 | `--web-origin <https-origin>` | 仅允许本机 HTTP 登录 | 浏览器使用的 Web origin，用于渠道链接，也是所有飞书 Issue 群桥接的前提。填规范化的 `https://tend.example.com`，不带默认端口、尾斜杠、路径、查询或片段。 |
 | `--agent-categories <json-file>` | DB 旁按约定找，可不存在 | Server 部署分类目录。显式指定时文件应存在。 |
 | `--main-channels-config <json-file>` | 关闭 | 主 Chat 私聊渠道。 |
-| `--feishu-suggestions-config <json-file>` | 关闭 | 飞书本人消息扫描及可选隔离研判。 |
+| `--feishu-suggestions-config <json-file>` | 关闭 | 飞书本人消息扫描、可选隔离研判及 Owner 按需读取的首选本人身份。 |
 | `--feishu-issue-groups-config <json-file>` | 不启用专属群配置 | 选择飞书 Issue 群专用应用。未指定时可用建议 profile 作为旧群桥接身份，仍需 `--web-origin`。专用配置默认启用长连接。 |
 | `--github-cli <program>` | `gh` | GitHub PR、审阅与 CI 事实读取。 |
 | `--codebase-cli <program>` | `bytedcli` | Lynx Codebase MR、评论与检查事实读取。 |
@@ -292,7 +292,7 @@ lark-cli --profile tend api POST /open-apis/im/v1/chat_p2p/batch_query --as user
 
 | 本人身份（`lark-cli` 用户 OAuth） | 所用 API 与场景 |
 | --- | --- |
-| 搜索与批量回读 | `POST /messages/search`（`search:message`）搜群及话题回复，建议扫描还查全局明确 @ 本人；`GET /messages/mget` 批量回读原文。`GET /messages` 读取群历史。授予 `im:message:readonly` 及 `im:message.group_msg:get_as_user`；若扫描/读取本人私聊，再给 `im:message.p2p_msg:get_as_user`。新接入外部群的原历史工具走专属 Bot，不用 OAuth 绕开原群可见边界。 |
+| 搜索与批量回读 | `POST /messages/search`（`search:message`）搜群及话题回复，建议扫描还查全局明确 @ 本人；`GET /messages/mget` 批量回读原文。`GET /messages` 读取群或话题历史。授予 `im:message:readonly` 及 `im:message.group_msg:get_as_user`；若扫描/读取本人私聊，再给 `im:message.p2p_msg:get_as_user`。Owner 按需读和建议扫描共享本人身份，但群范围由 Feishu 对该身份的可见性决定，显式读取不套用建议扫描筛选。 |
 | 群信息、成员资格、本人单聊定位 | `GET /chats/{chat_id}`、`GET /chats/{chat_id}/members/is_in_chat`，授权群信息读取（如 `im:chat:read`）和成员查看（`im:chat.members:read`）。`POST /chat_p2p/batch_query` 为本人身份查询单聊，用于定位绑定私聊以及回执恢复，确认 profile 可查目标 Bot 的 P2P 会话。 |
 | 为评审群邀请专属应用 | 只在评审群发现路径，以本人身份 `POST /chats/{chat_id}/members`，需 `im:chat.members:write_only`（或 API 列出的等价群权限）及本人群内邀请权。平台审批中保留原邀请，需管理员处理时由部署者跟进。建议扫描 profile 不需要此写权限，不需要用户代发消息权限。 |
 
@@ -324,7 +324,7 @@ jq -c '{type:"url_verification", token:.intake.verification_token, challenge:"te
 
 兼容性：推荐 webhook 使用上面列出的 v2 入口。解析器也接受 v2 信封内的 `card.action.trigger_v1`，以及没有 `schema`（或为 `null`）、有顶层 `action` 对象的旧式卡片回调。旧式回调核对顶层 `app_id` 和 `verification_token`（缺键时用 `token`）；菜单/卡片还校验操作者和事件/操作标识。旧式回调若用 `token` 充当验证凭据，不能同时用它当操作标识。
 
-专属工作群和已激活的外部协作群由长连接或已配置的 webhook 即时收件，也按原飞书消息 ID 周期补收与去重。仅轮询模式同样支持评审群激活。自动发现的 Codebase MR 群完成入群后显示 `dormant`，部署者首次结构化 @Tend 后才收件。手动绑定经群类型和成员检查后直接激活。外部协作群不设导航、不发进展气泡；Owner 可用 `tend_read_group_source` 阅读该 Bot 可见的原群历史。 [群收发](chat-routing.md#issue-的飞书关联群)
+专属工作群和已激活的外部协作群由长连接或已配置的 webhook 即时收件，也按原飞书消息 ID 周期补收与去重。仅轮询模式同样支持评审群激活。自动发现的 Codebase MR 群完成入群后显示 `dormant`，部署者首次结构化 @Tend 后才收件。手动绑定经群类型和成员检查后直接激活。外部协作群不设导航、不发进展气泡。已绑定群的 Owner 回读默认优先走 Bot，显式读取其他群、话题和原消息可走本人身份，均不改变群收件状态。 [群收发](chat-routing.md#issue-的飞书关联群)
 
 想集中查看又不被工作群打扰，可在飞书客户端创建消息标签规则，匹配群标题中的 `· Tend` 并开启「免打扰」。这不影响 Tend 收件，也不修改群设置。
 
@@ -339,6 +339,8 @@ jq -c '{type:"url_verification", token:.intake.verification_token, challenge:"te
 ## 飞书建议
 
 可单独启用 `--feishu-suggestions-config /srv/tend/server/suggestions.json`。建议读的是本人 `lark-cli` OAuth 的可见群及人对人普通私聊，不需 Bot 写入或事件回调。按上表授权搜索、消息批量读、历史及群信息，使用 `lark-cli --profile tend-scan whoami` 核实该应用下的 `onBehalfOf.openId`。
+
+仅配置飞书建议也可以使用 Owner 的 `tend_read_group_source`。同时配置两种入口时，按需本人读取用建议配置的 profile，否则用 Issue 群配置的本人 profile。关键词检索需要本人身份，普通历史和精确回读也可按各自顺序使用已配置的群 Bot。部署 Agent 在 Server 上用相同 profile 执行上面的 `whoami` 和历史验收，再以 `lark-cli api POST /open-apis/im/v1/messages/search --as user --profile tend-scan --params '{"page_size":1}' --data '{"query":"已知关键词","filter":{"chat_ids":["oc_example"]}}'` 验收搜索。若返回 `feishu_user_auth_unavailable`，由部署者为 Server 的 profile 恢复授权，不要求各 Runner 单独登录。 [Owner 飞书读取](agent-tools.md#按需读取飞书原文)
 
 ```json
 {

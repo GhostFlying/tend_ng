@@ -640,7 +640,6 @@ fn retirement_separates_legacy_originals_and_live_cursors() -> Result<()> {
     let page = store.group_source_page(
         &group,
         "oc_group",
-        &[],
         Some("provider-continuation"),
         json!({"items":[],"next_page_token":"provider-continuation",
                "text":"雪".repeat(protocol::MAX_OWNER_READ_BYTES / 4)}),

@@ -1,3 +1,4 @@
+use crate::feishu::source_reads::{self, Read, SourceAccess};
 use crate::http::Request;
 use crate::{api_error, json_response, request_bytes, store::Store};
 use anyhow::Result;
@@ -19,13 +20,23 @@ pub(crate) fn compatible_protocols(server_protocol: u32) -> RangeInclusive<u32> 
     server_protocol.saturating_sub(1).max(1)..=server_protocol
 }
 
+enum GroupSource {
+    Json(String),
+    Legacy {
+        assignment: String,
+        source: String,
+        before: i64,
+        offset: usize,
+    },
+}
+
 pub struct Endpoint {
     runner: String,
     task: Option<String>,
     retention: bool,
     owner_history: Option<(String, Option<String>)>,
     issue_read: Option<String>,
-    group_source: Option<(String, String, i64, usize)>,
+    group_source: Option<GroupSource>,
 }
 
 impl Endpoint {
@@ -55,26 +66,39 @@ impl Endpoint {
             });
         }
         if let Some((runner, rest)) = path.split_once("/group-source/") {
+            if !valid_id(runner) {
+                return None;
+            }
             let mut parts = rest.split('/');
-            let (assignment, source, before) = (
-                parts.next()?,
-                parts.next()?,
-                parts.next()?.parse::<i64>().ok()?,
-            );
-            let offset = parts.next().map_or(Some(0), |n| n.parse::<usize>().ok())?;
-            return (parts.next().is_none()
-                && valid_id(runner)
-                && valid_id(assignment)
-                && matches!(source, "history" | "discussion")
-                && before > 0)
-                .then(|| Self {
-                    runner: runner.to_owned(),
-                    task: None,
-                    retention: false,
-                    owner_history: None,
-                    issue_read: None,
-                    group_source: Some((assignment.to_owned(), source.to_owned(), before, offset)),
-                });
+            let assignment = parts.next()?.to_owned();
+            if !valid_id(&assignment) {
+                return None;
+            }
+            let group_source = match parts.next() {
+                None => GroupSource::Json(assignment),
+                Some(source @ ("history" | "discussion")) => {
+                    let before = parts.next()?.parse::<i64>().ok().filter(|n| *n > 0)?;
+                    let offset = parts.next().map_or(Some(0), |n| n.parse::<usize>().ok())?;
+                    if parts.next().is_some() {
+                        return None;
+                    }
+                    GroupSource::Legacy {
+                        assignment,
+                        source: source.to_owned(),
+                        before,
+                        offset,
+                    }
+                }
+                _ => return None,
+            };
+            return Some(Self {
+                runner: runner.to_owned(),
+                task: None,
+                retention: false,
+                owner_history: None,
+                issue_read: None,
+                group_source: Some(group_source),
+            });
         }
         if let Some((runner, path)) = path.split_once("/owner-history/") {
             let (assignment, input) = path
@@ -117,7 +141,7 @@ pub fn serve(
     db: &Path,
     codebase_cli: OsString,
     retention: crate::store::retention::Policy,
-    group_gateway: Option<crate::feishu::group_intake::Gateway>,
+    source_access: SourceAccess,
 ) -> Result<SyncSender<(Request, Endpoint)>> {
     let (sender, receiver) = mpsc::sync_channel::<(Request, Endpoint)>(8);
     let receiver = Arc::new(Mutex::new(receiver));
@@ -127,7 +151,7 @@ pub fn serve(
         let receiver = Arc::clone(&receiver);
         let root = root.clone();
         let codebase_cli = codebase_cli.clone();
-        let group_gateway = group_gateway.clone();
+        let source_access = source_access.clone();
         thread::spawn(move || {
             loop {
                 let job = receiver.lock().expect("Runner sync request queue").recv();
@@ -141,7 +165,7 @@ pub fn serve(
                     &root,
                     &codebase_cli,
                     retention,
-                    group_gateway.as_ref(),
+                    &source_access,
                 )
                 .unwrap_or_else(|error| {
                     eprintln!("Runner sync request: {error:#}");
@@ -163,76 +187,14 @@ fn handle(
     artifact_root: &Path,
     codebase_cli: &OsStr,
     retention: crate::store::retention::Policy,
-    group_gateway: Option<&crate::feishu::group_intake::Gateway>,
+    source_access: &SourceAccess,
 ) -> Result<(u16, Value)> {
     let runner_id = &endpoint.runner;
     if let Some(assignment) = &endpoint.issue_read {
         return read_issue(store, request, runner_id, assignment);
     }
-    if let Some((assignment, source, before, offset)) = &endpoint.group_source {
-        if request.method() != &Method::Get {
-            return Ok(api_error(405, "method not allowed"));
-        }
-        let query: std::collections::HashMap<_, _> =
-            url::form_urlencoded::parse(request.query().as_bytes()).collect();
-        let chat = query.get("chat_id").map(|s| s.as_ref());
-        let Some(group) = store.owner_source_group(runner_id, assignment, chat)? else {
-            return Ok(api_error(
-                404,
-                "No active source group under this Owner assignment",
-            ));
-        };
-        // Numeric continuations issued before cutover read already captured
-        // bytes under the same binding. They do not require a provider fetch.
-        if source == "history"
-            && (*before != i64::MAX || *offset != 0)
-            && let Some(page) = store.legacy_group_source_page(&group, *before, *offset)?
-        {
-            return Ok((200, page));
-        }
-        let Some(gateway) = group_gateway else {
-            return Ok(api_error(503, "Dedicated Feishu bot is unavailable"));
-        };
-        if source == "discussion" {
-            // The previous Runner may request this spelling. The live group is
-            // now the source, not a separate Server conversation.
-            return Ok((
-                200,
-                serde_json::json!({"chat_id":group.chat,"items":[],
-                "visibility":"Use source=history for the original Feishu messages."}),
-            ));
-        }
-        if *offset != 0 {
-            return Ok(store
-                .group_source_fragment(&group, *before, *offset)?
-                .map_or_else(
-                    || api_error(404, "Unknown group history fragment"),
-                    |page| (200, page),
-                ));
-        }
-        let mut thread = query.get("thread_id").map(|s| s.as_ref());
-        let mut token = query.get("page_token").map(|s| s.as_ref());
-        let cursor;
-        if *before != i64::MAX {
-            let Some(saved) = store.group_source_cursor(&group, *before)? else {
-                return Ok(api_error(404, "Unknown group history cursor"));
-            };
-            cursor = saved;
-            let saved_thread = (cursor.0 != group.chat).then_some(cursor.0.as_str());
-            if (thread.is_some() && thread != saved_thread) || token.is_some_and(|t| t != cursor.1)
-            {
-                return Ok(api_error(
-                    409,
-                    "Group history cursor does not match this request",
-                ));
-            }
-            thread = saved_thread;
-            token = Some(cursor.1.as_str());
-        }
-        return Ok(match gateway.history(store, &group, thread, token) {
-            Ok(page) => (200, page),
-            Err(error) => api_error(409, &error.to_string()),
-        });
+    if let Some(source) = endpoint.group_source {
+        return read_group_source(store, request, runner_id, source, source_access);
     }
     if let Some((assignment, input)) = &endpoint.owner_history {
         if request.method() != &Method::Get {
@@ -304,6 +266,67 @@ fn handle(
             ),
         },
     )
+}
+
+fn read_group_source(
+    store: &mut Store,
+    request: &mut Request,
+    runner: &str,
+    source: GroupSource,
+    access: &SourceAccess,
+) -> Result<(u16, Value)> {
+    let (assignment, method) = match &source {
+        GroupSource::Json(assignment) => (assignment.as_str(), Method::Post),
+        GroupSource::Legacy { assignment, .. } => (assignment.as_str(), Method::Get),
+    };
+    if request.method() != &method {
+        return Ok(api_error(405, "method not allowed"));
+    }
+    if store.owner_assignment_scope(runner, assignment)?.is_none() {
+        return Ok(source_reads::error(
+            404,
+            "assignment_not_ready",
+            "If this Run has just started or Server sync is reconnecting, retry after the assignment is acknowledged.",
+        ));
+    }
+    let legacy = matches!(source, GroupSource::Legacy { .. });
+    let input = match &source {
+        GroupSource::Json(_) => {
+            let Some(bytes) = request_bytes(request)? else {
+                return Ok(source_reads::invalid("Feishu read request is too large."));
+            };
+            serde_json::from_slice::<Read>(&bytes)
+        }
+        GroupSource::Legacy {
+            source,
+            before,
+            offset,
+            ..
+        } => {
+            let mut body = serde_json::json!({"source": source});
+            if source == "history" {
+                body["before"] = serde_json::json!(before);
+                body["offset"] = serde_json::json!(offset);
+            }
+            for (key, value) in url::form_urlencoded::parse(request.query().as_bytes()) {
+                if key == "page_token" && value.is_empty() {
+                    continue;
+                }
+                if key == "chat_id"
+                    || (source == "history" && matches!(key.as_ref(), "thread_id" | "page_token"))
+                {
+                    body[key.as_ref()] = serde_json::json!(value);
+                }
+            }
+            serde_json::from_value::<Read>(body)
+        }
+    };
+    let Ok(input) = input else {
+        return Ok(source_reads::invalid(
+            "Supply valid parameters for Feishu history, messages, or search.",
+        ));
+    };
+    access.read(store, runner, assignment, input, legacy)
 }
 
 fn read_issue(

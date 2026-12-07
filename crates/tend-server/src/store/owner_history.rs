@@ -4,6 +4,14 @@ use protocol::{IssueInput, OwnerHistorySnapshot, OwnerMessageHistory, TaskAssign
 use rusqlite::{Connection, OptionalExtension, params};
 
 impl Store {
+    pub(crate) fn owner_assignment_scope(
+        &self,
+        runner: &str,
+        assignment: &str,
+    ) -> Result<Option<(String, String)>> {
+        scope(&self.db, runner, assignment)
+    }
+
     pub(crate) fn owner_source_group(
         &self,
         runner: &str,

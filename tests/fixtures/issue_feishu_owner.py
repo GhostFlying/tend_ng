@@ -411,7 +411,7 @@ if start["method"] == "thread/start":
     if (root / "reject-group-start").exists():
         send(id=start["id"], error={"code": -32000, "message": "Fixture group thread rejected"})
         sys.exit(0)
-    if not (root / "telegram-issue-mode").exists():
+    if not any((root / marker).exists() for marker in ("telegram-issue-mode", "only-read-source")):
         assert "tend_manage_feishu_group" in {tool["name"] for tool in start["params"]["dynamicTools"]}
     source_schema = next((tool["inputSchema"]["properties"] for tool in
                           start["params"]["dynamicTools"] if tool["name"] == "tend_read_group_source"), {})
@@ -434,6 +434,112 @@ if (root / "native-reply-mode").exists():
         "-c", "tools.experimental_request_user_input.enabled=false",
         "-c", "features.send_message_to_user_async=true",
     ], sys.argv
+
+
+def verify_open_reads(gateway):
+    read = lambda **args: call("tend_read_group_source", args)
+    fail = lambda **args: call("tend_read_group_source", args, expect_error=True)
+    history = {"source": "history", "chat_id": "oc_source"}
+    until = time.monotonic() + 20
+    while not (page := call("tend_read_group_source", {**history, "page_size": 1}, allow_unavailable=True)):
+        assert time.monotonic() < until, "Server never accepted the unbound source read"
+        time.sleep(0.25)
+    assert page["identity"] == "user" and page["has_more"] and page["next_page_token"] == "fixture-1", page
+    assert page["items"][0]["message_id"] == "om_source_reply" and "next_before" not in page, page
+    # The provider token was not issued on the Issue's bound group.
+    page = read(**history, page_token="fixture-1", page_size=1)
+    assert page["items"][0]["text"] == "Deployment card", page
+    page = read(**history, sort_type="asc", start_time="1700000038", end_time=1700000041)
+    assert [item["message_id"] for item in page["items"]] == ["om_source_bulk", "om_source_root", "om_source_reply"], page
+    assert page["items"][0]["truncated"] and page["items"][0]["text"].startswith("雪")
+    assert "fragment" not in page and len(json.dumps(page).encode()) < 64 * 1024
+
+    page = read(source="history", thread_id="omt_not_in_group")
+    assert page["identity"] == "user"
+    assert [item["chat_id"] for item in page["items"]] == ["oc_source", "oc_source"]
+    sparse = read(source="history", thread_id="omt_sparse", chat_id="oc_source")
+    assert sparse["identity"] == "user"
+    assert [(item["message_id"], item["chat_id"]) for item in sparse["items"]] == [
+        ("om_sparse_chat", "oc_source"), ("om_sparse_missing", None), ("om_sparse_null", None)]
+    assert read(source="history", thread_id="omt_empty", chat_id="oc_source")["items"] == []
+    assert fail(source="history", thread_id="omt_sparse", chat_id="oc_other")["code"] == "feishu_provider_error"
+    exact = read(source="messages", message_ids=["om_source_reply", "om_external", "om_missing"])
+    assert exact["identity"] == "user" and exact["missing_message_ids"] == ["om_missing"]
+    assert [item["message_id"] for item in exact["items"]] == ["om_source_reply", "om_external"]
+    item = exact["items"][0]
+    assert item["text"] == "needle source reply" and item["msg_type"] == "text"
+    assert item["sender"]["sender_name"] == "Fixture Source" and item["create_time"] == "1700000040000"
+    assert item["thread_id"] == "omt_not_in_group" and item["root_id"] == item["parent_id"] == "om_source_root"
+    assert json.loads(item["body"]["content"])["text"] == item["text"]
+    exact = read(source="messages", chat_id="oc_source", message_ids=["om_source_reply", "om_external"])
+    assert [item["message_id"] for item in exact["items"]] == ["om_source_reply"]
+    assert exact["missing_message_ids"] == ["om_external"]
+    empty = read(source="messages", message_ids=["om_missing"])
+    assert empty["identity"] == "user" and not empty["items"] and empty["missing_message_ids"] == ["om_missing"]
+
+    search = {"source": "search", "query": "needle", "page_size": 21}
+    page = read(**search)
+    ids = [item["message_id"] for item in page["items"]]
+    assert page["identity"] == "user" and page["has_more"] and page["next_page_token"] == "fixture-21", page
+    assert ids == ["om_external", "om_source_reply", "om_source_root", *[f"om_source_{i}" for i in range(20, 2, -1)]], ids
+    assert page["items"][2]["text"] == "Deployment card" and not page["missing_message_ids"]
+    last = read(**search, page_token=page["next_page_token"])
+    assert not last["has_more"] and last["next_page_token"] is None
+    assert [item["message_id"] for item in last["items"]] == ["om_source_2", "om_source_1", "om_source_0"]
+    scoped = read(source="search", query="needle", chat_id="oc_source", page_size=1)
+    assert scoped["has_more"] and scoped["items"][0]["message_id"] == "om_source_reply"
+    merged = read(source="search", chat_ids=["oc_external"], chat_id="oc_source",
+                  start_time="2023-11-14T22:14:00+00:00", end_time=1700000051)
+    assert [item["message_id"] for item in merged["items"]] == ["om_external", "om_source_reply"]
+    time_only = read(source="search", end_time=1700000001)
+    assert [item["message_id"] for item in time_only["items"]] == ["om_source_0"]
+
+    for args in [{"source": "messages", "message_ids": ["oc_bad"]},
+                 {"source": "history", "page_size": 51}, {"source": "search", "query": " "}]:
+        assert fail(**args)["code"] == "invalid_request"
+    if not gateway:
+        assert fail(source="history") == {
+            "code": "missing_target",
+            "error": "Specify chat_id (oc_*) or thread_id (omt_*) when this Issue has no active bound Feishu group.",
+        }
+    else:
+        fallback = read(source="history", chat_id="oc_group", thread_id="omt_denied")
+        assert fallback["identity"] == "user" and fallback["items"][0]["message_id"] == "om_bound_fallback"
+    denied = fail(source="history", chat_id="oc_source_denied")
+    assert denied["code"] == "feishu_permission_denied" and "fixture-provider-secret" not in str(denied)
+    denied = fail(source="history", chat_id="oc_scope_missing")
+    assert denied["code"] == "feishu_permission_denied" and "230027" in denied["error"]
+    assert "fixture-provider-secret" not in str(denied)
+    provider = fail(source="history", chat_id="oc_source_failure")
+    assert provider["code"] == "feishu_provider_error" and "230999" in provider["error"]
+    assert "fixture-provider-secret" not in str(provider)
+    token = fail(source="history", chat_id="oc_source_token")
+    assert token["code"] == "feishu_user_auth_unavailable"
+
+    expired = root / "source-user-expired"
+    expired.touch()
+    try:
+        assert fail(**history) == token
+        assert fail(source="search", query="needle") == token
+        assert "tend_request_attention" in token["error"] and "reconnecting" not in token["error"]
+        if gateway:
+            bound = read(source="history", page_token="older")
+            assert bound["identity"] == "bot" and bound["items"][0]["message_id"] == "om_prejoin"
+            unbound = read(source="history", chat_id="oc_bot_visible", start_time=1700000029, end_time=1700000031)
+            assert unbound["identity"] == "bot" and unbound["items"][0]["message_id"] == "om_bot"
+            assert fail(source="messages", message_ids=["om_source_deleted"]) == token
+            assert fail(source="messages", chat_id="oc_source", message_ids=["om_bot"]) == token
+            exact = read(source="messages", chat_id="oc_bot_visible", message_ids=["om_bot", "om_source_deleted"])
+            assert exact["identity"] == "bot" and exact["items"][0]["message_id"] == "om_bot"
+            assert exact["missing_message_ids"] == ["om_source_deleted"]
+    finally:
+        expired.unlink()
+    (root / "open-feishu-reads-passed").touch()
+
+
+if (root / "only-read-source").exists() and assignment["work"]["objective"] == "Read a Feishu suggestion source":
+    verify_open_reads(gateway=False)
+
 direct_group = (root / "verify-group-source").exists() and (
     not (root / "long-group-attention").exists()
     or "Read group history and mount the fixture repository" in assignment["work"]["objective"]
@@ -468,10 +574,16 @@ if direct_group and not (root / "owner-read-original").exists():
     if "page_token" in source_schema:
         older = call("tend_read_group_source", {"source":"history","page_token":page["next_page_token"]})
         assert older == numeric
-        prior = call("tend_read_group_source", {"source":"history","thread_id":"omt_prior"})
+        prior_args = {"source":"history","thread_id":"omt_prior"}
+        if "message_ids" in source_schema:
+            prior_args["chat_id"] = "oc_group"
+        prior = call("tend_read_group_source", prior_args)
         assert prior["items"][0]["parent_id"] == "om_root"
-        assert not call("tend_read_group_source", {"source":"history","thread_id":"omt_not_in_group"},
-                        allow_unavailable=True)
+    if (root / "open-feishu-reads").exists() and "message_ids" in source_schema:
+        external = call("tend_read_group_source", {"source":"history","page_token":"external-token"})
+        assert external["identity"] == "bot" and external["items"][0]["message_id"] == "om_prejoin"
+        verify_open_reads(gateway=True)
+        wait_file("legacy-feishu-read-checked")
     (root / "group-source-arguments.json").write_text(json.dumps(list(source_schema)))
     mounted = Path(call("tend_mount_repo", {"repo_id": "example"})["path"])
     assert (mounted / "README.md").read_text() == "Fixture quickstart repository.\n"

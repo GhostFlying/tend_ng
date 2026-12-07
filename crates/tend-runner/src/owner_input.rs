@@ -146,7 +146,7 @@ impl Server {
         self.read_owner_input_query(path, &[], Duration::from_secs(2))
     }
 
-    pub(crate) fn read_owner_input_query<T: DeserializeOwned>(
+    fn read_owner_input_query<T: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, &str)],
@@ -168,6 +168,114 @@ impl Server {
                 eprintln!("Cannot read delivered Owner history: {error:#}");
                 None
             }
+        }
+    }
+
+    pub(crate) fn read_group_source(
+        &self,
+        placement: &protocol::Placement,
+        args: Value,
+    ) -> ToolOutput {
+        let path = format!(
+            "/api/v1/runners/{}/group-source/{}",
+            placement.runner_id, placement.assignment_id,
+        );
+        let response = self
+            .http
+            .post(&format!("{}{path}", self.base))
+            .timeout(Duration::from_secs(24))
+            .set("Authorization", &self.auth)
+            .send_json(&args);
+        self.group_read_output(response, |status, body| {
+            // Before the JSON route existed, this exact 404 meant the
+            // endpoint was absent, not that the assignment was inactive.
+            if status == 404 && body["error"] == "endpoint not found" && body.get("code").is_none()
+            {
+                return self.read_legacy_group_source(&path, args);
+            }
+            None
+        })
+    }
+
+    fn read_legacy_group_source(&self, path: &str, args: Value) -> Option<ToolOutput> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Legacy {
+            source: String,
+            before: Option<i64>,
+            offset: Option<usize>,
+            chat_id: Option<String>,
+            thread_id: Option<String>,
+            page_token: Option<String>,
+        }
+        let args: Legacy = serde_json::from_value(args).ok()?;
+        let before = args.before.unwrap_or(i64::MAX);
+        let offset = args.offset.unwrap_or_default();
+        if !matches!(args.source.as_str(), "history" | "discussion") || before < 1 {
+            return None;
+        }
+        let query: Vec<_> = [
+            ("chat_id", args.chat_id.as_deref()),
+            ("thread_id", args.thread_id.as_deref()),
+            ("page_token", args.page_token.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|v| (key, v)))
+        .collect();
+        let path = format!("{path}/{}/{before}/{offset}", args.source);
+        let response = self
+            .read_request(&path, &query, Duration::from_secs(20))
+            .call();
+        Some(self.group_read_output(response, |_, _| None))
+    }
+
+    fn group_read_output(
+        &self,
+        response: Result<ureq::Response, ureq::Error>,
+        legacy: impl FnOnce(u16, &Value) -> Option<ToolOutput>,
+    ) -> ToolOutput {
+        let failure = |code, error| ToolOutput {
+            success: false,
+            body: json!({"code":code,"error":error}),
+        };
+        match response {
+            Ok(response) => match decode_read(response) {
+                Ok(body) => ToolOutput {
+                    success: true,
+                    body,
+                },
+                Err(_) => failure(
+                    "server_response_invalid",
+                    "Could not decode the Feishu read response from Tend Server.",
+                ),
+            },
+            Err(ureq::Error::Status(status, response)) => match decode_read::<Value>(response) {
+                Ok(body) if body["error"].is_string() => {
+                    legacy(status, &body).unwrap_or(ToolOutput {
+                        success: false,
+                        body,
+                    })
+                }
+                _ => failure(
+                    "server_response_invalid",
+                    "Tend Server could not complete the Feishu read.",
+                ),
+            },
+            Err(ureq::Error::Transport(err))
+                if matches!(
+                    err.kind(),
+                    ureq::ErrorKind::Dns | ureq::ErrorKind::Io | ureq::ErrorKind::ConnectionFailed
+                ) =>
+            {
+                failure(
+                    "assignment_not_ready",
+                    "If this Run has just started or Server sync is reconnecting, retry after the assignment is acknowledged.",
+                )
+            }
+            Err(_) => failure(
+                "server_response_invalid",
+                "Could not read the Feishu response from Tend Server.",
+            ),
         }
     }
 
@@ -394,6 +502,71 @@ fn private_directory(path: &Path, create: bool) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_read_keeps_structured_errors_and_only_falls_back_for_the_old_route() {
+        let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server = Server {
+            proposal_approval: Default::default(),
+            stage_attention: Default::default(),
+            legacy_token_server: Default::default(),
+            base: format!("http://{}", listener.server_addr()),
+            auth: "Bearer fixture".into(),
+            http: ureq::AgentBuilder::new().build(),
+        };
+        let placement = serde_json::from_value(json!({
+            "assignment_id":"assignment","runner_id":"runner","host_id":"host",
+            "agent":{"id":"owner","category":"implementation","revision":"one","capabilities":[]}
+        }))
+        .unwrap();
+        let auth = json!({"code":"feishu_user_auth_unavailable","error":"Renew on the Server","extra":"keep me"});
+        let inactive = json!({"code":"assignment_not_ready","error":"Await sync"});
+        let page = json!({"identity":"bot","items":[{"message_id":"om_fixture"}]});
+        let path = "/api/v1/runners/runner/group-source/assignment";
+        let original_path = format!("{path}/history/7/0?chat_id=oc_fixture");
+        let replies = [
+            (tiny_http::Method::Post, path, 503, auth.clone()),
+            (tiny_http::Method::Post, path, 404, inactive.clone()),
+            (
+                tiny_http::Method::Post,
+                path,
+                404,
+                json!({"error":"endpoint not found"}),
+            ),
+            (
+                tiny_http::Method::Get,
+                original_path.as_str(),
+                200,
+                page.clone(),
+            ),
+        ];
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for (method, path, status, reply) in replies {
+                    let mut request = listener
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!((request.method(), request.url()), (&method, path));
+                    io::copy(request.as_reader(), &mut io::sink()).unwrap();
+                    request
+                        .respond(
+                            tiny_http::Response::from_string(reply.to_string())
+                                .with_status_code(status),
+                        )
+                        .unwrap();
+                }
+            });
+            for (expected_success, expected) in [(false, auth), (false, inactive), (true, page)] {
+                let read = server.read_group_source(
+                    &placement,
+                    json!({"source":"history","before":7,"chat_id":"oc_fixture"}),
+                );
+                assert_eq!(read.success, expected_success);
+                assert_eq!(read.body, expected);
+            }
+        });
+    }
 
     #[test]
     fn original_guidance_matches_the_file_receipt() {
