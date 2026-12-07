@@ -19,10 +19,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fixtures"))
 from main_channel_telegram import telegram
 
 
-def args_for_test(description):
+def args_for_test(description, *, schema124=False):
     parser = argparse.ArgumentParser(description=description)
     for program in ("server", "cli", "runner"):
         parser.add_argument(program, type=lambda value: Path(value).resolve())
+    if schema124:
+        parser.add_argument("--schema-124-server", type=lambda value: Path(value).resolve())
     return parser.parse_args()
 
 

@@ -481,6 +481,41 @@ def reopened_after_lost_title(s):
     print("PASS lost Feishu completion title is undone once after reopen and Server restart")
 
 
+def feishu_edit_limits_and_removal(s):
+    (s.root / "realtime-group-mode").touch()
+    s.feishu.write_text(json.dumps({**json.loads(s.feishu.read_text()), "app_id": "cli_group",
+                                    "intake": {"mode": "webhook", "bot_open_id": "ou_tend",
+                                               "verification_token": "fixture-token"}}))
+    sql(s.provider, "CREATE TABLE post_edits(id,text,time)")
+    with s.start(feishu=True, github_cli="/bin/false", codebase_cli="/bin/false"), s.runner():
+        for removal in (230110, 230011):
+            description = "TG ordered silent"
+            receipt = s.cli("issue", "create", description, "--feishu-group", "--category", "implementation")
+            issue = receipt["issue_id"]
+            chat = wait_for(lambda: s.cli("issue", "feishu-group", issue),
+                            lambda g: g["state"] == "active")["chat_id"]
+            [(bubble,)] = wait_for(lambda: sql(s.provider, "SELECT id FROM messages WHERE chat=? AND text LIKE '%Progress before TG ordered silent%'", chat), bool)
+            limit = s.root / f"limit-progress-edits-{bubble}"
+            limit.touch()
+            s.marker(issue, "request-" + description).touch()
+            s.marker(issue, "stop-" + description).touch()
+            wait_for((s.root / f"progress-edit-denied-{bubble}").exists, bool)
+            assert s.cli("issue", "read", issue)["issue_state"] == "closed"
+            assert sql(s.db, "SELECT finished FROM issue_group_progress WHERE provider_id=?", bubble) == [(0,)]
+            assert sql(s.provider, "SELECT text FROM messages WHERE id=?", bubble)[0][0].startswith("⏳ 正在处理")
+            def completed_titles():
+                return sql(s.provider, "SELECT 1 FROM title_history WHERE chat=? AND name LIKE '✓ %'", chat)
+
+            assert not completed_titles()
+            (s.root / f"remove-progress-{bubble}").write_text(str(removal))
+            limit.unlink()
+            wait_for(completed_titles, bool)
+            assert completed_titles() == [(1,)]
+            assert not sql(s.provider, "SELECT 1 FROM messages WHERE id=?", bubble)
+            assert sql(s.db, "SELECT finished FROM issue_group_progress WHERE provider_id=?", bubble) == [(1,)]
+    print("PASS Feishu edit-count limit preserves live progress; deletion and recall settle it")
+
+
 def telegram_completion_receipts(s):
     tg = s.tg
 
@@ -539,6 +574,8 @@ def telegram_completion_receipts(s):
                        part["delivery_id"]) == [("uncertain",), ("sent",)]
             other = s.cli("issue", "create", "Another Topic", "--telegram-topic", "--backlog")["issue_id"]
             other_thread = s.topic(other)["message_thread_id"]
+            [other_nav] = wait_for(lambda: sql(s.db,
+                "SELECT nav_id FROM telegram_issue_topics WHERE issue_id=? AND nav_id IS NOT NULL", other), bool)[0]
 
         with s.start():
             assert unknown(issue) == [part]
@@ -547,7 +584,18 @@ def telegram_completion_receipts(s):
             denied = subprocess.run([s.args.cli, "issue", "telegram-topic", other, *args],
                                     env=s.env, capture_output=True, timeout=10)
             assert denied.returncode != 0 and b"no matching unconfirmed delivery" in denied.stderr, denied.stderr
-            assert s.cli("issue", "telegram-topic", issue, *args) == {"resolved": True}
+            for evidence, error in (
+                (str(other_nav), b"already mapped"),
+                (f"https://t.me/c/1234567890/{other_thread}/{final}", b"does not match"),
+                (f"https://t.me/c/7654321/{thread}/{final}", b"does not match"),
+            ):
+                rejected = subprocess.run([s.args.cli, "issue", "telegram-topic", issue, *args[:-2], evidence, args[-1]],
+                                          env=s.env, capture_output=True, timeout=10)
+                assert rejected.returncode != 0 and error in rejected.stderr, rejected.stderr
+                assert unknown(issue) == [part] and not tg.topics[thread]["closed"]
+            link = f"https://t.me/c/1234567890/{final}?thread={thread}&single"
+            assert s.cli("issue", "telegram-topic", issue, *args[:-2], link, args[-1]) == {"resolved": True}
+            assert s.cli("issue", "telegram-topic", issue, *args[:-2], link, args[-1]) == {"resolved": True}
             complete(thread)
             assert not unknown(issue)
             assert not tg.topics[other_thread]["closed"]
@@ -580,20 +628,64 @@ def telegram_completion_receipts(s):
     print("PASS Telegram lost progress and multipart receipts block only their Topic and reconcile after restart")
 
 
+def telegram_legacy_progress_upgrade(s):
+    tg = s.tg
+    description = "TG ordered silent"
+    current = s.args.server
+    with s.runner():
+        s.args.server = s.args.schema_124_server
+        try:
+            with s.start():
+                assert sql(s.db, "PRAGMA user_version") == [(124,)]
+                tg.drop_text_once.add("Progress before " + description)
+                receipt = s.cli("issue", "create", description, "--telegram-topic", "--category", "implementation")
+                issue = receipt["issue_id"]
+                thread = s.topic(issue)["message_thread_id"]
+                bubble = wait_for(lambda: s.find("Progress before " + description, thread=thread), bool)[0]["message_id"]
+                [(run, fenced, finished, provider)] = sql(s.db,
+                    "SELECT run,fenced,finished,provider_id FROM telegram_issue_progress WHERE issue=?", issue)
+                assert (fenced, finished, provider) == (1, 1, None)
+        finally:
+            s.args.server = current
+        with s.start():
+            assert sql(s.db, "PRAGMA user_version") == [(125,)]
+            topic = s.topic(issue)
+            assert topic["message_thread_id"] == thread
+            assert s.cli("issue", "read", issue)["issue_state"] == "open"
+            assert topic["unconfirmed_deliveries"][0]["run_id"] == run
+            s.marker(issue, "request-" + description).touch()
+            s.marker(issue, "stop-" + description).touch()
+            wait_for(lambda: s.find("本话题有未确认的消息", thread=thread), bool)
+            assert sql(s.db, "SELECT run_id,completed FROM issue_run_closures WHERE issue_id=?", issue) == [(run, 1)]
+            assert not tg.topics[thread]["closed"] and not tg.topics[thread]["name"].startswith("✓ ")
+            link = f"https://t.me/c/1234567890/{thread}/{bubble}"
+            assert s.cli("issue", "telegram-topic", issue, "reconcile", "progress", run, "received", link) == {"resolved": True}
+            wait_for(lambda: tg.topics[thread]["closed"], bool)
+            assert tg.topics[thread]["name"].startswith("✓ ")
+            assert s.find("本轮已结束", thread=thread)[0]["message_id"] == bubble
+            assert [f["text"] for f in tg.edits if f["message_id"] == bubble] == ["本轮已结束"]
+    print("PASS v124 online Server upgrade preserves uncertain progress of the same live Runner/Run/Topic")
+
+
 def main():
-    args=args_for_test(__doc__)
+    args=args_for_test(__doc__, schema124=True)
     with TemporaryDirectory(prefix="tend-room-milestones-") as path, telegram() as tg, fixture_process_lifetime() as fds:
         check(Scenario(args,Path(path),tg,fds),tg)
     with TemporaryDirectory(prefix="tend-room-completion-") as path, telegram() as tg, fixture_process_lifetime() as fds:
         ordered_completion(Scenario(args, Path(path), tg, fds))
     with TemporaryDirectory(prefix="tend-room-lost-title-") as path, telegram() as tg, fixture_process_lifetime() as fds:
         reopened_after_lost_title(Scenario(args, Path(path), tg, fds))
+    with TemporaryDirectory(prefix="tend-feishu-edit-codes-") as path, telegram() as tg, fixture_process_lifetime() as fds:
+        feishu_edit_limits_and_removal(Scenario(args, Path(path), tg, fds))
     with TemporaryDirectory(prefix="tend-topic-receipts-") as path, telegram() as tg, fixture_process_lifetime() as fds:
         telegram_completion_receipts(Scenario(args, Path(path), tg, fds))
     with TemporaryDirectory(prefix="tend-feishu-title-race-") as path, telegram() as tg, fixture_process_lifetime() as fds:
         rename_ordered_with_review_discovery(Scenario(args,Path(path),tg,fds,forum=False))
     with TemporaryDirectory(prefix="tend-feishu-owner-bind-") as path, telegram() as tg, fixture_process_lifetime() as fds:
         owner_rebind_waits_for_title(Scenario(args,Path(path),tg,fds,forum=False))
+    if args.schema_124_server:
+        with TemporaryDirectory(prefix="tend-topic-online-upgrade-") as path, telegram() as tg, fixture_process_lifetime() as fds:
+            telegram_legacy_progress_upgrade(Scenario(args, Path(path), tg, fds))
 
 
 if __name__ == "__main__":

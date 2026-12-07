@@ -161,7 +161,10 @@ impl Reader {
         );
         if edit
             && response["ok"] == false
-            && matches!(response["error"]["code"].as_i64(), Some(230072 | 230075))
+            && response["error"]["code"]
+                .as_i64()
+                .and_then(provider_process::message_edit_refusal)
+                .is_some()
         {
             // Preserve the difference between a missing original and a post
             // that still exists but cannot be edited.
@@ -701,9 +704,12 @@ impl Reader {
             Some(json!({"msg_type":"post","content":content})),
             true,
         )?;
-        match data.as_i64() {
-            Some(230072) => return Ok(GroupEdit::Missing),
-            Some(230075) => return Ok(GroupEdit::Rejected),
+        match data
+            .as_i64()
+            .and_then(provider_process::message_edit_refusal)
+        {
+            Some(provider_process::MessageEditRefusal::Missing) => return Ok(GroupEdit::Missing),
+            Some(provider_process::MessageEditRefusal::Limited) => return Ok(GroupEdit::Rejected),
             _ => (),
         }
         ensure!(data["message_id"] == id, "missing Feishu post edit receipt");

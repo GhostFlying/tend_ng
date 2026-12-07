@@ -228,7 +228,7 @@ pub(crate) fn supervise(mut args: impl Iterator<Item = OsString>) -> io::Result<
             &serde_json::json!({"ok":false,"identity":identity,"error":{"code":code}}),
         )?;
     } else if let Some(code) = edit_error_code
-        .then(|| edit_limit_code(stderr.structured_response(&output)))
+        .then(|| message_edit_code(stderr.structured_response(&output)))
         .flatten()
     {
         serde_json::to_writer(
@@ -287,8 +287,23 @@ fn error_code(output: &[u8], identity: &str) -> Option<i64> {
     (!failure.ok && failure.identity == identity).then_some(failure.error.code)
 }
 
-fn edit_limit_code(output: &[u8]) -> Option<i64> {
-    error_code(output, "bot").filter(|&code| matches!(code, 230072 | 230075))
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MessageEditRefusal {
+    Missing,
+    Limited,
+}
+
+pub(crate) fn message_edit_refusal(code: i64) -> Option<MessageEditRefusal> {
+    // These codes are specific to PUT /im/v1/messages/:message_id.
+    match code {
+        230011 | 230110 => Some(MessageEditRefusal::Missing),
+        230072 | 230075 => Some(MessageEditRefusal::Limited),
+        _ => None,
+    }
+}
+
+fn message_edit_code(output: &[u8]) -> Option<i64> {
+    error_code(output, "bot").filter(|&code| message_edit_refusal(code).is_some())
 }
 
 /// Wait with one deadline for both pipe output and the actual CLI exit. The
@@ -446,19 +461,26 @@ mod tests {
     }
 
     #[test]
-    fn only_explicit_bot_edit_limits_allow_navigation_replacement() {
-        for code in [230072, 230075] {
+    fn only_explicit_bot_edit_limits_or_missing_messages_are_classified() {
+        use MessageEditRefusal::{Limited, Missing};
+        for (code, expected) in [
+            (230072, Limited),
+            (230075, Limited),
+            (230011, Missing),
+            (230110, Missing),
+        ] {
             let error = serde_json::json!({"ok":false,"identity":"bot","error":{"code":code,"message":"private provider details"}});
             assert_eq!(
-                edit_limit_code(&serde_json::to_vec(&error).unwrap()),
+                message_edit_code(&serde_json::to_vec(&error).unwrap()),
                 Some(code)
             );
+            assert_eq!(message_edit_refusal(code), Some(expected));
         }
         for (identity, code) in [("user", 230075), ("bot", 232014)] {
             let error = serde_json::json!({"ok":false,"identity":identity,"error":{"code":code}});
-            assert!(edit_limit_code(&serde_json::to_vec(&error).unwrap()).is_none());
+            assert!(message_edit_code(&serde_json::to_vec(&error).unwrap()).is_none());
         }
-        assert!(edit_limit_code(b"230075").is_none());
+        assert!(message_edit_code(b"230075").is_none());
     }
 
     #[test]
