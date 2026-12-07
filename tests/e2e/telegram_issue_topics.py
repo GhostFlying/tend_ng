@@ -326,8 +326,8 @@ def exercise(s, tg):
         tg.room_input(external,13,text="TG answer after resume",reply_to_message=result)
         wait_for(lambda:s.find("TG FINAL TG answer after resume",chat=external),bool)
 
-        # The native Run keeps its first bubble on the original input. A
-        # received Steer changes the separate final target without moving it.
+        # An accepted follow-up below the progress bubble gets a fresh final
+        # reply and leaves a compact pointer in the original progress slot.
         for case, mid in (("steer",20), ("uncertain",30), ("unavailable",40), ("long",50), ("rejected",55)):
             prior=sql(s.db,"SELECT max(number) FROM issue_short_numbers")[0][0]
             tg.input(mid,text="/new")
@@ -354,8 +354,10 @@ def exercise(s, tg):
                 assert s.find("TG LATEST TG rejected",thread=thread) is None
                 continue
             progress, fields=wait_for(lambda:s.find(f"TG FIRST TG {case}",thread=thread),bool)
+            reply_target=mid+1
             if case=="steer":
-                tg.room_input(tg.forum,mid+2,thread=thread,text="TG steered request")
+                reply_target=tg.room_input(tg.forum,None,thread=thread,text="TG steered request")
+                assert reply_target>progress["message_id"]
                 wait_for(s.marker(issue,"steered").exists,bool)
                 wait_for(lambda:sql(s.db,"SELECT receipt_id FROM issue_input_steers WHERE receipt_id IS NOT NULL"),bool)
             if case=="unavailable":
@@ -365,10 +367,14 @@ def exercise(s, tg):
             needle="TG LONG FINAL" if case=="long" else f"TG FINAL TG {case}"
             final, data=wait_for(lambda:s.find(needle,thread=thread),bool)
             assert final["message_id"]!=progress["message_id"]
-            assert data["reply_parameters"]["message_id"]==mid+(2 if case=="steer" else 1)
+            assert data["reply_parameters"]["message_id"]==reply_target
             assert sum((initial or "").startswith(f"正在处理\nTG FIRST TG {case}")
                        for initial in tg.initial_text.values())==1
-            if case in {"steer","long"}:
+            if case=="steer":
+                assert final["message_id"]>reply_target
+                collapsed,_=wait_for(lambda:s.find("↳ 已合并后续追问，见下方回复",thread=thread),bool)
+                assert collapsed["message_id"]==progress["message_id"]
+            if case=="long":
                 wait_for(lambda:s.find("本轮已结束",thread=thread),bool)
 
         # File-backed ingress uses the same immutable upload ledger as main Chat.
@@ -771,7 +777,7 @@ def ordinary_bubble(s, issue, thread, work, *, topic_input=False):
     if topic_input:
         # A native Topic input gives both progress and the final the same
         # reply target. A CLI input's Telegram mirror need not match it.
-        s.tg.room_input(s.tg.forum, 9801, thread=thread, text="TG live")
+        s.tg.room_input(s.tg.forum, None, thread=thread, text="TG live")
     else:
         s.cli("issue", "message", issue, "TG live")
     bubble, _ = wait_for(lambda: s.find("TG FIRST TG live", thread=thread), bool)
@@ -829,8 +835,11 @@ def reverse_mixed_commentary(s, tg, issue, thread, work, gate):
                      lambda rows: rows == [(1,)])
             wait_for(lambda: sql(s.db, "SELECT finished FROM issue_group_progress WHERE binding=? AND run_id=?", work["binding_id"], run),
                      lambda rows: rows == [(1,)])
-            settled, _ = wait_for(lambda: s.find(end, thread=thread), bool)
-            assert settled["message_id"] == tg_bubble
+            # Match the edit for this Run, not an identical body from an
+            # earlier Run already visible in the same topic.
+            assert any(edit["message_id"] == tg_bubble and end in str(edit) for edit in tg.edits), (
+                mode, tg_bubble, [(edit["message_id"], edit.get("text")) for edit in tg.edits
+                                 if edit.get("message_thread_id") == thread or edit["message_id"] == tg_bubble])
             [(feishu_edit,)] = sql(s.provider, "SELECT text FROM post_edits WHERE id=?", fs_bubble)
             if mode == "receipt":
                 assert feishu_edit == f"\n{end}"

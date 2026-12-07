@@ -1,4 +1,9 @@
-use super::{Store, direct_issues::Admission, feishu_groups};
+use super::{
+    Store,
+    coordination::{SUPERSEDED_ROOM_PROGRESS, consumed_room_messages},
+    direct_issues::Admission,
+    feishu_groups,
+};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
@@ -136,11 +141,22 @@ pub(crate) struct EntryHistoryCursor {
     pub page: String,
 }
 
-pub(crate) enum EntryLookup {
-    Found(String),
+pub(crate) enum EntryLookup<T = String> {
+    Found(T),
     Absent,
     More(EntryHistoryCursor),
     Restart,
+}
+
+impl<T> EntryLookup<T> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> EntryLookup<U> {
+        match self {
+            Self::Found(value) => EntryLookup::Found(f(value)),
+            Self::Absent => EntryLookup::Absent,
+            Self::More(cursor) => EntryLookup::More(cursor),
+            Self::Restart => EntryLookup::Restart,
+        }
+    }
 }
 
 pub(crate) struct EntryNotice {
@@ -562,6 +578,7 @@ pub(crate) struct FinalProgress {
     pub provider: Option<String>,
     pub reply: Option<String>,
     pub location: Option<GroupPostLocation>,
+    pub superseded: bool,
 }
 
 impl FinalProgress {
@@ -603,7 +620,26 @@ pub(crate) struct Progress {
 pub(crate) struct SettledProgress {
     pub run: String,
     pub provider: String,
+    pub title: String,
     pub status: &'static str,
+}
+
+fn group_progress_followups() -> String {
+    let consumed = consumed_room_messages(
+        "p.run_id",
+        // Same persisted inbound origin as attention::answer_origin, without
+        // its fallback to the conclusion (which is not an inbound answer).
+        "SELECT reply.feishu_local_id FROM issue_attention_replies reply
+         JOIN attentions a ON a.answer_input_id=reply.input_id
+         WHERE reply.input_id=input.id AND a.id=input.payload->>'attention_id'",
+    );
+    format!(
+        "SELECT f.sent_ms FROM ({consumed}) messages JOIN issue_group_inbox f ON f.local_id=messages.local_id
+         WHERE f.binding=p.binding AND CASE
+             WHEN p.provider_sent_ms>0 AND f.sent_ms>0 AND f.sent_ms<>p.provider_sent_ms
+                 THEN f.sent_ms>p.provider_sent_ms
+             ELSE f.rowid>p.inbox_rowid END"
+    )
 }
 
 impl Store {
@@ -699,8 +735,9 @@ impl Store {
 
     pub(crate) fn reserve_group_progress(&self, binding: &str, p: &Progress) -> Result<()> {
         self.db.execute(
-            "INSERT INTO issue_group_progress(binding,run_id,reply_to,pending_seq,pending_item,pending_text,attempt_thread)
-             VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO issue_group_progress(binding,run_id,reply_to,pending_seq,pending_item,pending_text,attempt_thread,inbox_rowid)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,
+                 coalesce((SELECT max(rowid) FROM issue_group_inbox WHERE binding=?1),0))",
             params![binding,p.run,p.reply,p.seq,p.item,p.text,p.attempt.as_ref().map(GroupPostLocation::encode)],
         )?;
         Ok(())
@@ -712,28 +749,32 @@ impl Store {
         p: &Progress,
         provider: &str,
         location: Option<&GroupPostLocation>,
+        provider_sent_ms: Option<i64>,
     ) -> Result<()> {
         self.db.execute(
             "UPDATE issue_group_progress SET provider_id=?3,rendered_seq=?4,rendered_item=?5,rendered_text=?6,
-                   provider_thread=coalesce(provider_thread,?7),
+                   provider_thread=coalesce(provider_thread,?7),provider_sent_ms=coalesce(provider_sent_ms,?8),
                    pending_seq=NULL,pending_item=NULL,pending_text=NULL,
                    edit_after=cast(unixepoch('subsec')*1000 AS INTEGER)+1750
              WHERE binding=?1 AND run_id=?2",
-            params![binding,p.run,provider,p.seq,p.item,p.text,location.map(GroupPostLocation::encode)],
+            params![binding,p.run,provider,p.seq,p.item,p.text,location.map(GroupPostLocation::encode),provider_sent_ms],
         )?;
         Ok(())
     }
 
     pub(crate) fn group_final_progress(&self, seq: i64) -> Result<Option<FinalProgress>> {
+        let followups = group_progress_followups();
         Ok(self
             .db
             .query_row(
-                "SELECT p.run_id,p.provider_id,p.reply_to,p.provider_thread
+                &format!(
+                    "SELECT p.run_id,p.provider_id,p.reply_to,p.provider_thread,EXISTS({followups})
              FROM issue_group_outbox o
              JOIN issue_native_replies n ON o.source=coalesce(n.explicit_message_id,
                  CASE WHEN n.result_id IS NULL THEN n.message_id END)
              JOIN issue_group_progress p ON p.binding=o.binding AND p.run_id=n.run_id
-             WHERE o.seq=? AND NOT p.finished AND NOT p.fenced",
+             WHERE o.seq=? AND NOT p.finished AND NOT p.fenced"
+                ),
                 [seq],
                 |r| {
                     Ok(FinalProgress {
@@ -743,6 +784,7 @@ impl Store {
                         location: r
                             .get::<_, Option<String>>(3)?
                             .map(GroupPostLocation::decode),
+                        superseded: r.get(4)?,
                     })
                 },
             )
@@ -826,17 +868,24 @@ impl Store {
         binding: &str,
         run: &str,
         provider: &str,
-        location: &GroupPostLocation,
+        location: Option<&GroupPostLocation>,
+        provider_sent_ms: Option<i64>,
     ) -> Result<()> {
         self.db.execute(
-            "UPDATE issue_group_progress SET provider_id=?3,provider_thread=?4,
+            "UPDATE issue_group_progress SET provider_id=?3,provider_thread=?4,provider_sent_ms=?5,
                 fenced=(fenced OR NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.id=?2
                    AND r.observation->>'$.phase.state'='started')),
                 rendered_seq=pending_seq,rendered_item=pending_item,rendered_text=pending_text,
                 edit_after=cast(unixepoch('subsec')*1000 AS INTEGER)+1750,
                 pending_seq=NULL,pending_item=NULL,pending_text=NULL
              WHERE binding=?1 AND run_id=?2 AND NOT finished AND provider_id IS NULL",
-            params![binding, run, provider, location.encode()],
+            params![
+                binding,
+                run,
+                provider,
+                location.map(GroupPostLocation::encode),
+                provider_sent_ms
+            ],
         )?;
         Ok(())
     }
@@ -897,12 +946,21 @@ impl Store {
     }
 
     pub(crate) fn group_settled_progress(&self, binding: &str) -> Result<Vec<SettledProgress>> {
-        let mut stmt=self.db.prepare_cached(
-            "SELECT p.run_id,p.provider_id,r.observation->>'$.phase.outcome', EXISTS(
-                 SELECT 1 FROM issue_group_outbox o JOIN runner_operations op ON op.id=o.source
-                 WHERE o.binding=p.binding AND o.provider_id IS NOT NULL AND o.kind IN ('report','report_parts')
-                   AND op.operation->>'$.run_id'=p.run_id)
+        let followups = group_progress_followups();
+        // A native final is produced at stop. An earlier live report can
+        // settle the card, but only a fully later report can point below it.
+        let mut stmt=self.db.prepare_cached(&format!(
+            "WITH candidates AS (
+             SELECT p.binding,p.run_id,p.provider_id,r.observation->>'$.phase.outcome' AS outcome,
+                 EXISTS({followups}) AS superseded,
+                 (SELECT CASE WHEN count(*)=count(CASE WHEN sent_ms>0 THEN 1 END) THEN max(sent_ms) END
+                    FROM ({followups})) AS latest_followup_ms,
+                 a.contract->>'$.placement.agent.id' AS agent,
+                 EXISTS(SELECT 1 FROM issue_group_outbox o JOIN issue_native_replies n ON n.run_id=p.run_id
+                   WHERE o.binding=p.binding AND o.provider_id<>p.provider_id AND NOT o.skipped
+                     AND o.source=n.message_id AND n.explicit_message_id IS NULL AND n.result_id IS NULL) AS native_reply
              FROM issue_group_progress p JOIN task_runs r ON r.id=p.run_id
+             JOIN runner_assignments a ON a.id=r.assignment_id
              WHERE p.binding=? AND NOT p.finished AND p.provider_id IS NOT NULL
                AND r.observation->>'$.phase.state'='stopped'
                AND NOT EXISTS(SELECT 1 FROM issue_group_outbox o JOIN issue_native_replies n ON n.run_id=p.run_id
@@ -911,14 +969,36 @@ impl Store {
                   AND o.provider_id IS NULL AND NOT o.skipped)
                AND NOT EXISTS(SELECT 1 FROM issue_group_outbox o JOIN runner_operations op ON op.id=o.source
                     WHERE o.binding=p.binding AND o.kind IN ('report','report_parts')
-                    AND op.operation->>'$.run_id'=p.run_id AND o.provider_id IS NULL AND NOT o.skipped)",
-        )?;
+                    AND op.operation->>'$.run_id'=p.run_id AND o.provider_id IS NULL AND NOT o.skipped)
+             ), ready AS (
+               SELECT c.*, coalesce((
+                 SELECT max(CASE WHEN c.latest_followup_ms IS NOT NULL AND NOT o.skipped AND EXISTS(
+                        SELECT 1 FROM issue_group_report_parts part WHERE part.seq=o.seq)
+                      AND NOT EXISTS(SELECT 1 FROM issue_group_report_parts part WHERE part.seq=o.seq
+                          AND (part.provider_id IS NULL OR part.provider_sent_ms IS NULL
+                               OR part.provider_sent_ms<=c.latest_followup_ms))
+                      THEN 2 ELSE 1 END)
+                 FROM issue_group_outbox o JOIN runner_operations op ON op.id=o.source
+                 WHERE o.binding=c.binding AND o.provider_id IS NOT NULL AND o.kind IN ('report','report_parts')
+                   AND op.operation->>'$.run_id'=c.run_id),0) AS report_order
+               FROM candidates c
+             ) SELECT run_id,provider_id,outcome,report_order>0,
+                 outcome IS 'completed' AND superseded AND (report_order=2 OR native_reply),agent FROM ready",
+        ))?;
         Ok(stmt
             .query_map([binding], |r| {
+                let merged: bool = r.get(4)?;
                 Ok(SettledProgress {
                     run: r.get(0)?,
                     provider: r.get(1)?,
-                    status: if r.get::<_, bool>(3)? {
+                    title: if merged {
+                        r.get::<_, Option<String>>(5)?.unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                    status: if merged {
+                        SUPERSEDED_ROOM_PROGRESS
+                    } else if r.get::<_, bool>(3)? {
                         "已更新报告"
                     } else {
                         match r.get::<_, Option<String>>(2)?.as_deref() {

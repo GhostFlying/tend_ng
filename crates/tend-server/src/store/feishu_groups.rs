@@ -1444,13 +1444,19 @@ impl Store {
             )
             .optional()?)
     }
-    pub fn group_report_receipt(&self, seq: i64, part: i64, provider: &str) -> Result<()> {
+    pub fn group_report_receipt(
+        &self,
+        seq: i64,
+        part: i64,
+        provider: &str,
+        provider_sent_ms: Option<i64>,
+    ) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         anyhow::ensure!(
             tx.execute(
-                "UPDATE issue_group_report_parts SET content=NULL,provider_id=?3
+                "UPDATE issue_group_report_parts SET content=NULL,provider_id=?3,provider_sent_ms=?4
                  WHERE seq=?1 AND part=?2 AND provider_id IS NULL",
-                params![seq, part, provider],
+                params![seq, part, provider, provider_sent_ms],
             )? == 1,
             "missing pending report part",
         );

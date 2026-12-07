@@ -559,7 +559,8 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
                     ("om_quote_part_2", received + 1, "Quote unconfirmed report part", mid, chat),
                 ])
         sys.exit(4)
-    data = {"message_id": mid, "thread_id": message_fields(mid).get("thread_id")}
+    created, = db.execute("SELECT created FROM messages WHERE id=?", (mid,)).fetchone()
+    data = {"message_id": mid, "thread_id": message_fields(mid).get("thread_id"), "create_time": str(created)}
 elif realtime and method == "GET" and identity == "bot" and "/resources/" in path:
     Path(flags[flags.index("--output") + 1]).write_bytes((root / path.rsplit("/", 1)[-1]).read_bytes())
     data = {}
@@ -610,7 +611,8 @@ elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bo
             post = db.execute("SELECT content FROM posts WHERE id=?", (row["id"],)).fetchone()
             content = post[0] if post else row["text"]
             if post or (row["chat"] == "oc_main" and row["author_type"] == "app" and '"elements"' in content):
-                items.append({"message_id":row["id"],"chat_id":row["chat"],"msg_type":"post" if post else "interactive",
+                items.append({"message_id":row["id"],"chat_id":row["chat"],"create_time":str(row["created"]),
+                              "msg_type":"post" if post else "interactive",
                               "sender":{"sender_type":row["author_type"],"id":row["author"]},"body":{"content":content}})
         emit({"identity":identity,"ok":True,"data":{"has_more":False,"items":items}})
     if realtime and container == "oc_main":

@@ -457,6 +457,8 @@ Server schema 125 随启动迁移，保留既有 Attention 与历史输入，不
 
 Server schema 126 随常规启动迁移，记录新的 Run 结案意图和飞书完成编辑的重试证据，不补造旧 Issue 的结案记录。无需修改 Runner 协议、配置或平台权限。用上述只读 SQLite 命令核对版本 `126`，用 `tend issue read <issue>` 和 `tend issue messages <issue>` 核对同一次结案及终答。旧 Server 不应直接打开升级后的库。
 
+Server schema 127 随启动为飞书保存新进展占位的群收件水位，以及进展和报告分段回执中的原发送时间。保留旧进展的原消息、回执和结算状态，不补写未知历史位置。无需修改 Runner 协议、配置或平台权限。用上述只读 SQLite 命令核对版本 `127`，用 `tend issue feishu-group <issue>` 或 `tend issue telegram-topic <issue>` 核对原绑定。
+
 ### Runner 常规同机接替
 
 1. 先确认 Server 支持共享接替预算和退役确认，`tend runner list` 可见前驱在线、`execution_slot_limit` 和 `host_data_policy: 1`。首次接替要求前驱配置里的 `slot_limit` 大于 0，且注册记录里的 `successor` 为 `null`；已有接替则按原 journal 恢复。解出目标 main-build，保留完整 `bin/` 与 40 位提交 `REVISION`，不覆盖前驱二进制。必须在前驱所在 Linux 主机、相同服务用户和 PID 命名空间运行，保持前驱运行。

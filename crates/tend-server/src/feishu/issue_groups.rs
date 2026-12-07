@@ -651,8 +651,14 @@ fn reconcile(store: &mut Store, reader: &Reader, app: Option<&str>) -> Result<()
                     pending.started,
                     &progress_marker(&g.id, &pending.run)?,
                 ) {
-                    Ok(Some((id, location))) => {
-                        store.found_group_progress(&g.id, &pending.run, &id, &location)?;
+                    Ok(Some(receipt)) => {
+                        store.found_group_progress(
+                            &g.id,
+                            &pending.run,
+                            &receipt.id,
+                            receipt.location.as_ref(),
+                            receipt.sent_ms,
+                        )?;
                         wake();
                     }
                     result => store.note_group_progress_lookup(
@@ -842,10 +848,11 @@ fn send_outgoing(
                             store.pending_group_progress(&g.id, &progress.run)?
                     {
                         let mut found = None;
-                        // Maintain the original UUID and request location.
-                        // Never create a progress bubble solely to replace it
-                        // when its attempted destination doesn't match.
-                        if pending.reply.is_none()
+                        // Only retry the original POST when still eligible for
+                        // replacement. A later input can only trigger a read
+                        // of the existing provider post, not a new one.
+                        if !progress.superseded
+                            && pending.reply.is_none()
                             && started > now() - 3500
                             && pending.attempt.as_ref().is_some_and(|attempt| {
                                 progress.same_destination(attempt, &target, None)
@@ -887,11 +894,7 @@ fn send_outgoing(
                                     &progress_marker(&g.id, &progress.run)?,
                                 )
                                 .ok()
-                                .flatten()
-                                .map(|(id, location)| GroupPostReceipt {
-                                    id,
-                                    location: Some(location),
-                                });
+                                .flatten();
                             if !store.group_live(&g.id)? {
                                 return Ok(());
                             }
@@ -902,12 +905,19 @@ fn send_outgoing(
                                 &pending,
                                 &receipt.id,
                                 receipt.location.as_ref(),
+                                receipt.sent_ms,
                             )?;
-                            progress.provider = Some(receipt.id);
-                            progress.location = receipt.location;
+                            // Until the receipt arrives, inbox order is only a
+                            // fallback. The provider time can change the choice.
+                            let Some(recovered) = store.group_final_progress(out.seq)? else {
+                                return Ok(());
+                            };
+                            progress = recovered;
                         }
                     }
-                    if let Some(id) = &progress.provider {
+                    if !progress.superseded
+                        && let Some(id) = &progress.provider
+                    {
                         if progress.location.is_none() {
                             let location = reader
                                 .bounded(Duration::from_millis(850))
@@ -1044,7 +1054,9 @@ fn send_single(
         }
         let id = match (out.reply_id.as_deref(), legacy) {
             (Some(parent), Some(thread)) => {
-                reader.retry_group_reply(parent, thread, &out.key, post, content)?
+                reader
+                    .retry_group_reply(parent, thread, &out.key, post, content)?
+                    .id
             }
             _ if post => reader.group_send_post(chat, &out.key, content)?,
             _ => reader.group_send(chat, &out.key, content)?,
@@ -1139,7 +1151,9 @@ fn send_part(
                 attempt.page.as_deref().unwrap_or(""),
             )?;
             match lookup {
-                EntryLookup::Found(id) => store.group_report_receipt(out.seq, part, &id)?,
+                EntryLookup::Found(receipt) => {
+                    store.group_report_receipt(out.seq, part, &receipt.id, receipt.sent_ms)?
+                }
                 EntryLookup::More(cursor) => store.group_part_scan(
                     out.seq,
                     part,
@@ -1187,13 +1201,13 @@ fn send_part(
     let legacy = legacy_reply(store, reader, g, chat, out)?;
     group_write(store, g, chat, || {
         let key = format!("{}-part-{part}", out.key);
-        let id = match (out.reply_id.as_deref(), legacy) {
+        let receipt = match (out.reply_id.as_deref(), legacy) {
             (Some(parent), Some(thread)) => {
                 reader.retry_group_reply(parent, thread, &key, true, content)?
             }
-            _ => reader.group_send_post(chat, &key, content)?,
+            _ => reader.group_post_receipt(chat, &key, content)?,
         };
-        store.group_report_receipt(out.seq, part, &id)
+        store.group_report_receipt(out.seq, part, &receipt.id, receipt.sent_ms)
     })?;
     Ok(())
 }
@@ -1385,7 +1399,7 @@ fn sync_progress(store: &Store, reader: &Reader, g: &Binding, chat: &str) -> Res
             return Ok(RECONCILE);
         }
         match group_write(store, g, chat, || reader.group_edit_post(id, &content))? {
-            Some(GroupEdit::Applied) => store.group_progress_rendered(&g.id, &p, id, None)?,
+            Some(GroupEdit::Applied) => store.group_progress_rendered(&g.id, &p, id, None, None)?,
             Some(GroupEdit::Missing) => store.group_progress_finished(&g.id, &p.run)?,
             Some(GroupEdit::Rejected) => anyhow::bail!("Feishu progress edit declined"),
             None => (),
@@ -1402,7 +1416,13 @@ fn sync_progress(store: &Store, reader: &Reader, g: &Binding, chat: &str) -> Res
         }
         group_write(store, g, chat, || {
             let receipt = send_progress(&reader.bounded(Duration::from_secs(2)), &g.id, chat, &p)?;
-            store.group_progress_rendered(&g.id, &p, &receipt.id, receipt.location.as_ref())
+            store.group_progress_rendered(
+                &g.id,
+                &p,
+                &receipt.id,
+                receipt.location.as_ref(),
+                receipt.sent_ms,
+            )
         })?;
     }
     // Commentary can arrive while the provider call is in flight.
@@ -1428,7 +1448,7 @@ fn settle_progress(store: &Store, reader: &Reader, g: &Binding) -> Result<()> {
                 chat,
                 &p.run,
                 &p.provider,
-                &post::post("", &[post::literal(p.status)]),
+                &post::post(&p.title, &[post::literal(p.status)]),
             )?;
             ensure!(
                 result != GroupEdit::Rejected,

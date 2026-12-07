@@ -1588,6 +1588,21 @@ pub(super) const CONSUMED_INPUTS: &str = "
     UNION ALL SELECT input_id,1,rowid FROM issue_input_steers
     WHERE run_id=:run AND receipt_id IS NOT NULL";
 
+pub(super) const SUPERSEDED_ROOM_PROGRESS: &str = "↳ 已合并后续追问，见下方回复";
+
+// Both channels use the actual input's local message, not the final reply's
+// single quote target (which can be absent for a combined answer).
+pub(super) fn consumed_room_messages(run: &str, attention_origin: &str) -> String {
+    let consumed = CONSUMED_INPUTS.replace(":run", run);
+    format!(
+        "SELECT CASE input.payload->>'kind'
+            WHEN 'issue_message' THEN input.payload->'message'->>'id'
+            WHEN 'attention_answered' THEN ({attention_origin})
+         END AS local_id
+         FROM ({consumed}) ids JOIN issue_inputs input ON input.id=ids.id"
+    )
+}
+
 pub(super) fn confirm_issue_steer(
     db: &Connection,
     runner: &str,

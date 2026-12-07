@@ -54,8 +54,8 @@ def run(args, root, pass_fds, *, rereview=False):
         except HTTPError as error:
             assert error.code == status, (error.code, error.read())
 
-    def incoming(chat, mid, text, *, sender="ou_owner", kind="user", mention=False, parent=None, thread=None, dm=False):
-        when = int(time.time()*1000)
+    def incoming(chat, mid, text, *, sender="ou_owner", kind="user", mention=False, parent=None, thread=None, dm=False, sent_ms=None):
+        when = int(time.time()*1000) if sent_ms is None else sent_ms
         with sqlite3.connect(provider) as conn:
             conn.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?,?,'Fixture',?,?,?)",
                          (mid,when,kind,sender,text,parent,chat))
@@ -255,16 +255,22 @@ def run(args, root, pass_fds, *, rereview=False):
             (root / "lose-remove-reaction").touch()
             allow(issue, "finish")
             final, parent = live(chat,"RT single","RT FINAL")
-            assert final == progress and parent is None
+            assert final != progress and parent is None
             assert reply_placement(provider, final) == []
+            assert sql(provider, "SELECT id FROM messages WHERE id IN (?, 'om_steer', ?) ORDER BY rowid", progress, final) == [
+                (progress,), ("om_steer",), (final,)]
+            [(agent,)] = sql(db, """SELECT a.contract->>'$.placement.agent.id' FROM issue_group_progress p
+                 JOIN task_runs r ON r.id=p.run_id JOIN runner_assignments a ON a.id=r.assignment_id
+                 WHERE p.binding=?""", group["binding_id"])
+            wait_for(lambda: sql(provider,"SELECT text FROM messages WHERE id=?",progress),
+                     lambda rows: rows == [(f"{agent}\n↳ 已合并后续追问，见下方回复",)], timeout=10)
             wait_for(lambda: sql(db, "SELECT finished FROM issue_group_reactions ORDER BY local_id"),
                      lambda rows: rows == [(1,), (1,)], timeout=10)
             assert not sql(provider, "SELECT * FROM reactions")
             assert sql(provider, "SELECT count(*) FROM reaction_calls WHERE method='DELETE'") == [(2,)]
             assert sql(db, "SELECT provider_id,finished FROM issue_group_progress WHERE binding=?", group["binding_id"]) == [(progress,1)]
             assert sql(db, "SELECT reply_id FROM issue_group_outbox WHERE provider_id=?", final) == [(None,)]
-            assert sql(provider, "SELECT count(*) FROM posts JOIN messages USING(id) WHERE chat=?", chat) == [(1,)]
-            assert "RT FINAL RT single" in sql(provider,"SELECT text FROM messages WHERE id=?",progress)[0][0]
+            assert sql(provider, "SELECT count(*) FROM posts JOIN messages USING(id) WHERE chat=?", chat) == [(2,)]
 
             [(local,)] = sql(db, "SELECT local_id FROM issue_group_inbox WHERE provider_id='om_steer'")
             sent = cli("issue", "message", "#1", "Reply from the Issue CLI", "fixture-cli-quote", "--reply-to", local)
@@ -356,6 +362,18 @@ def run(args, root, pass_fds, *, rereview=False):
                                          entry["binding_id"]), lambda rows: rows == [(1,0)], timeout=10)
                     assert not sql(provider, "SELECT id FROM reactions WHERE target='om_report'")
                     assert sql(db, "SELECT observation->>'$.phase.state' FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.issue_id=?",issue) == [("started",)]
+                    # The only report was already visible when the Run took a
+                    # later follow-up. A silent stop must not point below it.
+                    group_intake_latency(incoming(chat, "om_report_followup", "How was this measured?", mention=True),
+                                         "om_report_followup")
+                    wait_for(lambda: sql(db, """SELECT s.receipt_id FROM issue_input_steers s
+                        JOIN issue_group_inbox f ON f.local_id=s.input_id
+                        WHERE f.provider_id='om_report_followup' AND s.receipt_id IS NOT NULL"""), bool)
+                    [(report_parts, before_followup)] = sql(db, """SELECT count(*),sum(part.provider_sent_ms<f.sent_ms)
+                        FROM issue_group_report_parts part JOIN issue_group_outbox o ON o.seq=part.seq
+                        JOIN issue_group_inbox f ON f.binding=o.binding AND f.provider_id='om_report_followup'
+                        WHERE o.kind='report_parts'""")
+                    assert report_parts > 1 and report_parts == before_followup
                     allow(issue,"stop-after-report")
                 if status is None:
                     assert live(chat,description,"RT FINAL")[0] != mid
@@ -433,7 +451,8 @@ def run(args, root, pass_fds, *, rereview=False):
             assert sql(db,"SELECT objective FROM issues WHERE id=?",dedicated["issue_id"]) == [("Start in original dedicated room",)]
             (root / "group-counts.json").unlink()
 
-            # Inbound topic references do not change the outbound progress location.
+            # A consumed follow-up in a native thread still belongs to this
+            # dedicated group, so the separate final stays on the main line.
             cli("issue","create","RT single","different-thread","--backlog","--feishu-group")
             routed = bound(14)
             issue, chat = routed["issue_id"], routed["chat_id"]
@@ -445,8 +464,10 @@ def run(args, root, pass_fds, *, rereview=False):
             wait_for((root / f"{issue}-steered").exists, bool)
             allow(issue,"advance"); allow(issue,"finish")
             final, parent = live(chat,"RT single","RT FINAL")
-            assert final == progress and parent is None
+            assert final != progress and parent is None
             assert reply_placement(provider, final) == []
+            wait_for(lambda: sql(provider, "SELECT text FROM messages WHERE id=?", progress),
+                     lambda rows: rows and "↳ 已合并后续追问，见下方回复" in rows[0][0])
 
             # The hold ends only after Server has committed the stop observation.
             # Consequently, only the final path can recover this first POST.
@@ -482,6 +503,8 @@ def run(args, root, pass_fds, *, rereview=False):
                     bound(17)
                     wait_for(lambda: sql(provider,"SELECT text FROM messages WHERE id=?",progress),
                              lambda rows: rows and "本轮已结束" in rows[0][0],timeout=12)
+                    assert (sql(db, "SELECT provider_sent_ms FROM issue_group_progress WHERE provider_id=?", progress)
+                            == sql(provider, "SELECT created FROM messages WHERE id=?", progress))
                     assert sql(provider,"SELECT count(*) FROM attempts WHERE key=?",key) == attempts
 
             # A stopped Run must not settle while multipart report rows are pending.
@@ -566,6 +589,51 @@ def run(args, root, pass_fds, *, rereview=False):
                          WHERE binding=?""", recovered["binding_id"]), lambda rows: rows == [(progress, "", 1)])
                 assert sql(provider, "SELECT count(*) FROM posts JOIN messages USING(id) WHERE chat=?", chat) == [(1,)]
                 assert not sql(db, "SELECT 1 FROM issue_group_inbox WHERE provider_id=?", progress)
+
+            for number, lost, offset in [(24, False, -50), (25, True, -50), (26, True, 50)]:
+                cli("issue", "create", "RT single", f"delayed-followup-{number}", "--backlog", "--feishu-group")
+                delayed = bound(number)
+                issue, chat = delayed["issue_id"], delayed["chat_id"]
+                hold = root / "hold-progress-receipt"
+                if lost:
+                    hold.touch()
+                cli("issue", "start", f"#{number}")
+                progress, _ = live(chat, "RT single", "RT FIRST")
+                [(sent_ms,)] = sql(provider, "SELECT created FROM messages WHERE id=?", progress)
+
+                def progress_receipt():
+                    return sql(db, "SELECT provider_id,provider_sent_ms,finished FROM issue_group_progress WHERE binding=?",
+                               delayed["binding_id"])
+
+                before = [(None, None, 0)] if lost else [(progress, sent_ms, 0)]
+                wait_for(progress_receipt, lambda rows: rows == before)
+                mid = f"om_delayed_followup_{number}"
+                followup_ms = sent_ms+offset
+                if offset > 0:
+                    wait_for(lambda: int(time.time()*1000) > followup_ms, bool)
+                group_intake_latency(incoming(chat, mid, "Provider message received later", mention=True,
+                                              sent_ms=followup_ms), mid)
+                wait_for(lambda: sql(db, """SELECT 1 FROM issue_group_inbox f
+                    JOIN issue_input_steers s ON s.input_id=f.local_id
+                    JOIN issue_group_progress p ON p.binding=f.binding AND p.run_id=s.run_id
+                    WHERE f.provider_id=? AND s.receipt_id IS NOT NULL
+                      AND f.rowid>p.inbox_rowid AND f.sent_ms=?""", mid, followup_ms), bool)
+                assert progress_receipt() == before
+                allow(issue, "advance"); allow(issue, "finish")
+                final, parent = live(chat, "RT single", "RT FINAL")
+                wait_for(progress_receipt, lambda rows: rows == [(progress, sent_ms, 1)])
+                assert parent is None
+                if offset < 0:
+                    assert final == progress
+                else:
+                    assert final != progress
+                    assert sql(provider, "SELECT created FROM messages WHERE id=?", final)[0][0] > followup_ms
+                    assert "↳ 已合并后续追问，见下方回复" in sql(provider, "SELECT text FROM messages WHERE id=?", progress)[0][0]
+                assert sql(provider, """SELECT count(*) FROM posts JOIN messages USING(id) WHERE chat=?
+                           AND (id=? OR text LIKE '%RT FINAL%' OR text LIKE '%Tend progress%')""", chat, progress) == [
+                               (1 if offset < 0 else 2,)]
+                if lost:
+                    hold.unlink()
             assert not sql(provider, "SELECT 1 FROM reply_requests JOIN messages USING(id) WHERE chat!='oc_main'")
 
     print("PASS real-time admission, scoped one-click groups, paginated reaction recovery and one-bubble progress")

@@ -31,6 +31,63 @@ fn migrate(db: &mut Connection, steps: &[Migration]) -> Result<()> {
 }
 
 #[test]
+fn schema_127_preserves_old_room_progress_without_guessing_inbox_watermarks() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut db, &MIGRATIONS[..(126 - BASELINE) as usize])?;
+    assert_eq!(version(&db)?, 126);
+    db.execute_batch(
+        "INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Work');
+         INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Title','Scope');
+         INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+            VALUES('task','issue','implementation','running','[]','[]');
+         INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
+         INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+            VALUES('assign','task','runner','{}','accepted',0);
+         INSERT INTO task_runs(id,assignment_id,task_id,observation)
+            VALUES('live','assign','task','{}'),('closed','assign','task','{}');
+         INSERT INTO issue_group_bindings(id,issue_id,chat_id,state,creation_key)
+            VALUES('bind','issue','oc_fixture','active','key');
+         INSERT INTO main_channel_bindings(id,platform,enabled) VALUES('tg','telegram',1);
+         INSERT INTO telegram_issue_topics(issue_id,channel,chat_id,thread,dedicated,create_state)
+            VALUES('issue','tg',-100,42,1,'confirmed');
+         INSERT INTO issue_group_progress(binding,run_id,provider_id,attempt_thread,pending_text,finished)
+            VALUES('bind','live',NULL,'','Frozen send',0),('bind','closed','om_progress','',NULL,1);
+         INSERT INTO issue_group_outbox(seq,binding,kind,source,provider_id)
+            VALUES(1,'bind','report_parts','report','om_old_part');
+         INSERT INTO issue_group_report_parts(seq,part,provider_id) VALUES(1,1,'om_old_part');
+         INSERT INTO telegram_issue_progress(issue,run,provider_id,send_unconfirmed,fenced,finished)
+            VALUES('issue','live',NULL,1,1,1),('issue','closed',10,0,1,1);",
+    )?;
+
+    for _ in 0..2 {
+        migrate(&mut db, MIGRATIONS)?;
+        assert_eq!(version(&db)?, 127);
+        let invalid = db.query_row(
+            "SELECT 4 - (
+                (SELECT count(*) FROM issue_group_progress WHERE binding='bind' AND inbox_rowid IS NULL AND provider_sent_ms IS NULL AND
+                    ((run_id='live' AND provider_id IS NULL AND NOT finished AND pending_text='Frozen send' AND attempt_thread='')
+                    OR (run_id='closed' AND provider_id='om_progress' AND finished))) +
+                (SELECT count(*) FROM telegram_issue_progress WHERE issue='issue' AND fenced AND finished AND
+                    ((run='live' AND provider_id IS NULL AND send_unconfirmed)
+                    OR (run='closed' AND provider_id=10 AND NOT send_unconfirmed))))",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?;
+        assert_eq!(invalid, 0);
+        assert!(
+            db.prepare(
+                "SELECT 1 FROM issue_group_report_parts WHERE seq=1 AND part=1
+                            AND provider_id='om_old_part' AND provider_sent_ms IS NULL"
+            )?
+            .exists([])?
+        );
+        assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    }
+    Ok(())
+}
+
+#[test]
 fn completion_upgrade_preserves_only_live_legacy_progress_uncertainty() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     db.pragma_update(None, "foreign_keys", true)?;

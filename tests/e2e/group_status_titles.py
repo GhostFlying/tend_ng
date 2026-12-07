@@ -660,7 +660,7 @@ def telegram_legacy_progress_upgrade(s, *, paused=False):
             s.args.server = current
         if paused:
             with s.start():
-                assert sql(s.db, "PRAGMA user_version") == [(126,)]
+                assert sql(s.db, "PRAGMA user_version") == [(127,)]
                 paused_topic = s.cli("issue", "telegram-topic", issue)
                 assert paused_topic["state"] == "stopped" and "unconfirmed_deliveries" not in paused_topic
                 assert not sql(s.db, "SELECT chat_id FROM telegram_forum")
@@ -668,7 +668,7 @@ def telegram_legacy_progress_upgrade(s, *, paused=False):
                 assert not tg.topics[thread]["closed"]
             s.channels.write_text(original_config)
         with s.start():
-            assert sql(s.db, "PRAGMA user_version") == [(126,)]
+            assert sql(s.db, "PRAGMA user_version") == [(127,)]
             if paused:
                 restored = s.cli("issue", "telegram-topic", issue, "create")
                 assert restored["state"] == "active" and restored["message_thread_id"] == thread

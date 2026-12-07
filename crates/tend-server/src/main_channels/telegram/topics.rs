@@ -594,12 +594,7 @@ impl Telegram {
                 }
             }
         }
-        for (run, id, report) in store.settled_telegram_progress(topic)? {
-            let text = if report {
-                "已更新报告"
-            } else {
-                "本轮已结束"
-            };
+        for (run, id, text) in store.settled_telegram_progress(topic)? {
             match self.topic_text(topic, None, Some(id), text, true) {
                 Ok(_) => store.finish_telegram_progress(topic, &run)?,
                 Err(error) if edit_target_missing(&error) => {
