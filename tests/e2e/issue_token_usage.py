@@ -267,10 +267,11 @@ def test_tree(args):
                 raise AssertionError("Token usage was accessible without authentication")
 
             # Additional issues share the source, exercising the cursor's tie-breaker.
+            # Raw inserts bypass the Server's stage projection for open issues.
             with sqlite3.connect(root / "server.sqlite") as db:
                 db.executemany(
-                    "INSERT INTO issues (id, source_seq, title, objective) "
-                    "SELECT ?, source_seq, ?, '' FROM issues WHERE id = ?",
+                    "INSERT INTO issues (id, source_seq, title, objective, board_stage) "
+                    "SELECT ?, source_seq, ?, '', 'backlog' FROM issues WHERE id = ?",
                     [(f"0-more-root-{n:02}", f"后续记录 {n:02}", parent) for n in range(32)],
                 )
             first = cli("token-usage", "overview")
