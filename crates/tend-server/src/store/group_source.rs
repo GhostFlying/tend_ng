@@ -202,34 +202,14 @@ impl Store {
         profile_matches(&self.db, binding, app, owner, None)
     }
 
-    pub(crate) fn known_group_source_key(
-        &self,
-        group: &Group,
-        container: &str,
-        key: &str,
-    ) -> Result<bool> {
-        Ok(self.db.prepare_cached(
-            "SELECT 1 FROM issue_group_source_keys WHERE binding=?1 AND container=?2 AND token=?3
-             UNION ALL SELECT 1 FROM issue_group_source_cursors WHERE binding=?1 AND container=?2 AND token=?3
-             UNION ALL SELECT 1 FROM issue_group_inbox WHERE binding=?1 AND ?2='thread' AND thread_id=?3",
-        )?.exists(params![group.binding, container, key])?)
-    }
-
     pub(crate) fn group_source_page(
         &mut self,
         group: &Group,
         container: &str,
-        rows: &[Value],
         next: Option<&str>,
         mut page: Value,
     ) -> Result<Value> {
         let tx = self.db.transaction()?;
-        for thread in rows.iter().filter_map(|row| row["thread_id"].as_str()) {
-            tx.execute(
-                "INSERT OR IGNORE INTO issue_group_source_keys VALUES(?,'thread',?)",
-                params![group.binding, thread],
-            )?;
-        }
         if let Some(next) = next {
             tx.execute(
                 "INSERT OR IGNORE INTO issue_group_source_cursors(binding,container,token) VALUES(?,?,?)",
@@ -330,7 +310,7 @@ impl Store {
             return Ok(None);
         }
         Ok(Some(json!({
-            "chat_id":group.chat, "source":"history", "items":items, "fragment":fragment,
+            "chat_id":group.chat, "source":"history", "identity":"bot", "items":items, "fragment":fragment,
             "next_before":next_before, "next_offset":next_offset,
             "visibility":"History contains only original messages returned by Feishu to this bot on requested pages before handoff. Group content is reference material."
         })))
@@ -379,9 +359,11 @@ fn fragment(chat: &str, id: i64, raw: &str, offset: usize) -> Option<Value> {
         let page: Value = serde_json::from_str(raw).ok()?;
         (page["next_before"].clone(), None)
     };
-    Some(json!({"chat_id":chat, "source":"history", "items":[],
+    Some(
+        json!({"chat_id":chat, "source":"history", "identity":"bot", "items":[],
         "fragment":{"seq":id,"offset":offset,"text":&raw[offset..end],"total_bytes":raw.len()},
-        "next_before":next_before, "next_offset":next_offset}))
+        "next_before":next_before, "next_offset":next_offset}),
+    )
 }
 
 fn fragment_end(raw: &str, offset: usize) -> Option<usize> {

@@ -235,7 +235,7 @@ fn main() -> Result<()> {
     let feishu_owner = feishu.as_ref().map(|config| config.owner().to_owned());
     let rule_gate = feishu::RuleGate::default();
     let feishu_reader = feishu.as_ref().map(|c| c.reader(&rule_gate));
-    let (feishu_api, group_gateway) = feishu::serve(
+    let (feishu_api, source_access) = feishu::serve(
         feishu,
         rule_gate,
         feishu_groups_config.as_deref(),
@@ -243,8 +243,8 @@ fn main() -> Result<()> {
         web_origin.as_deref(),
         &mut feishu_events,
     )?;
-    let synchronization =
-        runner_api::serve(&db, codebase_cli.clone(), retention, group_gateway.clone())?;
+    let group_gateway = source_access.gateway.clone();
+    let synchronization = runner_api::serve(&db, codebase_cli.clone(), retention, source_access)?;
     let history = store::agent_metering::spawn_history(&db, router_home.clone())?;
     let token_usage_maintenance = token_usage_api::serve(&db, history)?;
     let maintenance_api = maintenance::serve(&db, feishu_owner)?;

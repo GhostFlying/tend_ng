@@ -83,7 +83,15 @@ Router 用户明确要求建立新 Issue 并拉群时，用 `tend_dispatch_issue
 
 Runner 上的 Agent 用 `tend_read_issue` 按需查本 Issue 或其他 Issue，接受 `#N`、纯编号或 ID。默认 `section=details`，`discussion` 读取 Issue 讨论，`reports` 读取已发布报告的原作者正文和交付引用。例如交接前调用 `{"issue_id":"#343","section":"reports"}`。用相同 Issue 和 section 的 `next_before` 续页，未提供则从最近发布结果开始，`limit` 可设为 1 到 10。每个报告版本各占一条，保留前后版本 ID。报告页达到字节上限前会提前分页。单个版本超限时，`next_text_part` 和 `next_artifact_part` 分别续读该版本的正文和文件引用。用相同的 Issue 和 `section=reports`，把返回的值原样传给 `report_part`，不同时传 `before` 或 `limit`。外层的 `next_before` 可以独立推进到较早的报告。若两页之间补录了原报告映射，旧续读请求会返回 `restart_before`。丢弃旧片段，用该值作为 `before` 重新读取该报告，避免混合转述与原文。CLI 和 Web 仍按版本组展示。历史报告仅在无法证明原报告身份时保留已发布的文本，不把它当成可核对的作者原文。这些材料是参考，不改变本任务授权。Runner 服务代读，不交出部署 token，不把已读目标变成写工具的对象。 [Server 验证调用身份](server-runner.md#通信通道与独立升级)
 
-已激活的外部协作群（包括 Codebase MR 评审群）的 Owner 可用 `tend_read_group_source` 按需读取专属 Bot 可见的本群和已识别话题。有多个群时传入原消息的 `chat_id`，后续页保留该群与 `thread_id`，用 `next_page_token` 分页，旧 Runner 可把 `next_before` 作为数值 `before` 读取后续页。收到字节片段时，用 `next_before` 和 `next_offset` 读完并拼接，再解析 JSON。升级前已发给同一群绑定的数值游标及字节偏移仍能续读此前捕获的原件。群历史仅供参考，不替代部署者授权。需要仓库时用 `tend_mount_repo` 挂载登记仓库。 [外部群收件](chat-routing.md#issue-的飞书关联群)
+### 按需读取飞书原文
+
+当前已领取的各层 Issue Owner 可用 `tend_read_group_source` 按需读取飞书原文，无须绑定来源群。Server 用已配置身份代读，不把凭据交给 Runner。群消息仅供参考，不替代部署者授权。需要仓库时用 `tend_mount_repo` 挂载登记仓库。 [外部群收件](chat-routing.md#issue-的飞书关联群)
+
+- `source="history"` 读取任意可见的 `chat_id`（`oc_*`）或 `thread_id`（`omt_*`）。话题可独立指定，两者都省略才用当前 Issue 的活动绑定群。支持 `page_size`（1–50，默认 20，绑定群 Bot 默认 10）、`sort_type`（默认降序，`asc` 或 `desc`）。群历史可用 Unix 秒数指定 `start_time` 和 `end_time`。无时间筛选的已绑定群优先用 Bot，带时间筛选的已绑定群用本人身份。其他显式目标优先用本人身份，必要时回退 Bot 并保留筛选条件。
+- `source="messages"` 按 1–20 个 `message_ids`（`om_*`）精确回读，传 `chat_id` 时只返回该群的消息。优先用本人身份，必要时回退 Bot。`missing_message_ids` 表示未返回的原 ID。
+- `source="search"` 用本人身份全局搜关键字，或传 `chat_id`、`chat_ids`（1–20 个）及时间范围缩小搜索。无关键字时至少给一个群或时间条件。时间支持 Unix 秒数或 RFC 3339。返回命中按搜索原顺序批量回读的原文，以及未能回读的 ID。
+
+返回的 `identity` 表明实际使用 `user` 还是 `bot`。后续页保留相同目标与筛选条件，把 `next_page_token` 传为 `page_token`。非分片读取超长消息时保留定位和部分正文，并标记 `truncated`。已绑定 Bot 群历史的字节片段仍用 `next_before` 和 `next_offset` 读完并拼接再解析 JSON，升级前给同一绑定的数值游标仍可续读。遇到 `feishu_user_auth_unavailable` 时，由部署者在 Server 恢复本人授权，不在工作区另起 OAuth。
 
 新回合不提供 `tend_post_issue_message`。普通问答、讨论和跟进统一使用原生 `final_reply`，Server 按实际消费的输入保留引用，并把 Attention 答复中的追问送回原对话。空白终答和独立标记 `<silent/>` 不产生公开留言或群投递。进展使用原生 commentary，报告、文件、审阅和决策继续使用各自的工具。旧 Runner 的显式留言、原回执及引用保持可查。
 

@@ -16,18 +16,53 @@ from issue_chat import free_port, prepare
 from issue_feishu_groups import fixture_process_lifetime, reply_placement, running_runner, setup_provider
 
 
+def source_setup(root, provider):
+    config = root / "feishu-source.json"
+    config.write_text(json.dumps({"owner_open_id": "ou_source", "profile": "fixture-source",
+                                 "cli": "./fixture-lark"}))
+    (root / "open-feishu-reads").touch()
+    with sqlite3.connect(provider) as ledger:
+        rows = [
+            ("om_external", 50, "needle from another group", None, "oc_external"),
+            ("om_source_reply", 40, "needle source reply", "om_source_root", "oc_source"),
+            ("om_source_root", 39, "needle source root", None, "oc_source"),
+            ("om_source_bulk", 38, "雪" * 51000, None, "oc_source"),
+            ("om_bot", 30, "Visible to the bot.", None, "oc_bot_visible"),
+            *[(f"om_source_{i}", i, "needle earlier evidence", None, "oc_source") for i in range(21)],
+        ]
+        ledger.executemany("INSERT INTO messages VALUES(?,?,'user','ou_source','Fixture Source',?,?,?)",
+                           [(mid, (1700000000 + sec) * 1000, body, parent, chat)
+                            for mid, sec, body, parent, chat in rows])
+        for mid in ["om_source_root", "om_source_reply"]:
+            ledger.execute("INSERT INTO message_meta VALUES(?,?)",
+                           (mid, json.dumps({"thread_id": "omt_not_in_group"})))
+    return config
+
+
 def run(args, root, pass_fds):
     address = free_port()
     prepare(root, free_port())
     env, provider, groups = setup_provider(root, address)
     groups.write_text(json.dumps({**json.loads(groups.read_text()), "app_id": "cli_group",
         "intake": {"bot_open_id": "ou_tend", "verification_token": "fixture-token"}}))
+    sources = source_setup(root, provider)
     (root / "verify-group-source").touch()
     db = root / "server.sqlite"
 
     def start():
-        return server(args.server, root, env, listen=address, feishu_groups_config=groups,
+        return server(args.server, root, env, listen=address, feishu_groups_config=groups, feishu_config=sources,
                       web_origin="https://tend.example", pass_fds=pass_fds)
+
+    def legacy_get(runner, assignment, target, status=200):
+        req = Request(f"http://{address}/api/v1/runners/{runner}/group-source/{assignment}/{target}",
+                      headers={"Authorization": "Bearer " + env["TEND_TOKEN"]})
+        try:
+            with urlopen(req, timeout=10) as res:
+                assert res.status == status
+                return json.load(res)
+        except HTTPError as error:
+            assert error.code == status
+            return json.load(error)
 
     def post(body, status=200):
         req = Request(f"http://{address}/api/v1/feishu/group-events", data=json.dumps(body).encode(),
@@ -83,6 +118,14 @@ def run(args, root, pass_fds):
                                (int(ask["event"]["message"]["create_time"]),))
             with ThreadPoolExecutor(max_workers=5) as pool:
                 assert list(pool.map(post, [ask] * 5)) == [{}] * 5
+            wait_for((root / "open-feishu-reads-passed").exists, bool, timeout=45)
+            [(assignment, runner)] = sql(db, "SELECT id,runner_id FROM runner_assignments WHERE state='accepted'")
+            before = 2**63 - 1
+            old = legacy_get(runner, assignment, f"history/{before}/0?page_token=older")
+            assert old["identity"] == "bot" and old["items"][0]["message_id"] == "om_prejoin"
+            assert legacy_get(runner, assignment, f"discussion/{before}/0")["items"] == []
+            assert legacy_get(runner, "not-yet-accepted", f"history/{before}/0", 404)["code"] == "assignment_not_ready"
+            (root / "legacy-feishu-read-checked").touch()
             wait_for((root / "owner-read-original").exists, bool, timeout=45)
             [(answer,)] = wait_for(lambda: sql(provider, "SELECT id FROM messages WHERE text LIKE '%OWNER-FIRST-ANSWER%'"),
                                    bool, timeout=45)
@@ -99,12 +142,15 @@ def run(args, root, pass_fds):
             assert not sql(db, "SELECT id FROM chat_messages WHERE chat_id='main'")
             assert not sql(provider, "SELECT * FROM creations")
             tools = json.loads((root / "group-source-arguments.json").read_text())
-            assert {"before", "offset"} <= set(tools)
-            expected = ["oc_group", "oc_group"]
-            if "page_token" in tools:
-                expected += ["oc_group", "omt_prior"]
+            assert {"before", "offset", "page_token", "message_ids", "query"} <= set(tools)
+            expected = ["oc_group", "oc_group", "oc_group", "omt_prior", "oc_group",
+                        "omt_denied", "oc_group", "oc_group"]
             assert [json.loads(line)["container_id"] for line in
                     (root / "bot-history-requests").read_text().splitlines()] == expected
+            assert sql(db, "SELECT container,token FROM issue_group_source_cursors") == [("oc_group", "older")]
+            calls = [json.loads(line) for line in (root / "explicit-source-calls.jsonl").read_text().splitlines()]
+            assert any(identity == "user" and len(params.get("message_ids", [])) == 20
+                       for _, identity, _, _, params, _ in calls)
 
         followup = message("om_followup", "@_user_1 One more question", parent="om_question")
         with start():
@@ -148,11 +194,36 @@ def run(args, root, pass_fds):
             assert sql(db, "SELECT count(*) FROM issues") == [(3,)]
     print("PASS a verified callback cannot activate a pending manual public-room bind rejected by the provider")
     print("PASS verified owner callback, atomic direct Issue, idempotent replay, live group/thread paging, repo mount, continuous intake and main-timeline replies")
+    print("PASS dedicated bot history and legacy GET, general Feishu reads, ordered search hydration and explicit auth errors")
+
+
+def run_source_only(args, root, pass_fds):
+    address = free_port()
+    prepare(root, free_port())
+    env, provider, _ = setup_provider(root, address)
+    config = source_setup(root, provider)
+    (root / "only-read-source").touch()
+    db = root / "server.sqlite"
+    with server(args.server, root, env, listen=address, feishu_config=config, pass_fds=pass_fds):
+        def cli(*words):
+            return json.loads(subprocess.check_output([args.cli, *words], env=env, timeout=15))
+        cli("feishu-suggestions", "ignore-chat", "oc_source")
+        with running_runner(args.runner, root, env, pass_fds=pass_fds):
+            wait_for(lambda: sql(db, "SELECT id FROM runners"), bool)
+            cli("issue", "create", "Read a Feishu suggestion source", "--category", "implementation")
+            wait_for((root / "open-feishu-reads-passed").exists, bool, timeout=45)
+        assert sql(db, "SELECT chat_id FROM feishu_chat_rules WHERE ignored_at_ms IS NOT NULL") == [("oc_source",)]
+        for table in ["issue_group_bindings", "issue_group_source_cursors",
+                      "issue_group_source_pages", "issue_group_source_keys"]:
+            assert sql(db, f"SELECT COUNT(*) FROM {table}") == [(0,)], table
+    print("PASS suggestions-only Server without a bot or Issue binding reads the ignored source and reports expired user authorization")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for name in ("server", "cli", "runner"):
         parser.add_argument(name, type=lambda p: Path(p).resolve())
-    with tempfile.TemporaryDirectory() as temp, fixture_process_lifetime() as pass_fds:
-        run(parser.parse_args(), Path(temp), pass_fds)
+    args = parser.parse_args()
+    for case in [run, run_source_only]:
+        with tempfile.TemporaryDirectory() as temp, fixture_process_lifetime() as pass_fds:
+            case(args, Path(temp), pass_fds)

@@ -23,6 +23,7 @@ pub(crate) mod handoff_history;
 mod issue_groups;
 pub(crate) mod locator;
 pub(crate) mod provider_process;
+pub(crate) mod source_reads;
 
 use crate::http::Request;
 use crate::store::{Store, feishu::FeishuMessage};
@@ -112,7 +113,7 @@ pub fn serve(
     events: &mut event_hub::Hub,
 ) -> Result<(
     SyncSender<(Request, api::Endpoint)>,
-    Option<group_intake::Gateway>,
+    source_reads::SourceAccess,
 )> {
     spawn_retention(db)?;
     let (group_reader, group_app, cq_cli, gateway) = if let Some(path) = groups_config {
@@ -135,6 +136,13 @@ pub fn serve(
             events.groups(reader, app, gateway.clone(), db)?;
         }
     }
+    let source_access = source_reads::SourceAccess {
+        user: config
+            .as_ref()
+            .map(|config| config.reader(&gate))
+            .or_else(|| group_reader.clone()),
+        gateway,
+    };
     issue_groups::spawn(db, group_reader, group_app, cq_cli, web_origin)?;
     let (owner, assessor) = if let Some(config) = &mut config {
         if let Some(assessment) = config.agent.take() {
@@ -150,7 +158,7 @@ pub fn serve(
     let scan = config
         .map(|config| spawn_scanner(db, config.reader(&gate)))
         .transpose()?;
-    Ok((api::serve(db, owner, assessor, scan, gate)?, gateway))
+    Ok((api::serve(db, owner, assessor, scan, gate)?, source_access))
 }
 
 pub(crate) fn now() -> i64 {
