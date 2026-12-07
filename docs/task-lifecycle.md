@@ -30,7 +30,9 @@ Server 按原 Runner/Assignment/Task/Run、Issue 和最新已接受的 Assignmen
 
 **已确认。** 子 Issue 之间的先后顺序、代码起点与交付衔接由 Issue Owner 协调。后续子项需要前一项改动时，Issue Owner 可以安排它在共用 workspace 接着做，也可以为独立 worktree 指定前一项交付的分支或提交。需要整合多项交付并验证时，Issue Owner 可以把这项工作交给合适的工作子 Issue。 [新 worktree 的起点](server-runner.md#新-worktree-的起点)
 
-Work Agent 可以随时提交阶段或最终产物，也可以显式结算自己负责的 Task。Task 结算可与最终产物同一次提交，也允许无产物结算。各 Issue 的结案由各自 Owner 决定。子 Issue 仍在推进时，父 Issue 可以先结案。子 Issue 的实际状态和 Owner 继续保留，停止与资源归还依据相应控制操作和 Runner 的停妥证据。 [Run 正常结束时的 Task 结算](#run-正常结束时的-task-结算)
+Issue 或绑定群里的追问、解释和局部步骤，若无需正式交接、交付用户要求的文件或交付方案或阶段成果的修订版，用当轮原生 `final_reply` 回答。凡调用 `tend_report_result`，包括追问触发的正式交付，都对照当前标题和 Issue 整体目标说明本次交付、主目标进度、仍未完成的工作和未核实的验收门槛，不用局部步骤的回顾取代正式报告。用户确认整体范围实质变化时，用 `tend_rename_issue` 同步标题，不因单次局部步骤改题。
+
+Work Agent 可以随时提交阶段或最终产物。`tend_submit_artifact` 只用于用户要求的交付物、审阅或提案所需原件，以及截图、验证日志或阻塞操作所需二维码等具体证据。未要求交付的内部计划、草稿和过程日志留在工作区。用户要求交付的 Markdown 计划仍是产物。Owner 也可以显式结算自己负责的 Task。Task 结算可与最终产物同一次提交，也允许无产物结算。各 Issue 的结案由各自 Owner 决定。子 Issue 仍在推进时，父 Issue 可以先结案。子 Issue 的实际状态和 Owner 继续保留，停止与资源归还依据相应控制操作和 Runner 的停妥证据。 [Run 正常结束时的 Task 结算](#run-正常结束时的-task-结算)
 
 结案指引要求顶层 Owner 对照原用户目标说明实际交付、尚存风险和有影响的子项后续安排。产物、Task 结算和 Issue 结案沿原操作持久化，界面按 Server 已应用的事实显示。 [Agent 角色](design.md#agent-角色)
 
