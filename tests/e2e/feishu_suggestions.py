@@ -39,6 +39,108 @@ def board_fixture(root, screenshots=None):
     return group, db, env, options
 
 
+def verify_peer_dm_discovery(binary, cli, root):
+    _, db, env, options = board_fixture(root)
+    owner = "ou_fixture_owner"
+    with server(binary, root, env):
+        sql(db, "UPDATE feishu_board_epoch SET cutover=unixepoch()-86400")
+        sql(db, "INSERT INTO feishu_chat_rules(owner,chat_id,ignored_at_ms,version) VALUES(?,?,?,1)",
+            owner, "oc_dm_ignored", int(time.time() * 1000))
+        # A group-name rule must not require a DM to have a group name.
+        sql(db, "INSERT INTO feishu_name_rules(owner,kind,pattern) VALUES(?,'literal','同事')", owner)
+
+    def publish(state):
+        (root / "feishu-scenario.json").write_text(json.dumps(state, ensure_ascii=False))
+
+    def use(*words):
+        return json.loads(subprocess.check_output([cli, "feishu-suggestions", *words], env=env, timeout=6))
+
+    # Start with no P2P authorization. The existing global @ checkpoint can
+    # finish, and the new independent floor is durable even without a success.
+    publish({"dm_permission_denied": True})
+    initialized_at = int(time.time())
+    with server(binary, root, env, **options):
+        scan = wait_for(lambda: use("list")["scan"],
+                        lambda s: s["phase"] == "idle" and s.get("peer_dm", {}).get("gap") == "permission_denied")
+        floor = scan["peer_dm"]["start_at"]
+        assert initialized_at <= floor <= int(time.time())
+        assert scan["peer_dm"]["checkpoint_at"] is None and scan["checkpoint_at"] is not None
+        assert not sql(db, "SELECT 1 FROM feishu_boards")
+
+    gap = "SELECT token,gap FROM feishu_board_scan_pages WHERE scope='peer_dm'"
+    rewind_retry = "UPDATE feishu_board_scan_pages SET retry_at=0 WHERE scope='peer_dm'"
+    inputs = "SELECT message_id,cause FROM feishu_board_inputs ORDER BY message_id"
+    inbox = "无需你处理，仅同步样例状态。"
+
+    def row(suffix, chat, at=floor, **extra):
+        return {"id": f"om_dm_{suffix}", "chat": f"oc_dm_{chat}", "at": at, "text": inbox, **extra}
+
+    state = {
+        "missing_dm": "om_dm_request",
+        "dm_page_boundary": 2,
+        "peer_dm": {f"oc_dm_{suffix}": ["user", "ou_peer"]
+                    for suffix in ("no_action", "request", "owner", "late", "ignored")},
+        "rows": [
+            row("old", "no_action", floor - 1),
+            row("no_action", "no_action"),
+            row("request", "request", text="这份样例清单，请你核对编号。"),
+            row("owner", "owner", sender=owner),
+            row("bot_owner", "bot", sender=owner),
+            row("bot_app", "bot", sender="cli_fixture", sender_type="app"),
+            row("group", "group"),
+            row("ignored", "ignored"),
+            row("withdrawn", "no_action", deleted=True),
+            row("future", "no_action", floor + 3600),
+        ],
+    }
+    state["peer_dm"].update({"oc_dm_bot": ["app", "cli_fixture"], "oc_dm_group": ["", ""]})
+    publish(state)
+    sql(db, rewind_retry)
+    with server(binary, root, env, **options):
+        wait_for(lambda: sql(db, gap), lambda v: v == [("dm-next", "incomplete_search")])
+        assert sql(db, inputs) == [("om_dm_no_action", "peer_dm")]
+        assert use("list")["scan"]["peer_dm"]["checkpoint_at"] is None
+        [(fixed_through,)] = sql(db, "SELECT through_at FROM feishu_board_scan_pages WHERE scope='peer_dm'")
+
+    del state["missing_dm"]
+    publish(state)
+    sql(db, rewind_retry)
+    expected = [("om_dm_no_action", "peer_dm"), ("om_dm_request", "peer_dm")]
+    with server(binary, root, env, **options):
+        peer_scan = wait_for(lambda: use("list")["scan"]["peer_dm"],
+                             lambda s: s["checkpoint_at"] is not None and s["gap"] is None)
+        assert peer_scan["start_at"] == floor
+        assert sql(db, inputs) == expected
+        windows = [json.loads(line) for line in (root / "dm-search-windows.jsonl").read_text().splitlines()]
+        assert windows[:3] == [[floor, fixed_through + 1, token] for token in (None, "dm-next", "dm-next")]
+        assert not sql(db, "SELECT 1 FROM feishu_personal_todos")
+        sql(db, "UPDATE feishu_board_inputs SET due_at=0")
+        wait_for(lambda: sql(db, "SELECT state FROM feishu_board_runs ORDER BY rowid"),
+                 lambda v: v == [("done",), ("done",)], timeout=30)
+        assert use("read", "oc_dm_no_action")["items"] == []
+        assert [b["chat_id"] for b in use("list")["boards"]] == ["oc_dm_request"]
+        todo, = use("item", "oc_dm_request", "dm-check")["todos"]
+        assert todo["tracking"] == "mine" and todo["assignment_source"] == "om_dm_request"
+
+    # A late index hit at the old boundary is recovered by the overlap. Seen
+    # messages remain deduplicated even when the source now has a different version.
+    state["rows"][1]["edited_at"] = floor + 1
+    state["rows"][1]["text"] = "仍无需你处理。"
+    state["rows"].append(row("late", "late"))
+    publish(state)
+    with server(binary, root, env, **options):
+        wait_for(lambda: sql(db, "SELECT message_id FROM feishu_board_inputs WHERE state='queued'"),
+                 lambda v: v == [("om_dm_late",)])
+        wait_for(lambda: sql(db, gap), lambda v: not v)
+        sql(db, "UPDATE feishu_board_inputs SET due_at=0")
+        wait_for(lambda: sql(db, "SELECT state FROM feishu_board_runs ORDER BY rowid"),
+                 lambda v: v == [("done",)] * 3, timeout=30)
+        assert sql(db, inputs) == [("om_dm_late", "peer_dm"), *expected]
+        assert not sql(db, "SELECT 1 FROM issues")
+        assert not (root / "unexpected-dm-provider-call").exists()
+    print("PASS peer DM first contact, fixed bootstrap, permission gap, resumed page, overlap and no-action assessment")
+
+
 def verify_responsibility(binary, cli, root):
     _, db, env, options = board_fixture(root)
     at = int(time.time()) - 60
@@ -523,6 +625,8 @@ if __name__ == "__main__":
         scan_replay(args.server, Path(directory))
     with tempfile.TemporaryDirectory(prefix="feishu-board-end-to-end-") as directory:
         run(args.server, args.cli, Path(directory), args.screenshots)
+    with tempfile.TemporaryDirectory(prefix="feishu-peer-dm-discovery-") as directory:
+        verify_peer_dm_discovery(args.server, args.cli, Path(directory))
     with tempfile.TemporaryDirectory(prefix="feishu-assessment-responsibility-") as directory:
         verify_responsibility(args.server, args.cli, Path(directory))
     with tempfile.TemporaryDirectory(prefix="feishu-session-recovery-") as directory:

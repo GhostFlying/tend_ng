@@ -177,6 +177,7 @@ fn spawn_retention(db: &Path) -> Result<()> {
 fn spawn_scanner(db: &Path, reader: Reader) -> Result<SyncSender<()>> {
     let mut store = Store::open(db)?;
     let (tx, rx) = mpsc::sync_channel(1);
+    store.init_peer_dm_scan(&reader.owner_open_id, now())?;
     store.interrupt_feishu_scan(&reader.owner_open_id)?;
     thread::spawn(move || {
         let mut requested = false;

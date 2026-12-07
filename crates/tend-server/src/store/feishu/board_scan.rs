@@ -1,5 +1,18 @@
 use super::{OptionalExtension, Result, Store, params};
 
+// Internal scope. A provider chat ID always starts with oc_.
+pub(crate) const PEER_DM_SCOPE: &str = "peer_dm";
+
+pub(in crate::store) fn migrate_peer_dm(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE feishu_peer_dm_scan (
+            owner TEXT PRIMARY KEY, start_at INTEGER NOT NULL, checkpoint_at INTEGER
+         ) WITHOUT ROWID;
+         ALTER TABLE feishu_boards ADD COLUMN is_peer_dm INTEGER NOT NULL DEFAULT 0;",
+    )?;
+    Ok(())
+}
+
 pub(crate) struct ScanPage {
     pub start: i64,
     pub through: i64,
@@ -9,6 +22,22 @@ pub(crate) struct ScanPage {
 }
 
 impl Store {
+    pub(crate) fn init_peer_dm_scan(&self, owner: &str, now: i64) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO feishu_peer_dm_scan(owner,start_at) VALUES(?1,?2) ON CONFLICT DO NOTHING",
+            params![owner, now],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn peer_dm_scan_position(&self, owner: &str) -> Result<(i64, i64)> {
+        Ok(self.db.query_row(
+            "SELECT start_at,coalesce(checkpoint_at,start_at) FROM feishu_peer_dm_scan WHERE owner=?1",
+            [owner],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
     pub(crate) fn board_scan_page(
         &self,
         owner: &str,
@@ -25,8 +54,8 @@ impl Store {
         )?;
         self.db.execute(
             "INSERT INTO feishu_board_scan_pages(owner,scope,start_at,through_at,stage,token)
-             VALUES(?1,?2,?3,?4,CASE WHEN ?2='' THEN 'search' ELSE 'history' END,'') ON CONFLICT DO NOTHING",
-            params![owner,scope,start,through],
+             VALUES(?1,?2,?3,?4,?5,'') ON CONFLICT DO NOTHING",
+            params![owner, scope, start, through, first_stage(scope)],
         )?;
         Ok(self.db.query_row(
             "SELECT start_at,through_at,stage,token,retry_at FROM feishu_board_scan_pages WHERE owner=?1 AND scope=?2",
@@ -67,8 +96,11 @@ impl Store {
             retry_at=?4+MIN(1800,30*(1 << failures)),gap=?3 WHERE owner=?1 AND scope=?2",
             params![owner, scope, reason, now],
         )?;
-        let restart = tx.execute("UPDATE feishu_board_scan_pages SET stage=CASE WHEN scope='' THEN 'search' ELSE 'history' END,token=''
-            WHERE owner=?1 AND scope=?2 AND token<>'' AND failures>=3",params![owner,scope])?;
+        let restart = tx.execute(
+            "UPDATE feishu_board_scan_pages SET stage=?3,token=''
+             WHERE owner=?1 AND scope=?2 AND token<>'' AND failures>=3",
+            params![owner, scope, first_stage(scope)],
+        )?;
         if restart != 0 {
             tx.execute(
                 "DELETE FROM feishu_board_scan_tokens WHERE owner=?1 AND scope=?2",
@@ -87,7 +119,7 @@ impl Store {
         now: i64,
         finished: bool,
     ) -> Result<()> {
-        if !scope.is_empty() {
+        if !scope.is_empty() && scope != PEER_DM_SCOPE {
             self.board_scanned(owner, scope, through)?;
         }
         let tx = self.db.transaction()?;
@@ -108,6 +140,11 @@ impl Store {
             )?;
             crate::store::maintenance::scan_committed(
                 &tx, owner, previous, through, now, finished,
+            )?;
+        } else if scope == PEER_DM_SCOPE {
+            tx.execute(
+                "UPDATE feishu_peer_dm_scan SET checkpoint_at=max(coalesce(checkpoint_at,start_at),?2) WHERE owner=?1",
+                params![owner, through],
             )?;
         }
         tx.execute(
@@ -180,6 +217,59 @@ impl Store {
     pub(crate) fn set_evidence_scan_cursor(&self, owner: &str, chat: &str, id: &str) -> Result<()> {
         self.db.execute("INSERT INTO feishu_board_evidence_cursor(owner,chat_id,message_id) VALUES(?1,?2,?3)
             ON CONFLICT(owner) DO UPDATE SET chat_id=excluded.chat_id,message_id=excluded.message_id",params![owner,chat,id])?;
+        Ok(())
+    }
+}
+
+fn first_stage(scope: &str) -> &'static str {
+    if scope.is_empty() || scope == PEER_DM_SCOPE {
+        "search"
+    } else {
+        "history"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_dm_expired_cursor_restarts_fixed_window_without_advancing_watermark() -> Result<()> {
+        let mut store = Store::test_fixture(std::path::Path::new(":memory:"))?;
+        let owner = "ou_fixture";
+        let peer = PEER_DM_SCOPE;
+        store.init_peer_dm_scan(owner, 100)?;
+        store.board_scan_page(owner, peer, 100, 100, 200)?;
+        store.board_scan_next_page(owner, peer, "search", "page-2")?;
+        store.board_scan_failure(owner, peer, "provider_unavailable", 201)?;
+        let retry = store.board_scan_page(owner, peer, 100, 100, 300)?;
+        assert_eq!(
+            (
+                retry.start,
+                retry.through,
+                retry.token.as_str(),
+                retry.retry_at
+            ),
+            (100, 200, "page-2", 231)
+        );
+        store.board_scan_failure(owner, peer, "incomplete_search", 231)?;
+        store.board_scan_failure(owner, peer, "incomplete_search", 291)?;
+        store.init_peer_dm_scan(owner, 300)?;
+        let restarted = store.board_scan_page(owner, peer, 100, 100, 300)?;
+        assert_eq!(
+            (
+                restarted.start,
+                restarted.through,
+                restarted.stage.as_str(),
+                restarted.token.as_str()
+            ),
+            (100, 200, "search", "")
+        );
+        assert_eq!(store.peer_dm_scan_position(owner)?, (100, 100));
+        store.board_scan_next_page(owner, peer, "search", "page-2")?;
+        store.board_scan_finish(owner, peer, 200, 400, true)?;
+        assert_eq!(store.peer_dm_scan_position(owner)?, (100, 200));
+        assert_eq!(store.feishu_checkpoint(owner)?, None);
         Ok(())
     }
 }

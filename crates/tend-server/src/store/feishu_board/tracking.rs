@@ -55,12 +55,12 @@ impl Store {
         Ok(small)
     }
 
-    pub fn next_due_group(&self, owner: &str, now: i64) -> Result<Option<(String, bool)>> {
-        Ok(self.db.query_row("SELECT p.chat_id,p.cause<>'mention' FROM feishu_board_inputs p JOIN feishu_boards b USING(owner_identity,chat_id)
+    pub fn next_due_group(&self, owner: &str, now: i64) -> Result<Option<(String, bool, bool)>> {
+        Ok(self.db.query_row("SELECT p.chat_id,p.cause<>'mention',b.is_peer_dm FROM feishu_board_inputs p JOIN feishu_boards b USING(owner_identity,chat_id)
         LEFT JOIN feishu_board_rules g ON g.owner=b.owner_identity AND g.chat_id=b.chat_id
         WHERE p.owner_identity=?1 AND p.state='queued' AND p.due_at<=?2 AND p.source_at<?2 AND b.retry_at<=?2 AND NOT coalesce(g.blocked,0)
         AND NOT EXISTS(SELECT 1 FROM feishu_board_runs r WHERE r.owner_identity=p.owner_identity AND r.chat_id=p.chat_id AND r.state='running')
-        ORDER BY coalesce(b.last_assessed_at,0),p.due_at,p.seq LIMIT 1",params![owner,now],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
+        ORDER BY coalesce(b.last_assessed_at,0),p.due_at,p.seq LIMIT 1",params![owner,now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
     }
 
     pub fn board_recent_removals(&self, owner: &str, chat: &str) -> Result<Vec<Value>> {

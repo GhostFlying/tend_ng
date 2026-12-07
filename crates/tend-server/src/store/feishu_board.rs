@@ -27,6 +27,13 @@ pub struct BoardRun {
     pub resumed_at_ms: Option<i64>,
 }
 
+#[derive(Clone, Copy)]
+pub enum Observation {
+    Mention,
+    Tracked,
+    PeerDm,
+}
+
 pub struct BoardWatch {
     pub chat_id: String,
     pub scanned_at: i64,
@@ -109,7 +116,7 @@ fn retire_untracked(db: &Connection, owner: &str, chat: &str) -> Result<()> {
 }
 
 fn retire_ordinary(db: &Connection, owner: &str, chat: &str) -> Result<()> {
-    db.execute("UPDATE feishu_board_inputs SET state='untracked' WHERE owner_identity=?1 AND chat_id=?2 AND cause<>'mention' AND state IN ('queued','running')",params![owner,chat])?;
+    db.execute("UPDATE feishu_board_inputs SET state='untracked' WHERE owner_identity=?1 AND chat_id=?2 AND cause NOT IN ('mention','peer_dm') AND state IN ('queued','running')",params![owner,chat])?;
     db.execute("UPDATE feishu_board_runs SET state='untracked',finished_at=unixepoch() WHERE owner_identity=?1 AND chat_id=?2
         AND state='running' AND NOT EXISTS(SELECT 1 FROM feishu_board_inputs WHERE run_id=feishu_board_runs.id AND state='running')",params![owner,chat])?;
     db.execute("UPDATE feishu_boards SET retry_at=0,last_error=NULL WHERE owner_identity=?1 AND chat_id=?2
@@ -161,7 +168,12 @@ impl Store {
         now: i64,
     ) -> Result<()> {
         let sample = self.name_sample()?;
-        self.board_observe_message(owner, chat, name, message, mention, now, sample)
+        let observation = if mention {
+            Observation::Mention
+        } else {
+            Observation::Tracked
+        };
+        self.board_observe_message(owner, chat, name, message, observation, now, sample)
     }
 
     pub fn board_observe_message(
@@ -170,7 +182,7 @@ impl Store {
         chat: &str,
         name: &str,
         message: &FeishuEvidence,
-        mention: bool,
+        observation: Observation,
         now: i64,
         scan_sample: i64,
     ) -> Result<()> {
@@ -183,7 +195,9 @@ impl Store {
             .source
             .created_millis
             .unwrap_or(message.created_at.saturating_mul(1000));
-        if !name.is_empty() {
+        let mention = matches!(observation, Observation::Mention);
+        let peer_dm = matches!(observation, Observation::PeerDm);
+        if !peer_dm && !name.is_empty() {
             let changed=tx.execute("INSERT INTO feishu_name_samples(owner,chat_id,hint_ms) VALUES(?1,?2,?3)
                 ON CONFLICT(owner,chat_id) DO UPDATE SET hint_ms=?3 WHERE sample<=?4 AND hint_ms<=?3",params![owner,chat,source_ms,scan_sample])?;
             if changed != 0 {
@@ -191,7 +205,10 @@ impl Store {
             }
         }
         let rule = feishu::chat_rule(&tx, owner, chat)?;
-        if rule.accepts(message) && !feishu::name_rules::name_ready(&tx, owner, chat, source_ms)? {
+        if !peer_dm
+            && rule.accepts(message)
+            && !feishu::name_rules::name_ready(&tx, owner, chat, source_ms)?
+        {
             if mention {
                 tx.execute("INSERT INTO feishu_unresolved_mentions(owner,chat_id,message_id,retry_at) VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",params![owner,chat,message.id,now+180])?;
             }
@@ -216,7 +233,24 @@ impl Store {
             return Ok(());
         }
         let direct = mention && !message.source.withdrawn;
-        if direct {
+        if peer_dm {
+            // Classify the conversation even if this message was already seen
+            // by the mention scan. Never turn an edit into another first delivery.
+            tx.execute("INSERT INTO feishu_chat_rules(owner,chat_id,version) VALUES(?1,?2,0) ON CONFLICT DO NOTHING",params![owner,chat])?;
+            tx.execute("INSERT INTO feishu_boards(owner_identity,chat_id,chat_name,task_id,observe_from,scanned_at,processed_at,source_at,is_peer_dm)
+                VALUES(?1,?2,?3,?4,?5,?5,?6,?5,1)
+                ON CONFLICT(owner_identity,chat_id) DO UPDATE SET is_peer_dm=1,
+                    chat_name=CASE WHEN excluded.chat_name<>'' THEN excluded.chat_name ELSE feishu_boards.chat_name END,
+                    scanned_at=max(feishu_boards.scanned_at,excluded.scanned_at)",
+                params![owner,chat,name,protocol::new_id(),message.created_at,cutover])?;
+            let known:bool = tx.query_row("SELECT EXISTS(
+                SELECT 1 FROM feishu_board_inputs WHERE owner_identity=?1 AND chat_id=?2 AND message_id=?3)",
+                params![owner,chat,message.id],|r|r.get(0))?;
+            if known {
+                timing::commit(tx, clock)?;
+                return Ok(());
+            }
+        } else if direct {
             // Keep legacy or temporarily nameless boards reachable for rule reconciliation.
             tx.execute("INSERT INTO feishu_chat_rules(owner,chat_id,version) VALUES(?1,?2,0) ON CONFLICT DO NOTHING",params![owner,chat])?;
             tx.execute("INSERT INTO feishu_boards(owner_identity,chat_id,chat_name,task_id,observe_from,scanned_at,processed_at,source_at)
@@ -255,6 +289,8 @@ impl Store {
         }
         let cause = if direct {
             "mention"
+        } else if peer_dm {
+            "peer_dm"
         } else if changed_source {
             "source_changed"
         } else {
@@ -285,7 +321,7 @@ impl Store {
     pub fn board_watches(&self, owner: &str) -> Result<Vec<BoardWatch>> {
         Ok(self.db.prepare_cached("SELECT b.chat_id,b.scanned_at,b.observe_from FROM feishu_boards b
             LEFT JOIN feishu_board_rules g ON g.owner=b.owner_identity AND g.chat_id=b.chat_id
-            WHERE b.owner_identity=?1 AND NOT coalesce(g.explicitly_blocked,0) AND EXISTS(SELECT 1 FROM feishu_personal_todos i
+            WHERE b.owner_identity=?1 AND NOT b.is_peer_dm AND NOT coalesce(g.explicitly_blocked,0) AND EXISTS(SELECT 1 FROM feishu_personal_todos i
             WHERE i.owner_identity=b.owner_identity AND i.chat_id=b.chat_id)
             ORDER BY b.scanned_at,b.chat_id")?.query_map([owner],|r|Ok(BoardWatch{chat_id:r.get(0)?,scanned_at:r.get(1)?,observe_from:r.get(2)?}))?
             .collect::<rusqlite::Result<_>>()?)
@@ -302,7 +338,7 @@ impl Store {
 
     #[cfg(test)]
     pub fn board_claim(&mut self, owner: &str, now: i64) -> Result<Option<BoardRun>> {
-        let Some((chat, _)) = self.next_due_group(owner, now)? else {
+        let Some((chat, _, _)) = self.next_due_group(owner, now)? else {
             return Ok(None);
         };
         self.board_claim_group(owner, &chat, now)
@@ -321,7 +357,7 @@ impl Store {
             FROM feishu_board_inputs p JOIN feishu_boards b USING(owner_identity,chat_id)
             LEFT JOIN feishu_board_rules g ON g.owner=b.owner_identity AND g.chat_id=b.chat_id
             WHERE p.owner_identity=?1 AND p.chat_id=?3 AND p.state='queued' AND p.due_at<=?2 AND p.source_at<?2 AND b.retry_at<=?2 AND NOT coalesce(g.blocked,0)
-            AND (p.cause='mention' OR EXISTS(SELECT 1 FROM feishu_small_groups s WHERE s.owner_identity=p.owner_identity AND s.chat_id=p.chat_id))
+            AND (p.cause IN ('mention','peer_dm') OR EXISTS(SELECT 1 FROM feishu_small_groups s WHERE s.owner_identity=p.owner_identity AND s.chat_id=p.chat_id))
             AND NOT EXISTS(SELECT 1 FROM feishu_board_runs r WHERE r.owner_identity=b.owner_identity AND r.chat_id=b.chat_id AND r.state='running')
             ORDER BY COALESCE(b.last_assessed_at,0),p.due_at,p.seq LIMIT 1",params![owner,now,chat],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,
                 r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,i64>(6)?,r.get::<_,Option<String>>(7)?))).optional()?;
@@ -347,7 +383,7 @@ impl Store {
         let mut batch = tx
             .prepare_cached(
                 "SELECT seq,message_id,cause FROM feishu_board_inputs
-            WHERE owner_identity=?1 AND chat_id=?2 AND state='queued' AND source_at<?3 AND run_id IS ?4 AND due_at<=?3 AND (cause='mention' OR EXISTS(SELECT 1 FROM feishu_small_groups WHERE owner_identity=?1 AND chat_id=?2)) ORDER BY seq LIMIT 64",
+            WHERE owner_identity=?1 AND chat_id=?2 AND state='queued' AND source_at<?3 AND run_id IS ?4 AND due_at<=?3 AND (cause IN ('mention','peer_dm') OR EXISTS(SELECT 1 FROM feishu_small_groups WHERE owner_identity=?1 AND chat_id=?2)) ORDER BY seq LIMIT 64",
             )?
             .query_map(params![owner, chat_id, now, previous], |r| {
                 Ok((

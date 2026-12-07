@@ -2,12 +2,14 @@ use super::{
     Access, CardContent, DAY, FeishuMessage, OVERLAP, Reader, SCAN_INTERVAL, ScanError, ScanResult,
     Store, now, page_rows, parse_message, people, provider_id, rows, sender_open_id,
 };
-use crate::store::feishu::board_scan::ScanPage;
+use crate::store::feishu::board_scan::{PEER_DM_SCOPE, ScanPage};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::Instant,
 };
+
+mod peer_dm;
 
 // Feishu returns user_count as a decimal string. Missing or unavailable
 // membership leaves explicit mentions available and suspends ordinary work.
@@ -74,7 +76,13 @@ pub(super) fn scan(
             .feishu_scan_phase(owner, "catching_up", None)
             .map_err(|_| ScanError::Storage)?;
     }
-    let mut scopes = VecDeque::from([(String::new(), start, checkpoint.unwrap_or(start))]);
+    let (peer_start, peer_checkpoint) = store
+        .peer_dm_scan_position(owner)
+        .map_err(|_| ScanError::Storage)?;
+    let mut scopes = VecDeque::from([
+        (String::new(), start, checkpoint.unwrap_or(start)),
+        (PEER_DM_SCOPE.to_owned(), peer_start, peer_checkpoint),
+    ]);
     for watch in store.board_watches(owner).map_err(|_| ScanError::Storage)? {
         scopes.push_back((
             watch.chat_id,
@@ -101,7 +109,7 @@ pub(super) fn scan(
         }
         let target = if scope.is_empty() { discovery_end } else { end };
         let mut floor = observed_from;
-        if !scope.is_empty() {
+        if !scope.is_empty() && scope != PEER_DM_SCOPE {
             let rule = store
                 .feishu_chat_rule(owner, &scope)
                 .map_err(|_| ScanError::Storage)?;
@@ -139,7 +147,12 @@ pub(super) fn scan(
             }
             continue;
         }
-        match read_and_record(store, &access, &scope, &page, &mut measured, scan_sample) {
+        let outcome = if scope == PEER_DM_SCOPE {
+            peer_dm::read_and_record(store, &access, &page)
+        } else {
+            read_and_record(store, &access, &scope, &page, &mut measured, scan_sample)
+        };
+        match outcome {
             Ok(Some((stage, token))) => {
                 if store
                     .board_scan_next_page(owner, &scope, &stage, &token)
@@ -325,7 +338,11 @@ fn record(
             &m.chat_id,
             &m.chat_name,
             &m.evidence,
-            mention,
+            if mention {
+                crate::store::feishu_board::Observation::Mention
+            } else {
+                crate::store::feishu_board::Observation::Tracked
+            },
             now(),
             scan_sample,
         )

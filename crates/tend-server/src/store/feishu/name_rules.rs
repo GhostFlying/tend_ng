@@ -112,7 +112,7 @@ pub(in crate::store) fn observe_name(
     chat: &str,
     name: &str,
 ) -> Result<()> {
-    if name.is_empty() {
+    if name.is_empty() || peer_dm(db, owner, chat)? {
         return Ok(());
     }
     let changed = db.execute(
@@ -171,7 +171,8 @@ pub(in crate::store) fn queued_names_ready(
 fn reconcile(db: &Connection, owner: &str) -> Result<()> {
     let rules = matchers(db, owner)?;
     let mut query = db.prepare_cached(
-        "SELECT chat_id,coalesce(chat_name,'') FROM feishu_chat_rules WHERE owner=?1",
+        "SELECT chat_id,coalesce(chat_name,'') FROM feishu_chat_rules r WHERE owner=?1
+         AND NOT EXISTS(SELECT 1 FROM feishu_boards b WHERE b.owner_identity=r.owner AND b.chat_id=r.chat_id AND b.is_peer_dm)",
     )?;
     let groups = query
         .query_map([owner], |r| {
@@ -190,9 +191,22 @@ pub(in crate::store) fn name_ready(
     chat: &str,
     source_ms: i64,
 ) -> Result<bool> {
+    if peer_dm(db, owner, chat)? {
+        return Ok(true);
+    }
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM feishu_chat_rules WHERE owner=?1 AND chat_id=?2 AND length(chat_name)>0)
         OR (NOT EXISTS(SELECT 1 FROM feishu_name_rules WHERE owner=?1)
         AND NOT EXISTS(SELECT 1 FROM feishu_name_releases WHERE owner=?1 AND through_ms>=?3))",params![owner,chat,source_ms],|r|r.get(0))?)
+}
+
+fn peer_dm(db: &Connection, owner: &str, chat: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT is_peer_dm FROM feishu_boards WHERE owner_identity=?1 AND chat_id=?2",
+        )?
+        .query_row(params![owner, chat], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false))
 }
 
 impl Store {
