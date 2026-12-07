@@ -165,6 +165,14 @@ jobs:
           for scenario in guidance artifact-replacement replacement replacement-queued; do
             python3 -B tests/e2e/review_transition.py target/release/tend-server target/release/tend target/release/tend-runner --scenario "$scenario"
           done
+      - name: Check bound review during external waits and across author Tasks
+        run: |
+          python3 -B tests/e2e/bound_review_wait.py target/release/tend-server target/release/tend target/release/tend-runner
+          python3 -B tests/e2e/bound_review_wait.py target/release/tend-server target/release/tend target/release/tend-runner --replacement
+          python3 -B tests/e2e/bound_review_wait.py target/release/tend-server target/release/tend target/release/tend-runner --unread
+          for scenario in stale-history handoff-wait handoff-cancel-review; do
+            python3 -B tests/e2e/bound_review_wait.py target/release/tend-server target/release/tend target/release/tend-runner --"$scenario"
+          done
       - name: Check Issue token usage and Runner replay
         run: python3 -B tests/e2e/issue_token_usage.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check historical token usage backfill and rebuild

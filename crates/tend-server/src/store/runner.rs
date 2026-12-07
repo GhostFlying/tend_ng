@@ -573,9 +573,10 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
                 continue;
             }
         }
-        // A task-local handoff can carry the wait's workspace hold without
-        // changing the tree binding. Once claimed on this Runner, its local
-        // scheduler enforces that hold.
+        // A task-local handoff can retain a workspace before it is claimed,
+        // without changing the tree binding. After the author claims it on
+        // this Runner, its scheduler enforces the hold and can queue its bound
+        // Reviewer without granting concurrent access.
         if db.query_row(
             "SELECT EXISTS(
                SELECT 1 FROM tasks candidate JOIN issues c ON c.id = candidate.issue_id
@@ -652,7 +653,7 @@ pub(super) fn assign(db: &Connection, mut dispatch: IssueDispatch) -> Result<()>
             agent,
         };
         let review_history = if profile.shared_reviews
-            && (review.is_some() || continuation.is_some() && bound_author)
+            && (review.is_some() || previous.is_some() || continuation.is_some())
         {
             super::tend_review::history(db, &dispatch.task_id, review.is_some())?
         } else {

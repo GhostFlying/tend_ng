@@ -439,6 +439,53 @@ impl Store {
         Ok(Some(format!("{}\n{records}", directions.join(" "))))
     }
 
+    fn settled_predecessor_review(
+        &self,
+        run: &LocalRun,
+        task: &str,
+    ) -> Result<Option<(String, protocol::TendReview)>> {
+        // An assignment can be issued before the old review stops, even
+        // though this Run cannot start in the directory until it has stopped.
+        // Resolve that exact local round without treating it as a new input.
+        let stopped: Option<String> = self.0.query_row(
+            "SELECT r.id FROM received_assignments a JOIN local_runs r ON r.assignment_id=a.id
+             WHERE a.id=(SELECT id FROM received_assignments WHERE task_id=?1 AND execution_state!='rejected'
+                         ORDER BY rowid DESC LIMIT 1)
+               AND a.execution_state='finished' AND r.state='stopped'
+             ORDER BY r.rowid DESC LIMIT 1",
+            [task], |row| row.get(0),
+        ).optional()?;
+        let Some(stopped) = stopped else {
+            return Ok(None);
+        };
+        let assignment = self.load_run(&stopped)?.assignment;
+        let Some(review) = assignment.review else {
+            return Ok(None);
+        };
+        let workspace = run.assignment.workspace_path();
+        if review.author_task_id == run.assignment.task_id
+            || review.author_issue_id != run.assignment.issue_id
+            || review.author_workspace.as_deref() != Some(workspace.as_str())
+        {
+            return Ok(None);
+        }
+        let latest: Option<String> = self.0.query_row(
+            "SELECT o.id FROM local_task_intents o JOIN received_assignments a ON a.id=o.assignment_id
+             JOIN local_workspace_paths path ON path.id=a.id
+             WHERE a.contract->>'issue_id'=?1 AND path.own_path=?3 AND a.task_id!=?4
+                AND o.operation->'action'->>'kind'='request_review'
+                AND o.operation->'action'->>'task_id'=?2
+                AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i WHERE i.id=o.id
+                               AND i.payload->>'kind'='review_finished')
+             ORDER BY a.rowid DESC, o.rowid DESC LIMIT 1",
+            params![run.assignment.issue_id, task, workspace, run.assignment.task_id], |row| row.get(0),
+        ).optional()?;
+        if latest.is_some_and(|id| id != review.request_id) {
+            return Ok(None);
+        }
+        Ok(Some((assignment.issue_id, review)))
+    }
+
     pub fn accept_operation(
         &mut self,
         run: &LocalRun,
@@ -492,32 +539,55 @@ impl Store {
             let prior: Option<String> = self.0.query_row(
                 "SELECT payload FROM local_issue_inputs WHERE assignment_id = ?1 AND run_id IS NOT NULL
                   AND json_extract(payload, '$.kind') = 'review_finished' AND json_extract(payload, '$.child_task_id') = ?2
+                  AND id != payload->'review'->>'request_id'
                  ORDER BY rowid DESC LIMIT 1",
                 params![assignment_id, task_id.as_str()], |row| row.get(0),
             ).optional()?;
             let local: Option<IssueInput> =
                 prior.as_deref().map(serde_json::from_str).transpose()?;
-            let prior = local.as_ref().or_else(|| {
-                run.assignment
-                    .review_history
-                    .iter()
-                    .find(|input| input.child_task_id == *task_id)
-            });
-            let Some(IssueInput {
+            let history = || {
+                run.assignment.review_history.iter().filter_map(|input| {
+                    if input.child_task_id == *task_id
+                        && let protocol::IssueInputCause::ReviewFinished { review, .. } =
+                            &input.cause
+                    {
+                        Some((&input.child_issue_id, review))
+                    } else {
+                        None
+                    }
+                })
+            };
+            let reference = if let Some(IssueInput {
                 child_issue_id,
                 cause: protocol::IssueInputCause::ReviewFinished { review, .. },
                 ..
-            }) = prior
-            else {
-                anyhow::bail!(
-                    "Use the Review Task ID from a completed review returned to this author Task"
-                );
+            }) = local
+            {
+                Some((child_issue_id, review))
+            } else {
+                // A stopped local round not yet present in the immutable
+                // assignment history supersedes that earlier snapshot.
+                self.settled_predecessor_review(run, task_id)?
+                    .filter(|(_, local)| {
+                        !history().any(|(_, saved)| saved.request_id == local.request_id)
+                    })
+                    .or_else(|| {
+                        history()
+                            .next()
+                            .map(|(issue, review)| (issue.clone(), review.clone()))
+                    })
+            };
+            let Some((target, review)) = reference else {
+                anyhow::bail!("Use the Review Task ID from a completed review of this Issue");
             };
             ensure!(
-                review.author_task_id == run.assignment.task_id && review.candidate != *candidate,
-                "Submit a new candidate for a review requested by this author Task"
+                review.author_issue_id == run.assignment.issue_id
+                    && review.author_workspace.as_deref()
+                        == Some(run.assignment.workspace_path().as_str())
+                    && review.candidate != *candidate,
+                "Submit a new candidate for a review of this Issue in the same workspace"
             );
-            issue_id.clone_from(child_issue_id);
+            *issue_id = target;
             let requests = self.0.prepare(
                 "SELECT operation FROM local_work_operations WHERE run_id = ?1 AND json_extract(operation, '$.action.kind') = 'request_review'
                      AND json_extract(operation, '$.action.task_id') = ?2",
@@ -2123,6 +2193,8 @@ mod delivery_tests {
         let (root, config, store, first) = claimed_owner()?;
         store.0.execute_batch(
             "UPDATE received_assignments SET execution_state='active' WHERE id='assignment';
+             DROP VIEW local_workspace_claims;
+             DROP VIEW local_workspace_paths;
              ALTER TABLE local_issue_inputs DROP COLUMN order_seq;
              PRAGMA user_version=11;",
         )?;

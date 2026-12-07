@@ -32,7 +32,7 @@ pub struct GuardedNativeSource {
 pub(super) fn create_tables(db: &Connection) -> Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
-        version <= 12,
+        version <= 13,
         "unsupported Runner database version {version}"
     );
     if version >= 1 {
@@ -68,6 +68,9 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
         }
         if version < 12 {
             coordination::migrate_input_order(db)?;
+        }
+        if version < 13 {
+            migrate_review_claims(db)?;
         }
         return Ok(());
     }
@@ -134,6 +137,7 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
     migrate_category_choices(db)?;
     super::issue_steer::create_tables(db)?;
     coordination::migrate_input_order(db)?;
+    migrate_review_claims(db)?;
     Ok(())
 }
 
@@ -158,33 +162,7 @@ fn migrate_native_handoff(db: &Connection) -> Result<()> {
 }
 
 fn migrate_shared_reviews(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "ALTER TABLE local_runs ADD COLUMN workspace_stamp TEXT;
-         CREATE VIEW local_workspace_paths AS
-         SELECT a.id, a.task_id, a.execution_state, a.retains_workspace,
-                json_extract(a.contract, '$.review.author_task_id') AS author_task,
-                coalesce('workspaces/' || coalesce(json_extract(a.contract, '$.workspace_key'),
-                                                  json_extract(a.contract, '$.parent_issue_id')),
-                         'tasks/' || a.task_id) AS own_path,
-                json_extract(a.contract, '$.review.author_workspace') AS bound_path
-           FROM received_assignments a;
-         CREATE VIEW local_workspace_claims AS
-         SELECT a.*, CASE WHEN a.author_task IS NULL THEN a.own_path ELSE coalesce(a.bound_path, (
-                    SELECT author.own_path FROM local_workspace_paths author
-                    WHERE author.task_id = a.author_task AND author.execution_state NOT IN ('rejected','handed_off')
-                    ORDER BY author.id LIMIT 1
-                )) END AS path,
-                (a.execution_state IN ('waiting','queued') AND EXISTS(
-                    SELECT 1 FROM local_task_intents o
-                     WHERE o.assignment_id = a.id AND json_extract(o.operation, '$.action.kind') = 'request_review'
-                       AND NOT EXISTS(SELECT 1 FROM local_work_operations c WHERE c.assignment_id = a.id
-                         AND c.rowid > o.rowid AND json_extract(c.operation, '$.action.kind') = 'close_issue')
-                       AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i WHERE i.assignment_id = a.id
-                         AND i.run_id IS NOT NULL AND json_extract(i.payload, '$.kind') = 'review_finished'
-                         AND json_extract(i.payload, '$.review.request_id') = o.id)
-                )) AS pending_review
-           FROM local_workspace_paths a;",
-    )?;
+    db.execute_batch("ALTER TABLE local_runs ADD COLUMN workspace_stamp TEXT;")?;
     // v7 used the hard retention bit for both kinds of wait. Preserve all
     // external waits, including the ones already queued or assigned in handoff.
     let retained = {
@@ -217,6 +195,62 @@ fn migrate_native_context(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_review_claims(db: &Connection) -> Result<()> {
+    // The assignment contract is immutable. A queued re-review takes its
+    // author from the latest request, even before a Run claims that input.
+    // Preserve explicit legacy paths used by recovery and reassignment, just
+    // as TaskAssignment::workspace_path does.
+    db.execute_batch(
+        "DROP VIEW IF EXISTS local_workspace_claims;
+         DROP VIEW IF EXISTS local_workspace_paths;
+         CREATE VIEW local_workspace_paths AS
+         SELECT a.id, a.task_id, a.execution_state, a.retains_workspace,
+                a.binding->>'author_task_id' AS author_task,
+                a.binding->>'request_id' AS review_request,
+                CASE WHEN substr(a.contract->>'workspace_key', 1, 6) = 'tasks/' THEN a.contract->>'workspace_key'
+                     ELSE coalesce('workspaces/' || coalesce(a.contract->>'workspace_key',
+                                                            a.contract->>'root_issue_id',
+                                                            a.contract->>'parent_issue_id'),
+                                   'tasks/' || a.task_id) END AS own_path,
+                a.binding->>'author_workspace' AS bound_path
+           FROM (
+                SELECT original.*, CASE WHEN original.contract->'review' IS NOT NULL THEN
+                    coalesce((SELECT i.payload->'review' FROM local_issue_inputs i
+                              WHERE i.assignment_id = original.id AND i.payload->>'kind' = 'review_requested'
+                              ORDER BY coalesce(i.order_seq, 0) DESC, i.rowid DESC LIMIT 1),
+                             original.contract->'review') END AS binding
+                FROM received_assignments original
+           ) a;
+         CREATE VIEW local_workspace_claims AS
+         SELECT a.*, CASE WHEN a.author_task IS NULL THEN a.own_path ELSE coalesce(a.bound_path, (
+                    SELECT author.own_path FROM local_workspace_paths author
+                    WHERE author.task_id = a.author_task AND author.execution_state NOT IN ('rejected','handed_off')
+                    ORDER BY author.id LIMIT 1
+                )) END AS path,
+                (a.execution_state IN ('waiting','waiting_external','queued') AND EXISTS(
+                    SELECT 1 FROM local_task_intents o
+                     WHERE o.assignment_id = a.id AND json_extract(o.operation, '$.action.kind') = 'request_review'
+                       AND NOT EXISTS(SELECT 1 FROM local_work_operations c WHERE c.assignment_id = a.id
+                         AND c.rowid > o.rowid AND json_extract(c.operation, '$.action.kind') = 'close_issue')
+                       AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i WHERE i.assignment_id = a.id
+                         AND i.run_id IS NOT NULL AND json_extract(i.payload, '$.kind') = 'review_finished'
+                         AND json_extract(i.payload, '$.review.request_id') = o.id)
+                )) AS pending_review,
+                EXISTS(SELECT 1 FROM json_each(original.contract, '$.handoff.operations') o
+                       WHERE o.value->'action'->>'kind' = 'request_review'
+                         AND NOT EXISTS(SELECT 1 FROM local_workspace_paths reviewer
+                           WHERE reviewer.task_id = o.value->'action'->>'task_id' AND reviewer.author_task = a.task_id
+                             AND reviewer.review_request = o.value->>'operation_id'
+                             AND reviewer.execution_state NOT IN ('rejected','handed_off','cancelled'))
+                         AND NOT EXISTS(SELECT 1 FROM local_issue_inputs i WHERE i.assignment_id = a.id
+                           AND i.payload->>'kind' = 'review_finished'
+                           AND i.payload->'review'->>'request_id' = o.value->>'operation_id')) AS awaiting_review_placement
+           FROM local_workspace_paths a JOIN received_assignments original ON original.id = a.id;
+         PRAGMA user_version = 13;",
+    )?;
+    Ok(())
+}
+
 fn migrate_app_servers(db: &Connection) -> Result<()> {
     db.execute_batch("ALTER TABLE received_assignments ADD COLUMN app_server TEXT;")?;
     db.pragma_update(None, "user_version", 6)?;
@@ -232,20 +266,121 @@ fn migrate_waits(db: &Connection) -> Result<()> {
 }
 
 fn ready_assignment(db: &Connection) -> Result<Option<String>> {
+    // A successor can receive the author's wake before Server has its claim
+    // receipt and can place the Reviewer. Hold the author until the exact
+    // round is placed locally or settles without one, whatever woke it.
     Ok(db.query_row(
             "SELECT a.id FROM local_workspace_claims a JOIN received_assignments original ON original.id = a.id
-               WHERE a.execution_state = 'queued'
+               WHERE a.execution_state = 'queued' AND NOT a.awaiting_review_placement
                  AND NOT EXISTS (SELECT 1 FROM local_workspace_claims holder
                     WHERE holder.id != a.id AND holder.path = a.path AND (
-                        holder.retains_workspace = 1 OR holder.execution_state = 'active'
+                        holder.execution_state = 'active'
+                        OR (holder.retains_workspace = 1 AND holder.task_id IS NOT a.author_task)
                         OR (holder.pending_review AND holder.task_id IS NOT a.author_task)
                         OR (holder.execution_state = 'queued' AND holder.author_task = a.task_id
-                            AND a.pending_review AND a.retains_workspace = 0)
+                            AND a.pending_review)
                     ))
                ORDER BY original.rowid LIMIT 1",
             [],
             |row| row.get::<_, String>(0),
     ).optional()?)
+}
+
+#[cfg(test)]
+#[test]
+fn migrated_claims_allow_only_the_current_bound_reviewer_through_an_external_wait() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        r#"PRAGMA user_version = 12;
+         CREATE TABLE received_assignments(id, task_id, contract, execution_state, retains_workspace);
+         CREATE TABLE local_issue_inputs(id, assignment_id, payload, run_id, order_seq);
+         CREATE TABLE local_task_intents(id, assignment_id, operation);
+         CREATE TABLE local_work_operations(assignment_id, operation);
+         CREATE VIEW local_workspace_paths AS SELECT id, contract->'review'->>'author_task_id' AS author_task
+            FROM received_assignments;
+         CREATE VIEW local_workspace_claims AS SELECT * FROM local_workspace_paths;
+         INSERT INTO received_assignments VALUES
+            ('legacy','legacy-task','{}','waiting_external',1),
+            ('legacy-reassigned','reassigned-task','{"workspace_key":"tasks/legacy-task"}','queued',0),
+            ('old','t1','{"workspace_key":"shared"}','finished',0),
+            ('author','t2','{"workspace_key":"shared"}','waiting_external',1),
+            ('other','child','{"root_issue_id":"shared","parent_issue_id":"nested"}','queued',0),
+            ('reviewer','review','{"review":{"author_task_id":"t1","author_workspace":"workspaces/shared"}}','queued',0);
+         INSERT INTO local_task_intents VALUES
+            ('round2','author','{"action":{"kind":"request_review"}}');"#,
+    )?;
+    create_tables(&db)?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+        13
+    );
+    let store = Store(db, None);
+    let db = &store.0;
+    assert_eq!(ready_assignment(db)?, None);
+    assert_eq!(store.unfinished()?, 0);
+    db.execute_batch(
+        r#"INSERT INTO local_issue_inputs VALUES
+                ('round2','reviewer','{"kind":"review_requested","review":{"request_id":"round2","author_task_id":"t2","author_workspace":"workspaces/shared"}}',NULL,2),
+                ('round1','reviewer','{"kind":"review_requested","review":{"request_id":"round1","author_task_id":"t1","author_workspace":"workspaces/shared"}}','earlier',1);"#,
+    )?;
+    let enqueue = |state| {
+        db.execute(
+            "UPDATE received_assignments SET execution_state=?1 WHERE id='author'",
+            [state],
+        )
+    };
+    let reviewer = Some("reviewer".into());
+    assert_eq!(ready_assignment(db)?, reviewer);
+    assert_eq!(store.unfinished()?, 1);
+    enqueue("active")?;
+    assert_eq!(ready_assignment(db)?, None);
+    enqueue("queued")?;
+    assert_eq!(ready_assignment(db)?, reviewer);
+    assert_eq!(store.unfinished()?, 1);
+    db.execute(
+        "UPDATE received_assignments SET execution_state='active' WHERE id='reviewer'",
+        [],
+    )?;
+    assert_eq!(ready_assignment(db)?, None);
+    db.execute(
+        "UPDATE received_assignments SET execution_state='finished' WHERE id='reviewer'",
+        [],
+    )?;
+    assert_eq!(ready_assignment(db)?.as_deref(), Some("author"));
+    db.execute_batch(
+        r#"UPDATE received_assignments SET contract=json_set(contract, '$.handoff',
+              json('{"operations":[{"operation_id":"round2","action":{"kind":"request_review","task_id":"review"}}]}'))
+              WHERE id='author';
+           DELETE FROM received_assignments WHERE id='reviewer';
+           INSERT INTO local_issue_inputs VALUES
+              ('earlier-result','author','{"kind":"review_finished","review":{"request_id":"round1"}}',NULL,3);"#,
+    )?;
+    assert_eq!(ready_assignment(db)?, None);
+    assert_eq!(store.unfinished()?, 0);
+    db.execute(
+        r#"INSERT INTO received_assignments VALUES
+               ('reviewer','review','{"review":{"author_task_id":"t1","author_workspace":"workspaces/shared"}}','queued',0)"#,
+        [],
+    )?;
+    assert_eq!(ready_assignment(db)?, reviewer);
+    db.execute(
+        "UPDATE received_assignments SET execution_state='waiting' WHERE id='reviewer'",
+        [],
+    )?;
+    assert_eq!(ready_assignment(db)?.as_deref(), Some("author"));
+    db.execute(
+        "UPDATE received_assignments SET execution_state='cancelled' WHERE id='reviewer'",
+        [],
+    )?;
+    assert_eq!(ready_assignment(db)?, None);
+    db.execute(
+        r#"INSERT INTO local_issue_inputs VALUES
+            ('settled','author','{"kind":"review_finished","review":{"request_id":"round2"}}',NULL,4)"#,
+        [],
+    )?;
+    assert_eq!(ready_assignment(db)?.as_deref(), Some("author"));
+    assert_eq!(store.unfinished()?, 1);
+    Ok(())
 }
 
 impl Store {
@@ -437,7 +572,7 @@ impl Store {
                 "SELECT i.payload FROM local_issue_inputs i JOIN local_runs prior ON prior.id = i.run_id
                    JOIN local_runs r ON r.id = ?1 AND r.assignment_id = prior.assignment_id
                    WHERE prior.rowid <= r.rowid AND json_extract(i.payload, '$.kind') = 'review_requested'
-                   ORDER BY prior.rowid DESC LIMIT 1",
+                   ORDER BY prior.rowid DESC, coalesce(i.order_seq, 0) DESC, i.rowid DESC LIMIT 1",
                 [id], |row| row.get::<_, String>(0),
             ).optional()?;
             if let Some(request) = request {

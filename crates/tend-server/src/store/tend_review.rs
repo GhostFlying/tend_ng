@@ -1,8 +1,8 @@
 use super::coordination;
 use anyhow::Result;
 use protocol::{
-    DispatchIssue, IssueInput, IssueInputCause, RunnerProfile, TendReview, TendReviewConclusion,
-    WorkOperation,
+    DispatchIssue, IssueInput, IssueInputCause, RunnerProfile, TaskAssignment, TendReview,
+    TendReviewConclusion, WorkAction, WorkOperation,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -50,16 +50,25 @@ pub(super) fn work_for_round(db: &Connection, review: &TendReview) -> Result<Dis
 }
 
 pub(super) fn history(db: &Connection, task: &str, reviewer: bool) -> Result<Vec<IssueInput>> {
-    // The Server retains every result. Give replacement sessions the most
-    // recent result for each related Review Task without replaying it as input.
+    // Give an author the latest consumed result for each review of its Issue.
+    // Include a settled latest round left unread by a terminal predecessor so
+    // its successor can explicitly re-review without replaying the old input.
     let mut statement = db.prepare(if reviewer {
         "SELECT i.payload FROM tend_reviews v JOIN issue_inputs i ON i.id = v.result_input_id
          WHERE v.review_task_id = ?1 ORDER BY v.rowid DESC LIMIT 1"
     } else {
         "SELECT i.payload FROM tend_reviews v JOIN issue_inputs i ON i.id = v.result_input_id
-         WHERE v.author_task_id = ?1 AND i.run_id IS NOT NULL
-           AND v.rowid = (SELECT max(p.rowid) FROM tend_reviews p JOIN issue_inputs consumed ON consumed.id = p.result_input_id
-                           WHERE p.review_task_id = v.review_task_id AND consumed.run_id IS NOT NULL)
+         JOIN tasks reviewer ON reviewer.id = v.review_task_id
+         JOIN tasks author ON author.id = v.author_task_id
+         WHERE v.author_issue_id = (SELECT issue_id FROM tasks WHERE id = ?1) AND (
+             (i.run_id IS NOT NULL AND v.rowid = (
+                 SELECT max(p.rowid) FROM tend_reviews p JOIN issue_inputs consumed ON consumed.id = p.result_input_id
+                 WHERE p.review_task_id = v.review_task_id AND consumed.run_id IS NOT NULL))
+             OR (i.run_id IS NULL AND author.id != ?1 AND author.status IN ('completed','failed','cancelled')
+                 AND reviewer.status IN ('completed','failed')
+                 AND NOT EXISTS(SELECT 1 FROM tend_reviews p WHERE p.review_task_id = v.review_task_id
+                                 AND (p.rowid > v.rowid OR p.result_input_id IS NULL)))
+         )
          ORDER BY v.rowid DESC LIMIT 32"
     })?;
     statement
@@ -134,28 +143,37 @@ pub(super) fn can_request_again(
     db: &Connection,
     review_task: &str,
     review_issue: &str,
-    author_task: &str,
+    author: &TaskAssignment,
     candidate: &str,
     author_run: &str,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
+    // No matching binding is an invalid target. A matching binding whose
+    // latest round cannot be superseded is a settled business rejection.
     Ok(db
         .query_row(
-            "SELECT v.review_issue_id = ?2 AND v.author_task_id = ?3 AND v.candidate != ?4
-                AND EXISTS(SELECT 1 FROM task_runs consumed JOIN task_runs submitted ON submitted.id = ?5
-                           WHERE consumed.id = p.run_id AND consumed.rowid <= submitted.rowid)
+            "SELECT v.review_issue_id = ?2 AND v.author_issue_id = ?3 AND v.author_workspace IS ?4,
+                v.candidate != ?5 AND p.id IS NOT NULL AND reviewer.status IN ('completed','failed')
+                AND NOT EXISTS(SELECT 1 FROM tend_reviews earlier
+                               WHERE earlier.review_task_id = v.review_task_id AND earlier.rowid < v.rowid
+                                 AND earlier.result_input_id IS NULL)
+                AND (EXISTS(SELECT 1 FROM task_runs consumed JOIN task_runs submitted ON submitted.id = ?6
+                            WHERE consumed.id = p.run_id AND consumed.rowid <= submitted.rowid)
+                     OR (p.run_id IS NULL AND prior.id != ?7 AND prior.status IN ('completed','failed','cancelled')))
            FROM tend_reviews v LEFT JOIN issue_inputs p ON p.id = v.result_input_id
+           JOIN tasks reviewer ON reviewer.id = v.review_task_id JOIN tasks prior ON prior.id = v.author_task_id
           WHERE v.review_task_id = ?1 ORDER BY v.rowid DESC LIMIT 1",
-            params![review_task, review_issue, author_task, candidate, author_run],
-            |row| row.get(0),
+            params![review_task, review_issue, author.issue_id, author.workspace_path(), candidate, author_run, author.task_id],
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
         )
         .optional()?
-        .unwrap_or(false))
+        .and_then(|(bound, ready)| bound.then_some(ready)))
 }
 
 pub(super) fn request_again(
     db: &Connection,
     runner: &RunnerProfile,
     operation: &WorkOperation,
+    author: &TaskAssignment,
     issue: &str,
     task: &str,
     work: &DispatchIssue,
@@ -183,13 +201,30 @@ pub(super) fn request_again(
     let Some((previous_runner, owner, shared_workspace, has_guidance_pin)) =
         prior.filter(|_| runner.shared_reviews)
     else {
-        return not_run(
+        return decline_rereview(
             db,
-            task,
             operation,
+            author,
             "The original Review Task has not stopped or is not eligible to re-review.",
         );
     };
+    let WorkAction::RequestReview {
+        candidate, scope, ..
+    } = &operation.action
+    else {
+        unreachable!("re-review is a review request")
+    };
+    bind(
+        db,
+        &operation.operation_id,
+        &author.issue_id,
+        &author.task_id,
+        issue,
+        task,
+        candidate,
+        scope,
+        &author.workspace_path(),
+    )?;
     let reuse = previous_runner == runner.runner_id
         && shared_workspace
         && ((runner.repo_guidance && has_guidance_pin)
@@ -227,6 +262,51 @@ pub(super) fn request_again(
         super::runner::assign_task(db, task)?;
     }
     Ok(())
+}
+
+/// Settle the accepted operation without putting a non-round at the head
+/// of the Review Task. The operation ID is also the no-run input ID, so the
+/// Runner can release its wait without using it as candidate history.
+pub(super) fn decline_rereview(
+    db: &Connection,
+    operation: &WorkOperation,
+    author: &TaskAssignment,
+    summary: &str,
+) -> Result<()> {
+    let WorkAction::RequestReview {
+        issue_id,
+        task_id,
+        candidate,
+        scope,
+        ..
+    } = &operation.action
+    else {
+        unreachable!("re-review is a review request")
+    };
+    let id = &operation.operation_id;
+    coordination::enqueue(
+        db,
+        &author.task_id,
+        IssueInput {
+            input_id: id.clone(),
+            child_issue_id: issue_id.clone(),
+            child_task_id: task_id.clone(),
+            cause: IssueInputCause::ReviewFinished {
+                review: TendReview {
+                    request_id: id.clone(),
+                    author_issue_id: author.issue_id.clone(),
+                    author_task_id: author.task_id.clone(),
+                    candidate: candidate.clone(),
+                    scope: scope.clone(),
+                    author_workspace: Some(author.workspace_path()),
+                },
+                source_id: id.clone(),
+                result: None,
+                run_id: None,
+            },
+            summary: summary.to_owned(),
+        },
+    )
 }
 
 pub(super) fn not_run(
@@ -290,5 +370,148 @@ pub(super) fn finish(
         "UPDATE tend_reviews SET result_input_id = ?2 WHERE request_id = ?1",
         params![request_id, id],
     )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn followup_review_uses_same_issue_and_workspace_and_only_settled_rounds() -> Result<()> {
+    use crate::store::Store;
+    use serde_json::json;
+    use std::path::Path;
+
+    let mut store = Store::test_fixture(Path::new(":memory:"))?;
+    let db = store.fixture_db();
+    db.execute_batch(
+        "INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Fixture');
+         INSERT INTO issues(id,source_seq,title,objective) VALUES('author',1,'Author',''),('review',1,'Review','');
+         INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities) VALUES
+            ('t1','author','implementation','completed','[]','[]'),
+            ('t2','author','implementation','running','[]','[]'),
+            ('r','review','review','completed','[]','[]');
+         INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
+         INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at) VALUES
+            ('a1','t1','runner','{}','accepted',0), ('a2','t2','runner','{}','accepted',0);
+         UPDATE tasks SET current_assignment='a2' WHERE id='t2';
+         INSERT INTO task_runs VALUES
+            ('consumed','a1','t1','{}'), ('submitted','a2','t2','{}'), ('late','a1','t1','{}');
+         INSERT INTO runner_operations VALUES('round1','runner','{}'), ('round2','runner','{}');",
+    )?;
+    let mut author: TaskAssignment = serde_json::from_value(json!({
+        "placement":{"assignment_id":"a2","runner_id":"runner","host_id":"host",
+            "agent":{"id":"owner","category":"implementation","revision":"one"}},
+        "task_id":"t2","issue_id":"author","chat_id":"main","source_message_id":"source",
+        "workspace_key":"shared","work":{"title":"Follow-up","objective":"Revise the candidate"}
+    }))?;
+    let path = author.workspace_path();
+    db.execute(
+        "UPDATE runner_assignments SET contract=? WHERE id='a2'",
+        [serde_json::to_string(&author)?],
+    )?;
+    bind(
+        db, "round1", "author", "t1", "review", "r", "old", "scope", &path,
+    )?;
+    finish(
+        db,
+        "r",
+        Some("round1"),
+        "round1",
+        None,
+        None,
+        "First result",
+    )?;
+
+    let eligible = |assignment: &TaskAssignment| -> Result<bool> {
+        Ok(can_request_again(db, "r", "review", assignment, "new", "submitted")? == Some(true))
+    };
+    assert!(eligible(&author)?);
+    assert_eq!(history(db, "t2", false)?[0].summary, "First result");
+    db.execute("UPDATE tasks SET status='waiting' WHERE id='t1'", [])?;
+    assert!(!eligible(&author)?);
+    assert!(history(db, "t2", false)?.is_empty());
+    db.execute("UPDATE issue_inputs SET run_id='late'", [])?;
+    assert!(!eligible(&author)?);
+    db.execute("UPDATE issue_inputs SET run_id='consumed'", [])?;
+    assert!(eligible(&author)?);
+    assert_eq!(history(db, "t2", false)?[0].summary, "First result");
+    assert_eq!(
+        can_request_again(db, "r", "other", &author, "new", "submitted")?,
+        None
+    );
+    assert_eq!(
+        can_request_again(db, "r", "review", &author, "old", "submitted")?,
+        Some(false)
+    );
+    author.issue_id = "other".into();
+    assert!(!eligible(&author)?);
+    author.issue_id = "author".into();
+    author.workspace_key = Some("isolated".into());
+    assert!(!eligible(&author)?);
+    author.workspace_key = Some("shared".into());
+    db.execute("UPDATE tasks SET status='running' WHERE id='r'", [])?;
+    assert!(!eligible(&author)?);
+    db.execute("UPDATE tasks SET status='completed' WHERE id='r'", [])?;
+    bind(
+        db, "round2", "author", "t1", "review", "r", "later", "scope", &path,
+    )?;
+    assert!(
+        !eligible(&author)?,
+        "an older settled round must not hide the active round"
+    );
+    finish(
+        db,
+        "r",
+        Some("round2"),
+        "round2",
+        None,
+        None,
+        "Second result",
+    )?;
+    db.execute("UPDATE tasks SET status='completed' WHERE id='t1'", [])?;
+    assert!(eligible(&author)?);
+    assert_eq!(history(db, "t2", false)?.len(), 2);
+    db.execute(
+        "UPDATE tend_reviews SET result_input_id=NULL WHERE request_id='round1'",
+        [],
+    )?;
+    assert!(
+        !eligible(&author)?,
+        "an earlier unresolved round still blocks a new request"
+    );
+
+    let op: WorkOperation = serde_json::from_value(json!({
+        "operation_id":"stale", "run_id":"submitted", "assignment_id":"a2",
+        "action":{"kind":"request_review", "rereview":true, "issue_id":"review", "task_id":"r",
+                  "candidate":"later", "scope":"Fixture", "work":{"title":"Review", "objective":"Review the candidate"}}
+    }))?;
+    let later: WorkOperation = serde_json::from_value(json!({
+        "operation_id":"after-stale", "run_id":"submitted", "assignment_id":"a2",
+        "action":{"kind":"close_issue", "summary":"Continue syncing subsequent work."}
+    }))?;
+    let sync = |store: &mut Store, records| {
+        store.sync_runner(serde_json::from_value(json!({
+        "protocol":2, "profile":{"runner_id":"runner", "host_id":"host", "repos":[], "agents":[],
+              "slot_limit":1, "running_slots":1, "available_for_assignment":0, "shared_reviews":true},
+        "receipts":[], "records": records,
+    }))?, None, None)
+    };
+    use protocol::RunnerRecord::Operation;
+    let records = serde_json::to_value(vec![Operation(op), Operation(later)])?;
+    for _ in 0..2 {
+        let reply = sync(&mut store, &records)?.expect("stale business state must not abort sync");
+        assert_eq!(reply.confirmed_operations, ["stale", "after-stale"]);
+    }
+    let db = store.fixture_db();
+    assert_eq!(binding(db, "r")?.unwrap().request_id, "round2");
+    let no_run: String = db.query_row(
+        "SELECT payload FROM issue_inputs WHERE id='stale' AND task_id='t2'",
+        [],
+        |r| r.get(0),
+    )?;
+    let no_run: IssueInput = serde_json::from_str(&no_run)?;
+    assert!(
+        matches!(no_run.cause, IssueInputCause::ReviewFinished { review, result: None, run_id: None, .. }
+                     if review.request_id == "stale")
+    );
     Ok(())
 }

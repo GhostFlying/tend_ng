@@ -118,11 +118,11 @@ Runner 通过 App Server 观察实际执行，记录发起线程和子线程的�
 
 Work Agent 显式登记候选提交或产物、审阅范围及结论，引用 Runner 观察到的子线程和本次审阅结果。记录随原工作 Issue 持久保存，通过现有 Runner 与 Server 同步回传，Issue 详情按需读取。
 
-确需由 Tend 单独安排时，发起方用 `tend_request_review` 绑定候选、范围、原作者 Issue/Task 和审阅 Issue/Task。支持递归的 Runner 将审阅直接挂在作者 Issue 下；旧 Runner 保留顶层协调者作为子作者审阅的父项。审阅在作者所属 Runner 本地排队。作者可在请求被持久受理后继续本轮，Runner 确认实际停妥后才允许审阅取得同一 workspace。审阅结论可先送达原作者 Task，作者仍须等审阅 Run 实际停妥才可开工。原 PR/CI 等待的目录保留不受此交接影响。 [Workspace 分配](server-runner.md#workspace-分配)
+确需由 Tend 单独安排时，发起方用 `tend_request_review` 绑定候选、范围、原作者 Issue/Task 和审阅 Issue/Task。支持递归的 Runner 将审阅直接挂在作者 Issue 下；旧 Runner 保留顶层协调者作为子作者审阅的父项。审阅在作者所属 Runner 本地排队。作者可在请求被持久受理后继续本轮，Runner 确认实际停妥后才允许审阅取得同一 workspace，即使同轮还登记了 `waitfor`。等待命中或审阅结论可先送达本轮作者 Task，但已排队的绑定审阅优先，审阅 Run 实际停妥后作者才续跑。普通共用目录的 Task 仍不得占用该目录。 [Workspace 分配](server-runner.md#workspace-分配)
 
 `tend_deliver_review` 将结论、证据和来源绑定到本 Run 所审的请求。无结论终结回报对应轮次的原停止或准备失败事实。每轮至多一条直接作者输入，不重开已终结的作者 Task。普通结案和留言仍沿父级投递，用户确认仍走原 Chat Attention。
 
-作者根据结果在原作者 Task 内修订。需要复审时，用 `tend_request_review` 提交不同候选并带结果中的 `child_task_id` 作为 `review_task_id`。已有审阅实际停妥并结算后，新输入让同一 Review Issue、Task 和 Reviewer 再次排队。两轮间归还 slot。审阅 Issue 保持 Owner 原先决定的 open/closed 状态，复审不代为重开或改变 Owner，已取消的审阅不重新执行。原 Task 的普通讨论继续持久保存，结束后的讨论不代替复审请求。候选、范围、请求、证据及结果身份逐轮保留。
+作者根据结果在原 Task 或同 Issue、同 workspace 的后继作者 Task 内修订。需要复审时，用 `tend_request_review` 提交不同候选并带结果中的 `child_task_id` 作为 `review_task_id`。已有审阅实际停妥并结算且前一结果已消费后，新输入让同一 Review Issue、Task 和 Reviewer 再次排队。若原作者 Task 已终止，后继 Task 也可引用已结算但未消费的结果，前提是没有未完成的审阅轮次。新结果只回到提交该轮请求的作者 Task。两轮间归还 slot。审阅 Issue 保持 Owner 原先决定的 open/closed 状态，复审不代为重开或改变 Owner，已取消的审阅不重新执行。原 Task 的普通讨论继续持久保存，结束后的讨论不代替复审请求。候选、范围、请求、证据及结果身份逐轮保留。
 
 rebase 或冲突解决后，作者保留最近受审的候选、该轮审阅结论及审阅依据，并比较实际补丁或 range-diff、冲突解决及新基线对受审行为的影响；必要时比较合并树或做定向验证。不能只凭 SHA 相同或 patch-id 声称语义相同。无实质变化且该轮审阅仍适用时，记录旧/新候选及沿用理由，不重复例行复审；最近一轮要求修改时，不得退回较早的通过结论。有实质变化时，请原 reviewer 复审增量和影响，不确定时先核对。首次独立审阅、当前候选的必需 CI 和目标仓库硬性审批仍照常；审阅存在或结束本身不等于通过，不得把不适用的已完成审阅或尚未通过的审阅报告为通过。 [复审判断](roles/rebase-review.md)
 
@@ -137,7 +137,7 @@ Server 在应用请求的事务内核对实际作者 Assignment、未完成的�
 Agent 的等待入口为 `waitfor`。`subscribe` 和 `waitfor` 共用按来源、对象、适用版本及判定条件描述的匹配。首期支持 PR 状态和 CI 检查，例如等待某个 PR 合入，或等待特定提交的指定检查到达终态。需要区分检查的运行或 attempt 时，条件携带对应身份。
 
 - **`subscribe`** 把命中的事实经所属 Runner 送到订阅者的输入队列。当前执行可以继续，事件按 Optional / Required 和合并唤醒约定处理。
-- **`waitfor`** 一次提交具体条件和暂停意图。条件通过校验且尚未满足时，Runner 本地持久保存等待条件、已完成的进展和接下来要做的事，工具返回本地回执。Runner 确认本次执行停妥后归还 slot，已分配的工作目录继续由原 Task 独占。同一目录的其他 Task 等原占用释放。Task 保持等待状态，相关事实随后同步。 [Workspace 分配](server-runner.md#workspace-分配)
+- **`waitfor`** 一次提交具体条件和暂停意图。条件通过校验且尚未满足时，Runner 本地持久保存等待条件、已完成的进展和接下来要做的事，工具返回本地回执。Runner 确认本次执行停妥后归还 slot，原 Task 保留已分配的工作目录。只有该 Task 自己的绑定只读审阅可以在等待期间使用目录。同一目录的其他 Task 等原占用释放。Task 保持等待状态，相关事实随后同步。 [Workspace 分配](server-runner.md#workspace-分配)
 
 GitHub 可重跑的 head 汇总和未固定 run 的具名检查在登记后重新采集。重跑的 workflow 按 run ID 和 attempt 精确匹配。等待中的 PR 冲突随原 Task 输入投递，保留 pull 来源和实际 head。Runner 本地已有从 Server 同步的精确轮次或其他固定条件的匹配证据时，`waitfor` 可以返回该证据，当前执行继续。缺少对象或判定条件的调用返回校验错误。
 

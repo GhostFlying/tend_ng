@@ -88,11 +88,13 @@ Server 应用顶层 Issue 的原领取回执时，同一次持久提交 Owner �
 
 预算只绑定这对接替关系，同 Host 上其他 Runner 仍按各自的 `slot_limit` 独立调度。新旧字段在原 v1/v2 窗口内可选。没有 drain slot 上报的旧前驱占满预算直到 drain 入账。不能执行动态上限的旧后继在前驱 drain 前不收新派发。升级到此版 Server 前宜先收尾已由旧版 Server 登记的接替，已被旧二进制领取的工作无法追溯撤销。手工 replace 同样不能串起尚未退役的第三代，也不能用已经收过派发的 Runner 作新代。
 
-已启动的 Run 由前驱执行到停妥。已领取的 Task 需要继续时，前驱在确认本次执行停妥或尚未启动后，持久交出后续执行权，经普通同步提交给 Server。接续记录携带原 Owner、目录绑定、待处理输入、等待条件及开工所需的回执。后继持久领取后接续原 Task 的待执行或等待状态，实际启动时使用新 Run 和已有的 workspace。处于 `waitfor` 的 Task 可以在条件命中前完成交接，目录持续由原 Task 独占。 [命中事件与续跑](task-lifecycle.md#命中事件与续跑)
+已启动的 Run 由前驱执行到停妥。已领取的 Task 需要继续时，前驱在确认本次执行停妥或尚未启动后，持久交出后续执行权，经普通同步提交给 Server。接续记录携带原 Owner、目录绑定、待处理输入、等待条件及开工所需的回执。后继持久领取后接续原 Task 的待执行或等待状态，实际启动时使用新 Run 和已有的 workspace。处于 `waitfor` 的 Task 可以在条件命中前完成交接，原 Task 的目录保留随交接延续。绑定审阅须与本轮作者在同一 Runner，不能跨代绕过停妥交接证据。 [命中事件与续跑](task-lifecycle.md#命中事件与续跑)
 
 交接期间到达的用户输入或等待命中沿原 Task 持久保存。接续生效后，后继按原身份消费仍待处理的输入。指定旧 Run 的控制、历史和回执沿原执行查证，原文件和回执仍由前驱独立回传。同机接替可以随已停妥并同步的原 Run、操作回执和原件移交可核验的 native thread binding。Server 先确认原 assignment 的停止与交接权，后继仅在原 Task、同 Host、兼容具名 Agent 及执行配置、同 workspace 和专用 Codex home 下 resume。原 Run 和 turn 不变，后继获得新的 Run 和 turn。旧协议、无 binding 或已证实不可恢复时，沿原 Issue、Task、待处理输入和回执开新 session。暂时错误和状态未知不作为新开 thread 的依据。 [Codex 原生会话](codex-rollouts.md)
 
 已结算的绑定审阅不会因交接自动开工。作者显式提交新候选后，若原 Reviewer Assignment 属于前驱，Server 等精确 Assignment 的停妥交接证据，才向作者当前 Runner 分配原 Review Task 和具名 Reviewer。后继保留原 Task 与新轮次输入，另获先前审阅记录作为历史，而非重复收件。
+
+交接中已登记的绑定审阅保留本地队列优先权。即使作者的定时、CI、CQ 或其他输入先于 Reviewer 分配到达，后继也等精确轮次在本地排队或已收到该请求的结算回执，再按本地目录占用调度。取消审阅时，未运行回执同样解除等待。
 
 ## 匹配时机与预分配有效期
 
@@ -136,7 +138,7 @@ assignment 只携带快照 ID。准备好工作区后，Runner 从该版本为�
 
 角色 Skill 指引 Work Agent 使用已分配的目录。工作中发现需要独立 worktree 时，Work Agent 向上级提出，由上层 Issue Agent 决定并在派发中指定。Git 命令保持可用，Agent 按仓库约定使用。 [Agent 工具与本地受理](agent-tools.md#调用接口)
 
-Runner 以实际目录路径判定独占。`waitfor` 等待及待续跑期间，原 Task 继续独占该目录。绑定审阅按作者分配解析同一个目录，依次取 `workspace_key`、父 Issue，或 `tasks/<author_task_id>`。即使 slot 已满，合格的同 Runner 审阅也可先进入本地队列。确认作者停妥后，队列允许绑定 Reviewer 取得原目录，普通目录竞争者继续等待。PR/CI 等待的保留锁不能被 Reviewer 绕过。Reviewer 停妥前，作者不能重新取得目录。
+Runner 以实际目录路径判定独占。`waitfor` 等待及待续跑期间，原 Task 保留该目录。绑定审阅按本轮作者的有效 workspace 绑定复用同一个目录。同一 Review Assignment 的复审从最新 `review_requested` 输入解析作者 Task，首轮沿用分配合同。即使 slot 已满，合格的同 Runner 审阅也可先进入本地队列。确认本轮作者停妥后，只有该绑定 Reviewer 可使用作者保留的目录，普通目录竞争者继续等待。作者即使先收到外部事实，也等已排队的绑定 Reviewer 完成并实际停妥后才重新取得目录。
 
 Reviewer 验证作者原目录和 Git 挂载，从对象库按完整 SHA 读取候选，不新建 worktree、刷新或切换 HEAD。文件候选优先读取本机不可变交付副本。后继没有快照时，经 Server 既有交付下载接口按原 artifact ID 读取已登记的原件，校验长度后原子保存到自己的交付目录，从不使用可变 workspace 文件替代。文件暂时待上传或传输中断时，沿原准备中的 Run 重试。目录、精确提交或原件无法确认时，沿原审阅 Task 报告准备失败。Task 结束后，Runner 根据实际退出或隔离证据释放占用。 [共享 worktree 的占用](design-questions.md#共享-worktree-的占用)
 

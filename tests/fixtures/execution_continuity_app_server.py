@@ -1,6 +1,7 @@
 """Fixed serial author/reviewer flow with persistent native thread identities."""
 
 import json
+from datetime import datetime, timedelta, timezone
 from issue_title_guidance import TITLE_GUIDANCE
 from work_turn_input import assignment as work_assignment, context as work_context, context_text as work_context_text
 import os
@@ -131,13 +132,13 @@ inputs = context.get("child_inputs", [])
 respond(turn, {"turn": {"id": turn_id, "status": "inProgress", "items": []}})
 
 
-def tool(name, args, call_id, rpc_id=None):
+def tool(name, args, call_id, rpc_id=None, *, accepted=True):
     rpc_id = rpc_id or call_id
     send({"id": rpc_id, "method": "item/tool/call", "params": {
         "threadId": thread, "turnId": turn_id, "callId": call_id, "tool": name, "arguments": args,
     }})
     reply = read()
-    assert reply["id"] == rpc_id and reply["result"]["success"], reply
+    assert reply["id"] == rpc_id and reply["result"]["success"] is accepted, reply
     return json.loads(reply["result"]["contentItems"][0]["text"])
 
 
@@ -154,7 +155,104 @@ def advance_head(message, add_guide=False):
     return subprocess.check_output([*checkout, "rev-parse", "HEAD"], text=True).strip()
 
 
-if model == "fixture-coordinator" and not fallback:
+def external_followup():
+    task = assignment["task_id"]
+    unread_first = mode == "external-followup-unread"
+    stale_history = mode == "external-followup-stale"
+    if model == "fixture-reviewer":
+        binding = assignment["review"]
+        round_no = int(binding["scope"].rsplit(" ", 1)[1])
+        request = json.loads((root / f"request-{round_no}").read_text())
+        assert request["operation_id"] == binding["request_id"]
+        assert request["action"]["task_id"] == task
+        assert binding["author_task_id"] == (root / f"author-{round_no}").read_text()
+        assert Path.cwd() == Path((root / "author-cwd").read_text())
+        if round_no > 1:
+            same_runner = assignment["placement"]["runner_id"] == "demo-runner"
+            assert reused == same_runner
+            assert (thread == json.loads((root / "review-thread-1").read_text())) == same_runner
+            [explicit] = inputs
+            assert explicit["kind"] == "review_requested" and explicit["review"] == binding
+        git = ["git", "-C", "repos/example"]
+        if stale_history:
+            assert subprocess.check_output([*git, "cat-file", "-t", binding["candidate"]], text=True).strip() == "commit"
+        else:
+            assert subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip() == binding["candidate"]
+        save(f"review-thread-{round_no}", thread)
+        (root / f"review-running-{round_no}").touch()
+        gate(f"deliver-review-{round_no}")
+        deliver = tool("tend_deliver_review", {"conclusion": f"Accepted round {round_no}",
+                                              "evidence": "The exact candidate was present."}, "result")
+        assert deliver["action"]["request_id"] == binding["request_id"]
+        save(f"result-{round_no}", deliver)
+        gate(f"allow-review-stop-{round_no}")
+    elif assignment["work"]["title"] == "Shared lock probe":
+        (root / "probe-ran").touch()
+        tool("tend_close_issue", {"summary": "Ran after the shared lock was released."}, "close")
+    elif any(item["kind"] == "review_finished" for item in inputs):
+        [result] = [item for item in inputs if item["kind"] == "review_finished"]
+        assert result["review"]["author_task_id"] == task
+        round_no = int(result["review"]["scope"].rsplit(" ", 1)[1])
+        if (root / "cancel-review").exists():
+            assert "result" not in result and "run_id" not in result, result
+        else:
+            assert result["result"]["conclusion"] == f"Accepted round {round_no}"
+        if not stale_history:
+            assert any(item["kind"] == "timer_due" for item in inputs), inputs
+        save(f"author-received-{round_no}", inputs)
+        tool("tend_close_issue", {"summary": f"Author consumed round {round_no}."}, "close")
+    else:
+        args = {}
+        if "followup" in assignment:
+            round_no = 3 if stale_history and (root / "request-2").exists() else 2
+            assert assignment["followup"]["previous_task_id"] == (root / f"author-{round_no - 1}").read_text()
+            assert any(i.get("message", {}).get("text") == "Review my follow-up candidate." for i in inputs)
+            if unread_first:
+                assert not assignment.get("review_history")
+                args["review_task_id"] = json.loads((root / "request-1").read_text())["action"]["task_id"]
+            else:
+                [history] = assignment["review_history"]
+                assert history["review"]["author_task_id"] != task
+                assert history["result"]["conclusion"] == "Accepted round 1"
+                args["review_task_id"] = history["child_task_id"]
+            assert Path.cwd() == Path((root / "author-cwd").read_text())
+        else:
+            round_no = 1
+            (root / "author-cwd").write_text(cwd)
+            if not unread_first and not stale_history:
+                save("probe.json", tool("tend_delegate_work", {
+                    "title": "Shared lock probe", "objective": "Use the shared workspace.",
+                    "category": "implementation",
+                }, "probe"))
+        (root / f"author-{round_no}").write_text(task)
+        if round_no == 3:
+            latest = json.loads((root / "request-2").read_text())["action"]["candidate"]
+            rejected = tool("tend_request_review", {**args, "candidate": latest, "scope": "Repeat candidate B",
+                                                   "base_refs": {"example": latest}}, "repeat", accepted=False)
+            assert "Submit a new candidate" in str(rejected), rejected
+            save("repeat-rejected", rejected)
+            sha = json.loads((root / "request-1").read_text())["action"]["candidate"]
+        else:
+            sha = advance_head(f"Fixture candidate {round_no}")
+        args.update(candidate=sha, scope=f"Review candidate {round_no}", base_refs={"example": sha})
+        requested = tool("tend_request_review", args, "review")
+        if round_no == 3:
+            assert tool("tend_request_review", args, "review-replay") == requested
+        save(f"request-{round_no}", requested)
+        if unread_first and round_no == 1:
+            tool("tend_close_issue", {"summary": "Finish the original Task before its review concludes."}, "close")
+        elif stale_history and round_no == 2:
+            tool("tend_close_issue", {"summary": "Stop before consuming round 2."}, "close")
+        elif not stale_history:
+            due_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+            save(f"timer-{round_no}", tool("tend_waitfor", {"event": "timer", "due_at": due_at,
+                                                           "reason": f"Check round {round_no} later."}, "wait"))
+        gate(f"allow-author-stop-{round_no}")
+
+
+if mode in {"external-followup", "external-followup-unread", "external-followup-stale"}:
+    external_followup()
+elif model == "fixture-coordinator" and not fallback:
     if not inputs:
         work = {"title": "Write a guide", "objective": "Design, draft, review, and revise a guide.",
                 "category": "implementation"}

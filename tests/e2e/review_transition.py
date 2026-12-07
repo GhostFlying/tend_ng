@@ -206,11 +206,13 @@ def exercise(args, root):
                     cli("issue", "reopen", parent_issue, "Keep the Issue open, not its stopped work.", "reopen-fixture")
                 release.set()
                 [result] = wait_for(lambda: sql(
-                    "server", "SELECT i.payload FROM tend_reviews v JOIN issue_inputs i ON i.id = v.result_input_id "
-                              "WHERE v.review_task_id = ? AND v.scope = 'Verify the revised guide'", reviewer), bool)
+                    "server", "SELECT payload FROM issue_inputs WHERE task_id = ? AND payload->>'child_task_id' = ? "
+                              "AND payload->>'kind' = 'review_finished' AND id = payload->'review'->>'request_id'",
+                    author, reviewer), bool)
                 payload = json.loads(result[0])
                 assert "result" not in payload and "run_id" not in payload, payload
                 assert "cancelled, stopping" in payload["summary"], payload
+                assert sql("server", "SELECT count(*) FROM tend_reviews") == [(1,)]
                 mark("allow-author-stop-2")
                 wait_for(lambda: local("runner", author), lambda rows: rows == [("cancelled",)])
                 assert local("runner", reviewer) == [("finished",)] and len(runs("runner", reviewer)) == 1

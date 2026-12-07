@@ -31,13 +31,13 @@ Owner 的 `tend_waitfor` / `tend_subscribe` 也支持已协商的 Codebase `cq`�
 
 收到 `attention_answered` 不等于用户亲答。Work Agent 只有在输入中有 `user_message_id`、`user_text` 等直接证据时才将决定归因给用户，否则只报告决定本身。
 
-`tend_request_review` 由原作者提交非空候选和范围。Git 审阅只接受作者已分配 repo 的完整提交 SHA（`base_refs`），不把原目录的 HEAD 当作候选。提交文件可用 `artifact:<file_id>` 引用作者 Task 的不可变交付副本，Reviewer 从持久回合上下文的 `bound_review_artifact` 读取。作者取得回执后可以继续收尾，实际停妥后 Reviewer 才能取得同一目录。
+`tend_request_review` 由作者提交非空候选和范围。Git 审阅只接受作者已分配 repo 的完整提交 SHA（`base_refs`），不把原目录的 HEAD 当作候选。提交文件可用 `artifact:<file_id>` 引用作者 Task 的不可变交付副本，Reviewer 从持久回合上下文的 `bound_review_artifact` 读取。作者取得回执后可以继续收尾，也可在同轮登记 `tend_waitfor`。实际停妥后绑定 Reviewer 才能取得同一目录，外部等待不阻塞这次只读审阅。
 
-收到结果后如需复审，作者提交新候选并传入结果的 `child_task_id` 作为 `review_task_id`，不传 `agent_id`。该输入进入原 Review Issue、Task 和 Reviewer。Reviewer 用 `tend_deliver_review` 回传结论和证据，Runner 从当前 Run 填入确切的请求身份。重复调用沿原回执对账，只有本轮第一条结果产生作者输入。普通讨论或结案不替代结构化证据，用户授权也不走该工具。
+如需复审，原作者 Task 或同 Issue、同 workspace 的后继作者 Task 提交新候选，并传入已结算结果中的 `child_task_id` 作为 `review_task_id`，不传 `agent_id`。该输入进入原 Review Issue、Task 和 Reviewer。Reviewer 用 `tend_deliver_review` 回传结论和证据，Runner 从当前 Run 填入确切的请求身份。重复调用沿原回执对账，只有本轮第一条结果产生本轮作者 Task 的输入。普通讨论或结案不替代结构化证据，用户授权也不走该工具。
 
 rebase 或冲突解决后，保留最近受审的候选、该轮审阅结论及依据，先比较实际补丁或 range-diff、冲突解决及新基线对受审行为的影响，必要时比较合并树或做定向验证；不能只凭 SHA 或 patch-id 判断语义相同。无实质变化且该轮审阅仍适用时，记录旧/新候选和沿用理由，不重复例行复审；最近一轮要求修改时不得退回较早的通过结论；有实质变化时请原 reviewer 复审增量和影响。首次独立审阅、当前候选的必需 CI 和目标仓库硬性审批仍照常执行。 [复审判断](roles/rebase-review.md)
 
-经过同机 Runner 接替的 Assignment 可附 `review_history`，供新原生会话识别先前候选和结果。历史不是新的审阅结果或本轮输入。接替不授权跳过原审阅停妥检查，也不自动发起复审。
+后继作者 Task 或同机 Runner 接替的 Assignment 可附 `review_history`，包括同一作者 Issue 各 Review Task 最近已消费的结果，以及前任作者 Task 已终止时符合复审条件的未消费结果。同 Runner 已验证更新轮次停妥时，以该轮为准。历史和停妥记录都不是本轮输入。如果复审请求本地受理后因候选未变、轮次冲突或取消而无法派发，Server 确认原操作并返回未运行回执，不改写原审阅轮次。接替不授权跳过原审阅停妥检查，也不自动发起复审。
 
 派发方可以直接提交工作要求，也可以用本机工具查询合格候选再指名。候选信息来自已同步的清单，Server 应用时按当前事实确认。 [具名 Agent 与任务分配](agent-selection.md)
 
