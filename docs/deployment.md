@@ -368,7 +368,7 @@ lark-cli --profile tend-scan im +messages-search --as user --chat-type p2p --sen
 tend feishu-suggestions list | jq '.scan.peer_dm'
 ```
 
-搜索快捷命令的附加 reaction 权限或环境用法不作为 Tend 的权限要求。安装版提供 `--no-reactions` 时可用于上述只读预检，或直接用原生接口分步检查。用列表返回的 `scan.peer_dm.start_at` 和 `checkpoint_at` 查看首启下界与最后完整窗口。初始水位在首次启动已配置建议扫描的 Server 时写入，即使授权检查失败也不会在重启时前移。无成功窗口时 `checkpoint_at` 为空。权限不足或未完整返回分页、会话核实或消息时，`gap` 保留故障类型，私聊水位不推进，不影响既有群 @ checkpoint。空页只表示该 profile 在该窗口没有返回可见记录，不证明全租户或不可搜索消息已覆盖。 [建议契约](feishu-suggestions.md) · [配置解析](../crates/tend-server/src/feishu.rs) · [研判进程](../crates/tend-server/src/feishu/agent.rs)
+搜索快捷命令的附加 reaction 权限或环境用法不作为 Tend 的权限要求。安装版提供 `--no-reactions` 时可用于上述只读预检，或直接用原生接口分步检查。建议页面现有扫描时间和缺口来自旧的全局 @ 扫描。核对普通私聊请使用 CLI 列表的 `scan.peer_dm.start_at` 和 `checkpoint_at` 查看首启下界与最后完整窗口。初始水位在首次启动已配置建议扫描的 Server 时写入，即使授权检查失败也不会在重启时前移。无成功窗口时 `checkpoint_at` 为空。权限不足或未完整返回分页、会话核实或消息时，`gap` 保留故障类型，私聊水位不推进，不影响既有群 @ checkpoint。空页只表示该 profile 在该窗口没有返回可见记录，不证明全租户或不可搜索消息已覆盖。 [建议契约](feishu-suggestions.md) · [配置解析](../crates/tend-server/src/feishu.rs) · [研判进程](../crates/tend-server/src/feishu/agent.rs)
 
 ## 外部研发平台
 

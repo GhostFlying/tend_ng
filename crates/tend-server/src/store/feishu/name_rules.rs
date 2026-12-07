@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::feishu_board::is_peer_dm;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -112,7 +113,7 @@ pub(in crate::store) fn observe_name(
     chat: &str,
     name: &str,
 ) -> Result<()> {
-    if name.is_empty() || peer_dm(db, owner, chat)? {
+    if name.is_empty() || is_peer_dm(db, owner, chat)? {
         return Ok(());
     }
     let changed = db.execute(
@@ -191,22 +192,12 @@ pub(in crate::store) fn name_ready(
     chat: &str,
     source_ms: i64,
 ) -> Result<bool> {
-    if peer_dm(db, owner, chat)? {
+    if is_peer_dm(db, owner, chat)? {
         return Ok(true);
     }
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM feishu_chat_rules WHERE owner=?1 AND chat_id=?2 AND length(chat_name)>0)
         OR (NOT EXISTS(SELECT 1 FROM feishu_name_rules WHERE owner=?1)
         AND NOT EXISTS(SELECT 1 FROM feishu_name_releases WHERE owner=?1 AND through_ms>=?3))",params![owner,chat,source_ms],|r|r.get(0))?)
-}
-
-fn peer_dm(db: &Connection, owner: &str, chat: &str) -> Result<bool> {
-    Ok(db
-        .prepare_cached(
-            "SELECT is_peer_dm FROM feishu_boards WHERE owner_identity=?1 AND chat_id=?2",
-        )?
-        .query_row(params![owner, chat], |r| r.get(0))
-        .optional()?
-        .unwrap_or(false))
 }
 
 impl Store {

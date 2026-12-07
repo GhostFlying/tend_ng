@@ -136,9 +136,44 @@ def verify_peer_dm_discovery(binary, cli, root):
         wait_for(lambda: sql(db, "SELECT state FROM feishu_board_runs ORDER BY rowid"),
                  lambda v: v == [("done",)] * 3, timeout=30)
         assert sql(db, inputs) == [("om_dm_late", "peer_dm"), *expected]
+    # The message disappears from search. A missing exact response retains the
+    # old responsibility and records a gap, not an inferred withdrawal.
+    state["unindexed_dm"] = ["om_dm_request"]
+    state["missing_dm"] = "om_dm_request"
+    publish(state)
+    with server(binary, root, env, **options):
+        gaps = "SELECT message_id,gap FROM feishu_board_evidence_gaps WHERE chat_id='oc_dm_request'"
+        wait_for(lambda: sql(db, gaps), lambda v: v == [("om_dm_request", "incomplete_search")])
+        assert use("item", "oc_dm_request", "dm-check")["revision"] == 1
+        assert sql(db, inputs) == [("om_dm_late", "peer_dm"), *expected]
+
+    # The exact read now gives a withdrawal without a separate edit timestamp.
+    # The same open item is revised from that observed proof, not a new arrival.
+    del state["missing_dm"]
+    state["rows"][2]["deleted"] = True
+    publish(state)
+    with server(binary, root, env, **options):
+        changes = "SELECT message_id,cause FROM feishu_board_inputs WHERE state='queued'"
+        wait_for(lambda: sql(db, changes), lambda v: v == [("om_dm_request", "source_changed")])
+        assert not sql(db, gaps)
+        sql(db, "UPDATE feishu_board_inputs SET due_at=0")
+        wait_for(lambda: sql(db, "SELECT state FROM feishu_board_runs ORDER BY rowid"),
+                 lambda v: v == [("done",)] * 4, timeout=30)
+        item = use("item", "oc_dm_request", "dm-check")
+        assert item["revision"] == 2 and item["state"] == "done"
+        evidence, = item["evidence"]
+        todo, = item["todos"]
+        assert evidence["id"] == "om_dm_request" and evidence["source"]["withdrawn"]
+        assert todo["id"] == "check" and todo["status"] == "withdrawn"
+        assert not use("list")["boards"]
+    with server(binary, root, env, **options):
+        wait_for(lambda: sql(db, "SELECT phase FROM feishu_scan"), lambda v: v == [("idle",)])
+        wait_for(lambda: sql(db, gap), lambda v: not v)
+        assert sql(db, "SELECT count(*) FROM feishu_board_inputs WHERE cause='peer_dm'") == [(3,)]
+        assert sql(db, "SELECT count(*) FROM feishu_board_inputs WHERE cause='source_changed'") == [(1,)]
         assert not sql(db, "SELECT 1 FROM issues")
         assert not (root / "unexpected-dm-provider-call").exists()
-    print("PASS peer DM first contact, fixed bootstrap, permission gap, resumed page, overlap and no-action assessment")
+    print("PASS peer DM discovery and retries, no-action assessment, and cited withdrawal after a read gap")
 
 
 def verify_responsibility(binary, cli, root):

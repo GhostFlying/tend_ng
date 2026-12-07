@@ -10,7 +10,9 @@ impl Store {
         let (tx, clock) = timing::begin(&mut self.db, "feishu_member_threshold")?;
         let old:i64=tx.query_row("SELECT coalesce((SELECT member_threshold FROM feishu_tracking_settings WHERE owner_identity=?1),30)",[owner],|r|r.get(0))?;
         tx.execute("INSERT INTO feishu_tracking_settings VALUES(?1,?2) ON CONFLICT(owner_identity) DO UPDATE SET member_threshold=?2",params![owner,threshold])?;
-        let changed=tx.prepare_cached("SELECT chat_id FROM feishu_board_members WHERE owner_identity=?1 AND member_count>min(?2,?3) AND member_count<=max(?2,?3)")?.query_map(params![owner,old,threshold],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let changed=tx.prepare_cached("SELECT m.chat_id FROM feishu_board_members m
+            WHERE m.owner_identity=?1 AND m.member_count>min(?2,?3) AND m.member_count<=max(?2,?3)
+            AND NOT EXISTS(SELECT 1 FROM feishu_boards b WHERE b.owner_identity=m.owner_identity AND b.chat_id=m.chat_id AND b.is_peer_dm)")?.query_map(params![owner,old,threshold],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for chat in changed {
             if threshold < old {
                 retire_ordinary(&tx, owner, &chat)?;
@@ -30,6 +32,10 @@ impl Store {
         count: Option<i64>,
     ) -> Result<bool> {
         let (tx, clock) = timing::begin(&mut self.db, "feishu_member_count")?;
+        if is_peer_dm(&tx, owner, chat)? {
+            timing::commit(tx, clock)?;
+            return Ok(false);
+        }
         if !name.is_empty() {
             // A later overlap page may carry an older title even after a restart.
             // Only a message newer than this authoritative sample can supply the next name.

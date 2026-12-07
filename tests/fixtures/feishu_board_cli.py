@@ -98,7 +98,7 @@ elif args[:3] == ["api", "POST", "/open-apis/im/v1/messages/search"]:
         # Return all configured rows in these chats, including deliberately
         # overreturned rows to exercise the Server's independent checks.
         hits = [{"meta_data": {"chat_id": m["chat_id"], "message_id": m["message_id"]}}
-                for m in messages if m["chat_id"] in dm]
+                for m in messages if m["chat_id"] in dm and m["message_id"] not in state.get("unindexed_dm", [])]
         if dm:
             with (root / "dm-search-windows.jsonl").open("a") as log:
                 log.write(json.dumps([lo, hi, params.get("page_token")]) + "\n")

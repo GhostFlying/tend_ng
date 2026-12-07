@@ -239,7 +239,19 @@ for line in sys.stdin:
             response = {"changes": [{"id": "quota", "expected_revision": revisions.get("quota", 0),
                                      "title": "测试应用扩容", "background": "核对测试容量", "progress": "等待申请" if state == "waiting" else "待确认",
                                      "state": state, "todos": todos, "evidence_ids": cited}]}
-            if all(i.startswith("om_dm_") for i in trigger_ids):
+            if context["chat_id"] == "oc_dm_request" and context["trigger_causes"] == ["source_changed"]:
+                assert trigger_ids == ["om_dm_request"]
+                [source] = messages["messages"]
+                assert source["source"]["withdrawn"]
+                current = read("feishu_board_item", {"id": "dm-check"})
+                assert current["revision"] == 1 and current["state"] == "mine"
+                response = {"changes": [{"id": "dm-check", "expected_revision": 1, "state": "done",
+                                         "title": "核对清单编号", "background": "对方发来样例",
+                                         "progress": "委托原文已撤回",
+                                         "todos": [{"id": "check", "text": "核对编号", "status": "withdrawn",
+                                                    "assignee": "me", "assignment_source": trigger_ids[0]}],
+                                         "evidence_ids": trigger_ids}]}
+            elif all(i.startswith("om_dm_") for i in trigger_ids):
                 assert context["trigger_causes"] == ["peer_dm"] * len(trigger_ids)
                 assert not existing
                 assert all(m["source"]["author_id"] == "ou_peer" and not m["source"].get("mentions")
