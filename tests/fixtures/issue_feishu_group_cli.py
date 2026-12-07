@@ -427,13 +427,21 @@ elif method == "PUT" and path.startswith("/open-apis/im/v1/messages/om_"):
         (root / f"progress-edit-denied-{mid}").touch()
         print(json.dumps({"identity":identity,"ok":False,"error":{"code":230075}}), file=sys.stderr)
         sys.exit(1)
+    limited = root / f"limit-progress-edits-{mid}"
+    if limited.exists():
+        (root / f"progress-edit-denied-{mid}").touch()
+        print(json.dumps({"identity":identity,"ok":False,"error":{"code":230072}}), file=sys.stderr)
+        sys.exit(1)
     marker = root / "delete-progress-before-final"
-    if realtime and body["msg_type"] == "post" and "RT FINAL" in text and marker.exists():
-        marker.unlink()
+    removed = root / f"remove-progress-{mid}"
+    if realtime and body["msg_type"] == "post" and (removed.exists() or ("RT FINAL" in text and marker.exists())):
+        code = int(removed.read_text()) if removed.exists() else 230110
+        if not removed.exists():
+            marker.unlink()
         with db:
             db.execute("DELETE FROM messages WHERE id=?", (mid,))
             db.execute("DELETE FROM posts WHERE id=?", (mid,))
-        print(json.dumps({"identity":identity,"ok":False,"error":{"code":230072}}), file=sys.stderr)
+        print(json.dumps({"identity":identity,"ok":False,"error":{"code":code}}), file=sys.stderr)
         sys.exit(1)
     with db:
         changed = db.execute("UPDATE messages SET text=? WHERE id=? AND author_type='app'", (text, mid)).rowcount

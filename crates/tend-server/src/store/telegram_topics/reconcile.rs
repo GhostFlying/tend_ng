@@ -27,7 +27,42 @@ pub(crate) enum DeliveryResolution {
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Observation {
     Received { provider_id: i64 },
+    ReceivedLink { message_link: String },
     NotReceived,
+}
+
+fn private_message_link(link: &str) -> Option<(i64, Option<i64>, i64)> {
+    let rest = link.strip_prefix("https://t.me/c/")?;
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let positive = |s: &str| {
+        s.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| s.parse::<i64>().ok())
+            .flatten()
+            .filter(|&n| n > 0)
+    };
+    let mut segments = path.split('/');
+    let chat = positive(segments.next()?)?;
+    let next = positive(segments.next()?)?;
+    let (path_thread, message) = match segments.next() {
+        Some(last) => (Some(next), positive(last)?),
+        None => (None, next),
+    };
+    if segments.next().is_some() {
+        return None;
+    }
+    let mut query_thread = None;
+    for field in query.split('&').filter(|s| !s.is_empty() && *s != "single") {
+        let n = positive(field.strip_prefix("thread=")?)?;
+        if query_thread.replace(n).is_some() || path_thread.is_some_and(|thread| thread != n) {
+            return None;
+        }
+    }
+    Some((
+        format!("-100{chat}").parse().ok()?,
+        path_thread.or(query_thread),
+        message,
+    ))
 }
 
 const UNKNOWN_PARTS: &str = "
@@ -107,27 +142,46 @@ impl Store {
         let Ok(_send) = TOPIC_SEND.try_lock() else {
             return Ok(json!({"error":"Telegram delivery in flight; retry the same operation"}));
         };
-        if !tx.prepare_cached(
-            "SELECT 1 FROM telegram_issue_topics b JOIN telegram_forum f ON f.channel=b.channel AND f.chat_id=b.chat_id
+        let original = tx.query_row(
+            "SELECT b.chat_id,b.thread FROM telegram_issue_topics b JOIN telegram_forum f ON f.channel=b.channel AND f.chat_id=b.chat_id
              WHERE b.issue_id=? AND b.dedicated AND NOT b.stopped AND b.create_state='confirmed'",
-        )?.exists([issue])? {
+            [issue], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)),
+        ).optional()?;
+        let Some((chat, thread)) = original else {
             return Ok(json!({"error":"active original dedicated Telegram Topic required"}));
-        }
+        };
         let observation = match resolution {
             DeliveryResolution::Progress { observation, .. }
             | DeliveryResolution::Part { observation, .. } => observation,
         };
         let provider_id = match observation {
             Observation::Received { provider_id } => Some(*provider_id),
+            Observation::ReceivedLink { message_link } => {
+                match private_message_link(message_link) {
+                    Some((origin, topic, id))
+                        if origin == chat && topic.is_none_or(|t| t == thread) =>
+                    {
+                        Some(id)
+                    }
+                    _ => {
+                        return Ok(
+                            json!({"error":"message link does not match the original Telegram Topic"}),
+                        );
+                    }
+                }
+            }
             Observation::NotReceived => None,
         };
         if let Some(id) = provider_id
             && (id <= 0 || tx.prepare_cached(
-                "SELECT 1 FROM telegram_issue_progress WHERE issue=?1 AND provider_id=?2
-                 UNION ALL SELECT 1 FROM telegram_issue_outbox o JOIN telegram_issue_parts p ON p.seq=o.seq
-                    WHERE o.issue=?1 AND p.provider_id=?2
-                 UNION ALL SELECT 1 FROM telegram_issue_topics WHERE issue_id=?1 AND nav_id=?2 LIMIT 1",
-            )?.exists(params![issue,id])?)
+                "WITH rooms AS (SELECT issue_id,thread,nav_id FROM telegram_issue_topics WHERE chat_id=?1)
+                 SELECT 1 FROM rooms WHERE nav_id=?2 OR thread=?2
+                 UNION ALL SELECT 1 FROM rooms JOIN telegram_issue_progress p ON p.issue=rooms.issue_id WHERE p.provider_id=?2
+                 UNION ALL SELECT 1 FROM rooms JOIN telegram_issue_inbox i ON i.issue=rooms.issue_id WHERE i.provider_id=?2
+                 UNION ALL SELECT 1 FROM rooms JOIN telegram_issue_outbox o ON o.issue=rooms.issue_id
+                    JOIN telegram_issue_parts p ON p.seq=o.seq WHERE p.provider_id=?2
+                 UNION ALL SELECT 1 FROM telegram_room_notices WHERE chat=?1 AND provider_id=?2 LIMIT 1",
+            )?.exists(params![chat,id])?)
         {
             return Ok(json!({"error":"invalid or already mapped Telegram message ID"}));
         }
