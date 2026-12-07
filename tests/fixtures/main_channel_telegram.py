@@ -12,6 +12,7 @@ class Telegram:
     def __init__(self):
         self.updates = []
         self.updated = Condition()
+        self.next_message_id = 1000
         self.forum = -1001234567890
         self.topics = {}
         self.topic_calls = []
@@ -57,10 +58,19 @@ class Telegram:
             self.updates.append({"update_id": len(self.updates) + 1, **fields})
             self.updated.notify_all()
 
+    def allocate_message_id(self):
+        with self.updated:
+            message_id = self.next_message_id
+            self.next_message_id += 1
+            return message_id
+
     def room_input(self, chat, message_id, *, thread=None, owner=True, **fields):
+        if message_id is None:
+            message_id = self.allocate_message_id()
         self.input(message_id, chat={"id": chat, "type": "supergroup"},
                    **{"from": {"id": 42 if owner else 56, "is_bot": False, "first_name": "Fixture"}},
                    **({"message_thread_id": thread, "is_topic_message": True} if thread else {}), **fields)
+        return message_id
 
     def approve(self, message, version):
         self.click(message, f"tend:approve:{version}")
@@ -102,7 +112,7 @@ def telegram():
                 pass
 
         def published(self, fields, group=None):
-            result = {"message_id": 1000 + len(state.sent), "date": int(time.time()),
+            result = {"message_id": state.allocate_message_id(), "date": int(time.time()),
                       "chat": {"id": int(fields.get("chat_id", 42)), "type": "private"},
                       "from": {"id": 123, "is_bot": True}}
             if result["chat"]["id"] < 0:

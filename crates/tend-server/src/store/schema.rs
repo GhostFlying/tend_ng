@@ -54,7 +54,19 @@ const MIGRATIONS: &[Migration] = &[
     super::board::reconcile_backlog,
     owner_message_attention_clear,
     super::issue_completion::migrate,
+    feishu_room_progress_order,
 ];
+
+fn feishu_room_progress_order(tx: &Transaction<'_>) -> Result<()> {
+    // Older sends have no reservation watermark. NULL keeps that distinct
+    // from a new reservation in a room with no inbox entries yet.
+    tx.execute_batch(
+        "ALTER TABLE issue_group_progress ADD COLUMN inbox_rowid INTEGER;
+         ALTER TABLE issue_group_progress ADD COLUMN provider_sent_ms INTEGER;
+         ALTER TABLE issue_group_report_parts ADD COLUMN provider_sent_ms INTEGER;",
+    )?;
+    Ok(())
+}
 
 fn owner_message_attention_clear(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(include_str!("owner_message_attention_clear.sql"))?;

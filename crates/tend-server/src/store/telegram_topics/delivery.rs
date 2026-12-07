@@ -1,10 +1,27 @@
 use super::{Store, Topic, params};
+use crate::store::coordination::{SUPERSEDED_ROOM_PROGRESS, consumed_room_messages};
 use crate::store::feishu_groups::review::ordinary_progress;
 use crate::store::issue_links::{self, Scope};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 const NOW_MS: &str = "CAST(unixepoch('subsec')*1000 AS INTEGER)";
+
+fn telegram_progress_followups() -> String {
+    let consumed = consumed_room_messages(
+        "p.run",
+        // Telegram quote answers carry the original provider message on the
+        // reaction for the persisted Attention answer input.
+        "SELECT f.local_id FROM telegram_issue_reactions x
+         JOIN telegram_issue_inbox f ON f.issue=x.issue AND f.provider_id=x.message
+         WHERE x.input_id=input.id AND x.issue=p.issue AND x.in_room",
+    );
+    format!(
+        "SELECT f.provider_id FROM ({consumed}) messages
+         JOIN telegram_issue_inbox f ON f.local_id=messages.local_id
+         WHERE f.issue=p.issue AND f.provider_id>p.provider_id"
+    )
+}
 
 pub(crate) struct Delivery {
     pub seq: i64,
@@ -38,6 +55,175 @@ fn now(db: &Connection) -> Result<i64> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn telegram_progress_compares_topic_messages_consumed_by_the_same_run() -> Result<()> {
+        for (case, provider, before_reservation, superseded) in [
+            ("late", 40, false, true),
+            ("early", 25, true, false),
+            ("late intake of an earlier post", 25, false, false),
+            ("unconfirmed steer", 40, false, false),
+            ("queued", 40, false, false),
+            ("other topic", 40, false, false),
+            ("attention reply", 40, false, true),
+        ] {
+            let mut store = Store::test_fixture(Path::new(":memory:"))?;
+            store.db.execute_batch(r#"
+                INSERT INTO main_channel_bindings(id,platform,enabled) VALUES('tg','telegram',1);
+                INSERT INTO chat_messages(seq,id,chat_id,text) VALUES(1,'source','main','Work');
+                INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Topic',''),('other',1,'Other topic','');
+                INSERT INTO telegram_issue_topics(issue_id,channel,chat_id,thread,dedicated,create_state)
+                    VALUES('issue','tg',-100,42,1,'confirmed'),('other','tg',-100,43,1,'confirmed');
+                INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+                    VALUES('task','issue','implementation','running','[]','[]');
+                INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
+                INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+                    VALUES('assign','task','runner','{}','accepted',0);
+                UPDATE tasks SET current_assignment='assign' WHERE id='task';
+                INSERT INTO task_runs(id,assignment_id,task_id,observation)
+                    VALUES('run','assign','task','{"phase":{"state":"started"},"input_ids":["initial"]}');
+                INSERT INTO issue_inputs(id,task_id,payload,run_id) VALUES
+                    ('initial','task','{"kind":"issue_message","message":{"id":"first"}}','run');
+                INSERT INTO telegram_issue_inbox(issue,provider_id,local_id,author_id,owner)
+                    VALUES('issue',20,'first',56,0);
+                INSERT INTO issue_run_commentary VALUES('issue','run','turn','item',1,'Working',42000);
+            "#)?;
+            let followup = |db: &Connection| -> Result<()> {
+                let room = if case == "other topic" {
+                    "other"
+                } else {
+                    "issue"
+                };
+                db.execute(
+                    "INSERT INTO telegram_issue_inbox(issue,provider_id,local_id,author_id,owner)
+                     VALUES(?,?,'followup',56,0)",
+                    params![room, provider],
+                )?;
+                let consumed = !matches!(case, "queued" | "unconfirmed steer");
+                let payload = if case == "attention reply" {
+                    r#"{"kind":"attention_answered","attention_id":"ask"}"#
+                } else {
+                    r#"{"kind":"issue_message","message":{"id":"followup"}}"#
+                };
+                db.execute("INSERT INTO issue_inputs(id,task_id,payload,run_id) VALUES('input','task',?,?)",
+                    params![payload, consumed.then_some("run")])?;
+                if case != "queued" {
+                    db.execute("INSERT INTO issue_input_steers(input_id,run_id,receipt_id) VALUES('input','run',?)",
+                        [consumed.then_some("ack")])?;
+                }
+                if case == "attention reply" {
+                    db.execute(
+                        "INSERT INTO telegram_issue_reactions(channel,issue,chat,message,input_id)
+                        VALUES('tg','issue',-100,?,'input')",
+                        [provider],
+                    )?;
+                }
+                Ok(())
+            };
+            let topic = store
+                .telegram_topics("tg", Some(-100))?
+                .into_iter()
+                .find(|topic| topic.issue == "issue")
+                .unwrap();
+            if before_reservation {
+                followup(&store.db)?;
+            }
+            let mut progress = store.next_telegram_progress(&topic)?.unwrap();
+            assert!(store.begin_telegram_progress(&topic, &mut progress)?);
+            if !before_reservation {
+                followup(&store.db)?;
+            }
+            store.telegram_progress_sent(&topic, &progress, 30)?;
+            store.db.execute_batch(r#"
+                UPDATE task_runs SET observation=json_set(observation,'$.phase',json('{"state":"stopped","outcome":"completed"}'));
+                INSERT INTO issue_messages(id,issue_id,kind,author,text,run_id)
+                    VALUES('answer','issue','agent','Owner','Final answer','run');
+                INSERT INTO issue_native_replies(run_id,message_id,user_message_ids) VALUES('run','answer','[]');
+                INSERT OR IGNORE INTO telegram_issue_outbox(issue,kind,source) VALUES('issue','message_post','answer');
+            "#)?;
+            while store.prepare_telegram_delivery(&topic, None)? {}
+            let out = store.next_telegram_delivery(&topic)?.unwrap();
+            assert_eq!(out.final_run.as_deref(), Some("run"));
+            if case != "attention reply" {
+                assert_eq!((progress.reply, out.reply), (None, None));
+            }
+            assert_eq!(
+                store.telegram_final_target(&topic, "run", &out)?,
+                (!superseded).then_some(30),
+                "{case}"
+            );
+            assert!(store.telegram_completion_pending(&topic, "run")?);
+            assert!(store.settled_telegram_progress(&topic)?.is_empty());
+            if superseded {
+                assert!(store.fence_telegram_delivery(&topic, &out)?);
+                assert!(
+                    store.settled_telegram_progress(&topic)?.is_empty(),
+                    "lost final send receipt"
+                );
+                assert!(store.telegram_completion_pending(&topic, "run")?);
+                store.finish_telegram_part(&topic, &out, 50, false)?;
+                assert_eq!(
+                    store.settled_telegram_progress(&topic)?,
+                    [("run".into(), 30, "↳ 已合并后续追问，见下方回复")]
+                );
+                assert!(store.telegram_completion_pending(&topic, "run")?);
+                store.finish_telegram_progress(&topic, "run")?;
+            } else {
+                store.finish_telegram_part(&topic, &out, 30, true)?;
+                assert!(store.settled_telegram_progress(&topic)?.is_empty());
+            }
+            assert!(!store.telegram_completion_pending(&topic, "run")?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn telegram_only_collapses_for_a_report_fully_below_the_latest_consumed_followup() -> Result<()>
+    {
+        let store = Store::test_fixture(Path::new(":memory:"))?;
+        store.db.execute_batch(r#"
+            INSERT INTO main_channel_bindings(id,platform,enabled) VALUES('tg','telegram',1);
+            INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Work');
+            INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Topic','');
+            INSERT INTO telegram_issue_topics(issue_id,channel,chat_id,thread,dedicated,create_state)
+                VALUES('issue','tg',-100,42,1,'confirmed');
+            INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+                VALUES('task','issue','implementation','running','[]','[]');
+            INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
+            INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+                VALUES('assign','task','runner','{}','accepted',0);
+            INSERT INTO task_runs(id,assignment_id,task_id,observation)
+                VALUES('run','assign','task','{"phase":{"state":"stopped","outcome":"completed"}}');
+            INSERT INTO telegram_issue_progress(issue,run,provider_id) VALUES('issue','run',25);
+            INSERT INTO issue_inputs(id,task_id,payload,run_id) VALUES
+                ('follow-input','task','{"kind":"issue_message","message":{"id":"follow"}}','run'),
+                ('latest-input','task','{"kind":"issue_message","message":{"id":"latest"}}','run');
+            INSERT INTO issue_input_steers(input_id,run_id,receipt_id)
+                VALUES('follow-input','run','ack-first'),('latest-input','run','ack-last');
+            INSERT INTO telegram_issue_inbox(issue,provider_id,local_id,author_id,owner)
+                VALUES('issue',40,'follow',42,1),('issue',55,'latest',42,1);
+            INSERT INTO runner_operations(id,runner_id,operation) VALUES('report','runner','{"run_id":"run"}');
+            INSERT INTO telegram_issue_outbox(seq,issue,kind,source,prepared) VALUES(1,'issue','report_parts','report',1);
+            INSERT INTO telegram_issue_parts(seq,part,body,state,provider_id)
+                VALUES(1,0,'First','sent',30),(1,1,'Second','sent',31);
+        "#)?;
+        let topic = store.telegram_topics("tg", Some(-100))?.pop().unwrap();
+        let settled = || store.settled_telegram_progress(&topic);
+        assert_eq!(settled()?, [("run".into(), 25, "已更新报告")]);
+
+        // Second segment after the latest question, but the first segment
+        // only after the older follow-up. The report still straddles the input.
+        store
+            .db
+            .execute("UPDATE telegram_issue_parts SET provider_id=45+part*15", [])?;
+        assert_eq!(settled()?, [("run".into(), 25, "已更新报告")]);
+        store.db.execute(
+            "UPDATE telegram_issue_parts SET provider_id=56 WHERE part=0",
+            [],
+        )?;
+        assert_eq!(settled()?, [("run".into(), 25, SUPERSEDED_ROOM_PROGRESS)]);
+        Ok(())
+    }
 
     #[test]
     fn withdrawn_topic_questions_skip_pending_parts_and_keep_existing_receipt_states() -> Result<()>
@@ -354,11 +540,13 @@ impl Store {
         run: &str,
         out: &Delivery,
     ) -> Result<Option<i64>> {
+        let followups = telegram_progress_followups();
         Ok(self.db.query_row(
-            "SELECT provider_id FROM telegram_issue_progress p
+            &format!("SELECT provider_id FROM telegram_issue_progress p
              WHERE issue=?1 AND run=?2 AND NOT finished AND NOT fenced AND reply_to IS ?3 AND provider_id IS NOT NULL
-               AND (SELECT count(*) FROM telegram_issue_parts WHERE seq=?4)=1",
-            params![topic.issue,run,out.reply,out.seq], |r|r.get(0),
+               AND (SELECT count(*) FROM telegram_issue_parts WHERE seq=?4)=1
+               AND NOT (?5 AND EXISTS({followups}))"),
+            params![topic.issue,run,out.reply,out.seq,topic.dedicated], |r|r.get(0),
         ).optional()?)
     }
 
@@ -479,28 +667,59 @@ impl Store {
         Ok(())
     }
 
-    pub fn settled_telegram_progress(&self, topic: &Topic) -> Result<Vec<(String, i64, bool)>> {
-        Ok(self.db.prepare_cached(
+    pub fn settled_telegram_progress(
+        &self,
+        topic: &Topic,
+    ) -> Result<Vec<(String, i64, &'static str)>> {
+        let followups = telegram_progress_followups();
+        // Report order distinguishes no report, a delivered report, and a
+        // complete report entirely below the latest consumed follow-up.
+        Ok(self.db.prepare_cached(&format!(
             "WITH candidates AS (
-                SELECT p.run,p.provider_id,
-                    EXISTS(SELECT 1 FROM telegram_issue_outbox o JOIN runner_operations op ON op.id=o.source
-                      WHERE o.issue=p.issue AND o.kind='report_parts' AND op.operation->>'$.run_id'=p.run
-                        AND EXISTS(SELECT 1 FROM telegram_issue_parts part WHERE part.seq=o.seq AND part.state='sent')
-                        AND NOT EXISTS(SELECT 1 FROM telegram_issue_parts part WHERE part.seq=o.seq AND part.state<>'sent')
-                    ) AS report
+                SELECT p.issue,p.run,p.provider_id,
+                    CASE WHEN ?2 AND r.observation->>'$.phase.outcome' IS 'completed'
+                        THEN (SELECT max(provider_id) FROM ({followups})) END AS latest_followup
                 FROM telegram_issue_progress p JOIN task_runs r ON r.id=p.run
                 WHERE p.issue=?1 AND NOT p.finished AND p.provider_id IS NOT NULL
                   AND r.observation->>'$.phase.state'='stopped'
-                  AND NOT EXISTS(
+            ), ready AS (
+                SELECT c.run,c.provider_id,c.latest_followup,
+                    coalesce((SELECT max(CASE WHEN c.latest_followup IS NOT NULL AND NOT EXISTS(
+                          SELECT 1 FROM telegram_issue_parts part WHERE part.seq=o.seq
+                            AND (part.provider_id IS NULL OR part.provider_id<=c.latest_followup))
+                          THEN 2 ELSE 1 END)
+                      FROM telegram_issue_outbox o JOIN runner_operations op ON op.id=o.source
+                      WHERE o.issue=c.issue AND o.kind='report_parts' AND op.operation->>'$.run_id'=c.run
+                        AND EXISTS(SELECT 1 FROM telegram_issue_parts part WHERE part.seq=o.seq AND part.state='sent')
+                        AND NOT EXISTS(SELECT 1 FROM telegram_issue_parts part WHERE part.seq=o.seq AND part.state<>'sent')
+                    ),0) AS report_order,
+                    c.latest_followup IS NOT NULL AND EXISTS(
+                        SELECT 1 FROM telegram_issue_outbox o JOIN issue_native_replies n ON n.run_id=c.run
+                        WHERE o.issue=c.issue AND o.source=n.message_id AND n.explicit_message_id IS NULL AND n.result_id IS NULL
+                          AND EXISTS(SELECT 1 FROM telegram_issue_parts part WHERE part.seq=o.seq AND part.state='sent')
+                          AND NOT EXISTS(SELECT 1 FROM telegram_issue_parts part WHERE part.seq=o.seq
+                            AND (part.state<>'sent' OR part.provider_id IS c.provider_id))
+                    ) AS native_reply
+                FROM candidates c
+                WHERE NOT EXISTS(
                      SELECT 1 FROM telegram_issue_outbox o
-                     LEFT JOIN issue_native_replies n ON n.run_id=p.run
+                     LEFT JOIN issue_native_replies n ON n.run_id=c.run
                      LEFT JOIN runner_operations op ON op.id=o.source AND o.kind='report_parts'
-                     WHERE o.issue=p.issue AND (o.source=coalesce(n.explicit_message_id,
-                        CASE WHEN n.result_id IS NULL THEN n.message_id END) OR op.operation->>'$.run_id'=p.run)
+                     WHERE o.issue=c.issue AND (o.source=coalesce(n.explicit_message_id,
+                        CASE WHEN n.result_id IS NULL THEN n.message_id END) OR op.operation->>'$.run_id'=c.run)
                        AND (NOT o.prepared OR EXISTS(SELECT 1 FROM telegram_issue_parts part
-                            WHERE part.seq=o.seq AND part.state='pending')))
-            ) SELECT * FROM candidates LIMIT 16",
-        )?.query_map([&topic.issue],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
+                            WHERE part.seq=o.seq AND (part.state='pending' OR (c.latest_followup IS NOT NULL AND part.state='uncertain')))))
+            ) SELECT run,provider_id,report_order=2 OR native_reply,report_order>0 FROM ready LIMIT 16",
+        ))?.query_map(params![topic.issue,topic.dedicated],|r|{
+            let status = if r.get::<_, bool>(2)? {
+                SUPERSEDED_ROOM_PROGRESS
+            } else if r.get::<_, bool>(3)? {
+                "已更新报告"
+            } else {
+                "本轮已结束"
+            };
+            Ok((r.get(0)?,r.get(1)?,status))
+        })?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn finish_telegram_progress(&self, topic: &Topic, run: &str) -> Result<()> {

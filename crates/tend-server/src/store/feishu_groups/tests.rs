@@ -240,6 +240,218 @@ fn progress_replacement_respects_main_quotes_and_native_threads() -> Result<()> 
 }
 
 #[test]
+fn only_a_consumed_followup_after_the_reservation_moves_feishu_final_delivery() -> Result<()> {
+    use crate::store::feishu_realtime::GroupPostLocation::Chat;
+    for (before_progress, immediate, consumed, sent_ms, lost_receipt, superseded) in [
+        (false, true, true, Some(42000), false, true), // same ms, use inbox order
+        (true, true, true, Some(42000), false, false), // already above the card
+        (false, true, true, Some(42001), false, false), // delayed intake of an older post
+        (false, true, true, Some(42001), true, false), // earlier post, recover at stop
+        (false, true, true, Some(41999), true, true),  // later post, recover at stop
+        (false, true, true, None, false, true),        // no provider time, use the reservation
+        (false, true, false, Some(41999), false, false), // offered but not consumed
+        (false, false, false, Some(41999), false, false), // queued for a later Run
+    ] {
+        let (mut store, binding) = setup()?;
+        let receive = |store: &mut Store, id, immediate, created_ms| -> Result<String> {
+            store.ingest_group_message(
+                &binding,
+                "oc_test",
+                Incoming {
+                    immediate,
+                    created_ms,
+                    ..input(id, true, "Question", None)
+                },
+            )?;
+            Ok(store.db.query_row(
+                "SELECT local_id FROM issue_group_inbox WHERE provider_id=?",
+                [id],
+                |r| r.get(0),
+            )?)
+        };
+        let first = receive(&mut store, "om_first", true, 41900)?;
+        let mut run: protocol::RunObservation = serde_json::from_value(json!({
+            "event_id":"start","assignment_id":"assign","task_id":"task","run_id":"run",
+            "thread_id":"thread","turn_id":"turn","input_ids":[first],"phase":{"state":"started"}
+        }))?;
+        assert!(crate::store::run::apply(&store.db, "runner", &run)?);
+        let followup = |store: &mut Store| -> Result<()> {
+            let input_id = receive(store, "om_second", immediate, 42000)?;
+            if consumed {
+                assert!(coordination::confirm_issue_steer(
+                    &store.db,
+                    "runner",
+                    &protocol::IssueSteerReceipt {
+                        event_id: "followup-ack".into(),
+                        assignment_id: "assign".into(),
+                        input_id,
+                        run_id: "run".into(),
+                        received_ms: Some(42000),
+                    }
+                )?);
+            }
+            Ok(())
+        };
+        if before_progress {
+            followup(&mut store)?;
+        }
+        store.db.execute_batch(
+            "INSERT INTO issue_run_commentary VALUES('issue','run','turn','item',1,'Working',42000);",
+        )?;
+        let mut progress = store.next_group_progress(&binding.id)?.unwrap();
+        progress.attempt = Some(Chat);
+        store.reserve_group_progress(&binding.id, &progress)?;
+        store
+            .db
+            .execute("UPDATE issue_group_progress SET first_attempt=42", [])?;
+        if !lost_receipt {
+            store.group_progress_rendered(
+                &binding.id,
+                &progress,
+                "om_progress",
+                Some(&Chat),
+                sent_ms,
+            )?;
+        }
+        if !before_progress {
+            followup(&mut store)?;
+        }
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM issue_input_steers", [], |r| r
+                    .get::<_, i64>(0))?,
+            i64::from(immediate),
+        );
+        run.event_id = "final".into();
+        run.final_reply = Some("Final answer".into());
+        run.phase = serde_json::from_value(json!({"state":"stopped","outcome":"completed"}))?;
+        assert!(crate::store::run::apply(&store.db, "runner", &run)?);
+        let seq = store.db.query_row(
+            "SELECT seq FROM issue_group_outbox WHERE binding=? AND source='final'",
+            [&binding.id],
+            |r| r.get(0),
+        )?;
+        assert!(store.feishu_completion_pending(&binding.id, "run")?);
+        assert!(store.group_settled_progress(&binding.id)?.is_empty());
+        if lost_receipt {
+            let unresolved = store.group_final_progress(seq)?.unwrap();
+            assert!(unresolved.provider.is_none());
+            assert!(
+                unresolved.superseded,
+                "both posts were ingested after reservation"
+            );
+            let (pending, _) = store
+                .pending_group_progress(&binding.id, &unresolved.run)?
+                .unwrap();
+            store.group_progress_rendered(
+                &binding.id,
+                &pending,
+                "om_progress",
+                Some(&Chat),
+                sent_ms,
+            )?;
+        }
+        let target = store.group_final_progress(seq)?.unwrap();
+        assert_eq!(target.provider.as_deref(), Some("om_progress"));
+        assert_eq!(target.superseded, superseded);
+        if superseded {
+            store.group_outcome(seq, Some("om_bottom"))?;
+            assert!(store.feishu_completion_pending(&binding.id, "run")?);
+            let settled = store.group_settled_progress(&binding.id)?;
+            assert_eq!(settled.len(), 1);
+            assert_eq!(settled[0].provider, "om_progress");
+            assert_eq!(settled[0].title, "Pine");
+            assert_eq!(settled[0].status, "↳ 已合并后续追问，见下方回复");
+            store.group_progress_finished(&binding.id, "run")?;
+        } else {
+            assert!(target.same_destination(&Chat, &Chat, None));
+            store.group_progress_final_sent(seq, &binding.id, "run", "om_progress")?;
+            assert!(store.group_settled_progress(&binding.id)?.is_empty());
+        }
+        assert!(!store.feishu_completion_pending(&binding.id, "run")?);
+    }
+    Ok(())
+}
+
+#[test]
+fn feishu_only_collapses_for_a_report_confirmed_below_the_consumed_attention_reply() -> Result<()> {
+    use crate::store::feishu_realtime::{GroupPostLocation::Chat, Progress};
+    let (mut store, binding) = setup()?;
+    store.db.execute_batch(r#"
+        INSERT INTO task_runs(id,assignment_id,task_id,observation) VALUES('run','assign','task','{}');
+        INSERT INTO attentions(id,issue_id,task_id,source_seq,request) VALUES('ask','issue','task',1,'{"question":"Proceed?"}');
+        UPDATE attentions SET question_seq=2 WHERE id='ask';
+        INSERT INTO router_inputs(chat_id,message_seq,attention_id) VALUES('main',2,'ask');
+    "#)?;
+    let question = store
+        .group_outgoing(&binding, "https://tend.example")?
+        .unwrap();
+    store.group_outcome(question.seq, Some("om_ask"))?;
+    let progress = Progress {
+        run: "run".into(),
+        provider: None,
+        reply: None,
+        attempt: Some(Chat),
+        seq: 1,
+        item: "progress".into(),
+        text: "Working".into(),
+        wait_ms: 0,
+    };
+    store.reserve_group_progress(&binding.id, &progress)?;
+    store.group_progress_rendered(
+        &binding.id,
+        &progress,
+        "om_progress",
+        Some(&Chat),
+        Some(41000),
+    )?;
+    let report = |store: &Store, source| -> Result<i64> {
+        store.db.execute(
+            "INSERT INTO runner_operations(id,runner_id,operation) VALUES(?,'runner','{\"run_id\":\"run\"}')",
+            [source],
+        )?;
+        let seq = store.db.query_row(
+            "INSERT INTO issue_group_outbox(binding,kind,source) VALUES(?,'report_parts',?) RETURNING seq",
+            params![binding.id, source], |r| r.get(0),
+        )?;
+        store.prepare_group_report(seq, &["Part one".into(), "Part two".into()])?;
+        Ok(seq)
+    };
+    let stale = report(&store, "prior-report")?;
+    store.group_report_receipt(stale, 1, "om_early_part_one", Some(41100))?;
+    store.group_report_receipt(stale, 2, "om_early_part_two", Some(41200))?;
+    store.ingest_group_message(
+        &binding,
+        "oc_test",
+        input("om_decision", true, "Proceed", Some("om_ask")),
+    )?;
+    assert!(store.db.prepare(
+        "SELECT 1 FROM issue_attention_replies r JOIN issue_group_inbox f ON f.local_id=r.feishu_local_id
+         WHERE r.attention_id='ask' AND f.provider_id='om_decision'",
+    )?.exists([])?);
+    store.db.execute_batch(r#"
+        UPDATE issue_inputs SET run_id='run' WHERE id=(SELECT answer_input_id FROM attentions WHERE id='ask');
+        UPDATE task_runs SET observation=json_object('phase',json('{"state":"stopped","outcome":"completed"}'),
+            'input_ids',json_array((SELECT answer_input_id FROM attentions WHERE id='ask'))) WHERE id='run';
+    "#)?;
+    let settled = store.group_settled_progress(&binding.id)?;
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].status, "已更新报告");
+    assert_eq!(settled[0].title, "");
+
+    let seq = report(&store, "later-report")?;
+    store.group_report_receipt(seq, 1, "om_part_one", Some(42100))?;
+    assert!(store.group_settled_progress(&binding.id)?.is_empty());
+    store.group_report_receipt(seq, 2, "om_part_two", Some(42200))?;
+    let settled = store.group_settled_progress(&binding.id)?;
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].status, "↳ 已合并后续追问，见下方回复");
+    assert_eq!(settled[0].title, "Pine");
+    Ok(())
+}
+
+#[test]
 fn ordinary_progress_fences_assigned_review_steers_only_during_live_runs() -> Result<()> {
     let (store, _) = setup()?;
     let db = &store.db;
@@ -542,7 +754,7 @@ fn work_group_posts_wait_for_their_run_not_for_a_timer_or_a_report_receipt() -> 
         report.key
     );
     store.prepare_group_report(report.seq, &["Result".into()])?;
-    store.group_report_receipt(report.seq, 1, "om_report")?;
+    store.group_report_receipt(report.seq, 1, "om_report", None)?;
     apply_group_operation(&store, "late-copy", post(&current))?;
     let late = store.group_outgoing(&first, origin)?.unwrap();
     assert!(matches!(late.body, OutgoingBody::Message { .. }));
@@ -585,7 +797,7 @@ fn identical_report_does_not_stand_in_for_a_multi_question_native_answer() -> Re
     let report = store.group_outgoing(&binding, "origin")?.unwrap();
     assert!(matches!(report.body, OutgoingBody::Report(_)));
     store.prepare_group_report(report.seq, &["Both answers".into()])?;
-    store.group_report_receipt(report.seq, 1, "om_report")?;
+    store.group_report_receipt(report.seq, 1, "om_report", None)?;
     run.event_id = "stop".into();
     run.final_reply = Some("Both answers".into());
     run.phase = serde_json::from_value(json!({"state":"stopped","outcome":"completed"}))?;
@@ -617,7 +829,7 @@ fn formal_report_parts_keep_the_original_binding_and_quote() -> Result<()> {
     let report = store.group_outgoing(&binding, origin)?.unwrap();
     assert!(matches!(report.body, OutgoingBody::Report(id) if id == "new-report"));
     store.prepare_group_report(report.seq, &["part one".into(), "part two".into()])?;
-    store.group_report_receipt(report.seq, 1, "om_first")?;
+    store.group_report_receipt(report.seq, 1, "om_first", None)?;
     assert_eq!(
         store.next_group_report_part(report.seq)?,
         Some((2, "part two".into()))
@@ -657,7 +869,7 @@ fn formal_report_parts_keep_the_original_binding_and_quote() -> Result<()> {
             .summary
             .ends_with("In reply to Feishu message om_second.")
     );
-    store.group_report_receipt(report.seq, 2, "om_second")?;
+    store.group_report_receipt(report.seq, 2, "om_second", None)?;
     let mut after = owner_input(&store)?;
     let IssueInputCause::IssueMessage { message } = &mut after.cause else {
         panic!("expected the original feedback");
@@ -1172,7 +1384,7 @@ fn quoted_approval_cannot_change_version_or_speak_for_the_owner() -> Result<()> 
             matches!(report.body, OutgoingBody::Report(id) if id == format!("report-{version}"))
         );
         store.prepare_group_report(report.seq, &["Summary".into()])?;
-        store.group_report_receipt(report.seq, 1, &format!("om_report_{version}"))?;
+        store.group_report_receipt(report.seq, 1, &format!("om_report_{version}"), None)?;
         let ask = store.group_outgoing(&b, "https://tend.example")?.unwrap();
         assert!(text(&ask).contains(&format!("方案 v{version}")));
         store.group_outcome(ask.seq, Some(&format!("om_ask_{version}")))?;
@@ -1415,7 +1627,7 @@ fn withdrawal_keeps_an_attempted_feishu_question_available_for_receipt_recovery(
     assert!(store.withdrawn_group_question(out.seq)?);
     assert!(store.group_part_attempt(out.seq, 1, "cli_group")?.is_some());
     assert!(store.group_part_attempt(out.seq, 2, "cli_group")?.is_none());
-    store.group_report_receipt(out.seq, 1, "om_existing")?;
+    store.group_report_receipt(out.seq, 1, "om_existing", None)?;
     let provider: String = store.db.query_row(
         "SELECT provider_id FROM issue_group_report_parts WHERE seq=? AND part=1",
         [out.seq],
@@ -3168,7 +3380,7 @@ fn frozen_historical_question_remains_valid_when_answered_before_delivery() -> R
     let (part, frozen) = store.next_group_report_part(retry.seq)?.unwrap();
     assert_eq!((retry.seq, &retry.key), (first.seq, &first.key));
     assert_eq!(frozen, text(&retry));
-    store.group_report_receipt(retry.seq, part, "om_late")?;
+    store.group_report_receipt(retry.seq, part, "om_late", None)?;
     let quote = quoted_delivery(&store.db, "issue", "oc_first", Some("om_late"))?.unwrap();
     assert!(quote.3.is_none());
     assert_eq!(

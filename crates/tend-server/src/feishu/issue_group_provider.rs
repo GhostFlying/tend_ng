@@ -107,6 +107,17 @@ pub(super) const POST_REQUEST_LIMIT: usize = 30_000;
 pub(super) struct GroupPostReceipt {
     pub(super) id: String,
     pub(super) location: Option<GroupPostLocation>,
+    pub(super) sent_ms: Option<i64>,
+}
+
+impl GroupPostReceipt {
+    fn read(message: &Value) -> Option<Self> {
+        Some(Self {
+            id: id_field(message, "message_id", "om_")?.into(),
+            location: group_message_location(message).ok(),
+            sent_ms: timestamp_ms(&message["create_time"]).filter(|&ms| ms > 0),
+        })
+    }
 }
 
 fn group_message_location(message: &Value) -> Result<GroupPostLocation> {
@@ -613,7 +624,7 @@ impl Reader {
         key: &str,
         post: bool,
         text: &str,
-    ) -> Result<String> {
+    ) -> Result<GroupPostReceipt> {
         ensure!(
             provider_id(parent, "om_"),
             "invalid legacy Feishu reply target"
@@ -635,9 +646,7 @@ impl Reader {
             Some(body),
             false,
         )?;
-        Ok(id_field(&data, "message_id", "om_")
-            .context("missing original-route Feishu delivery ID")?
-            .into())
+        GroupPostReceipt::read(&data).context("missing original-route Feishu delivery ID")
     }
 
     fn send_group_body(&self, chat: &str, body: Value) -> Result<GroupPostReceipt> {
@@ -649,11 +658,7 @@ impl Reader {
             Some(body),
             false,
         )?;
-        let id = id_field(&data, "message_id", "om_")
-            .context("missing delivered Feishu message ID")?
-            .into();
-        let location = group_message_location(&data).ok();
-        Ok(GroupPostReceipt { id, location })
+        GroupPostReceipt::read(&data).context("missing delivered Feishu message ID")
     }
 
     pub(super) fn owns_group_navigation(&self, chat: &str, id: &str, app: &str) -> Result<bool> {
@@ -832,16 +837,18 @@ impl Reader {
 
         // Checkpoint each successful page. The provider token belongs to this
         // exact chat, window and sort order, even across a Server restart.
-        reader.marker_history_page(
-            chat,
-            None,
-            &notice.app,
-            "interactive",
-            &notice.marker(),
-            notice.started.context("notice was not attempted")?,
-            saved.map_or(super::now() + 1, |s| s.until),
-            saved.map_or("", |s| s.page.as_str()),
-        )
+        Ok(reader
+            .marker_history_page(
+                chat,
+                None,
+                &notice.app,
+                "interactive",
+                &notice.marker(),
+                notice.started.context("notice was not attempted")?,
+                saved.map_or(super::now() + 1, |s| s.until),
+                saved.map_or("", |s| s.page.as_str()),
+            )?
+            .map(|receipt| receipt.id))
     }
 
     pub(super) fn marker_history_page(
@@ -854,7 +861,7 @@ impl Reader {
         started: i64,
         until: i64,
         prior: &str,
-    ) -> Result<EntryLookup> {
+    ) -> Result<EntryLookup<GroupPostReceipt>> {
         let mut params = if let Some(thread) = thread {
             ensure!(provider_id(thread, "omt_"), "invalid Feishu recovery topic");
             json!({"container_id_type":"thread","container_id":thread,"page_size":50,
@@ -894,8 +901,8 @@ impl Reader {
             return Ok(EntryLookup::Restart);
         }
         let (rows, next) = page_rows(data, prior)?;
-        if let Some(id) = own_marker(rows, chat, app, kind, marker) {
-            Ok(EntryLookup::Found(id.into()))
+        if let Some(receipt) = own_marker(rows, chat, app, kind, marker) {
+            Ok(EntryLookup::Found(receipt))
         } else if let Some(page) = next {
             Ok(EntryLookup::More(EntryHistoryCursor {
                 chat: chat.into(),
@@ -946,7 +953,7 @@ impl Reader {
         app: &str,
         started: i64,
         marker: &str,
-    ) -> Result<Option<(String, GroupPostLocation)>> {
+    ) -> Result<Option<GroupPostReceipt>> {
         let inbox_topic = route.inbox_thread.map(GroupPostLocation::Thread);
         let first_topic = match route.attempt {
             Some(location @ GroupPostLocation::Thread(_)) => Some(location),
@@ -981,7 +988,10 @@ impl Reader {
             }
             .and_then(|params| reader.scan_own_progress(chat, app, marker, params));
             match result {
-                Ok(id) => id.map(|id| (id, location.clone())),
+                Ok(receipt) => receipt.map(|mut receipt| {
+                    receipt.location = Some(location.clone());
+                    receipt
+                }),
                 Err(err) => {
                     incomplete = Some(err);
                     None
@@ -1023,7 +1033,7 @@ impl Reader {
         app: &str,
         marker: &str,
         mut params: Value,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<GroupPostReceipt>> {
         let mut cursor = String::new();
         for _ in 0..20 {
             if !cursor.is_empty() {
@@ -1037,8 +1047,8 @@ impl Reader {
                 false,
             )?;
             let (rows, next) = page_rows(&data, &cursor)?;
-            if let Some(id) = own_marker(rows, chat, app, "post", marker) {
-                return Ok(Some(id.into()));
+            if let Some(receipt) = own_marker(rows, chat, app, "post", marker) {
+                return Ok(Some(receipt));
             }
             let Some(next) = next else {
                 return Ok(None);
@@ -1133,13 +1143,13 @@ fn chat_recovery_params(chat: &str, started: i64) -> Result<Value> {
     )
 }
 
-fn own_marker<'a>(
-    rows: &'a [Value],
+fn own_marker(
+    rows: &[Value],
     chat: &str,
     app: &str,
     kind: &str,
     marker: &str,
-) -> Option<&'a str> {
+) -> Option<GroupPostReceipt> {
     rows.iter().find_map(|m| {
         (m["chat_id"].as_str().is_none_or(|id| id == chat)
             && m["sender"]["sender_type"] == "app"
@@ -1150,7 +1160,7 @@ fn own_marker<'a>(
                 .as_str()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
                 .is_some_and(|v| has_marker(&v, marker)))
-        .then(|| id_field(m, "message_id", "om_"))
+        .then(|| GroupPostReceipt::read(m))
         .flatten()
     })
 }
