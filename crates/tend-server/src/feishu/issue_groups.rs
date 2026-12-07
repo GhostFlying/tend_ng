@@ -1,4 +1,4 @@
-use super::issue_group_provider::{GroupBot, GroupPostReceipt, ReviewMembership};
+use super::issue_group_provider::{GroupBot, GroupEdit, GroupPostReceipt, ReviewMembership};
 use super::{Reader, now};
 use crate::store::{
     Store,
@@ -358,7 +358,8 @@ fn fast_cycle(
         let navigate = nav_text
             .as_ref()
             .is_some_and(|text| replace || !g.pinned || g.nav_text.as_ref() != Some(text));
-        let rename = desired.is_some() && desired != g.synced_title;
+        let rename =
+            desired.is_some() && (desired != g.synced_title || g.rename_attempt_title.is_some());
         if g.active && !navigate && !rename && !store.has_fast_group_work(&g.id)? {
             if let Some(retry) = store.group_outbox_retry_delay(&g.id)? {
                 timeout = timeout.min(retry);
@@ -468,17 +469,17 @@ fn fast_cycle(
                     // or a new Run may have started during provider I/O.
                     let status = store.group_milestone(&g.issue)?;
                     let title = feishu_group_title(store, &g.id, &status)?;
-                    if g.synced_title.as_deref() != Some(&title)
+                    if (g.synced_title.as_deref() != Some(&title)
+                        || g.rename_attempt_title.is_some())
                         && store.can_update_group_title(&g.id, chat)?
                     {
-                        let recovered = title.starts_with("✓ ")
-                            && status.completion_run.is_some()
-                            && store.group_title_retry(&g.id, &title)?
+                        let recovered = g.rename_attempt_title.is_some()
                             && reader
                                 .bounded(Duration::from_secs(2))
                                 .group_has_title(chat, &title)
                                 .is_ok_and(|matches| matches);
                         if !recovered {
+                            store.begin_group_title_update(&g.id, &title)?;
                             reader.group_rename(chat, &title)?;
                         }
                         store.group_title_synced(&g.id, &title)?;
@@ -931,7 +932,7 @@ fn send_outgoing(
                                 return Ok(());
                             }
                             let edited = group_write(store, g, chat, || {
-                                if !edit_final_progress(
+                                match edit_final_progress(
                                     store,
                                     reader,
                                     &g.id,
@@ -940,7 +941,15 @@ fn send_outgoing(
                                     id,
                                     content,
                                 )? {
-                                    return Ok(false);
+                                    GroupEdit::Missing => {
+                                        store.group_progress_finished(&g.id, &progress.run)?;
+                                        return Ok(false);
+                                    }
+                                    // The normal separate-final fallback can
+                                    // deliver the text, but still owes cleanup
+                                    // of this existing progress message.
+                                    GroupEdit::Rejected => return Ok(false),
+                                    GroupEdit::Applied => (),
                                 }
                                 store.group_progress_final_sent(
                                     out.seq,
@@ -954,7 +963,6 @@ fn send_outgoing(
                                 wake();
                                 return Ok(());
                             }
-                            store.group_progress_finished(&g.id, &progress.run)?;
                         }
                     }
                 }
@@ -1376,10 +1384,11 @@ fn sync_progress(store: &Store, reader: &Reader, g: &Binding, chat: &str) -> Res
         if !store.group_live(&g.id)? {
             return Ok(RECONCILE);
         }
-        if group_write(store, g, chat, || reader.group_edit_post(id, &content))? == Some(true) {
-            store.group_progress_rendered(&g.id, &p, id, None)?;
-        } else {
-            store.group_progress_finished(&g.id, &p.run)?;
+        match group_write(store, g, chat, || reader.group_edit_post(id, &content))? {
+            Some(GroupEdit::Applied) => store.group_progress_rendered(&g.id, &p, id, None)?,
+            Some(GroupEdit::Missing) => store.group_progress_finished(&g.id, &p.run)?,
+            Some(GroupEdit::Rejected) => anyhow::bail!("Feishu progress edit declined"),
+            None => (),
         }
     } else {
         if p.reply.is_some() {
@@ -1403,6 +1412,7 @@ fn sync_progress(store: &Store, reader: &Reader, g: &Binding, chat: &str) -> Res
 }
 
 fn settle_progress(store: &Store, reader: &Reader, g: &Binding) -> Result<()> {
+    let mut result = Ok(());
     for p in store.group_settled_progress(&g.id)? {
         if !store.group_live(&g.id)? {
             return Ok(());
@@ -1410,8 +1420,8 @@ fn settle_progress(store: &Store, reader: &Reader, g: &Binding) -> Result<()> {
         let Some(chat) = g.chat.as_deref() else {
             return Ok(());
         };
-        group_write(store, g, chat, || {
-            edit_final_progress(
+        if let Err(error) = group_write(store, g, chat, || {
+            let result = edit_final_progress(
                 store,
                 reader,
                 &g.id,
@@ -1420,10 +1430,18 @@ fn settle_progress(store: &Store, reader: &Reader, g: &Binding) -> Result<()> {
                 &p.provider,
                 &post::post("", &[post::literal(p.status)]),
             )?;
+            ensure!(
+                result != GroupEdit::Rejected,
+                "Feishu progress settlement declined"
+            );
             store.group_progress_finished(&g.id, &p.run)
-        })?;
+        }) {
+            // A permanently rejected edit from an older Run must not keep a
+            // later Run's independent progress message from settling.
+            result = Err(error);
+        }
     }
-    Ok(())
+    result
 }
 
 fn edit_final_progress(
@@ -1434,14 +1452,14 @@ fn edit_final_progress(
     run: &str,
     message: &str,
     content: &str,
-) -> Result<bool> {
+) -> Result<GroupEdit> {
     if store.group_final_edit_retry(binding, run)?
         && reader
             .bounded(Duration::from_secs(2))
             .group_has_post(chat, message, content)
             .is_ok_and(|matches| matches)
     {
-        return Ok(true);
+        return Ok(GroupEdit::Applied);
     }
     // The fallback is an absolute edit of the original provider identity.
     // It cannot create a second message even if read-back is unavailable.

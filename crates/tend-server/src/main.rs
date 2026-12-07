@@ -651,17 +651,27 @@ impl Foreground {
                 struct Command {
                     operation_id: String,
                     action: String,
+                    resolution: Option<store::telegram_topics::DeliveryResolution>,
                 }
                 let Ok(command) = serde_json::from_slice::<Command>(&bytes) else {
                     return Ok(api_error(400, "invalid Telegram topic command"));
                 };
-                if !protocol::valid_id(&command.operation_id)
-                    || !matches!(command.action.as_str(), "create" | "stop")
-                {
+                if !protocol::valid_id(&command.operation_id) {
                     return Ok(api_error(400, "invalid Telegram topic operation or action"));
                 }
-                let result =
-                    store.change_telegram_topic(issue, &command.operation_id, &command.action)?;
+                let result = match (command.action.as_str(), command.resolution.as_ref()) {
+                    ("create" | "stop", None) => store.change_telegram_topic(
+                        issue,
+                        &command.operation_id,
+                        &command.action,
+                    )?,
+                    ("reconcile", Some(resolution)) => store.resolve_telegram_topic_delivery(
+                        issue,
+                        &command.operation_id,
+                        resolution,
+                    )?,
+                    _ => return Ok(api_error(400, "invalid Telegram topic operation or action")),
+                };
                 Ok((
                     if result.get("error").is_some() {
                         409

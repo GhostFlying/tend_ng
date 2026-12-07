@@ -18,7 +18,9 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
          CREATE TRIGGER park_issue_run_closure AFTER INSERT ON issue_parks
          BEGIN DELETE FROM issue_run_closures WHERE issue_id=NEW.issue_id AND NOT completed; END;
          ALTER TABLE issue_group_progress ADD COLUMN finish_started INTEGER NOT NULL DEFAULT 0;
-         ALTER TABLE issue_group_bindings ADD COLUMN rename_attempt_title TEXT;",
+         ALTER TABLE issue_group_bindings ADD COLUMN rename_attempt_title TEXT;
+         ALTER TABLE telegram_issue_progress ADD COLUMN send_unconfirmed INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE telegram_issue_topics ADD COLUMN rename_attempt_title TEXT;",
     )?;
     Ok(())
 }

@@ -551,6 +551,7 @@ struct ApiRejection {
     too_large: bool,
     unmodified: bool,
     topic_closed: bool,
+    edit_missing: bool,
     formatting_rejected: bool,
     album: AlbumError,
 }
@@ -660,6 +661,9 @@ fn api_response(
                 let s = s.to_ascii_lowercase();
                 s.contains("topic_closed") || s.contains("topic is closed")
             }),
+            edit_missing: json["description"]
+                .as_str()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("message to edit not found")),
             too_large: json["description"]
                 .as_str()
                 .is_some_and(|s| s.contains("file is too big")),

@@ -267,6 +267,10 @@ elif path.rsplit("/", 1)[0] == "/open-apis/im/v1/chats" and method == "PUT":
     chat = path.rsplit("/", 1)[1]
     assert identity == "bot" and body.keys() == {"name"}
     assert len(body["name"]) <= 60
+    hold = root / f"hold-title-after-loss-{chat}"
+    applied = root / f"title-loss-applied-{chat}"
+    if hold.exists() and applied.exists():
+        sys.exit(1)
     # Record even an invalid attempt. The integration test asserts no calls
     # addressed to the manually attached, external, or review rooms.
     with db:
@@ -274,6 +278,7 @@ elif path.rsplit("/", 1)[0] == "/open-apis/im/v1/chats" and method == "PUT":
     lost = root / f"lose-title-receipt-{chat}"
     if body["name"].startswith("✓ ") and lost.exists():
         lost.unlink()
+        applied.touch()
         sys.exit(1)
     data = {}
 elif path.rsplit("/", 1)[0] == "/open-apis/im/v1/chats" and path.rsplit("/", 1)[1] in chats:
@@ -284,6 +289,8 @@ elif path.rsplit("/", 1)[0] == "/open-apis/im/v1/chats" and path.rsplit("/", 1)[
         mode = "group" if (root / "lark-p2p-is-group").exists() else "p2p"
         emit({"identity": identity, "ok": True, "data": {"chat_mode":mode}})
     assert identity == "user"
+    if (root / f"hold-title-after-loss-{chat}").exists() and (root / f"title-loss-applied-{chat}").exists():
+        sys.exit(1)
     data = {"chat_mode": "group", "chat_type": "private"}
     record = db.execute("SELECT name FROM title_history WHERE chat=? ORDER BY rowid DESC LIMIT 1",
                         (chat,)).fetchone()
@@ -417,6 +424,7 @@ elif method == "PUT" and path.startswith("/open-apis/im/v1/messages/om_"):
         sys.exit(1)
     denied = root / "deny-navigation-edit"
     if denied.exists() and mid == denied.read_text():
+        (root / f"progress-edit-denied-{mid}").touch()
         print(json.dumps({"identity":identity,"ok":False,"error":{"code":230075}}), file=sys.stderr)
         sys.exit(1)
     marker = root / "delete-progress-before-final"

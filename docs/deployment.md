@@ -243,6 +243,8 @@ Telegram 部署实操：
 3. 外部群的新 Issue 或已有 Issue 的定向跟进可来自部署者对 Bot 的回复、指向 Bot 用户名的结构化提及或带 `@Bot用户名` 的命令实体。要让**非管理员** Bot 收到普通消息上的 `@Bot` 提及，请在 `@BotFather` 执行 `/setprivacy` 并选 **Disable**，已加入的群须移除并重新添加 Bot 以生效。回复 Bot、明确寻址的命令、管理员 Bot 和私聊的相应收件路径不需要关闭隐私模式。Tend 不改变外部群的标题或置顶。 [Telegram Privacy Mode](https://core.telegram.org/bots/features#privacy-mode) · [Telegram 话题与外部群契约](chat-routing.md#issue-的-telegram-话题与外部群)
 4. Agent 重启后只读执行 `tend chat channels main`，核对绑定、积压和未确认出站。已有 Issue 可用 `tend issue telegram-topic '#123'` 查绑定。回执不明时先在原目的地查证；确已送达才用 `tend chat channels main <delivery-id> received <provider-message-id>...` 补回执（相册按顺序传全部 ID）。确认未送达才用同入口的 `retry`。这两者会写状态，不能当只读探针。 [渠道故障对账](plans/main-chat-channels.md)
 
+专属 Issue Topic 的同一只读命令返回 `topic_url` 和 `unconfirmed_deliveries`。部署者先在该原话题查证，进展已存在时执行 `tend issue telegram-topic '#123' reconcile progress <run-id> received <message-id>`，Tend 用该原消息收尾。没有原进展才用 `absent`。已收到结果分段时执行 `tend issue telegram-topic '#123' reconcile part <delivery-id> <part> received <message-id>`，只确认该分段。确未收到才用 `retry` 重发该分段。可附加原操作 ID 幂等重放，命令不更改业务 Issue 状态，也不替其他目标补回执。
+
 ## 飞书 Issue 工作群
 
 部署者用飞书开放平台的应用机器人，开启机器人能力和应用可用范围；群自定义 webhook 机器人不能替代。建议私聊与 Issue 群用同一应用，飞书建议扫描仍可用独立应用和 profile。不要把 `cli_…`、本人的 `ou_…` 与 Bot 的 `ou_…` 混用，同一人的 open ID 在不同应用下也不同。

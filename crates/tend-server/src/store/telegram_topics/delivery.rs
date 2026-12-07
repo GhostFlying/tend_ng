@@ -304,8 +304,11 @@ impl Store {
     }
 
     pub fn telegram_completion_pending(&self, topic: &Topic, run: &str) -> Result<bool> {
-        Ok(self.db.prepare_cached(
-            "SELECT 1 FROM telegram_issue_progress WHERE issue=?1 AND run=?2 AND NOT finished
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT 1 FROM telegram_issue_progress WHERE issue=?1 AND run=?2
+                  AND (NOT finished OR send_unconfirmed)
              UNION ALL
              SELECT 1 FROM telegram_issue_outbox o
              LEFT JOIN issue_messages m ON m.id=o.source
@@ -314,7 +317,8 @@ impl Store {
                AND NOT EXISTS(SELECT 1 FROM telegram_issue_silent_deliveries s WHERE s.seq=o.seq)
                AND (NOT o.prepared OR EXISTS(SELECT 1 FROM telegram_issue_parts p WHERE p.seq=o.seq
                     AND p.state IN ('pending','uncertain'))) LIMIT 1",
-        )?.exists(params![topic.issue, run])?)
+            )?
+            .exists(params![topic.issue, run])?)
     }
 
     pub fn telegram_run_active(&self, topic: &Topic) -> Result<bool> {
@@ -445,12 +449,12 @@ impl Store {
 
     pub fn begin_telegram_progress(&self, topic: &Topic, p: &mut Progress) -> Result<bool> {
         p.reply = run_target(&self.db, topic, &p.run)?;
-        // A crash or missing receipt leaves a terminal fence. Only the
-        // confirmed result of this request makes the bubble editable.
+        // Persist uncertainty separately from the no-replay fence. A crash
+        // before the receipt must not count as confirmed progress settlement.
         Ok(self.db.execute(
             &format!(
-            "INSERT OR IGNORE INTO telegram_issue_progress(issue,run,reply_to,fenced,finished)
-             SELECT ?1,?2,?3,1,1 WHERE EXISTS(SELECT 1 FROM telegram_issue_topics
+            "INSERT OR IGNORE INTO telegram_issue_progress(issue,run,reply_to,fenced,finished,send_unconfirmed)
+             SELECT ?1,?2,?3,1,1,1 WHERE EXISTS(SELECT 1 FROM telegram_issue_topics
                  WHERE issue_id=?1 AND NOT stopped)
                AND EXISTS(SELECT 1 FROM task_runs WHERE id=?2 AND observation->>'$.phase.state'='started')
                AND {}", ordinary_progress("?2")),
@@ -460,9 +464,18 @@ impl Store {
 
     pub fn telegram_progress_sent(&self, topic: &Topic, p: &Progress, provider: i64) -> Result<()> {
         self.db.execute("UPDATE telegram_issue_progress SET provider_id=?3,item=?4,
-              edit_after=CAST(unixepoch('subsec')*1000 AS INTEGER)+1750,fenced=0,finished=0 WHERE issue=?1 AND run=?2",
+              edit_after=CAST(unixepoch('subsec')*1000 AS INTEGER)+1750,fenced=0,finished=0,send_unconfirmed=0
+              WHERE issue=?1 AND run=?2",
             params![topic.issue,p.run,provider,p.item])?;
         crate::main_channels::wake_reactions();
+        Ok(())
+    }
+
+    pub fn telegram_progress_not_sent(&self, topic: &Topic, run: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE telegram_issue_progress SET send_unconfirmed=0 WHERE issue=? AND run=?",
+            params![topic.issue, run],
+        )?;
         Ok(())
     }
 
