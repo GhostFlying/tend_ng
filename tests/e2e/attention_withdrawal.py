@@ -571,6 +571,10 @@ def stop_race(args, root, *, success, ack_late, input_late=False, no_effect=Fals
 
 def out_of_order_delivery(args, root):
     f = Fixture(args, root, APP_FIXTURE)
+    # Sync-only runs queue the parent notification without executing it.
+    # Leave a slot for the child's replacement Task while the parent is queued.
+    f.settings["slot_limit"] = 2
+    (root / "runner.json").write_text(json.dumps(f.settings))
     offline, captured, release_old = Event(), Event(), Event()
 
     with ExitStack() as stack:
