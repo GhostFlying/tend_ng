@@ -240,7 +240,10 @@ impl Store {
         // keep the trigger ids and selected citations independently of this dedup index.
         self.db.execute("DELETE FROM feishu_board_inputs WHERE seq IN (
             SELECT p.seq FROM feishu_board_inputs p JOIN feishu_boards b USING(owner_identity,chat_id)
-            WHERE p.cause='ordinary' AND p.state IN ('done','ignored','muted','untracked','name_excluded') AND p.source_at<min(?1,b.scanned_at-?2)
+            LEFT JOIN feishu_peer_dm_scan d ON d.owner=p.owner_identity
+            WHERE p.state IN ('done','ignored','muted','untracked','name_excluded') AND p.source_at<?1 AND
+                 ((p.cause='ordinary' AND p.source_at<b.scanned_at-?2) OR
+                  (p.cause='peer_dm' AND p.source_at<d.checkpoint_at-?2))
             ORDER BY p.source_at LIMIT 4096)",params![now-RETENTION,RETENTION])?;
         Ok(())
     }
@@ -249,7 +252,7 @@ impl Store {
         let Some(owner) = owner else {
             return Ok(json!({"phase":"disabled"}));
         };
-        Ok(self.db.query_row(
+        let mut status = self.db.query_row(
             "SELECT CASE WHEN phase IN ('catching_up','resuming') THEN 'running' ELSE phase END,
                 checkpoint_at,last_success_at,
                 CASE WHEN phase='catching_up' THEN 'catching_up'
@@ -258,6 +261,18 @@ impl Store {
                 "phase":r.get::<_,String>(0)?,"checkpoint_at":r.get::<_,Option<i64>>(1)?,
                 "last_success_at":r.get::<_,Option<i64>>(2)?,"gap":r.get::<_,Option<String>>(3)?,
             })),
-        ).optional()?.unwrap_or_else(|| json!({"phase":"starting"})))
+        ).optional()?.unwrap_or_else(|| json!({"phase":"starting"}));
+        if let Some(peer_dm) = self.db.query_row(
+            "SELECT s.start_at,s.checkpoint_at,p.gap FROM feishu_peer_dm_scan s
+             LEFT JOIN feishu_board_scan_pages p ON p.owner=s.owner AND p.scope=?2 WHERE s.owner=?1",
+            params![owner, board_scan::PEER_DM_SCOPE],
+            |r| Ok(json!({
+                "start_at":r.get::<_,i64>(0)?, "checkpoint_at":r.get::<_,Option<i64>>(1)?,
+                "gap":r.get::<_,Option<String>>(2)?,
+            })),
+        ).optional()? {
+            status["peer_dm"] = peer_dm;
+        }
+        Ok(status)
     }
 }

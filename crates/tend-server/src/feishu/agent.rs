@@ -161,13 +161,15 @@ pub fn spawn(db: &Path, reader: Reader, config: Config) -> Result<()> {
         loop {
             let claim = (|| -> Result<_> {
                 let at = now();
-                let Some((chat, ordinary)) = store.next_due_group(&reader.owner_open_id, at)?
+                let Some((chat, ordinary, peer_dm)) =
+                    store.next_due_group(&reader.owner_open_id, at)?
                 else {
                     return Ok(None);
                 };
-                if ordinary
-                    || store.has_name_rules(&reader.owner_open_id)?
-                    || !store.board_name_ready(&reader.owner_open_id, &chat)?
+                if !peer_dm
+                    && (ordinary
+                        || store.has_name_rules(&reader.owner_open_id)?
+                        || !store.board_name_ready(&reader.owner_open_id, &chat)?)
                 {
                     if reader.access().verify_identity().is_err() {
                         store.board_group_info(&reader.owner_open_id, &chat, "", None)?;

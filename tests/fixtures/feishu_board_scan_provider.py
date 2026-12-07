@@ -67,6 +67,8 @@ elif args[:2] == ["api", "POST"]:
             keys, token = ["old", "ignored", "ask"], "next"
             if (root / "missing-name").exists():
                 keys.insert(0,"missing")
+    elif filters.get("chat_type") == "p2p":
+        keys, token = [], None
     else:
         assert filters["chat_ids"] == [group]
         keys, token = ["answer", "thread"], None

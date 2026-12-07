@@ -336,7 +336,7 @@ jq -c '{type:"url_verification", token:.intake.verification_token, challenge:"te
 
 ## 飞书建议
 
-可单独启用 `--feishu-suggestions-config /srv/tend/server/suggestions.json`。建议读的是本人 `lark-cli` OAuth 的可见群，不需 Bot 写入或事件回调。按上表授权搜索、消息批量读、历史及群信息，使用 `lark-cli --profile tend-scan whoami` 核实该应用下的 `onBehalfOf.openId`。
+可单独启用 `--feishu-suggestions-config /srv/tend/server/suggestions.json`。建议读的是本人 `lark-cli` OAuth 的可见群及人对人普通私聊，不需 Bot 写入或事件回调。按上表授权搜索、消息批量读、历史及群信息，使用 `lark-cli --profile tend-scan whoami` 核实该应用下的 `onBehalfOf.openId`。
 
 ```json
 {
@@ -355,9 +355,20 @@ jq -c '{type:"url_verification", token:.intake.verification_token, challenge:"te
 }
 ```
 
-`owner_open_id` 是必填字符串，`profile` 是可空字符串，路径字符串 `cli` 默认 `lark-cli`。`agent` 是可空对象，未设时仍扫描明确提及，不运行研判 Agent。开启研判时须给字符串 `id`、已存在的独立 `home` 路径和另一个已存在的空 `cwd` 路径。两个目录不能互相包含，不能与 Router home 重叠，`home` 不得等于 Server 进程的 HOME。相对路径按解析后的 JSON 文件目录解析。隔离进程将 `HOME` 设为配置的 `home`，显式 `CODEX_HOME` 为其下真实的 `.codex-ark`，提前准备 launcher 的独立登录和配置。上面路径字符串 `program`、字符串 `model` 和 `reasoning_effort`、整数 `timeout_seconds` 为默认值，超时允许 1–3600 秒。扫描默认 180 秒间隔，不占 Runner，CLI 调用由独立进程监督，平台文本时间用 UTC。用正式已安装的实际 CLI，不能依赖运行时下载二进制的包装器。
+`owner_open_id` 是必填字符串，`profile` 是可空字符串，路径字符串 `cli` 默认 `lark-cli`。`agent` 是可空对象，未设时仍扫描明确提及和普通私聊，不运行研判 Agent。开启研判时须给字符串 `id`、已存在的独立 `home` 路径和另一个已存在的空 `cwd` 路径。两个目录不能互相包含，不能与 Router home 重叠，`home` 不得等于 Server 进程的 HOME。相对路径按解析后的 JSON 文件目录解析。隔离进程将 `HOME` 设为配置的 `home`，显式 `CODEX_HOME` 为其下真实的 `.codex-ark`，提前准备 launcher 的独立登录和配置。上面路径字符串 `program`、字符串 `model` 和 `reasoning_effort`、整数 `timeout_seconds` 为默认值，超时允许 1–3600 秒。扫描默认 180 秒间隔，不占 Runner，CLI 调用由独立进程监督，平台文本时间用 UTC。用正式已安装的实际 CLI，不能依赖运行时下载二进制的包装器。
 
-`tend feishu-suggestions list` 查上次扫描和来源缺口，`tend feishu-suggestions read <oc_chat_id>` 查已保存的群看板，`tend feishu-suggestions --help` 查操作范围。首次迁入群看板以切换时刻作为新收件下界，保留既有冻结交付和群忽略规则。 [建议契约](feishu-suggestions.md) · [配置解析](../crates/tend-server/src/feishu.rs) · [研判进程](../crates/tend-server/src/feishu/agent.rs)
+`tend feishu-suggestions list` 查上次扫描和来源缺口，`tend feishu-suggestions read <oc_chat_id>` 查已保存的群看板，`tend feishu-suggestions --help` 查操作范围。首次迁入群看板以切换时刻作为新收件下界，保留既有冻结交付和群忽略规则。
+
+普通私聊使用同一个已验证的本人 OAuth profile。应用及用户须允许 `search:message`（带 P2P 和时间过滤的 `POST /open-apis/im/v1/messages/search`）、`im:chat:read`（`POST /open-apis/im/v1/chats/batch_query` 核实人对人私聊）及消息读取权限 `im:message:readonly`、`im:message.p2p_msg:get_as_user`（`GET /open-apis/im/v1/messages/mget`）。部署者在开放平台开通缺失的权限并用该 profile 完成本人 OAuth，Agent 无需扩大到 Bot、发送权限或他人凭据。用服务用户执行以下只读检查，其中时间替换为已授权且有代表性消息的短窗口，内容和实际 ID 留在服务环境，不贴到日志或报告。
+
+```sh
+lark-cli --profile tend-scan auth status
+lark-cli --profile tend-scan im +messages-search --as user --chat-type p2p --sender-type user \
+  --start "$WINDOW_START_ISO" --end "$WINDOW_END_ISO" --page-size 1
+tend feishu-suggestions list | jq '.scan.peer_dm'
+```
+
+搜索快捷命令的附加 reaction 权限或环境用法不作为 Tend 的权限要求。安装版提供 `--no-reactions` 时可用于上述只读预检，或直接用原生接口分步检查。用列表返回的 `scan.peer_dm.start_at` 和 `checkpoint_at` 查看首启下界与最后完整窗口。初始水位在首次启动已配置建议扫描的 Server 时写入，即使授权检查失败也不会在重启时前移。无成功窗口时 `checkpoint_at` 为空。权限不足或未完整返回分页、会话核实或消息时，`gap` 保留故障类型，私聊水位不推进，不影响既有群 @ checkpoint。空页只表示该 profile 在该窗口没有返回可见记录，不证明全租户或不可搜索消息已覆盖。 [建议契约](feishu-suggestions.md) · [配置解析](../crates/tend-server/src/feishu.rs) · [研判进程](../crates/tend-server/src/feishu/agent.rs)
 
 ## 外部研发平台
 

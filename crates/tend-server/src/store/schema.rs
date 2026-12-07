@@ -50,6 +50,7 @@ const MIGRATIONS: &[Migration] = &[
     },
     recursive_issue_trees,
     super::feishu_groups::scheduled_runs::migrate,
+    super::feishu::board_scan::migrate_peer_dm,
 ];
 
 fn recursive_issue_trees(tx: &Transaction<'_>) -> Result<()> {
