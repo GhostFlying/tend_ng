@@ -87,6 +87,10 @@ Runner 上的 Agent 用 `tend_read_issue` 按需查本 Issue 或其他 Issue，�
 
 新回合不提供 `tend_post_issue_message`。普通问答、讨论和跟进统一使用原生 `final_reply`，Server 按实际消费的输入保留引用，并把 Attention 答复中的追问送回原对话。空白终答和独立标记 `<silent/>` 不产生公开留言或群投递。进展使用原生 commentary，报告、文件、审阅和决策继续使用各自的工具。旧 Runner 的显式留言、原回执及引用保持可查。
 
+Runner 为 Work / Coordinator 开启原生 `send_message_to_user_async`，不向绑定 Review 开放。完成的 `agentMessage` 若标记 `delivery: "async"`，在回合执行中按原 Run、turn 和 item 持久收件，不计入 `final_reply`。顶层独立留言投递至 Issue 时间线及适用的已绑定飞书群或 Telegram 话题，不替代同回合的终答或正式交付。子 Issue 留言留在原时间线并唤醒父 Owner。失败或中断的回合仍保留已知异步留言。
+
+Runner 不提供原生 `request_user_input` 与 `request_user_input_async`。OAuth 链接、设备码、扫码等阻塞操作使用 `tend_request_attention`，二维码先用 `tend_submit_artifact` 保存，在问题内给出所需链接、代码或文件 ID，随后结束回合归还 slot。异步留言只用于不需阻塞工作等待答复的交流。
+
 `tend_propose_approval` 由支持该能力的 Server 开启。顶层 Issue Owner 可以引用具体的正式报告操作和 Markdown 原件登记待批准版本。修订以原 Attention ID 和下一个版本提交，不登记第二个等待义务。回执仍是 Runner 本地受理。 [结构化方案批准](plans/inline-proposal-approval.md#implemented-contract)
 
 Owner 的 `tend_rename_issue` 只接受新标题。原生回调关联到正在执行的已领取 Run 后，Runner 将当前 Issue 和原操作一起持久受理。同一原生调用返回原回执，Server 对账后生效。 [Issue 标题契约](task-lifecycle.md#issue-标题与改名历史)

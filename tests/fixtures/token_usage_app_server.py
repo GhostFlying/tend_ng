@@ -66,7 +66,7 @@ def tool(name, key, arguments):
 
 
 root = Path(sys.argv[1])
-stop_case = sys.argv[2:] == ["stop"]
+stop_case = sys.argv[2:3] == ["stop"]
 respond(read("initialize"), {})
 read("initialized")
 start = read("thread/start")

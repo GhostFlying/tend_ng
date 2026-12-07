@@ -229,7 +229,7 @@ fn find_native(
     {
         return Ok(Some(turn));
     }
-    let mut app = execution::client(runtime, &env::current_dir()?, app_server)?;
+    let mut app = execution::inspection_client(runtime, &env::current_dir()?, app_server)?;
     let found = app.find_turn(&native.thread_id, Some(&native.turn_id), run)?;
     app.stop()?;
     Ok(found)

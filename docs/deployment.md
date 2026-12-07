@@ -203,6 +203,8 @@ Server 的 `--agent-categories` 沿用原文件和热加载周期，接受原分
 
 **Codex home**：Router、各 Runner 及单独的研判/转交角色使用明确配置的持久独立 home。最终路径必须为绝对路径，不可与服务用户个人 `~/.codex` 或其链接目标重叠，`sessions` / `archived_sessions` 不可是软链接。按实际 launcher 在对应 home 预先登录或放置供应商配置。标准 Codex 登录方案可先在同一服务用户和 home 下运行 `CODEX_HOME=/srv/tend/runner/codex codex login status`，用 API 凭据或 wrapper 时按该 launcher 验证。Tend 不改用 ephemeral，不从个人目录回退读取。换代可沿原绑定使用同 Host 的原 home，保留它供续跑与历史读取。 [Runner 参数](../crates/tend-runner/src/main.rs) · [Runner 配置](../crates/tend-runner/src/config.rs) · [原生会话契约](codex-rollouts.md)
 
+Runner 启动执行用 App Server 时自动追加原生交互的 `-c` 覆盖项，自定义 launcher 应原样转发。无需修改 `config.toml` 或外部控制台。部署 Agent 可在临时专用 home 用 `codex app-server --print-startup-config` 检查自定义 launcher 是否接受相同覆盖项，或初始化 stdio 连接后调用只读 `config/read` 核对有效 feature，不需提交 turn。 [覆盖项和原生会话](codex-rollouts.md#配置与保留)
+
 ## 主 Chat 私聊与 Telegram
 
 用 `--main-channels-config /srv/tend/server/channels.json`。根对象的 `telegram` 和 `feishu` 均可省略或填 `null`，只绑定部署者自己的私聊。建议同时配 `--web-origin`，确保回执里的 Tend 链接可用。根对象及 provider 对象都拒绝未知键。配置或 token 文件变化后重启 Server。

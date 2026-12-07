@@ -8,7 +8,8 @@ use crate::{
 use crate::{tools, workspace};
 use anyhow::{Context, Result};
 use codex_app::{
-    Client, ToolCall, ToolOutput, Turn, TurnHandler, TurnInput, TurnStatus, WorkThreadResume,
+    AsyncUserMessage, Client, ToolCall, ToolOutput, Turn, TurnHandler, TurnInput, TurnStatus,
+    WorkThreadResume,
 };
 use protocol::{ControlAction, ControlState, NativeExecutionStamp, RunOutcome, TOKEN_ENV};
 use serde_json::{Value, json};
@@ -167,11 +168,11 @@ fn advance(
     Ok(())
 }
 
-pub(crate) fn client(
+fn app_server_command(
     runtime: &Runtime,
     cwd: &Path,
     app_server: Option<&AppServer>,
-) -> Result<Client> {
+) -> Result<Command> {
     let mut command = match app_server {
         Some(app) => {
             let mut command = Command::new(&app.program);
@@ -193,7 +194,27 @@ pub(crate) fn client(
         .current_dir(cwd)
         .env("CODEX_HOME", home)
         .env_remove(TOKEN_ENV);
-    Client::connect(&mut command)
+    Ok(command)
+}
+
+pub(crate) fn inspection_client(
+    runtime: &Runtime,
+    cwd: &Path,
+    app_server: Option<&AppServer>,
+) -> Result<Client> {
+    Client::connect(&mut app_server_command(runtime, cwd, app_server)?)
+}
+
+fn client(
+    runtime: &Runtime,
+    cwd: &Path,
+    app_server: Option<&AppServer>,
+    run: &LocalRun,
+) -> Result<Client> {
+    Client::connect_runner(
+        &mut app_server_command(runtime, cwd, app_server)?,
+        run.assignment.review.is_none(),
+    )
 }
 
 fn configured_home<'a>(runtime: &'a Runtime, configured: Option<&'a Path>) -> Result<&'a Path> {
@@ -216,7 +237,7 @@ fn recover(runtime: &Runtime, run: &LocalRun, cwd: &Path) -> Result<Turn> {
             "original native Run workspace or home is not available"
         );
     }
-    let mut app = client(runtime, cwd, run.app_server.as_ref())?;
+    let mut app = client(runtime, cwd, run.app_server.as_ref(), run)?;
     let thread = run
         .thread_id
         .as_deref()
@@ -423,7 +444,7 @@ fn verify_guarded_context_drift(
         .clone()
         .unwrap_or_else(|| fallback_launch.clone());
     launch.codex_home = Some(home.clone());
-    let mut app = match client(runtime, cwd, Some(&launch)) {
+    let mut app = match client(runtime, cwd, Some(&launch), run) {
         Ok(app) => app,
         Err(error) => {
             eprintln!(
@@ -691,7 +712,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         );
     }
     let app_server = Some(&launch);
-    let mut app = match client(runtime, &cwd, app_server) {
+    let mut app = match client(runtime, &cwd, app_server, run) {
         Ok(app) => app,
         Err(error)
             if incoming || (is_review && previous.is_some()) || run.resume_guard.is_some() =>
@@ -782,7 +803,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
                     "Cannot load native thread for Task {}: {error:#}",
                     run.assignment.task_id
                 );
-                match client(runtime, &cwd, app_server) {
+                match client(runtime, &cwd, app_server, run) {
                     Ok(fresh) => app = fresh,
                     Err(error) => return settle(store, run, &cwd, Err(error), false),
                 }
@@ -1190,6 +1211,19 @@ impl TurnHandler for Handler<'_> {
     }
 
     fn completed_agent_message(&mut self, thread: &str, turn: &str, item: &Value) {
+        if item["delivery"] == "async" {
+            if let Some(message) = AsyncUserMessage::from_item(item)
+                && let Err(error) = self
+                    .store
+                    .persist_async_user_message(self.run, thread, turn, message)
+            {
+                eprintln!(
+                    "Persist async user message for Run {}: {error:#}",
+                    self.run.id
+                );
+            }
+            return;
+        }
         if item["type"] != "agentMessage" || item["phase"] != "commentary" {
             return;
         }

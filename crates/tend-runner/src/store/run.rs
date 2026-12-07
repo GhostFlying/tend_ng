@@ -877,6 +877,16 @@ impl Store {
             );
             save_event(&tx, run, RunPhase::Started, branches, None, None)?;
         }
+        // Records sync in outbox order. A recovered Started must precede
+        // the messages, which in turn precede the final answer in Stopped.
+        if let Some(turn) = native_turn {
+            coordination::stage_async_user_messages(
+                &tx,
+                run,
+                &turn.id,
+                turn.async_user_messages(),
+            )?;
+        }
         ensure!(
             tx.execute(
                 "UPDATE local_runs SET state = 'stopped', native_terminal = ?2

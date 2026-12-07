@@ -54,7 +54,13 @@ def serve():
     worker = sys.argv[2:3] == ["owner"]
     root = Path(sys.argv[1]) if worker else Path(sys.argv[1]).parent
     flags = sys.argv[3:] if worker else sys.argv[2:]
-    assert flags == ([] if worker else ["-c", "features.image_generation=false"]), flags
+    runner_flags = [
+        "-c", "features.goals=false",
+        "-c", "features.default_mode_request_user_input=false",
+        "-c", "tools.experimental_request_user_input.enabled=false",
+        "-c", "features.send_message_to_user_async=true",
+    ]
+    assert flags == (runner_flags if worker else ["-c", "features.image_generation=false"]), flags
 
     def receive():
         return json.loads(sys.stdin.readline())

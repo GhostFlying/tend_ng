@@ -20,6 +20,7 @@ Tend 托管的每个新会话都向 Codex App Server 请求持久化的原生 th
 ## 配置与保留
 
 - 使用服务专用、权限受限且可写的持久目录。Router 在具名定义和服务环境均缺少专用 home 时拒绝启动。Runner 没有专用启动器 home 或服务 `CODEX_HOME` 时不会启动 App Server。没有默认回退到个人 `~/.codex`。启动器必须遵守传入的 `CODEX_HOME`。支持回报 `codexHome` 的 App Server 若回报其他目录，Tend 不会提交 turn。
+- Runner 的执行连接追加 Codex `-c` 覆盖项，关闭 `features.goals`、`features.default_mode_request_user_input` 和 `tools.experimental_request_user_input.enabled`，将 `features.send_message_to_user_async` 对 Work / Coordinator 设为 `true`、对绑定 Review 设为 `false`。覆盖项不写回专用 home 或原 launcher，也不进入执行签章。异步留言原件保留在原 turn，持久 Issue 投递与终答独立。 [消息与决策契约](agent-tools.md#调用接口)
 - 专用 home 不能与个人 `~/.codex` 或其符号链接目标重叠。其下的 `sessions` 和 `archived_sessions` 必须是实际目录，不能是符号链接或其他文件。缺少时由 Codex 按需创建，启动与历史扫描使用同一布局。
 - 飞书研判须与 Router 的私有目录分开，使用独立 `HOME`、空 cwd 和无原生副作用能力的研判 profile。只给相应服务账号和经授权的本机操作者访问私有 home。原件可能包含提示、飞书片段、模型输出和工具记录。
 - 保留原 home 路径给后续查证，不把新的空目录当作原 home。配置换代、归档和清理前核对旧绑定与所需保留期限。飞书建议的七天业务保留不自动清除 Codex 原生会话。原生会话保留由所属 home 的本机运维负责。
