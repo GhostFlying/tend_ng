@@ -403,7 +403,14 @@ fn queued_task_becomes_ready_after_earlier_work_and_controls_settle() -> Result<
         s.schedule_history("ci", "once", i64::MAX)?["items"][0]["result"],
         "queued"
     );
+    assert_eq!(s.schedules(Some("ci"))?[0]["state"], "finished");
     assert_eq!(stage(&s)?, protocol::BoardStage::Backlog);
+    let materialized = |s: &Store| {
+        s.db.query_row("SELECT board_stage FROM issues WHERE id='ci'", [], |r| {
+            r.get::<_, String>(0)
+        })
+    };
+    assert_eq!(materialized(&s)?, "backlog");
     let tx = s.db.transaction()?;
     tx.execute(
         "UPDATE task_controls SET state='stopped' WHERE id='stop'",
@@ -411,12 +418,7 @@ fn queued_task_becomes_ready_after_earlier_work_and_controls_settle() -> Result<
     )?;
     board::commit(tx)?;
     assert_eq!(stage(&s)?, protocol::BoardStage::Todo);
-    assert_eq!(
-        s.db.query_row("SELECT board_stage FROM issues WHERE id='ci'", [], |r| {
-            r.get::<_, String>(0)
-        })?,
-        "todo"
-    );
+    assert_eq!(materialized(&s)?, "todo");
     s.release_schedules_at(due)?;
     assert_eq!(
         s.schedule_history("ci", "once", i64::MAX)?["items"][0]["result"],

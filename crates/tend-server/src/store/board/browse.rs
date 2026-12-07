@@ -20,8 +20,10 @@ const REPOS: &str = "COALESCE(
 
 // Use the same effective stage as the board projection, including a timed
 // Waiting -> Todo transition that has not needed a subsequent business write.
+// Open rows are materialized by migration and the board's write tracking.
+// Only historical terminal rows can still have no projection.
 const BASE_STAGE: &str = "COALESCE(i.board_stage, CASE i.state
-    WHEN 'closed' THEN 'done' WHEN 'cancelled' THEN 'cancelled' ELSE 'backlog' END)";
+    WHEN 'closed' THEN 'done' WHEN 'cancelled' THEN 'cancelled' END)";
 const STAGE: &str = "CASE WHEN i.board_ready_at <= ?1 THEN 'todo' ELSE base_stage END";
 
 // Walk up from live, published questions once per filtered query. A child's

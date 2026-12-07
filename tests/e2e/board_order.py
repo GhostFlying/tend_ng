@@ -27,12 +27,13 @@ def main():
         with server(args.server, root, env):
             pass
         with closing(sqlite3.connect(root / "server.sqlite")) as db, db:
-            # A persisted idle card with an unknown stage entry time.
+            # Seed a historical idle card as it appears after migration,
+            # with no evidence for when it entered Waiting.
             db.executescript(
                 "INSERT INTO chat_messages (id, chat_id, text) VALUES "
                 "('board-fixture', 'main', 'Synthetic board data');"
                 "INSERT INTO issues (id, source_seq, title, objective, board_stage, board_entered_at) "
-                "VALUES ('legacy-idle', 1, '开放但没有后续工作', '', 'backlog', NULL);"
+                "VALUES ('legacy-idle', 1, '开放但没有后续工作', '', 'waiting', NULL);"
                 "INSERT INTO tasks (id, issue_id, category, status, repo_ids, required_capabilities) "
                 "VALUES ('legacy-task', 'legacy-idle', 'implementation', 'completed', '[]', '[]');"
             )
@@ -50,7 +51,7 @@ def main():
 
             with closing(sqlite3.connect(root / "server.sqlite")) as db, db:
                 assert db.execute("SELECT state, board_stage, board_entered_at, board_ready_at "
-                                  "FROM issues WHERE id = 'legacy-idle'").fetchone() == ("open", "backlog", None, None)
+                                  "FROM issues WHERE id = 'legacy-idle'").fetchone() == ("open", "waiting", None, None)
                 # Seed comparison baselines like a migrated database. The known
                 # entry times below will come exclusively from real CLI writes.
                 db.executemany(
@@ -59,8 +60,8 @@ def main():
                     [
                         ("order-z", "离开后重新进入", "open", "backlog"),
                         ("order-a", "最近取消", "open", "backlog"),
-                        ("legacy-a", "历史卡片 A（入列时间未知）", "cancelled", "cancelled"),
-                        ("legacy-z", "历史卡片 Z（入列时间未知）", "cancelled", "cancelled"),
+                        ("legacy-a", "历史卡片 A（入列时间未知）", "cancelled", None),
+                        ("legacy-z", "历史卡片 Z（入列时间未知）", "cancelled", None),
                     ] + [
                         (f"z-fixture-{n:02}", f"待安排示例 {n:02}", "open", "backlog")
                         for n in range(1, 49)
@@ -83,8 +84,9 @@ def main():
                 assert cursor == "v1.0.z-fixture-01", cursor
                 later = cli("issue", "list", scope, cursor)
                 assert [(row["id"], row["stage"]) for row in later["issues"]] == [
-                    ("legacy-z", "cancelled"), ("legacy-idle", "backlog"), ("legacy-a", "cancelled"),
+                    ("legacy-z", "cancelled"), ("legacy-idle", "waiting"), ("legacy-a", "cancelled"),
                 ]
+                assert later["issues"][1]["waiting_for"] == "continuation"
                 assert later["next_before"] is None
             cli("issue", "list", "--scope=roots", "50", error="restart at the first page")
 
