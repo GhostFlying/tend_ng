@@ -435,6 +435,12 @@ def ordered_completion(s):
 
 
 def reopened_after_lost_title(s):
+    (s.root / "realtime-group-mode").touch()
+    s.feishu.write_text(json.dumps({**json.loads(s.feishu.read_text()), "app_id": "cli_group",
+                                    "intake": {"mode": "webhook", "bot_open_id": "ou_tend",
+                                               "verification_token": "fixture-token"}}))
+    sql(s.provider, "CREATE TABLE post_edits(id,text,time)")
+
     def start(enabled):
         return s.start(feishu=enabled, github_cli="/bin/false", codebase_cli="/bin/false")
 
