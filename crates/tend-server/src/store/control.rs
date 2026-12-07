@@ -449,7 +449,12 @@ impl Store {
             reply_to: None,
         };
         if !matches!(
-            super::issue_chat::post_message(&tx, &issue, &message, false)?,
+            super::issue_chat::post_message(
+                &tx,
+                &issue,
+                &message,
+                super::issue_chat::MessageIntake::QueuedSteer,
+            )?,
             Some(Accepted::Received(_))
         ) {
             return Ok(ResultState::Conflict);
@@ -460,6 +465,7 @@ impl Store {
         )?;
         view.state = "queued".to_owned();
         super::board::commit(tx)?;
+        crate::main_channels::wake_outbound();
         Ok(ResultState::Found(view))
     }
 }
@@ -467,6 +473,78 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_steer_clears_the_stopped_runs_question_without_steering_again() -> Result<()> {
+        use protocol::{AttentionState, ClearedAttention, IssueInput, IssueInputCause};
+
+        // A newer live Run makes an accidental second Steer observable.
+        let mut store = Store::test_fixture(std::path::Path::new(":memory:"))?;
+        store.db.execute_batch(
+            r#"INSERT INTO chat_messages(seq,id,chat_id,text) VALUES
+                (1,'source','main','Work'),(2,'question','main','Proceed?');
+            INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Work','Scope');
+            INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
+            INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+                VALUES('task','issue','implementation','running','[]','[]');
+            INSERT INTO runner_assignments(id,task_id,runner_id,contract,state,expires_at)
+                VALUES('assignment','task','runner','{}','accepted',0);
+            UPDATE tasks SET current_assignment='assignment' WHERE id='task';
+            INSERT INTO task_runs(id,assignment_id,task_id,observation) VALUES
+                ('past','assignment','task','{"phase":{"state":"stopped"}}'),
+                ('live','assignment','task','{"phase":{"state":"started"},"turn_id":"turn","thread_id":"thread"}');
+            INSERT INTO runner_operations(id,runner_id,operation)
+                VALUES('ask','runner','{"run_id":"past"}');
+            INSERT INTO attentions(id,issue_id,task_id,source_seq,request,question_seq)
+                VALUES('ask','issue','task',1,'{"question":"Proceed?"}',2);"#,
+        )?;
+        let words = "Continue with the next step.";
+        let steer = ControlAction::Steer { text: words.into() };
+        assert!(
+            matches!(store.new_control("control", "past", &steer)?, ResultState::Found(view)
+                if view.state == ControlState::Undelivered.as_str())
+        );
+        for _ in 0..2 {
+            assert!(
+                matches!(store.queue_steer("control")?, ResultState::Found(view)
+                    if view.state == ControlState::Queued.as_str())
+            );
+        }
+        let (payload, messages): (String, i64) = store.db.query_row(
+            "SELECT i.payload, (SELECT count(*) FROM issue_inputs)
+             FROM issue_inputs i JOIN issue_messages m ON m.id=i.id
+             WHERE i.task_id='task' AND m.operation_id='steer-control' AND NOT EXISTS (
+                 SELECT 1 FROM issue_input_steers s WHERE s.input_id=i.id)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(messages, 1);
+        let input: IssueInput = serde_json::from_str(&payload)?;
+        let IssueInputCause::IssueMessage { message } = input.cause else {
+            anyhow::bail!("expected an Issue message");
+        };
+        assert_eq!(message.text, words);
+        assert_eq!(
+            message.cleared_attentions,
+            [ClearedAttention {
+                attention_id: "ask".into(),
+                question: "Proceed?".into()
+            }]
+        );
+        assert!(input.summary.ends_with(protocol::OWNER_MESSAGE_CLEAR_NOTE));
+        let page = super::super::attention::on_page(&store.db, "main", 1, i64::MAX)?;
+        assert_eq!(page[&2].state, AttentionState::Withdrawn);
+        assert_eq!(
+            page[&2]
+                .withdrawal
+                .as_ref()
+                .unwrap()
+                .feedback_message_id
+                .as_deref(),
+            Some(message.id.as_str()),
+        );
+        Ok(())
+    }
 
     #[test]
     fn unstarted_bound_review_only_wakes_its_direct_author_with_the_review_result() -> Result<()> {

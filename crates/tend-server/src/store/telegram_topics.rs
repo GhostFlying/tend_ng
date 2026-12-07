@@ -722,6 +722,7 @@ pub(super) fn ingest(
         }
     }
     let task = if input.owner {
+        super::attention::clear_ordinary_for_owner_message(tx, &issue, &local)?;
         coordination::target_task(tx, &issue)?
     } else {
         coordination::latest_task(tx, &issue)?
@@ -766,12 +767,12 @@ fn deliver_input(
     urgent: bool,
     timestamp: i64,
 ) -> Result<()> {
-    let message = issue_chat::message(db, local)?;
+    let message = issue_chat::input_message(db, local)?;
     let input = IssueInput {
         input_id: local.into(),
         child_issue_id: message.issue_id.clone(),
         child_task_id: task.into(),
-        summary,
+        summary: issue_chat::input_summary(&message, summary),
         cause: IssueInputCause::IssueMessage { message },
     };
     coordination::enqueue_with_window(db, task, input, timestamp, !urgent)?;

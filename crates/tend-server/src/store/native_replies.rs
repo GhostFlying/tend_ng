@@ -803,6 +803,7 @@ mod tests {
             forwarded_from: None,
             dispatch_provenance: None,
             attention_withdrawal: None,
+            cleared_attentions: Vec::new(),
             review_comment_receipts: Vec::new(),
             native_reply: Some(IssueNativeReply {
                 primary: IssueReplyPrimary::Report,

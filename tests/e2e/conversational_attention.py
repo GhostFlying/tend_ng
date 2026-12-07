@@ -64,9 +64,11 @@ def exercise(args, root, origin, words, expected):
             expire_child_window(root, "issue_message")
 
         [_, (run, thread)] = wait_for(stopped, lambda rows: len(rows) >= 2, timeout=240)
-        outcome = wait_for(lambda: f.sql("SELECT observation->'phase'->>'outcome' FROM task_runs WHERE id=?", run),
-                           lambda rows: bool(rows and rows[0][0]))
-        assert outcome == [("completed",)], outcome
+        [(outcome, waiting)] = wait_for(lambda: f.sql(
+            "SELECT observation->>'$.phase.outcome', observation->>'$.phase.waiting_for_attention' "
+            "FROM task_runs WHERE id=?", run), lambda rows: bool(rows and rows[0][0]))
+        assert outcome == "completed"
+        assert (waiting == 1) == (expected != "Android")
         if live:
             # Inspect the native user input actually received on the replacement thread.
             [rollout] = args.codex_home.glob(f"sessions/**/*-{thread}.jsonl")
@@ -76,7 +78,7 @@ def exercise(args, root, origin, words, expected):
                       if part.get("text", "").startswith("Read these durable coordination records")]
             records = json.loads(body.rsplit("\n", 1)[1])
             [item] = records["current_inputs"]
-            [pending] = records["recovery"]["pending_owned_attentions"]
+            pending = records["recovery"].get("pending_owned_attentions", [])
             prompt = {"message": item["message"], "pending": pending}
         else:
             prompt = f.read("prompt.json")
@@ -84,24 +86,40 @@ def exercise(args, root, origin, words, expected):
         assert m["text"] == words and m["id"] == message and not m.get("reply_to"), m
         assert m["owner_source"]["origin"] == origin
         assert m["owner_source"]["message_id"] == (message if origin == "issue_user" else "om_feedback")
-        assert prompt["pending"] == {"attention_id": attention, "kind": "ordinary", "question": sample.QUESTION}
+        if expected is None:
+            assert prompt["pending"] == [
+                {"attention_id": attention, "kind": "ordinary", "question": sample.QUESTION}]
+            assert not m.get("cleared_attentions"), m
+        else:
+            assert not prompt["pending"], prompt
+            assert m["cleared_attentions"] == [{"attention_id": attention, "question": sample.QUESTION}]
+            [summary] = f.sql("SELECT payload->>'$.summary' FROM issue_inputs WHERE payload->>'$.message.id'=?",
+                              message)[0]
+            assert "call tend_request_attention again" in summary
+            assert f.sql("SELECT attention_id FROM local_attention_withdrawals", database="runner") == [(attention,)]
         ops = f.sql("SELECT id, operation->'$.action.request' FROM local_work_operations "
                     "WHERE run_id=? AND operation->>'$.action.kind'='withdraw_attention'", run, database="runner")
-        state = "withdrawn" if expected == "Android" else "awaiting_user"
+        assert ops == [], ops
+        state = "withdrawn" if expected else "awaiting_user"
         fact = wait_for(read, lambda a: a["state"] == state)
         assert fact["question_message_id"] == original["question_message_id"] and fact["answer"] is None
         if state == "withdrawn":
-            [(op, req)] = ops
-            assert json.loads(req)["feedback_message_id"] == message
-            assert json.loads(req)["attention_id"] == attention
-            assert fact["withdrawal"]["operation_id"] == op and fact["withdrawal"]["feedback_message_id"] == message
+            assert fact["withdrawal"]["operation_id"] == message
+            assert fact["withdrawal"]["feedback_message_id"] == message
+
+        def pending_ids():
+            decisions = f.request(f"/api/v1/issues/{issue}/overview")["decisions"]
+            return [d["reply"]["attention_id"] for d in decisions if d.get("reply") and not d["reply"].get("answer")]
+
+        if expected == "macOS":
+            [new] = wait_for(pending_ids, bool)
+            assert new != attention
+            new_question = f.cli("attention", "read", "main", new)
+            assert new_question["state"] == "awaiting_user"
             if not live:
-                assert f.read("withdraw.json")["operation_id"] == op
+                assert new_question["request"]["question"] == sample.UPDATED_QUESTION
         else:
-            assert ops == [], ops
-        decisions = f.request(f"/api/v1/issues/{issue}/overview")["decisions"]
-        pending_ids = [d["reply"]["attention_id"] for d in decisions if d.get("reply") and not d["reply"].get("answer")]
-        assert pending_ids == ([attention] if state == "awaiting_user" else []), pending_ids
+            assert pending_ids() == ([attention] if expected is None else [])
         actual = sorted(p.stem for p in Path(seed["cwd"]).rglob("*.retried"))
         if expected:
             assert actual == [expected], (actual, expected)
@@ -110,7 +128,7 @@ def exercise(args, root, origin, words, expected):
             assert "Android" not in actual, actual
         assert all(m["text"] != words for m in f.cli("chat", "read", "main")["messages"])
         print(json.dumps(dict(origin=origin, words=words, attention=attention, feedback_message_id=message,
-                              run=run, thread=thread, withdraw=[r[0] for r in ops], state=state, retried=actual),
+                              run=run, thread=thread, state=state, retried=actual),
                          ensure_ascii=False), flush=True)
 
 

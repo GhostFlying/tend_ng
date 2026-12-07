@@ -63,7 +63,7 @@ def router():
         [current] = [a for a in pending if a["request"]["question"] == REVISED_QUESTION]
         app.call("tend_answer_attention", {"attention_id": current["id"], "answer": ACCEPT})
     elif text == FORMAL_QUERY:
-        app.call("tend_answer_attention", {"attention_id": receipt("v1.json")["other"], "answer": FORMAL_QUERY})
+        app.call("tend_answer_attention", {"attention_id": receipt("v2.json")["other"], "answer": FORMAL_QUERY})
     else:
         assert text.startswith("Tend Issue report"), text
 
@@ -157,7 +157,7 @@ def owner(assignment):
         native_final("调查结论：" + V1 + "\n\n" + DURATION_ANSWER)
     elif inputs[0]["kind"] == "attention_answered":
         [decision] = inputs
-        if decision["attention_id"] == receipt("v1.json")["other"]:
+        if decision["attention_id"] == receipt("v2.json")["other"]:
             assert decision["user_text"] == FORMAL_QUERY
             app.call("tend_post_issue_message", {"reply_to": decision["user_message_id"], "text": FORMAL_ANSWER})
             return
@@ -169,6 +169,8 @@ def owner(assignment):
         [prior] = [p for p in records["recovery"]["pending_owned_attentions"] if p.get("report_review")]
         assert prior["after_report_id"] == initial["report"] and prior["attention_id"] == initial["review"]
         if message["text"] == QUERY:
+            assert message["cleared_attentions"] == [{"attention_id": initial["other"], "question": QUESTION}]
+            assert records["recovery"]["pending_owned_attentions"] == [prior]
             assert review(prior["after_report_id"]) == prior["attention_id"]
             app.call("tend_post_issue_message", {"reply_to": message["id"], "text": QUERY_ANSWER})
             native_final(V1 + "\n\n" + CONTINUATION)
@@ -185,9 +187,11 @@ def owner(assignment):
             report = app.call("tend_publish_investigation", {"text": V2, "corrects": initial["report"],
                                                               "artifact_ids": [file]})["operation_id"]
             current = review(report, REVISED_QUESTION)
+            other = app.call("tend_request_attention", {
+                "after_report_id": report, "question": QUESTION})["operation_id"]
             app.call("tend_withdraw_attention", {"attention_id": prior["attention_id"],
                                                  "reason": "修订报告替代初版验收。"})
-            app.save("v2.json", {"report": report, "review": current})
+            app.save("v2.json", {"report": report, "review": current, "other": other})
 
 
 if __name__ == "__main__":

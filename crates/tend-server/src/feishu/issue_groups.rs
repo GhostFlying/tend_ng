@@ -955,7 +955,10 @@ fn send_outgoing(
     if let Some(text) = text {
         // Keep the existing wire format for ordinary messages and
         // in-flight legacy deliveries (which may already have been sent).
-        if out.historical || (text.len() > 15_000 && !store.legacy_group_preview(out.seq)?) {
+        if out.historical
+            || ((out.ordinary_attention || text.len() > 15_000)
+                && !store.legacy_group_preview(out.seq)?)
+        {
             let link = format!("{origin}/issues/{}", g.number);
             let parts = post::message_parts("Issue", text, &link);
             return send_parts(store, reader, origin, g, chat, &out, parts);
@@ -989,6 +992,9 @@ fn send_single(
 ) -> Result<()> {
     let legacy = legacy_reply(store, reader, g, chat, out)?;
     group_write(store, g, chat, || {
+        if out.ordinary_attention && store.withdrawn_group_question(out.seq)? {
+            return store.settle_withdrawn_group_questions(&g.id);
+        }
         let id = match (out.reply_id.as_deref(), legacy) {
             (Some(parent), Some(thread)) => {
                 reader.retry_group_reply(parent, thread, &out.key, post, content)?
@@ -1059,9 +1065,12 @@ fn send_part(
             .group_bot()
             .app_id
             .context("missing group bot identity")?;
-        let attempt = store.group_part_attempt(out.seq, part, &app)?;
+        let Some(attempt) = store.group_part_attempt(out.seq, part, &app)? else {
+            return store.group_outcome(out.seq, None);
+        };
         let started = attempt.started;
-        if started <= now() - 3500 || attempt.sender != app {
+        let withdrawn = out.ordinary_attention && store.withdrawn_group_question(out.seq)?;
+        if withdrawn || started <= now() - 3500 || attempt.sender != app {
             // Only retries within the original provider UUID window can have
             // written a message. Scan that fixed interval under its sender.
             // A Web origin change after sending must not change the identity
@@ -1094,10 +1103,12 @@ fn send_part(
                     store.group_part_scan(out.seq, part, attempt.thread.as_deref(), Some(""))?
                 }
                 EntryLookup::Absent => {
-                    ensure!(
-                        now() >= started + 3600,
-                        "waiting for original send window to close"
-                    );
+                    if !withdrawn {
+                        ensure!(
+                            now() >= started + 3600,
+                            "waiting for original send window to close"
+                        );
+                    }
                     // A quoted send may land in its parent's topic even when
                     // initially requested on the main timeline.
                     let topic = if attempt.thread.is_none()
@@ -1115,6 +1126,8 @@ fn send_part(
                     };
                     if let Some(thread) = topic {
                         store.group_part_scan(out.seq, part, Some(&thread), Some(""))?;
+                    } else if withdrawn {
+                        store.group_outcome(out.seq, None)?;
                     } else {
                         store.group_part_scan(out.seq, part, None, None)?;
                     }

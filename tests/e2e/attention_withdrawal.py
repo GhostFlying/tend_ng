@@ -4,20 +4,78 @@ from contextlib import ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from threading import Event
+import time
 
 from issue_title import Fixture
 from main_chat_channels import Channels, eventually, telegram
-from chat import lose_first_response, wait_for
+from chat import lose_first_response, server, wait_for
 from issue_chat import TESTS, WEB
+from issue_feishu_groups import fixture_process_lifetime, setup_provider
 
 sys.path.insert(0, str(TESTS / "fixtures"))
 import attention_withdrawal_app_server as sample
 
 APP_FIXTURE = TESTS / "fixtures/attention_withdrawal_app_server.py"
+
+
+class Collaborator:
+    """Wake an Owner through a real callback without implicitly clearing the question."""
+
+    def __init__(self, fixture):
+        self.f = fixture
+        root = fixture.root / "discussion"
+        root.mkdir()
+        _, self.provider, self.config = setup_provider(root, fixture.address)
+        config = json.loads(self.config.read_text())
+        config.update(app_id="cli_group", intake={"mode": "webhook", "bot_open_id": "ou_tend",
+                                                 "verification_token": "fixture-token"})
+        self.config.write_text(json.dumps(config))
+        (root / "realtime-group-mode").touch()
+        with sqlite3.connect(self.provider) as db:
+            db.executescript("""
+                CREATE TABLE reactions(target PRIMARY KEY,id UNIQUE);
+                CREATE TABLE reaction_calls(method,target,path,params);
+            """)
+        self.rooms = {}
+        self.seq = 0
+
+    def start(self, stack, *, main_channels_config=None):
+        pass_fds = stack.enter_context(fixture_process_lifetime())
+        stack.enter_context(server(
+            self.f.args.server, self.f.root, self.f.env, listen=self.f.address, router_name="Tend",
+            router_fixture=APP_FIXTURE, main_channels_config=main_channels_config,
+            feishu_groups_config=self.config, web_origin="https://tend.example", pass_fds=pass_fds,
+            web_dir=WEB / "dist" if self.f.args.web else None))
+
+    def send(self, issue, text):
+        if issue not in self.rooms:
+            chat = ["oc_group", "oc_group2", "oc_group3"][len(self.rooms)]
+            self.f.cli("issue", "feishu-group", issue, "bind", chat, f"bind-collaborator-{chat}")
+            wait_for(lambda: self.f.cli("issue", "feishu-group", issue), lambda group: group["state"] == "active")
+            self.rooms[issue] = chat
+        chat = self.rooms[issue]
+        self.seq += 1
+        mid = f"om_collaborator_{self.seq}"
+        when = int(time.time() * 1000)
+        event = {"schema": "2.0", "header": {"event_type": "im.message.receive_v1", "token": "fixture-token",
+                 "app_id": "cli_group", "event_id": f"event-{mid}"}, "event": {
+                     "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_ada"}},
+                     "message": {"message_id": mid, "chat_id": chat, "chat_type": "group",
+                                 "message_type": "text", "create_time": str(when),
+                                 "mentions": [{"key": "@_user_1", "name": "Tend", "id": {"open_id": "ou_tend"}}],
+                                 "content": json.dumps({"text": text})}}}
+        self.f.request("/api/v1/feishu/group-events", event)
+        [(local,)] = wait_for(lambda: self.f.sql(
+            "SELECT local_id FROM issue_group_inbox WHERE provider_id=? AND NOT is_owner", mid), bool)
+        with sqlite3.connect(self.provider) as db:
+            db.execute("INSERT INTO messages VALUES(?,?,'user','ou_ada','Ada',?,NULL,?)",
+                       (mid, when, text, chat))
+        return local
 
 
 def assert_waiting(f, issue, task):
@@ -66,7 +124,8 @@ def historical_owner(args, root, *, handoff=False):
     with ExitStack() as stack:
         # Both personal channels start after the historical question was published.
         channels = Channels(root, stack.enter_context(telegram()))
-        stack.enter_context(f.start_server(main_channels_config=channels.file))
+        collaborator = Collaborator(f)
+        collaborator.start(stack, main_channels_config=channels.file)
         if handoff:
             stack.enter_context(f.run(binary=args.old_runner))
             stack.enter_context(f.run(instance="successor"))
@@ -85,7 +144,7 @@ def historical_owner(args, root, *, handoff=False):
         wait_for(lambda: f.sql("SELECT name FROM local_server_features WHERE name = 'attention_withdrawal'",
                                database="successor" if handoff else "runner"), bool)
         assert f.sql("SELECT id, observation FROM task_runs WHERE task_id = ?", task) == old_runs
-        note = f.cli("issue", "message", issue, sample.LEGACY_NOTE)["message_id"]
+        note = collaborator.send(issue, sample.LEGACY_NOTE)
         new = f.read("legacy-withdrawn.json")
         recorded = expect(f, question, "withdrawn")
         assert new["receipt"]["operation_id"] == recorded["withdrawal"]["operation_id"]
@@ -124,7 +183,8 @@ def exercise(args, root):
         hold_response=lambda _, reply: hold_coordinator.is_set() and bool(reply.get("applied_attention_withdrawals")),
     ) as (proxy, posted):
         channels = Channels(root, tg)
-        resources.enter_context(f.start_server(main_channels_config=channels.file))
+        collaborator = Collaborator(f)
+        collaborator.start(resources, main_channels_config=channels.file)
         resources.enter_context(f.run(proxy))
         profile = f.owners_ready()[0]["profile"]
 
@@ -199,7 +259,7 @@ def exercise(args, root):
                      "TEND_QUESTION_MESSAGE": first["question_message_id"]})
             wait_for((root / "browser-ready").exists, bool, timeout=30)
 
-        feedback = f.cli("issue", "message", issue, sample.NOTE)["message_id"]
+        feedback = collaborator.send(issue, sample.NOTE)
         assert decisions() == set(ids.values())
         no_effect(issue, other_question, "foreign-question")
         assert expect(f, other_question, "awaiting_user")["answer"] is None
@@ -250,7 +310,7 @@ def exercise(args, root):
         assert_waiting(f, proposal_issue, proposal_task)
         assert f.cli("attention", "read", "main", proposal)["proposal"] == old_proposal
 
-        f.cli("issue", "message", issue, sample.SECOND_NOTE)
+        collaborator.send(issue, sample.SECOND_NOTE)
         f.read("race-run.json")
         wait_for(lambda: f.cli("issue", "read", issue), lambda row: row["status"] == "running")
         offline.set()
@@ -281,7 +341,7 @@ def exercise(args, root):
                      "WHERE task_id = ? AND payload->>'kind' = 'attention_answered'", task) == [(ids["race"],)]
         assert operation_count(operations["race"]["operation_id"]) == 1
 
-        f.cli("issue", "message", other, sample.COORDINATOR_NOTE)
+        collaborator.send(other, sample.COORDINATOR_NOTE)
         f.read("coordinator-run.json")
         no_effect(other, other_question, "foreign-feedback", feedback_message_id=feedback)
         hold_coordinator.set()
@@ -304,6 +364,44 @@ def exercise(args, root):
         assert f.sql("SELECT count(*) FROM task_runs WHERE task_id = ?", other_task) == [(2,)]
         assert not card(other).get("attention")
         assert f.cli("attention", "read", "main", proposal)["proposal"] == old_proposal
+
+        auto_issue, auto_task, auto_questions = start(sample.AUTO, "auto-questions.json")
+        original_cards = []
+        for attention, question in zip(auto_questions, (sample.AUTO_FIRST, sample.AUTO_SECOND)):
+            expect(f, attention, "awaiting_user")
+            tg_original, _ = eventually(lambda: channels.telegram_text(question))
+            fs_original = eventually(lambda: channels.feishu_text(question))
+            original_cards.append((tg_original["message_id"], fs_original["message_id"]))
+        assert card(auto_issue)["waiting_for"] == "reply"
+        offline.set()
+        queued = f.cli("issue", "message", auto_issue, sample.AUTO_NOTE)["message_id"]
+        try:
+            for attention in auto_questions:
+                cleared = expect(f, attention, "withdrawn")
+                assert cleared["answer"] is None and cleared["withdrawal"]["feedback_message_id"] == queued
+            assert not card(auto_issue).get("attention") and card(auto_issue)["stage"] == "todo"
+            [entry] = [m for m in timeline(auto_issue) if m["id"] == queued]
+            assert entry["kind"] == "user" and "attention_withdrawal" not in entry
+            assert not any(m.get("attention_withdrawal") for m in timeline(auto_issue))
+            assert operation_count(queued) == 0
+            for question, (tg_id, fs_id) in zip((sample.AUTO_FIRST, sample.AUTO_SECOND), original_cards):
+                def updates():
+                    tg_update = channels.telegram_text(question)
+                    fs_update = channels.feishu_text(question)
+                    if (tg_update and "问题已撤回" in
+                            (tg_update[1].get("text") or tg_update[1].get("rich_message", {}).get("markdown", ""))
+                            and fs_update and "问题已撤回" in fs_update["body"]["content"]):
+                        return tg_update, fs_update
+                    return None
+
+                (tg_updated, _), fs_updated = eventually(updates)
+                assert (tg_updated["message_id"], fs_updated["message_id"]) == (tg_id, fs_id)
+        finally:
+            offline.clear()
+        assert f.read("auto-cleared.json") == auto_questions
+        wait_for(lambda: card(auto_issue),
+                 lambda row: row["stage"] == "waiting" and row.get("waiting_for") == "continuation")
+        assert f.sql("SELECT id FROM tasks WHERE issue_id=?", auto_issue) == [(auto_task,)]
 
         # Freeze the Runner's heartbeat and drive the scheduler with its
         # fixture profile. First an online, full Runner, then a free slot.
@@ -337,6 +435,27 @@ def exercise(args, root):
               "other questions and structured proposal checked.")
 
 
+def start_stop_case(f, *, delegated):
+    # A top-level failure without a queued owner instruction deliberately
+    # blocks collaborator inputs. Test the same withdrawal and successor
+    # receipts on a child when a failed stop leaves no open question.
+    title = sample.STOP_PARENT if delegated else sample.STOP_RACE
+    f.send(title)
+    dispatch = f.read("stop-child.json" if delegated else f"{title}-dispatch.json")
+    issue, task = dispatch["issue_id"], dispatch["task_id"]
+    if delegated:
+        parent = f.read(f"{title}-dispatch.json")["issue_id"]
+        wait_for(lambda: f.sql("SELECT parent_issue_id FROM issues WHERE id=?", issue),
+                 lambda rows: rows == [(parent,)])
+    question = f.read("stop-question.json")
+    assert_waiting(f, issue, task)
+    if delegated:
+        wait_for(lambda: f.sql("SELECT question_seq FROM attentions WHERE id=?", question),
+                 lambda rows: bool(rows and rows[0][0]))
+    expect(f, question, "awaiting_user")
+    return issue, task, question
+
+
 def stop_race(args, root, *, success, ack_late, input_late=False, no_effect=False):
     f = Fixture(args, root, APP_FIXTURE)
     hold_ack, input_in_flight, release_input = Event(), Event(), Event()
@@ -362,21 +481,19 @@ def stop_race(args, root, *, success, ack_late, input_late=False, no_effect=Fals
         f.gate("failed-stop")
     if no_effect:
         f.gate("no-effect")
-    with f.start_server(), lose_first_response(
-        f.address, drop_when=lambda _: False, hold_response=delay,
-    ) as (proxy, posted), f.run(proxy):
+    with ExitStack() as stack:
+        collaborator = Collaborator(f)
+        collaborator.start(stack)
+        proxy, posted = stack.enter_context(lose_first_response(
+            f.address, drop_when=lambda _: False, hold_response=delay))
+        stack.enter_context(f.run(proxy))
         f.owners_ready()
-        f.send(sample.STOP_RACE)
-        dispatch = f.read(f"{sample.STOP_RACE}-dispatch.json")
-        issue, task = dispatch["issue_id"], dispatch["task_id"]
-        question = f.read("stop-question.json")
-        assert_waiting(f, issue, task)
-        expect(f, question, "awaiting_user")
-        f.cli("issue", "message", issue, sample.STOP_NOTE)
+        issue, task, question = start_stop_case(f, delegated=not success and not no_effect)
+        collaborator.send(issue, sample.STOP_NOTE)
         active = f.read("stop-active.json")
         assignment = active["placement"]["assignment_id"]
         wait_for(lambda: f.cli("issue", "read", issue), lambda row: row["status"] == "running")
-        feedback = f.cli("issue", "message", issue, sample.FOLLOWUP)["message_id"]
+        feedback = collaborator.send(issue, sample.FOLLOWUP)
 
         def local_delivery():
             return f.sql("SELECT assignment_id, run_id FROM local_issue_inputs "
@@ -456,22 +573,19 @@ def out_of_order_delivery(args, root):
     f = Fixture(args, root, APP_FIXTURE)
     offline, captured, release_old = Event(), Event(), Event()
 
-    with f.start_server():
+    with ExitStack() as stack:
+        collaborator = Collaborator(f)
+        collaborator.start(stack)
         with lose_first_response(f.address, drop_when=lambda _: False,
                                  block_requests=lambda _: offline.is_set()) as (proxy, _), f.run(proxy):
             f.owners_ready()
-            f.send(sample.STOP_RACE)
-            dispatch = f.read(f"{sample.STOP_RACE}-dispatch.json")
-            issue, task = dispatch["issue_id"], dispatch["task_id"]
-            question = f.read("stop-question.json")
-            assert_waiting(f, issue, task)
-            expect(f, question, "awaiting_user")
-            f.cli("issue", "message", issue, sample.STOP_NOTE)
+            issue, task, question = start_stop_case(f, delegated=True)
+            collaborator.send(issue, sample.STOP_NOTE)
             active = f.read("stop-active.json")
             old_assignment = active["placement"]["assignment_id"]
             wait_for(lambda: f.cli("issue", "read", issue), lambda row: row["status"] == "running")
             offline.set()
-            feedback = f.cli("issue", "message", issue, sample.FOLLOWUP)["message_id"]
+            feedback = collaborator.send(issue, sample.FOLLOWUP)
             f.gate("failed-stop")
             f.gate("call-stop-withdrawal")
             receipt = f.read("stop-withdrawal.json")
@@ -498,7 +612,8 @@ def out_of_order_delivery(args, root):
             # --once runs the ordered sync only. The successor will not start
             # until the deliberately delayed Task-scoped response has landed.
             subprocess.run(f.command("--once"), env=f.env, check=True, timeout=8)
-            rows = f.sql("SELECT id, task_id FROM received_assignments WHERE task_id != ?", task,
+            rows = f.sql("SELECT id, task_id FROM received_assignments WHERE task_id != ? "
+                         "AND contract->>'issue_id' = ?", task, issue,
                          database="runner")
             return rows if rows and local_delivery() == [(rows[0][0], None)] else []
 

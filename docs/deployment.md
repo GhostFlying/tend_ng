@@ -451,6 +451,8 @@ Server schema 122 随启动迁移，位于递归 Issue 树的 schema 121 之后�
 
 Server schema 124 随启动事务分批重算开放 Issue 的看板投影，不补写未知的历史入列时间，不改变任务、停放或排期。部署者不需要修改配置或平台权限。用上述只读 SQLite 命令核对版本 `124`，并用 `tend issue list --scope=all` 核对已开工、未停放且无排期的空闲 Issue 显示等待中。旧 Server 不应直接打开升级后的库。
 
+Server schema 125 随启动迁移，保留既有 Attention 与历史输入，不回溯扫描留言。此后新收到的经验证部署者 Issue 留言可自动撤回符合条件的普通 Attention。无需更改配置或平台权限。旧 Runner 仍可按协议窗口同步，随同升级 Runner 才能根据输入中的 `cleared_attentions` 停止等待并在接续回合看到原问题。可用上述只读 SQLite 命令核对版本 `125`，用 `tend attention read <chat-id> <attention-id>` 对照 `withdrawal.feedback_message_id` 与 `tend issue messages <issue>` 的原留言。
+
 ### Runner 常规同机接替
 
 1. 先确认 Server 支持共享接替预算和退役确认，`tend runner list` 可见前驱在线、`execution_slot_limit` 和 `host_data_policy: 1`。首次接替要求前驱配置里的 `slot_limit` 大于 0，且注册记录里的 `successor` 为 `null`；已有接替则按原 journal 恢复。解出目标 main-build，保留完整 `bin/` 与 40 位提交 `REVISION`，不覆盖前驱二进制。必须在前驱所在 Linux 主机、相同服务用户和 PID 命名空间运行，保持前驱运行。

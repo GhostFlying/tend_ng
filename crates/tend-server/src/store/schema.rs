@@ -52,7 +52,13 @@ const MIGRATIONS: &[Migration] = &[
     super::feishu_groups::scheduled_runs::migrate,
     super::feishu::board_scan::migrate_peer_dm,
     super::board::reconcile_backlog,
+    owner_message_attention_clear,
 ];
+
+fn owner_message_attention_clear(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("owner_message_attention_clear.sql"))?;
+    Ok(())
+}
 
 fn recursive_issue_trees(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("ALTER TABLE issues ADD COLUMN root_issue_id TEXT REFERENCES issues(id);

@@ -152,6 +152,9 @@ pub struct IssueMessage {
     pub native_reply: Option<IssueNativeReply>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_withdrawal: Option<crate::AttentionWithdrawal>,
+    /// Ordinary waits this owner message cleared at intake. Fixed on delivery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleared_attentions: Vec<crate::ClearedAttention>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_comment_receipts: Vec<IssueReviewCommentReceipt>,
     pub created_at: Option<i64>,

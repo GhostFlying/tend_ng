@@ -1265,6 +1265,167 @@ fn backlog_discussion_can_attach_without_a_runner_claim() -> Result<()> {
 }
 
 #[test]
+fn owner_reply_to_a_known_inbound_message_clears_and_skips_an_unsent_question() -> Result<()> {
+    let (mut store, binding) = setup()?;
+    store.db.execute_batch(
+        "INSERT INTO attentions(id,issue_id,task_id,source_seq,request)
+            VALUES('ask','issue','task',1,'{\"question\":\"Proceed?\"}');
+         UPDATE attentions SET question_seq=2 WHERE id='ask';",
+    )?;
+    let out = store
+        .group_outgoing(&binding, "https://tend.example")?
+        .unwrap();
+    assert!(out.ordinary_attention);
+    store.ingest_group_message(
+        &binding,
+        "oc_test",
+        input("om_peer", false, "Participant context", None),
+    )?;
+    store.ingest_group_message(
+        &binding,
+        "oc_test",
+        input("om_reply", true, "No decision needed", Some("om_peer")),
+    )?;
+    let (local, parent, payload, cleared, answered): (String, String, String, Option<String>, Option<String>) =
+        store.db.query_row(
+            "SELECT m.id,peer.local_id,i.payload,a.cleared_by_message_id,a.answer_input_id
+             FROM issue_group_inbox f JOIN issue_group_inbox peer ON peer.chat=f.chat AND peer.provider_id='om_peer'
+             JOIN issue_messages m ON m.id=f.local_id AND m.reply_to=peer.local_id
+             JOIN issue_inputs i ON i.id=m.id JOIN attentions a ON a.id='ask' WHERE f.provider_id='om_reply'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+    assert_eq!(cleared.as_deref(), Some(local.as_str()));
+    assert_eq!(answered, None);
+    let issue_input: IssueInput = serde_json::from_str(&payload)?;
+    let IssueInputCause::IssueMessage { message } = issue_input.cause else {
+        anyhow::bail!("expected an Issue message");
+    };
+    assert_eq!(message.reply_to, Some(parent));
+    assert_eq!(
+        message.cleared_attentions,
+        [protocol::ClearedAttention {
+            attention_id: "ask".into(),
+            question: "Proceed?".into(),
+        }]
+    );
+    assert!(
+        issue_input
+            .summary
+            .ends_with(protocol::OWNER_MESSAGE_CLEAR_NOTE)
+    );
+    assert!(
+        store
+            .group_outgoing(&binding, "https://tend.example")?
+            .is_none()
+    );
+    let (skipped, provider): (bool, Option<String>) = store.db.query_row(
+        "SELECT skipped,provider_id FROM issue_group_outbox WHERE seq=?",
+        [out.seq],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((skipped, provider), (true, None));
+    Ok(())
+}
+
+#[test]
+fn navigation_quote_clears_a_question_and_retires_a_frozen_single_without_inventing_a_receipt()
+-> Result<()> {
+    let (mut store, binding) = setup()?;
+    store.group_nav_sent(&binding.id, "om_nav", "Issue navigation")?;
+    store.db.execute_batch(
+        "INSERT INTO attentions(id,issue_id,task_id,source_seq,request)
+            VALUES('ask','issue','task',1,'{\"question\":\"Proceed?\"}');
+         UPDATE attentions SET question_seq=2 WHERE id='ask';
+         UPDATE issue_group_outbox SET single_content='Frozen original', legacy_preview=1
+            WHERE kind='attention' AND source='ask';",
+    )?;
+    let out = store
+        .group_outgoing(&binding, "https://tend.example")?
+        .unwrap();
+    assert!(matches!(out.body, OutgoingBody::PreparedSingle { .. }));
+    store.ingest_group_message(
+        &binding,
+        "oc_test",
+        input("om_reply", true, "No decision needed", Some("om_nav")),
+    )?;
+    let payload: String = store.db.query_row(
+        "SELECT i.payload FROM issue_group_inbox f JOIN issue_inputs i ON i.id=f.local_id
+         WHERE f.provider_id='om_reply' AND f.parent_id='om_nav'",
+        [],
+        |r| r.get(0),
+    )?;
+    let IssueInputCause::IssueMessage { message } =
+        serde_json::from_str::<IssueInput>(&payload)?.cause
+    else {
+        anyhow::bail!("expected an Issue message");
+    };
+    assert_eq!(
+        message.cleared_attentions,
+        [protocol::ClearedAttention {
+            attention_id: "ask".into(),
+            question: "Proceed?".into(),
+        }]
+    );
+    assert!(
+        store
+            .group_outgoing(&binding, "https://tend.example")?
+            .is_none()
+    );
+    let (skipped, provider, frozen): (bool, Option<String>, String) = store.db.query_row(
+        "SELECT skipped,provider_id,single_content FROM issue_group_outbox WHERE seq=?",
+        [out.seq],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!(
+        (skipped, provider, frozen.as_str()),
+        (true, None, "Frozen original")
+    );
+    Ok(())
+}
+
+#[test]
+fn withdrawal_keeps_an_attempted_feishu_question_available_for_receipt_recovery() -> Result<()> {
+    let (store, binding) = setup()?;
+    store.db.execute_batch(
+        "INSERT INTO attentions(id,issue_id,task_id,source_seq,request)
+            VALUES('ask','issue','task',1,'{\"question\":\"Proceed?\"}');
+         UPDATE attentions SET question_seq=2 WHERE id='ask';
+         INSERT INTO runner_operations(id,runner_id,operation) VALUES('withdraw','runner','{}');",
+    )?;
+    let out = store
+        .group_outgoing(&binding, "https://tend.example")?
+        .unwrap();
+    store.prepare_group_report(
+        out.seq,
+        &["Frozen wire part".into(), "Unsent suffix".into()],
+    )?;
+    assert!(store.group_part_attempt(out.seq, 1, "cli_group")?.is_some());
+    store.db.execute(
+        "UPDATE attentions SET withdrawal_operation_id='withdraw' WHERE id='ask'",
+        [],
+    )?;
+    assert_eq!(
+        store
+            .group_outgoing(&binding, "https://tend.example")?
+            .unwrap()
+            .seq,
+        out.seq
+    );
+    assert!(store.withdrawn_group_question(out.seq)?);
+    assert!(store.group_part_attempt(out.seq, 1, "cli_group")?.is_some());
+    assert!(store.group_part_attempt(out.seq, 2, "cli_group")?.is_none());
+    store.group_report_receipt(out.seq, 1, "om_existing")?;
+    let provider: String = store.db.query_row(
+        "SELECT provider_id FROM issue_group_report_parts WHERE seq=? AND part=1",
+        [out.seq],
+        |r| r.get(0),
+    )?;
+    assert_eq!(provider, "om_existing");
+    Ok(())
+}
+
+#[test]
 fn recover_an_answer_received_before_the_question_send_receipt() -> Result<()> {
     let (mut store, b) = setup()?;
     attention::register(

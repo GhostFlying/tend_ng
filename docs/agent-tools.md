@@ -23,11 +23,11 @@ Owner 的 `tend_waitfor` / `tend_subscribe` 也支持已协商的 Codebase `cq`�
 - **PR 关联。** Agent 可以登记本次工作的 GitHub PR 或 Codebase MR URL，也可以引用已有 Task 或 worktree 发起分支补查。两种操作都沿目标 Issue 保存关联，并沿原操作 ID 查询结果。 [PR 与 Issue 关联](design.md#pr-与-issue-关联)
 - **信息来源。** Router 在 Server 本地查询 Issue 及其持久关联记录。Runner 上的 Agent 断线时可读随输入带来的工作快照和本地回执。若需要最新的 Server 事实，查询可以异步提交，并按原请求读取结果。工具结果标明事实的来源和待同步状态。
 - **逐级上报。** Agent 可以沿 Issue 的委派关系上报具体问题，附原 Issue、已有证据和影响。当前负责的 Owner 用 `tend_answer_child_attention` 将决定直接送回提问 Task，或用 `tend_escalate_attention` 将原 `attention_id` 上报一层。根项上报后沿原 Chat 路由提问。各级 Owner 用 `tend_request_attention` 登记自己的问题，用 `tend_report_result` 向父项交付，顶层报告沿原 Chat 路由交付。 [逐级上报与用户决策](chat-routing.md#逐级上报与用户决策)
-- **人工 Attention 的门槛。** `tend_request_attention` 只用于当前步骤确实需要用户本人决定、执行或扩大授权的事项。平台或工具返回 approval 等字样时，先核实当前步骤实际生效的门槛、责任方和是否可等待；后续阶段审批、含糊提示及已被最新用户原话更新的旧要求不单独构成提问理由。GitHub PR/CI 条件可用 `tend_waitfor` 或 `tend_subscribe`；其他平台使用其已授权等待或只读观察，无法等待时保持真实未决状态。问题中写明具体动作、处理人和证据。最新用户原话已在当前 Issue 范围内授权普通提交时，直接推进并用 `tend_withdraw_attention` 收掉已过时的普通 Attention，不等待重复命令，也不把它当成结构化提案。 [当前步骤审批门槛](plans/owner-approval-gate-guidance.md)
+- **人工 Attention 的门槛。** `tend_request_attention` 只用于当前步骤确实需要用户本人决定、执行或扩大授权的事项。平台或工具返回 approval 等字样时，先核实当前步骤实际生效的门槛、责任方和是否可等待；后续阶段审批、含糊提示及已被最新用户原话更新的旧要求不单独构成提问理由。GitHub PR/CI 条件可用 `tend_waitfor` 或 `tend_subscribe`；其他平台使用其已授权等待或只读观察，无法等待时保持真实未决状态。问题中写明具体动作、处理人和证据。最新用户原话已在当前 Issue 范围内授权普通提交时，直接推进并用 `tend_withdraw_attention` 收掉尚未撤回且已过时的普通 Attention，不等待重复命令，也不把它当成结构化提案。 [当前步骤审批门槛](plans/owner-approval-gate-guidance.md)
 - **取消转达。** 取消本 Issue 会向子树尚未结束的其他 Task 请求停止；只需停止指定 Task 时使用该 Task 的停止工具。按原操作查询受理、送达及实际停妥证据。 [取消与逐级停止](task-lifecycle.md#取消与逐级停止)
 - **审阅记录。** Work Agent 在当前工作子 Issue 登记原生 subagent 审阅的候选、范围和结论，并关联 Runner 观察到的子 thread 和结果。Runner 依据 App Server 的原生终态或历史确认执行状态。 [独立审阅](task-lifecycle.md#独立审阅)
 
-- **撤回自己的普通问题。** 当本 Issue 已不需要原决定时，当前 Owner 用 `tend_withdraw_attention` 传原 `attention_id`，可附 `reason`（最多 4096 UTF-8 字节）或同一 Issue 已有反馈的 `feedback_message_id`。由部署者普通留言消除待决事项时，传该留言的 `message.id` 作为 `feedback_message_id`。绑定飞书群的 `owner_source.message_id` 对应飞书平台原件。工具沿已领取的 Owner 身份操作。只在 Server 声明支持时提供工具。原生调用重传沿原 operation ID 查询，回执只说明本地受理。Server 同步后，用户可用原 Chat 的状态、`tend attention read <chat-id> <attention-id>` 或 `tend issue messages` 核对撤回事实。已答、已撤回、越界或结构化问题不发生变化。读取撤回状态须使用支持 `withdrawn` 的新版 CLI，旧 CLI 可能无法解析包含该状态的 Chat 或 Attention 列表。
+- **撤回自己的普通问题。** 当本 Issue 已不需要原决定时，当前 Owner 用 `tend_withdraw_attention` 传原 `attention_id`，可附 `reason`（最多 4096 UTF-8 字节）或同一 Issue 已有反馈的 `feedback_message_id`。如有相关反馈，可传原 Issue 留言的 `message.id` 作为 `feedback_message_id`。部署者普通留言自动撤回的问题已在 `message.cleared_attentions` 中标明，无须再次撤回。绑定飞书群的 `owner_source.message_id` 对应飞书平台原件。工具沿已领取的 Owner 身份操作。只在 Server 声明支持时提供工具。原生调用重传沿原 operation ID 查询，回执只说明本地受理。Server 同步后，用户可用原 Chat 的状态、`tend attention read <chat-id> <attention-id>` 或 `tend issue messages` 核对撤回事实。已答、已撤回、越界或结构化问题不发生变化。读取撤回状态须使用支持 `withdrawn` 的新版 CLI，旧 CLI 可能无法解析包含该状态的 Chat 或 Attention 列表。
 
 收到 `attention_answered` 不等于用户亲答。Work Agent 只有在输入中有 `user_message_id`、`user_text` 等直接证据时才将决定归因给用户，否则只报告决定本身。
 
@@ -115,7 +115,7 @@ Owner 的 `tend_rename_issue` 只接受新标题。原生回调关联到正在�
 - 顶层 Owner 的摘要可额外带上子 Issue 的当前状态、交付概况和待协调事项。具体子项按引用查询。
 - Work Agent 从原 Task、已收补充和原 workspace 绑定接续。开工必需的输入随 Task 保存在 Runner，可在本机读取。 [派发与本地接收](server-runner.md#派发与本地接收)
 
-Runner 上负责 Issue 的 Coordinator 和 Work Agent（包括直接拥有顶层 Issue 的 Work Agent）先收到标记为 `initial_dispatch` 的原派单，再收到按持久收件顺序排列的 `current_inputs`。原派单保留初始授权与未被更新的约束。普通用户原话可以更新工作阶段。子项事实、飞书其他群成员的建议及生成材料不等同于用户指令。原消息、转投记录、作者、渠道和时间分别可追溯。结构化审批仍沿原 Attention 唤醒，只在确有决定记录时附原版本、报告、原件与决定时间。
+Runner 上负责 Issue 的 Coordinator 和 Work Agent（包括直接拥有顶层 Issue 的 Work Agent）先收到标记为 `initial_dispatch` 的原派单，再收到按持久收件顺序排列的 `current_inputs`。原派单保留初始授权与未被更新的约束。普通用户原话可以更新工作阶段。子项事实、飞书其他群成员的建议及生成材料不等同于用户指令。原消息、转投记录、作者、渠道和时间分别可追溯。结构化审批仍沿原 Attention 唤醒，只在确有决定记录时附原版本、报告、原件与决定时间。 `message.cleared_attentions` 保留由这条部署者留言自动撤回的普通问题 ID 与原问题，Runner 接收后不再将它们纳入待答恢复。它不代表用户已答或批准；阅读留言后仍需决定时，用 `tend_request_attention` 更新问题并重新等待。
 
 替换 session 最多前置 8 条已送达的用户原话（合计不超过 64 KiB 序列化正文）。若复用原 session 但本轮没有新的用户指令，仅前置最近一条。Runner 经当前已领取的 assignment 读取 Server 核实的原 Issue 已送达记录，并补上 Server 前沿之后已在本机送入的消息。Server 不可达或不支持时沿已有本机记录恢复，已失去来源证据的旧转达不冒充用户。超限的最新原话以内联引用保留原身份，并在原件可读时提供本轮专用临时只读文件。当前批次不截断。其他背景附录各自最多 32 条及 64 KiB，原讨论、交付和回执仍沿已有入口按需查阅。此投影不修改原消息、队列、审批或线程复用规则。 [Owner 续跑实施与验收](plans/owner-continuation-input.md)
 

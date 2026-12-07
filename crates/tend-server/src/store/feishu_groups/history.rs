@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rusqlite::{Connection, Transaction, named_params, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
 
 use super::{Store, report_copies};
 
@@ -41,6 +41,13 @@ pub(super) fn stage(db: &Connection, issue: &str, binding: &str) -> Result<()> {
     Ok(())
 }
 
+const WITHDRAWN_QUESTION: &str = "SELECT o.seq FROM issue_group_outbox o
+    JOIN attentions a ON a.id=o.source
+    JOIN issue_group_bindings b ON b.id=o.binding
+    WHERE o.kind='attention' AND o.proposal_version IS NULL AND b.creation_key IS NOT NULL
+      AND b.review_url IS NULL AND NOT EXISTS(SELECT 1 FROM issue_group_origins g WHERE g.binding=b.id)
+      AND (a.withdrawal_operation_id IS NOT NULL OR a.cleared_by_message_id IS NOT NULL)";
+
 pub(crate) struct PartAttempt {
     pub started: i64,
     pub sender: String,
@@ -49,6 +56,33 @@ pub(crate) struct PartAttempt {
 }
 
 impl Store {
+    pub(crate) fn settle_withdrawn_group_questions(&self, binding: &str) -> Result<()> {
+        // Keep known receipts and recover attempted marked parts by their
+        // history markers. Legacy singles have no message-specific marker:
+        // retire them without retransmitting or claiming a provider receipt,
+        // and keep their frozen bytes when the result was unknown.
+        let candidates = format!(
+            "{WITHDRAWN_QUESTION}
+            AND o.binding=?1 AND o.provider_id IS NULL AND NOT o.skipped
+                AND NOT EXISTS(SELECT 1 FROM issue_group_report_parts p WHERE p.seq=o.seq
+                  AND (p.attempted_at IS NOT NULL OR p.provider_id IS NOT NULL))"
+        );
+        if self.db.prepare_cached(&candidates)?.exists([binding])? {
+            self.db.execute(
+                &format!("UPDATE issue_group_outbox SET skipped=1 WHERE seq IN ({candidates})"),
+                [binding],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn withdrawn_group_question(&self, seq: i64) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached(&format!("{WITHDRAWN_QUESTION} AND o.seq=?1"))?
+            .exists([seq])?)
+    }
+
     pub(crate) fn pending_group_history(&self, binding: &str) -> Result<Option<i64>> {
         Ok(self.db.query_row(
             "SELECT min(o.seq) FROM issue_group_bindings b
@@ -88,11 +122,17 @@ impl Store {
         )?)
     }
 
-    pub(crate) fn group_part_attempt(&self, seq: i64, part: i64, app: &str) -> Result<PartAttempt> {
+    pub(crate) fn group_part_attempt(
+        &self,
+        seq: i64,
+        part: i64,
+        app: &str,
+    ) -> Result<Option<PartAttempt>> {
         Ok(self.db.query_row(
-            "UPDATE issue_group_report_parts SET attempted_at=coalesce(attempted_at,unixepoch()),
+            &format!("UPDATE issue_group_report_parts SET attempted_at=coalesce(attempted_at,unixepoch()),
             attempt_app=coalesce(attempt_app,?3) WHERE seq=?1 AND part=?2 AND provider_id IS NULL
-            RETURNING attempted_at,attempt_app,scan_page,scan_thread",
+              AND (attempted_at IS NOT NULL OR NOT EXISTS({WITHDRAWN_QUESTION} AND o.seq=?1))
+            RETURNING attempted_at,attempt_app,scan_page,scan_thread"),
             params![seq, part, app],
             |r| {
                 Ok(PartAttempt {
@@ -102,7 +142,7 @@ impl Store {
                     thread: r.get(3)?,
                 })
             },
-        )?)
+        ).optional()?)
     }
 
     pub(crate) fn group_part_scan(

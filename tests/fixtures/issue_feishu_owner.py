@@ -206,14 +206,18 @@ def telegram_fixture(assignment, inputs, messages):
                                         "artifact_ids":[artifact]})
             return {}
         return native_reply(f"TG FINAL {description}")[0]
-    if not inputs and objective.startswith(("TG attention", "TG withdraw")):
+    if not inputs and objective.startswith(("TG attention", "TG clear")):
         attention = call("tend_request_attention", {"question":"TG QUOTED DECISION"})
         marker("attention").write_text(attention.get("attention_id", attention["operation_id"]))
         return {}
-    if objective.startswith("TG withdraw") and messages:
-        call("tend_withdraw_attention", {"attention_id":marker("attention").read_text(),
-                                         "reason":"The new owner message makes the question obsolete.",
-                                         "feedback_message_id":messages[-1]["message"]["id"]})
+    if objective.startswith("TG clear") and messages:
+        for item in messages:
+            message = item["message"]
+            if message["text"] == "This fixture no longer needs a decision.":
+                assert message["cleared_attentions"] == [
+                    {"attention_id": marker("attention").read_text(), "question": "TG QUOTED DECISION"}]
+            else:
+                assert not message.get("cleared_attentions"), message
         return {}
     if objective in {"TG milestones", "TG wait CI", "TG wait CQ"} and not inputs and not marker("waited").exists():
         marker("running").touch()

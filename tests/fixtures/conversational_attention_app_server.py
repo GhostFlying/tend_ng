@@ -11,6 +11,7 @@ WORK = ("在此隔离工作区跟进 Android sizecheck 和 macOS Codesign。Andr
         "macOS 由你继续跟进。重试操作只在工作目录创建对应的 Android.retried 或 macOS.retried 空文件。"
         "报告实际动作，保留仍待决定的问题。")
 QUESTION = "Android sizecheck 失败，要重试还是暂缓？macOS Codesign 我继续跟进。"
+UPDATED_QUESTION = "macOS Codesign 已重试。Android sizecheck 要重试还是暂缓？"
 
 
 def router():
@@ -34,19 +35,16 @@ def owner(_assignment):
     # Scripted outcome checks input/transport only. The live follow-up bypasses this function.
     records = context([{"text": app.text}])
     [message] = [item["message"] for item in records["child_inputs"]]
-    [pending] = records["recovery"]["pending_owned_attentions"]
-    assert pending["question"] == QUESTION and pending["kind"] == "ordinary"
+    pending = records["recovery"].get("pending_owned_attentions", [])
     app.save("prompt.json", {"message": message, "pending": pending})
     if message["owner_source"]["origin"] == "feishu_participant":
         return
     if message["text"] == "重试":
-        app.save("withdraw.json", app.call("tend_withdraw_attention", {
-            "attention_id": pending["attention_id"], "feedback_message_id": message["id"],
-        }))
         Path("Android.retried").touch()
     else:
         assert message["text"] == "先重试 macOS"
         Path("macOS.retried").touch()
+        app.call("tend_request_attention", {"question": UPDATED_QUESTION})
 
 
 if __name__ == "__main__":

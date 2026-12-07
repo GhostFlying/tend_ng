@@ -14,7 +14,12 @@ WITHDRAW = "tend_withdraw_attention"
 WORK = "撤回过时的指南问题"
 COORDINATE = "协调另一份示例说明"
 PROPOSE = "保留结构化方案"
+AUTO = "同一条本人留言清除两个问题"
+AUTO_FIRST = "自动清除样本甲"
+AUTO_SECOND = "自动清除样本乙"
+AUTO_NOTE = "这两个问题都不需要再决定。"
 STOP_RACE = "撤回停妥与真实留言的时序"
+STOP_PARENT = "协调撤回时序测试"
 STOP_NOTE = "撤回原问题，然后结束本轮。"
 FOLLOWUP = "另一个真实的 Issue 留言。"
 LEGACY = "已有等待问题的旧 Owner"
@@ -41,9 +46,9 @@ def read(name):
 
 def router():
     assert WITHDRAW not in app.tools
-    if app.text in (WORK, COORDINATE, PROPOSE, LEGACY, STOP_RACE):
+    if app.text in (WORK, COORDINATE, PROPOSE, LEGACY, STOP_RACE, STOP_PARENT, AUTO):
         work = {"title": app.text, "objective": app.text, "repo_ids": ["example"]}
-        if app.text != COORDINATE:
+        if app.text not in (COORDINATE, STOP_PARENT):
             work["category"] = "implementation"
         saved = app.call("tend_dispatch_issue", work)
         app.save(f"{app.text}-dispatch.json", saved)
@@ -83,6 +88,19 @@ def reject_followup_steer(request):
 def owner(assignment, inputs, recovery):
     assert "TEND_TOKEN" not in os.environ
     title = assignment["work"]["title"]
+    if title == STOP_PARENT:
+        if not inputs:
+            child = app.call("tend_delegate_work", {
+                "title": STOP_RACE, "objective": STOP_RACE, "category": "implementation",
+                "isolated_workspace": True,
+            })["action"]
+            app.save("stop-child.json", child)
+        for fact in inputs:
+            if fact["kind"] == "attention_requested":
+                app.call("tend_escalate_attention", {"attention_id": fact["attention_id"]})
+            else:
+                assert fact["kind"] == "task_stopped", fact
+        return
     if title == LEGACY:
         if not inputs:
             assert WITHDRAW not in app.tools
@@ -122,6 +140,8 @@ def owner(assignment, inputs, recovery):
             app.save("work-questions.json", questions)
         elif title == STOP_RACE:
             app.save("stop-question.json", ask(OTHER))
+        elif title == AUTO:
+            app.save("auto-questions.json", [ask(AUTO_FIRST), ask(AUTO_SECOND)])
         elif title == COORDINATE:
             assert assignment["placement"]["agent"]["category"] == "implementation"
             app.save("coordinator-question.json", ask(OTHER))
@@ -149,7 +169,13 @@ def owner(assignment, inputs, recovery):
     assert item["kind"] == "issue_message", item
     message = item["message"]
     text = message["text"]
-    if title == WORK and text == NOTE:
+    if title == AUTO and text == AUTO_NOTE:
+        cleared = message["cleared_attentions"]
+        ids = read("auto-questions.json")
+        assert cleared == [{"attention_id": id, "question": question}
+                           for id, question in zip(ids, (AUTO_FIRST, AUTO_SECOND))]
+        app.save("auto-cleared.json", ids)
+    elif title == WORK and text == NOTE:
         ids = read("work-questions.json")
         args = {"attention_id": ids["first"], "reason": REASON, "feedback_message_id": message["id"]}
         app.call(WITHDRAW, {**args, "issue_id": assignment["issue_id"]}, success=False)

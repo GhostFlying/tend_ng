@@ -399,6 +399,7 @@ pub(crate) struct Outgoing {
     pub key: String,
     pub reply_id: Option<String>,
     pub legacy_thread: Option<String>,
+    pub ordinary_attention: bool,
     pub body: OutgoingBody,
 }
 
@@ -1037,6 +1038,9 @@ impl Store {
             }
         }
         if !answered && (native.is_none() || late_owner_identity) {
+            if m.owner && !recoverable_attention_quote(tx, &binding, chat, &m, quote.as_ref())? {
+                super::attention::clear_ordinary_for_owner_message(tx, &binding.issue, &local)?;
+            }
             let task = if m.immediate {
                 coordination::target_task(tx, &binding.issue)?
             } else {
@@ -1103,11 +1107,14 @@ impl Store {
     }
 
     pub fn group_outgoing(&self, binding: &Binding, origin: &str) -> Result<Option<Outgoing>> {
+        if binding.dedicated() {
+            self.settle_withdrawn_group_questions(&binding.id)?;
+        }
         let first = self.pending_group_history(&binding.id)?;
         let next = self
             .db
             .query_row(
-                "SELECT o.seq,send_key,kind,source,CASE WHEN o.legacy_reply THEN reply_id END,d.run_id,o.single_content,CASE WHEN o.legacy_reply AND o.reply_thread GLOB 'omt_*' THEN o.reply_thread END FROM issue_group_outbox o
+                "SELECT o.seq,send_key,kind,source,CASE WHEN o.legacy_reply THEN reply_id END,d.run_id,o.single_content,CASE WHEN o.legacy_reply AND o.reply_thread GLOB 'omt_*' THEN o.reply_thread END,o.proposal_version IS NULL FROM issue_group_outbox o
             LEFT JOIN issue_group_post_decisions d ON d.seq=o.seq
             WHERE binding=?1 AND (?2 IS NULL OR o.seq=?2) AND provider_id IS NULL AND skipped=0 AND NOT EXISTS(SELECT 1 FROM issue_group_notice_attempts n WHERE n.seq=o.seq AND n.first_attempt<=unixepoch()-3500) AND (retry_at IS NULL OR retry_at<=unixepoch())
             AND NOT EXISTS(SELECT 1 FROM scheduled_group_reports report
@@ -1128,15 +1135,26 @@ impl Store {
                         r.get::<_, Option<String>>(5)?,
                         r.get::<_, Option<String>>(6)?,
                         r.get::<_, Option<String>>(7)?,
+                        r.get::<_, bool>(8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((seq, key, kind, source, reply_id, candidate_run, single_content, legacy_thread)) =
-            next
+        let Some((
+            seq,
+            key,
+            kind,
+            source,
+            reply_id,
+            candidate_run,
+            single_content,
+            legacy_thread,
+            ordinary,
+        )) = next
         else {
             return Ok(None);
         };
+        let ordinary_attention = binding.dedicated() && kind == "attention" && ordinary;
         let saved_body: Option<String> = match kind.as_str() {
             "message" | "message_post" => self
                 .db
@@ -1179,6 +1197,7 @@ impl Store {
                 key,
                 reply_id,
                 legacy_thread,
+                ordinary_attention,
                 body: OutgoingBody::PreparedSingle {
                     post: kind == "message_post",
                     content,
@@ -1194,6 +1213,7 @@ impl Store {
                 key,
                 reply_id,
                 legacy_thread,
+                ordinary_attention,
                 body: OutgoingBody::ReportCopy(report),
             }));
         }
@@ -1202,6 +1222,7 @@ impl Store {
                 historical: first.is_some(),
                 reply_id,
                 legacy_thread,
+                ordinary_attention,
                 seq,
                 key,
                 body: OutgoingBody::Report(source),
@@ -1242,6 +1263,7 @@ impl Store {
                 body,
                 reply_id,
                 legacy_thread,
+                ordinary_attention,
             }));
         }
         if kind == "scheduled_run" {
@@ -1254,6 +1276,7 @@ impl Store {
                 key,
                 reply_id,
                 legacy_thread,
+                ordinary_attention,
                 body,
             }));
         }
@@ -1302,7 +1325,12 @@ impl Store {
                         "待你决定 · 方案 v{version}\n{question}\n同意此版本请引用本消息回复「同意」。\n{link}"
                     )
                 } else {
-                    format!("待你决定\n{question}\n请引用本消息作答。\n{link}")
+                    let question = format!("待你决定\n{question}\n请引用本消息作答。");
+                    if ordinary_attention && !self.legacy_group_preview(seq)? {
+                        question
+                    } else {
+                        format!("{question}\n{link}")
+                    }
                 })
             }
             "report" => {
@@ -1330,6 +1358,7 @@ impl Store {
             historical: first.is_some(),
             reply_id,
             legacy_thread,
+            ordinary_attention,
             seq,
             key,
             body: OutgoingBody::Text(text),
@@ -1658,7 +1687,7 @@ fn quoted_delivery(
             "SELECT CASE o.kind WHEN 'report_parts' THEN 'report' WHEN 'message_post' THEN 'message' ELSE o.kind END,
                     o.source, o.proposal_version,
                     CASE WHEN o.seq<=b.history_end AND (a.answer_input_id IS NOT NULL OR
-                        a.withdrawal_operation_id IS NOT NULL OR o.proposal_version<(
+                        a.withdrawal_operation_id IS NOT NULL OR a.cleared_by_message_id IS NOT NULL OR o.proposal_version<(
                         SELECT max(version) FROM proposal_versions WHERE attention_id=a.id))
                     THEN NULL ELSE a.id END, origin.chat_id
              FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
@@ -1674,6 +1703,43 @@ fn quoted_delivery(
                 row.get::<_,Option<String>>(3)?,row.get::<_,Option<String>>(4)?,
             )),
         ).optional().map_err(Into::into)
+}
+
+// Keep formal reply recovery possible when a verified quote is incomplete.
+// Once an ordinary input is enqueued, its cleared questions cannot change.
+fn recoverable_attention_quote(
+    db: &Connection,
+    binding: &review::Recipient,
+    chat: &str,
+    message: &Incoming<'_>,
+    quote: Option<&QuotedDelivery>,
+) -> Result<bool> {
+    if let Some(parent) = message.parent
+        && quote.is_none()
+    {
+        if db
+            .prepare_cached(
+                "SELECT 1 FROM issue_group_inbox WHERE chat=?1 AND provider_id=?2
+                 UNION ALL SELECT 1 FROM issue_group_navigation WHERE binding=?3 AND provider_id=?2",
+            )?
+            .exists(params![chat, parent, binding.id])?
+        {
+            return Ok(false);
+        }
+        return Ok(db
+            .prepare_cached(
+                "SELECT 1 FROM issue_group_outbox o JOIN attentions a ON a.id=o.source
+                 WHERE o.binding=?1 AND o.kind='attention' AND o.provider_id IS NULL AND NOT o.skipped
+                   AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
+                   AND a.cleared_by_message_id IS NULL",
+            )?
+            .exists([&binding.id])?);
+    }
+    if message.parent.is_none() && message.root.is_some() {
+        return Ok(quoted_delivery(db, &binding.issue, chat, message.root)?
+            .is_some_and(|(kind, _, _, attention, _)| kind == "attention" && attention.is_some()));
+    }
+    Ok(false)
 }
 
 fn apply_quoted_answer(
@@ -1739,12 +1805,12 @@ fn deliver_discussion(
     immediate: bool,
     now: i64,
 ) -> Result<()> {
-    let message = issue_chat::message(db, id)?;
+    let message = issue_chat::input_message(db, id)?;
     let input = IssueInput {
         input_id: id.to_owned(),
         child_issue_id: message.issue_id.clone(),
         child_task_id: task.to_owned(),
-        summary,
+        summary: issue_chat::input_summary(&message, summary),
         cause: IssueInputCause::IssueMessage { message },
     };
     // A late immediate original may itself close the still-open batch.

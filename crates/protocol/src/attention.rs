@@ -88,6 +88,14 @@ pub struct AttentionWithdrawal {
     pub feedback_message_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ClearedAttention {
+    pub attention_id: String,
+    pub question: String,
+}
+
+pub const OWNER_MESSAGE_CLEAR_NOTE: &str = "\nThis deployment-owner message automatically cleared the ordinary questions in message.cleared_attentions. It did not record a decision. If a user decision is still needed, call tend_request_attention again with the updated question.";
+
 pub fn attentions_path(chat_id: &str) -> String {
     format!("/api/v1/chats/{chat_id}/attentions")
 }

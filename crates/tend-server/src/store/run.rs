@@ -75,10 +75,10 @@ pub(super) fn apply_receipt(
             return Ok(false);
         }
     }
-    // The withdrawal record precedes this Run stop in the ordered outbox.
-    // The Runner may not yet have received its ACK when it observed the stop.
-    // Keep the raw receipt immutable, and reconcile only that wait bit in
-    // the current projection. An already recorded real answer remains owed.
+    // The Runner may not yet have received a withdrawal ACK or the owner
+    // message carrying a clear when it observes the stop. Leave the raw
+    // receipt intact and reconcile only the current wait projection.
+    // An already recorded real answer remains owed.
     let mut reconciled = None;
     if let RunPhase::Stopped {
         waiting_for_attention: true,
@@ -271,7 +271,8 @@ fn register_failed_turn(db: &Connection, observation: &RunObservation) -> Result
            AND NOT EXISTS(SELECT 1 FROM tend_reviews v WHERE v.review_task_id=t.id)
            AND NOT EXISTS(SELECT 1 FROM schedule_occurrences x WHERE x.task_id=t.id)
            AND NOT EXISTS(SELECT 1 FROM attentions a WHERE a.issue_id=i.id
-                           AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL)
+                           AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
+                           AND a.cleared_by_message_id IS NULL)
            AND t.id=(SELECT latest.id FROM admitted_tasks latest WHERE latest.issue_id=i.id ORDER BY latest.rowid DESC LIMIT 1)",
         [&observation.task_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),

@@ -34,6 +34,69 @@ fn now(db: &Connection) -> Result<i64> {
     Ok(db.query_row(&format!("SELECT {NOW_MS}"), [], |r| r.get(0))?)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn withdrawn_topic_questions_skip_pending_parts_and_keep_existing_receipt_states() -> Result<()>
+    {
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
+        store.db.execute_batch(r#"
+            INSERT INTO main_channel_bindings(id,platform,enabled) VALUES('tg','telegram',1);
+            INSERT INTO chat_messages(seq,id,chat_id,text) VALUES (1,'source','main','Work'),
+                (2,'q1','main','Before prepare'),(3,'q2','main','After prepare');
+            INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Fixture','Scope');
+            INSERT INTO tasks(id,issue_id,category,status,repo_ids,required_capabilities)
+                VALUES('task','issue','implementation','waiting','[]','[]');
+            INSERT INTO runners(id,host_id,profile,last_seen) VALUES('runner','host','{}',0);
+            INSERT INTO runner_operations(id,runner_id,operation) VALUES
+                ('early','runner','{}'),('late','runner','{}'),('withdraw','runner','{}');
+            INSERT INTO issue_messages(id,issue_id,kind,author,text)
+                VALUES('feedback','issue','user','user','No decision needed');
+            INSERT INTO telegram_issue_topics(issue_id,channel,chat_id,thread,dedicated,create_state)
+                VALUES('issue','tg',-100,42,1,'confirmed');
+            INSERT INTO attentions(id,issue_id,task_id,source_seq,request,question_seq) VALUES
+                ('early','issue','task',1,'{"question":"Before prepare"}',2),
+                ('late','issue','task',1,'{"question":"After prepare"}',3);
+            INSERT OR IGNORE INTO telegram_issue_outbox(issue,kind,source) VALUES
+                ('issue','attention','early'),('issue','attention','late');
+            UPDATE attentions SET cleared_by_message_id='feedback' WHERE id='early';
+        "#)?;
+        let topic = store.telegram_topics("tg", Some(-100))?.pop().unwrap();
+        while store.prepare_telegram_delivery(&topic, None)? {}
+        let out = store.next_telegram_delivery(&topic)?.unwrap();
+        assert!(out.text.contains("After prepare"));
+        assert!(store.fence_telegram_delivery(&topic, &out)?);
+        store.defer_telegram_part(&out)?;
+        store.db.execute_batch(
+            "UPDATE attentions SET withdrawal_operation_id='withdraw' WHERE id='late';
+             UPDATE telegram_issue_parts SET retry_at=0;
+             INSERT INTO telegram_issue_parts(seq,part,body,state,provider_id)
+             SELECT seq,1,'original','sent',123 FROM telegram_issue_outbox WHERE source='late'
+             UNION ALL SELECT seq,2,'unknown','uncertain',NULL FROM telegram_issue_outbox WHERE source='late';",
+        )?;
+        assert!(!store.fence_telegram_delivery(&topic, &out)?);
+        assert!(store.next_telegram_delivery(&topic)?.is_none());
+        assert!(!store.telegram_deliveries_pending(&topic)?);
+        let parts = store.db.prepare(
+            "SELECT p.state,p.provider_id FROM telegram_issue_parts p JOIN telegram_issue_outbox o ON o.seq=p.seq
+             WHERE o.kind='attention' ORDER BY o.source,p.part",
+        )?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            parts,
+            [
+                ("skipped".into(), None),
+                ("sent".into(), Some(123)),
+                ("uncertain".into(), None)
+            ]
+        );
+        Ok(())
+    }
+}
+
 fn run_target(db: &Connection, topic: &Topic, run: &str) -> Result<Option<i64>> {
     Ok(db.query_row(
         &format!(
@@ -152,6 +215,18 @@ impl Store {
                     .transpose()?
                     .flatten();
                 (Some(format!("交付报告\n{}", render(text)?)), reply)
+            }
+            "attention"
+                if topic.dedicated
+                    && version.is_none()
+                    && tx
+                        .prepare_cached(
+                            "SELECT 1 FROM attentions WHERE id=? AND
+                 (withdrawal_operation_id IS NOT NULL OR cleared_by_message_id IS NOT NULL)",
+                        )?
+                        .exists([&source])? =>
+            {
+                (None, None)
             }
             "attention" | "proposal_revision" => {
                 let question: String=tx.query_row(
@@ -282,13 +357,22 @@ impl Store {
                 params![topic.issue, run],
             )?;
         }
-        let changed=tx.execute(
-            "UPDATE telegram_issue_parts SET state='uncertain' WHERE seq=?1 AND part=?2 AND state='pending'
-             AND EXISTS(SELECT 1 FROM telegram_issue_topics b WHERE issue_id=?3 AND NOT stopped)",
-            params![out.seq,out.part,topic.issue],
-        )?;
+        // Only 'pending' can be skipped: a send with no receipt remains
+        // 'uncertain', while a definitive rejection returns to 'pending'.
+        let state: Option<String> = tx.query_row(
+            "UPDATE telegram_issue_parts SET state=CASE WHEN ?4 AND EXISTS(
+                SELECT 1 FROM telegram_issue_outbox o JOIN attentions a ON a.id=o.source
+                WHERE o.seq=?1 AND o.kind='attention' AND o.version IS NULL
+                  AND (a.withdrawal_operation_id IS NOT NULL OR a.cleared_by_message_id IS NOT NULL))
+                THEN 'skipped' ELSE 'uncertain' END
+             WHERE seq=?1 AND part=?2 AND state='pending'
+               AND EXISTS(SELECT 1 FROM telegram_issue_topics b WHERE issue_id=?3 AND NOT stopped)
+             RETURNING state",
+            params![out.seq,out.part,topic.issue,topic.dedicated],
+            |r| r.get(0),
+        ).optional()?;
         tx.commit()?;
-        Ok(changed == 1)
+        Ok(state.as_deref() == Some("uncertain"))
     }
 
     pub fn finish_telegram_part(

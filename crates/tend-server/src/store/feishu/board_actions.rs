@@ -306,7 +306,7 @@ impl Store {
                     reply_to: None,
                     attachment_ids: vec![],
                 },
-                true,
+                super::super::issue_chat::MessageIntake::FrozenReference,
             )?;
             anyhow::ensure!(
                 matches!(reply, Some(crate::store::Accepted::Received(_))),
