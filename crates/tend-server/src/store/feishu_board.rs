@@ -369,11 +369,14 @@ impl Store {
         if !feishu::name_rules::queued_names_ready(&tx, owner, chat)? {
             return Ok(None);
         }
+        // A confirmed DM no longer admits new group-ordinary inputs, but may
+        // still have valid ones queued before classification. Let those drain
+        // under the same DM eligibility so a group threshold cannot strand them.
         let group=tx.query_row("SELECT b.chat_id,b.task_id,b.processed_at,b.session,b.session_home,g.resumed_at_ms,COALESCE(g.version,0),p.run_id
             FROM feishu_board_inputs p JOIN feishu_boards b USING(owner_identity,chat_id)
             LEFT JOIN feishu_board_rules g ON g.owner=b.owner_identity AND g.chat_id=b.chat_id
             WHERE p.owner_identity=?1 AND p.chat_id=?3 AND p.state='queued' AND p.due_at<=?2 AND p.source_at<?2 AND b.retry_at<=?2 AND NOT coalesce(g.blocked,0)
-            AND (p.cause IN ('mention','peer_dm') OR (b.is_peer_dm AND p.cause='source_changed') OR EXISTS(SELECT 1 FROM feishu_small_groups s WHERE s.owner_identity=p.owner_identity AND s.chat_id=p.chat_id))
+            AND (p.cause IN ('mention','peer_dm') OR b.is_peer_dm OR EXISTS(SELECT 1 FROM feishu_small_groups s WHERE s.owner_identity=p.owner_identity AND s.chat_id=p.chat_id))
             AND NOT EXISTS(SELECT 1 FROM feishu_board_runs r WHERE r.owner_identity=b.owner_identity AND r.chat_id=b.chat_id AND r.state='running')
             ORDER BY COALESCE(b.last_assessed_at,0),p.due_at,p.seq LIMIT 1",params![owner,now,chat],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,
                 r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,i64>(6)?,r.get::<_,Option<String>>(7)?))).optional()?;
@@ -400,7 +403,7 @@ impl Store {
             .prepare_cached(
                 "SELECT p.seq,p.message_id,p.cause FROM feishu_board_inputs p JOIN feishu_boards b USING(owner_identity,chat_id)
             WHERE p.owner_identity=?1 AND p.chat_id=?2 AND p.state='queued' AND p.source_at<?3 AND p.run_id IS ?4 AND p.due_at<=?3
-            AND (p.cause IN ('mention','peer_dm') OR (b.is_peer_dm AND p.cause='source_changed')
+            AND (p.cause IN ('mention','peer_dm') OR b.is_peer_dm
                 OR EXISTS(SELECT 1 FROM feishu_small_groups WHERE owner_identity=?1 AND chat_id=?2))
             ORDER BY p.seq LIMIT 64",
             )?
