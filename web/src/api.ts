@@ -190,6 +190,11 @@ export type BoardIssue = {
   task_state: string;
   stage: BoardStage;
   running: number;
+  preparation?: {
+    agent?: string;
+    repo_id?: string;
+    phase?: "fetch" | "resolve" | "checkout";
+  };
   repo_ids?: string[];
   waiting_for?: "external" | "reply" | "children" | "continuation";
   attention?: {

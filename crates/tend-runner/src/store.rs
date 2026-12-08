@@ -4,6 +4,7 @@ mod coordination;
 pub(crate) use coordination::bounded_background;
 mod handoff;
 mod issue_steer;
+pub(crate) mod preparation;
 mod reclaim;
 mod reconcile;
 pub mod run;
@@ -100,6 +101,7 @@ impl Store {
         )?;
         run::create_tables(&tx)?;
         commentary::create_tables(&tx)?;
+        preparation::create_tables(&tx)?;
         token_usage::create_tables(&tx)?;
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS records_by_assignment ON run_outbox(assignment_id);
@@ -252,6 +254,7 @@ impl Store {
             for (name, advertised) in [
                 ("issue_rename", reply.issue_rename),
                 ("run_commentary", reply.run_commentary),
+                ("workspace_preparation", reply.workspace_preparation),
                 ("issue_schedules", reply.issue_schedules),
                 ("issue_reassignment", reply.issue_reassignment),
                 ("attention_withdrawal", reply.attention_withdrawal),
@@ -382,6 +385,7 @@ impl Store {
             )?;
         }
         commentary::confirm(&tx, &reply.confirmed_commentary)?;
+        preparation::confirm(&tx, &reply.confirmed_preparations)?;
         for id in reply.confirmed_token_usage {
             tx.execute(
                 "UPDATE local_token_usage SET acknowledged = 1 WHERE id = ?1 AND acknowledged = 0",

@@ -6,7 +6,7 @@ use super::{
 };
 use anyhow::Result;
 use protocol::{
-    BoardAttention, BoardStage, BoardWait, DeliverySource, IssueAttentionReply,
+    BoardAttention, BoardPreparation, BoardStage, BoardWait, DeliverySource, IssueAttentionReply,
     IssueAttentionReplyPage, IssueBoard, IssueBoardCursor, IssueCard, IssueDecision, IssueOverview,
     IssueOverviewArtifact, IssueOverviewChild,
 };
@@ -427,6 +427,7 @@ fn read_card(row: &Row<'_>) -> rusqlite::Result<IssueCard> {
         short_number: row.get(6)?,
         stage: BoardStage::default(),
         running: 0,
+        preparation: None,
         waiting_for: None,
         attention: None,
         pulls: Vec::new(),
@@ -444,17 +445,51 @@ fn enrich_cards(
     let mut summaries = super::schedules::summaries(db, roots)?;
     let mut progress = read_progress(db, roots)?;
     let mut attentions = read_attentions(db, roots, true)?;
+    let mut preparations = read_preparations(db, roots)?;
     for card in &mut *page {
         let progress = progress.remove(&card.id).unwrap_or_default();
         card.attention = attentions.remove(&card.id);
         card.schedule = summaries.remove(&card.id);
         card.running = progress.running;
+        card.preparation = preparations.remove(&card.id);
         card.stage = progress.stage(&card.issue_state, card.attention.is_some(), now);
         if matches!(card.stage, BoardStage::Waiting) {
             card.waiting_for = Some(progress.reason(card));
         }
     }
     attach_pulls(db, roots, page, aggregate_pulls)
+}
+
+fn read_preparations(db: &Connection, roots: &str) -> Result<HashMap<String, BoardPreparation>> {
+    // A late receipt is history, not live progress, after a native start,
+    // durable stop, or change of assignment. Keep this out of stage ordering.
+    let mut stmt = db.prepare_cached(&format!(
+        "{TREE}
+         SELECT tree.root, a.contract->'placement'->'agent'->>'id',
+                p.snapshot->>'repo_id', p.snapshot
+         FROM tree JOIN issues i ON i.id=tree.issue
+         JOIN tasks t ON t.issue_id=i.id JOIN runner_assignments a ON a.id=t.current_assignment
+         JOIN workspace_preparations p ON p.assignment_id=a.id
+         WHERE t.status IN ('accepted','waiting') AND i.state!='cancelled'
+           AND p.snapshot->>'status'='preparing'
+           AND NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.id=p.run_id)
+         ORDER BY p.rowid DESC"
+    ))?;
+    let mut rows = stmt.query([roots])?;
+    let mut result = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let root: String = row.get(0)?;
+        if let std::collections::hash_map::Entry::Vacant(entry) = result.entry(root) {
+            let snapshot: protocol::WorkspacePreparation =
+                serde_json::from_str(&row.get::<_, String>(3)?)?;
+            entry.insert(BoardPreparation {
+                agent: row.get(1)?,
+                repo_id: row.get(2)?,
+                phase: snapshot.phase,
+            });
+        }
+    }
+    Ok(result)
 }
 
 fn read_progress(db: &Connection, roots: &str) -> Result<HashMap<String, Progress>> {

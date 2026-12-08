@@ -577,12 +577,22 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         let directory = if is_review {
             workspace::verify_review(&runtime.root, run, &config.repos)
         } else {
-            workspace::prepare(&runtime.root, run, store, &mut || {
-                if store.has_stop(&run.assignment.placement.assignment_id)? {
-                    return Err(StopRequested(None).into());
+            let mut preparation = crate::store::preparation::Preparation::new(store, run);
+            let result =
+                workspace::prepare(&runtime.root, run, store, &mut preparation, &mut || {
+                    if store.has_stop(&run.assignment.placement.assignment_id)? {
+                        return Err(StopRequested(None).into());
+                    }
+                    Ok(())
+                });
+            preparation.finish(match &result {
+                Ok(_) => protocol::PreparationStatus::Complete,
+                Err(error) if error.is::<StopRequested>() => {
+                    protocol::PreparationStatus::Interrupted
                 }
-                Ok(())
-            })
+                Err(_) => protocol::PreparationStatus::Failed,
+            });
+            result
         }
         .context("prepare Tend workspace")?;
         Ok((agent, app_server, directory))

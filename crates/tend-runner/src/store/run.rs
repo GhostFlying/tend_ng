@@ -997,6 +997,7 @@ impl Store {
             Some(started_ms),
             None,
         )?;
+        super::preparation::finish_active(&tx, run, protocol::PreparationStatus::Complete)?;
         tx.commit()?;
         self.wake_sync();
         Ok(())
@@ -1014,6 +1015,7 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::preparation::finish_active(&tx, run, protocol::PreparationStatus::Interrupted)?;
         if let Some(turn) = recovered_turn {
             ensure!(
                 tx.execute(

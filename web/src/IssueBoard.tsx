@@ -27,6 +27,7 @@ import type {
 import { BoardPullLink } from "./BoardPullLink";
 import { origin, useFeed } from "./boardBrowse";
 import type { BrowseSettings, Feed, Memory, Reachable } from "./boardBrowse";
+import { preparingWorkspace } from "./workspacePreparation";
 
 const columns = Object.entries(issueStageLabels) as [BoardStage, string][];
 
@@ -58,6 +59,17 @@ const mobileOrder: BoardStage[] = [
 ];
 
 function progress(issue: BoardIssue) {
+  if (issue.preparation) {
+    const { agent, phase, repo_id } = issue.preparation;
+    const preparing = preparingWorkspace(phase, repo_id);
+    return [
+      issue.running > 0 ? `${issue.running} 项运行中` : undefined,
+      agent ? `${agent} 已接手` : undefined,
+      preparing,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
   if (issue.running > 0) return `${issue.running} 项运行中`;
   if (issue.waiting_for) return waitLabels[issue.waiting_for];
   if (issue.stage === "todo") return queuedLabels[issue.task_state];

@@ -309,7 +309,7 @@ fn main() -> Result<()> {
         }
         backfill.poll();
         match sync(&config, &mut store, &server, Some(&mut backfill)) {
-            Ok((files, drain_acknowledged, more_commentary)) => {
+            Ok((files, drain_acknowledged, more_progress)) => {
                 if drain_acknowledged
                     && files.is_empty()
                     && store.drain_finished(!server.legacy_token_server.load(Ordering::Relaxed))?
@@ -330,7 +330,7 @@ fn main() -> Result<()> {
                 if !files.is_empty() {
                     let _ = uploads.try_send(files);
                 }
-                if more_commentary {
+                if more_progress {
                     let _ = wake_sync.try_send(());
                 }
             }
@@ -368,7 +368,7 @@ fn sync(
     Ok((
         exchanged.uploads,
         exchanged.drain_acknowledged,
-        exchanged.more_commentary,
+        exchanged.more_commentary || exchanged.more_preparations,
     ))
 }
 
@@ -385,6 +385,7 @@ struct Server {
 enum SyncScope<'a> {
     Runner,
     Task(&'a str, i64),
+    Preparation(&'a str, i64, i64),
 }
 
 impl<'a> SyncScope<'a> {
@@ -392,13 +393,14 @@ impl<'a> SyncScope<'a> {
         match self {
             Self::Runner => i64::MAX,
             Self::Task(_, through) => through,
+            Self::Preparation(..) => 0,
         }
     }
 
     fn task_id(self) -> Option<&'a str> {
         match self {
             Self::Runner => None,
-            Self::Task(id, _) => Some(id),
+            Self::Task(id, _) | Self::Preparation(id, _, _) => Some(id),
         }
     }
 }
@@ -408,6 +410,8 @@ struct SyncExchange {
     drain_acknowledged: bool,
     sent_records: usize,
     more_commentary: bool,
+    preparation_through: Option<i64>,
+    more_preparations: bool,
 }
 
 impl Server {
@@ -442,6 +446,16 @@ impl Server {
         profile.available_for_assignment = profile
             .available_for_assignment
             .min(profile.slot_limit.saturating_sub(running));
+        let (preparation_positions, workspace_preparations) = match scope {
+            SyncScope::Preparation(task, after, through) => store
+                .reconcile_preparations(task, after, through)?
+                .into_iter()
+                .unzip(),
+            SyncScope::Runner if store.server_feature("workspace_preparation")? => {
+                (Vec::new(), store.pending_preparations()?)
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
         let mut request = RunnerSync {
             repo_guidance_cursors: if scope.task_id().is_none() {
                 config.guidance().cursors(&config.repos)?
@@ -466,6 +480,7 @@ impl Server {
             } else {
                 Vec::new()
             },
+            workspace_preparations,
             token_backfill: backfill.as_ref().map(|worker| protocol::TokenBackfillSync {
                 page: worker.page.clone(),
             }),
@@ -473,7 +488,9 @@ impl Server {
         let bytes = encode_sync(&mut request)?;
         let path = match scope {
             SyncScope::Runner => protocol::runner_sync_path(&config.runner_id),
-            SyncScope::Task(id, _) => protocol::reconcile_path(&config.runner_id, id),
+            SyncScope::Task(id, _) | SyncScope::Preparation(id, _, _) => {
+                protocol::reconcile_path(&config.runner_id, id)
+            }
         };
         let mut reply: protocol::RunnerSyncReply = self
             .http
@@ -496,6 +513,7 @@ impl Server {
             reply.execution_slot_limit = None;
         }
         let received_commentary = !reply.confirmed_commentary.is_empty();
+        let received_preparations = !reply.confirmed_preparations.is_empty();
         let legacy = !reply.token_usage_supported;
         let supports_stage_attention = reply.stage_attention;
         let work = reply.token_backfill.take();
@@ -516,6 +534,14 @@ impl Server {
                 && !store
                     .commentary(scope.task_id(), scope.commentary_through())?
                     .is_empty(),
+            preparation_through: request
+                .workspace_preparations
+                .len()
+                .checked_sub(1)
+                .and_then(|last| preparation_positions.get(last).copied()),
+            more_preparations: matches!(scope, SyncScope::Runner)
+                && received_preparations
+                && !store.pending_preparations()?.is_empty(),
         })
     }
 }
@@ -525,6 +551,17 @@ fn encode_sync(request: &mut RunnerSync) -> Result<Vec<u8>> {
     // Commentary has its own receipts. A large legacy page retains its
     // historical priority, and unconfirmed commentary remains sendable.
     while bytes.len() > protocol::MAX_REQUEST_BYTES && request.commentary.pop().is_some() {
+        bytes = serde_json::to_vec(request)?;
+    }
+    // A dedicated replay page has no other bulky records. Keep its first
+    // snapshot so the cursor never skips an unsent page.
+    let min_preparations = usize::from(
+        request.records.is_empty() && request.receipts.is_empty() && request.token_usage.is_empty(),
+    );
+    while bytes.len() > protocol::MAX_REQUEST_BYTES
+        && request.workspace_preparations.len() > min_preparations
+    {
+        request.workspace_preparations.pop();
         bytes = serde_json::to_vec(request)?;
     }
     if bytes.len() > protocol::MAX_REQUEST_BYTES

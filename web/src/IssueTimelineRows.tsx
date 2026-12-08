@@ -22,6 +22,7 @@ const milestones = new Set([
   "external",
   "group_state",
   "schedule_operation",
+  "workspace_preparation",
 ]);
 
 export function issueDisplayUnit(

@@ -135,6 +135,7 @@ fn beat(
                 records: vec![],
                 token_usage: vec![],
                 commentary: vec![],
+                workspace_preparations: vec![],
                 token_backfill: None,
             },
             None,

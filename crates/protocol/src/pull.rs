@@ -229,6 +229,16 @@ pub struct BoardAttention {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct BoardPreparation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<crate::PreparationPhase>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct IssueCard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<crate::ScheduleSummary>,
@@ -243,6 +253,8 @@ pub struct IssueCard {
     pub stage: BoardStage,
     #[serde(default)]
     pub running: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation: Option<BoardPreparation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repo_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
