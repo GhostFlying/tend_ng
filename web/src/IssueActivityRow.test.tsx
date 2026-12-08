@@ -32,3 +32,38 @@ it.each([
     expect(html).toContain(`<dt>发起者</dt><dd>${actor}</dd>`);
   },
 );
+
+it.each([
+  ["issue", "时间未记录", "本 Issue"],
+  ["parent", "子 Issue #355 · 时间未记录", "子 Issue"],
+])(
+  "retains expanded provenance with %s as the open Issue",
+  (issue, meta, ownership) => {
+    const html = renderToStaticMarkup(
+      <IssueActivityRow
+        delivery={{
+          seq: 1,
+          message_id: null,
+          recorded_ms: null,
+          event: {
+            kind: "activity",
+            source_issue: { id: "issue", title: "Issue", number: 355 },
+            source_task: null,
+            source_run: null,
+            fact: { type: "message_enqueued" },
+          },
+          approval: null,
+          receipts: { receipts: [], next_after: null },
+        }}
+        issue={issue}
+        id="receipt"
+      />,
+    );
+    const [summary, evidence] = html.split("</summary>");
+    expect(summary).toContain(`class="activity-meta">${meta}</span>`);
+    expect(summary).not.toContain("本 Issue #");
+    expect(evidence).toContain(
+      `<div class="activity-evidence"><a href="/issues/355">${ownership} #355</a>`,
+    );
+  },
+);

@@ -398,20 +398,30 @@ export function IssueDeliveryRow({
   issue,
   id,
   aliases,
+  unit = "dialogue",
+  anomaly = false,
 }: {
   delivery: IssueDeliveryEntry;
   issue: string;
   id: string;
   aliases?: string[];
+  unit?: "dialogue" | "run" | "milestone" | "trace";
+  anomaly?: boolean;
 }) {
   const [downloadError, setDownloadError] = useState("");
   const event = delivery.event;
   const anchors = aliases
     ?.filter((alias) => alias !== id)
     .map((alias) => <span key={alias} id={`message-${alias}`} hidden />);
+  const appearance = {
+    className: "issue-delivery-row",
+    "data-milestone": unit === "milestone" ? "" : undefined,
+    "data-trace": unit === "trace" ? "" : undefined,
+    "data-anomaly": anomaly ? "" : undefined,
+  };
   if (!event)
     return (
-      <li id={`message-${id}`} className="issue-delivery-row">
+      <li id={`message-${id}`} {...appearance}>
         {anchors}
         <strong>业务投递</strong>
         <DeliveryReceipts delivery={delivery} issue={issue} />
@@ -477,15 +487,17 @@ export function IssueDeliveryRow({
               text(fact.text) ||
               text(fact.summary);
   return (
-    <li id={`message-${id}`} className="issue-delivery-row">
+    <li id={`message-${id}`} {...appearance}>
       {anchors}
       <div className="issue-delivery-heading">
         <strong>{title}</strong>
-        <span>
-          {external || mr ? "外部对象 · " : ""}
-          {source_issue.id === issue ? "本 Issue" : "来源 Issue"}{" "}
-          <IssueRef issue={source_issue} />
-        </span>
+        {(external || mr || source_issue.id !== issue) && (
+          <span>
+            {external || mr ? "外部对象 · " : ""}
+            {source_issue.id === issue ? "本 Issue" : "来源 Issue"}{" "}
+            <IssueRef issue={source_issue} />
+          </span>
+        )}
         {delivery.recorded_ms !== null ? (
           <span>
             {fact.source ? (fact.server_clock ? "记录 " : "发生 ") : ""}
