@@ -1,6 +1,12 @@
+import { useEffect, useState } from "react";
 import { issueLink, type IssueDeliveryEntry } from "./api";
 import { DeliveryReceipts, TimelinePrompt } from "./IssueDelivery";
 import { Markdown } from "./Markdown";
+import {
+  preparationDuration,
+  preparationPhase,
+  preparingWorkspace,
+} from "./workspacePreparation";
 import "./issue-delivery.css";
 
 const names: Record<string, string> = {
@@ -15,6 +21,7 @@ const names: Record<string, string> = {
   stop_request: "请求停止任务",
   control_result: "停止控制回执",
   run_start: "Run 已启动",
+  workspace_preparation: "工作区准备",
   run_stop: "Run 已结束",
   received: "Agent 已收到",
   steer_result: "送入当前回合的结果",
@@ -63,6 +70,7 @@ const fields: Record<string, string> = {
   category: "任务类型",
   previous_task: "前一次 Task",
   assignment: "分配",
+  attempt: "准备尝试",
   runner: "Runner",
   agent: "Agent",
   state: "状态",
@@ -165,6 +173,13 @@ export function issueActivityHeading(f: Record<string, unknown>) {
     if (f.thread && f.outcome === "failed") heading = "Run 启动失败";
     else heading = `Run 已结束 · ${label(f.outcome)}`;
   }
+  if (type === "workspace_preparation") {
+    if (f.state === "preparing")
+      return preparingWorkspace(f.phase, f.repository);
+    if (f.state === "complete") return "工作区准备完成";
+    if (f.state === "failed") return "工作区准备失败";
+    if (f.state === "interrupted") return "工作区准备已中断";
+  }
   if (type === "steer_result")
     heading = `送入当前回合 · ${f.state === "unknown" ? "送达未确认" : label(f.state)}`;
   if (type === "watch") {
@@ -184,6 +199,18 @@ export function issueActivityHeading(f: Record<string, unknown>) {
   if (type === "handoff" && typeof f.to_runner === "string")
     heading = `Runner 交接至 ${f.to_runner}`;
   return heading;
+}
+
+function PreparationElapsed({ start }: { start: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const label = preparationDuration(now - start);
+  return label ? (
+    <span className="activity-context">已耗时 {label}</span>
+  ) : null;
 }
 
 export function IssueActivityRow({
@@ -216,6 +243,11 @@ export function IssueActivityRow({
   const source = event.source_issue;
   const at =
     delivery.recorded_ms == null ? null : new Date(delivery.recorded_ms);
+  const endedPreparation =
+    type === "workspace_preparation" && f.state !== "preparing";
+  const elapsed = endedPreparation
+    ? preparationDuration(f.elapsed_ms)
+    : undefined;
   const context = [
     obj && `${obj[1] === "pull" ? "PR #" : "MR !"}${obj[2]}`,
     f.event === "ci" ? "CI" : null,
@@ -223,6 +255,11 @@ export function IssueActivityRow({
     type === "run_stop" || type === "schedule_operation" ? f.reason : null,
     type === "assignment" || type === "received" ? f.agent : null,
     type === "artifact" ? f.name : null,
+    type === "workspace_preparation" ? f.agent : null,
+    endedPreparation
+      ? [preparationPhase(f.phase), f.repository].filter(Boolean).join(" ")
+      : null,
+    elapsed ? `耗时 ${elapsed}` : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -263,6 +300,12 @@ export function IssueActivityRow({
             {substantive ? "原始记录" : heading}
           </span>
           {context && <span className="activity-context">{context}</span>}
+          {type === "workspace_preparation" &&
+            f.state === "preparing" &&
+            typeof delivery.recorded_ms === "number" &&
+            delivery.recorded_ms > 0 && (
+              <PreparationElapsed start={delivery.recorded_ms} />
+            )}
           <span className="activity-meta">
             {source.id !== issue && `子 Issue #${source.number} · `}
             {at ? (

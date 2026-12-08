@@ -149,6 +149,7 @@ pub fn prepare(
     root: &Path,
     run: &LocalRun,
     store: &crate::store::Store,
+    preparation: &mut crate::store::preparation::Preparation<'_>,
     poll: &mut impl FnMut() -> Result<()>,
 ) -> Result<PathBuf> {
     ensure!(
@@ -164,6 +165,7 @@ pub fn prepare(
     prepare_mount_directory(&path)?;
     let proof = stamp(&path)?;
     for repo in &run.repos {
+        preparation.stage(&repo.id, None);
         add_mount(
             &path,
             issue,
@@ -177,11 +179,16 @@ pub fn prepare(
             &mut |cwd, args| {
                 if args.first() == Some(&"fetch") {
                     startup_fetch(store, &run.id, repo, || {
+                        preparation.stage(&repo.id, Some(protocol::PreparationPhase::Fetch));
                         supervised_git(&proof, cwd, args, None, poll)
                     })
                 } else if args.first() == Some(&"worktree") {
+                    preparation.stage(&repo.id, Some(protocol::PreparationPhase::Checkout));
                     supervised_git(&proof, cwd, args, None, poll)
                 } else {
+                    if args.starts_with(&["rev-parse", "--verify", "--end-of-options"]) {
+                        preparation.stage(&repo.id, Some(protocol::PreparationPhase::Resolve));
+                    }
                     git(cwd, args)
                 }
             },

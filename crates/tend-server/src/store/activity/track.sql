@@ -45,6 +45,14 @@ WHEN NEW.facts IS NOT NULL AND (
     FROM (SELECT lower(hex(randomblob(16))) AS id LIMIT 1) v CROSS JOIN activity_external_objects o WHERE o.url=NEW.url;
 END;
 
+-- Publish a new version of the same preparation row at its original position.
+CREATE TEMP TRIGGER activity_preparation_refresh AFTER UPDATE OF detail ON main.activity_originals
+WHEN NEW.source='workspace_preparations' BEGIN
+    INSERT INTO activity_positions(issue,entry,pinned,at_ms,run_clock,received)
+    SELECT issue,entry,pinned,at_ms,run_clock,received FROM activity_positions
+    WHERE issue=NEW.issue_id AND entry=NEW.entry AND until_version IS NULL AND visible;
+END;
+
 -- Refresh inline evidence on previously loaded originals, even on an old page.
 CREATE TEMP TRIGGER activity_input_evidence AFTER INSERT ON main.activity_originals
 WHEN NEW.detail->>'type' IN ('message_enqueued','received','steer_received') BEGIN

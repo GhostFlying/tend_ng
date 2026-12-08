@@ -28,6 +28,23 @@ const issue: BoardIssue = {
 };
 
 describe("board card status", () => {
+  it("shows a known preparation without claiming a native Run", () => {
+    const html = renderToStaticMarkup(
+      <Card
+        issue={{
+          ...issue,
+          issue_state: "open",
+          task_state: "accepted",
+          stage: "todo",
+          running: 0,
+          preparation: { agent: "Iris", phase: "checkout", repo_id: "florak" },
+        }}
+      />,
+    );
+    expect(html).toContain("Iris 已接手 · 正在检出 florak");
+    expect(html).not.toContain("项运行中");
+  });
+
   it.each([
     [undefined, "", ""],
     [{ next_ms: 0, paused: 0 }, "下次执行", "暂停"],

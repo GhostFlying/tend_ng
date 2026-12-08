@@ -77,5 +77,21 @@ pub fn task(config: &Config, store: &mut Store, server: &Server, id: &str) -> Re
             .more_commentary
         {}
     }
+    let through = store.preparation_bound(id)?;
+    let mut after = 0;
+    while after < through {
+        let reply = server.exchange(
+            config,
+            store,
+            SyncScope::Preparation(id, after, through),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )?;
+        let Some(last) = reply.preparation_through else {
+            break;
+        };
+        after = last;
+    }
     Ok(())
 }

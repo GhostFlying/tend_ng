@@ -14,7 +14,9 @@ CREATE TEMP TRIGGER activity_record INSTEAD OF INSERT ON activity_write BEGIN
     VALUES(NEW.kind,NEW.identity,NULL) ON CONFLICT(kind,source_key) DO NOTHING;
     INSERT INTO activity_originals
     SELECT seq,NEW.issue,NEW.source,NEW.at_ms,NEW.server_clock,NEW.detail FROM issue_delivery_entries
-    WHERE kind=NEW.kind AND source_key=NEW.identity ON CONFLICT DO NOTHING;
+    WHERE kind=NEW.kind AND source_key=NEW.identity
+    ON CONFLICT(entry,issue_id) DO UPDATE SET detail=excluded.detail
+    WHERE excluded.source='workspace_preparations' AND activity_originals.detail IS NOT excluded.detail;
     INSERT INTO activity_clock SELECT seq,coalesce(NEW.at_ms,0) FROM issue_delivery_entries
     WHERE kind=NEW.kind AND source_key=NEW.identity ON CONFLICT DO NOTHING;
     INSERT INTO activity_scope SELECT NEW.issue,e.seq,c.sort_ms FROM issue_delivery_entries e

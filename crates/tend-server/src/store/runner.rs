@@ -893,6 +893,7 @@ impl Store {
                 && request.runs.is_empty()
                 && request.records.is_empty()
                 && request.commentary.is_empty()
+                && request.workspace_preparations.is_empty()
                 && request.token_usage.is_empty()
                 && self.has_repairable_artifacts(task, &request.profile.runner_id)?);
         }
@@ -908,6 +909,12 @@ impl Store {
             .iter()
             .map(|r| &r.assignment_id)
             .chain(request.runs.iter().map(|run| &run.assignment_id))
+            .chain(
+                request
+                    .workspace_preparations
+                    .iter()
+                    .map(|p| &p.assignment_id),
+            )
             .chain(records)
             .all(|id| registered.contains(id))
             && request
@@ -1070,6 +1077,7 @@ impl Store {
             && request.runs.is_empty()
             && request.records.is_empty()
             && request.commentary.is_empty()
+            && request.workspace_preparations.is_empty()
             && request.token_usage.is_empty()
             && !request.drained
             && request.reclaim_receipts.is_empty()
@@ -1103,6 +1111,8 @@ impl Store {
                 )?,
                 run_commentary: true,
                 confirmed_commentary: Vec::new(),
+                workspace_preparation: true,
+                confirmed_preparations: Vec::new(),
                 issue_schedules: true,
                 issue_reassignment: true,
                 execution_slot_limit: super::handoff::execution_slot_limit(&snapshot, profile)?,
@@ -1338,6 +1348,8 @@ impl Store {
         }
         let confirmed_commentary =
             super::run_commentary::apply(&tx, &profile.runner_id, task, &request.commentary)?;
+        let confirmed_preparations =
+            super::preparation::apply(&tx, &profile.runner_id, &request.workspace_preparations)?;
         let confirmed_token_usage = super::token_usage::apply_batch(
             &tx,
             &profile.runner_id,
@@ -1481,6 +1493,7 @@ impl Store {
         if !confirmed_runs.is_empty()
             || !confirmed_operations.is_empty()
             || !confirmed_commentary.is_empty()
+            || !confirmed_preparations.is_empty()
         {
             crate::feishu::wake_issue_groups();
         }
@@ -1488,6 +1501,8 @@ impl Store {
             repo_guidance_delta,
             run_commentary: true,
             confirmed_commentary,
+            workspace_preparation: true,
+            confirmed_preparations,
             issue_schedules: true,
             issue_reassignment: true,
             execution_slot_limit,
@@ -1687,6 +1702,7 @@ mod tests {
             records: vec![],
             token_usage: vec![],
             commentary: vec![],
+            workspace_preparations: vec![],
             token_backfill: None,
         };
         let kinds = |store: &Store| -> Result<Vec<IssueMessageKind>> {

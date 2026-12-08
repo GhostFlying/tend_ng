@@ -434,6 +434,8 @@ pub struct RunnerSync {
     pub token_usage: Vec<crate::RunTokenUsage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commentary: Vec<RunCommentary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_preparations: Vec<WorkspacePreparation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_backfill: Option<crate::TokenBackfillSync>,
 }
@@ -458,6 +460,10 @@ pub struct RunnerSyncReply {
     pub run_commentary: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub confirmed_commentary: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_preparation: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_preparations: Vec<PreparationReceipt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub issue_schedules: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -527,6 +533,49 @@ pub struct RunnerSyncReply {
     pub drain_to: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uploads: Vec<String>,
+}
+
+pub const WORKSPACE_PREPARATION_BATCH: usize = 16;
+
+/// The latest known workspace preparation for a local launch attempt, not
+/// evidence that the native turn started. The source may coalesce revisions.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct WorkspacePreparation {
+    pub attempt: String,
+    pub revision: i64,
+    pub assignment_id: String,
+    pub run_id: String,
+    pub status: PreparationStatus,
+    pub started_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<PreparationPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PreparationReceipt {
+    pub attempt: String,
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PreparationStatus {
+    Preparing,
+    Complete,
+    Failed,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PreparationPhase {
+    Fetch,
+    Resolve,
+    Checkout,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]

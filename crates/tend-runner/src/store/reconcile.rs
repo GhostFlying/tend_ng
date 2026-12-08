@@ -15,6 +15,9 @@ impl Store {
              SELECT a.task_id FROM local_token_usage u
              JOIN received_assignments a ON a.id = u.assignment_id WHERE u.acknowledged = 0
              UNION
+             SELECT p.task_id FROM local_workspace_preparations p WHERE p.acknowledged=0
+               AND EXISTS(SELECT 1 FROM local_server_features WHERE name='workspace_preparation')
+             UNION
              SELECT a.task_id FROM local_run_commentary c
              JOIN local_runs r ON r.id=c.run_id
              JOIN received_assignments a ON a.id=r.assignment_id WHERE c.confirmed=0 AND c.text<>''
