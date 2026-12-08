@@ -44,7 +44,7 @@ fn schema_128_seeds_link_review_baselines_without_delivering_history() -> Result
            ('mr','example/guide',204,'codebase',NULL,unixepoch()+300);
          INSERT INTO issue_pulls VALUES('issue','gh'),('issue','mr');"#,
     )?;
-    migrate(&mut db, MIGRATIONS)?;
+    migrate(&mut db, &MIGRATIONS[..(128 - BASELINE) as usize])?;
     assert_eq!(version(&db)?, 128);
     assert_eq!(
         db.query_row(
