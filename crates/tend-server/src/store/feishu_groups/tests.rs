@@ -1847,6 +1847,56 @@ fn review_binding(store: &mut Store, issue: &str, number: i64, chat: &str) -> Re
 }
 
 #[test]
+fn shared_room_history_disposition_is_local_and_deferrals_stay_retryable() -> Result<()> {
+    let (mut store, work) = setup()?;
+    let chat = "oc_test";
+    let alias = review_binding(&mut store, "child", 313, chat)?;
+    let message = || Incoming {
+        thread: Some("omt_review"),
+        root: Some("om_parent"),
+        ..input("om_review", false, "Review note !313", Some("om_parent"))
+    };
+    let identity = Some(("app", "ou_owner", "bot"));
+
+    // The dedicated cursor can exclude this original but did not admit it
+    // or create a locator for the review alias.
+    assert!(store.ingest_group_history(&work, chat, message(), identity)?);
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_group_inbox")?,
+        0
+    );
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_review_unresolved")?,
+        0
+    );
+    assert!(!store.ingest_group_history(&alias, chat, message(), identity)?);
+
+    store.db.execute(
+        "UPDATE issue_group_bindings SET activated_at_ms=41000 WHERE id=?",
+        [&alias.id],
+    )?;
+    for _ in 0..2 {
+        assert!(store.ingest_group_history(&alias, chat, message(), identity)?);
+    }
+    let binding: String = store.db.query_row(
+        "SELECT binding FROM issue_group_inbox WHERE provider_id='om_review'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(binding, alias.id);
+    let unresolved = Incoming {
+        thread: Some("omt_other"),
+        ..input("om_unmapped", false, "!999", Some("om_unknown"))
+    };
+    assert!(!store.ingest_group_history(&alias, chat, unresolved, identity)?);
+    assert_eq!(
+        count(&store.db, "SELECT count(*) FROM issue_review_unresolved")?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn dormant_review_activates_only_from_verified_owner_mention() -> Result<()> {
     let (mut store, _) = setup()?;
     let chat = "oc_review";

@@ -24,14 +24,20 @@ pub(in crate::store) fn migrate(tx: &Transaction<'_>) -> Result<()> {
 
 /// Group membership is distinct from authorization to start collecting
 /// discussion. Both activation and the activating input commit together.
+pub(super) enum Admission {
+    Admitted,
+    BeforeActivation,
+    Dormant,
+}
+
 pub(super) fn admit(
     db: &Connection,
     binding: &Recipient,
     m: &Incoming<'_>,
     identity: Option<(&str, &str, &str)>,
-) -> Result<bool> {
+) -> Result<Admission> {
     if binding.dedicated {
-        return Ok(true);
+        return Ok(Admission::Admitted);
     }
     let (activation, floor): (Option<i64>, Option<i64>) = db.query_row(
         "SELECT activated_at_ms,activation_floor_ms FROM issue_group_bindings WHERE id=?",
@@ -39,14 +45,14 @@ pub(super) fn admit(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     if floor.is_some_and(|ms| m.created_ms < ms) {
-        return Ok(false);
+        return Ok(Admission::BeforeActivation);
     }
     if activation.is_none() && binding.review_url.is_some() {
         let Some((app, owner, bot)) = identity else {
-            return Ok(false);
+            return Ok(Admission::Dormant);
         };
         if !(m.human && m.owner && m.author_id == owner && m.immediate) {
-            return Ok(false);
+            return Ok(Admission::Dormant);
         }
         db.execute(
             "UPDATE issue_group_bindings
@@ -56,7 +62,7 @@ pub(super) fn admit(
             params![binding.id, m.created_ms, m.id, app, owner, bot],
         )?;
     } else if activation.is_some_and(|ms| m.created_ms < ms) {
-        return Ok(false);
+        return Ok(Admission::BeforeActivation);
     } else if let Some((app, owner, bot)) = identity {
         db.execute(
             "UPDATE issue_group_bindings SET source_app=?2,source_owner=?3,source_bot=?4
@@ -64,7 +70,7 @@ pub(super) fn admit(
             params![binding.id, app, owner, bot],
         )?;
     }
-    Ok(true)
+    Ok(Admission::Admitted)
 }
 
 #[derive(Clone)]

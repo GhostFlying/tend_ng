@@ -1,4 +1,6 @@
-use super::issue_group_provider::{GroupBot, GroupEdit, GroupPostReceipt, ReviewMembership};
+use super::issue_group_provider::{
+    GroupBot, GroupEdit, GroupMessage, GroupPostReceipt, ReviewMembership,
+};
 use super::{Reader, now};
 use crate::store::{
     Store,
@@ -8,7 +10,7 @@ use crate::store::{
 use anyhow::{Context, Result, ensure};
 use std::{
     cell::OnceCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::{Arc, Condvar, Mutex},
     thread,
@@ -18,6 +20,9 @@ use std::{
 mod discovery;
 mod post;
 mod report;
+mod schedule;
+
+use schedule::{Tier, TierSchedule};
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +96,9 @@ pub(super) fn load(
 }
 
 const RECONCILE: Duration = Duration::from_secs(30);
+const HOT_RECONCILE: Duration = Duration::from_secs(5);
+const COLD_RECONCILE: Duration = Duration::from_secs(180);
+const COLD_BATCH_LIMIT: usize = 2;
 static WAKE: Wake = Wake::new();
 static HISTORY_WAKE: Wake = Wake::new();
 
@@ -155,6 +163,7 @@ pub(super) fn spawn(
     app: Option<String>,
     cq_cli: Option<std::path::PathBuf>,
     origin: Option<&str>,
+    realtime_intake: bool,
 ) -> Result<()> {
     let mut store = Store::open(db)?;
     store.configure_issue_groups(reader.is_some() && origin.is_some())?;
@@ -173,13 +182,24 @@ pub(super) fn spawn(
         .name("feishu-group-history".into())
         .spawn(move || {
             let mut observed = 0;
+            let mut schedule = TierSchedule::default();
+            let mut overlap = HashMap::new();
             loop {
-                if let Err(error) =
-                    reconcile(&mut history_store, &history_reader, history_app.as_deref())
-                {
-                    eprintln!("Feishu Issue group reconciliation: {error}");
-                }
-                HISTORY_WAKE.wait(&mut observed, RECONCILE);
+                let timeout = match reconcile(
+                    &mut history_store,
+                    &history_reader,
+                    history_app.as_deref(),
+                    realtime_intake,
+                    &mut schedule,
+                    &mut overlap,
+                ) {
+                    Ok(timeout) => timeout,
+                    Err(error) => {
+                        eprintln!("Feishu Issue group reconciliation: {error}");
+                        HOT_RECONCILE
+                    }
+                };
+                HISTORY_WAKE.wait(&mut observed, timeout);
             }
         })?;
     let reaction_store = Store::open(db)?;
@@ -212,13 +232,22 @@ pub(super) fn spawn(
     thread::Builder::new()
         .name("feishu-group-navigation-probe".into())
         .spawn(move || {
+            let mut schedule = TierSchedule::default();
             loop {
-                if let Err(error) =
-                    probe_navigation(&probe_store, &probe_reader, probe_app.as_deref(), &recovery)
-                {
-                    eprintln!("Feishu Issue group navigation probe: {error}");
-                }
-                thread::sleep(RECONCILE);
+                let timeout = match probe_navigation(
+                    &probe_store,
+                    &probe_reader,
+                    probe_app.as_deref(),
+                    &recovery,
+                    &mut schedule,
+                ) {
+                    Ok(timeout) => timeout,
+                    Err(error) => {
+                        eprintln!("Feishu Issue group navigation probe: {error}");
+                        schedule.wait(Instant::now(), false)
+                    }
+                };
+                thread::sleep(timeout);
             }
         })?;
     thread::Builder::new()
@@ -268,16 +297,28 @@ fn probe_navigation(
     reader: &Reader,
     app: Option<&str>,
     recovery: &Mutex<HashMap<String, MissingNavigation>>,
-) -> Result<()> {
+    schedule: &mut TierSchedule,
+) -> Result<Duration> {
     let bot = OnceCell::new();
     let verification = OnceCell::new();
-    for g in store.active_groups()? {
-        if !g.active || !g.pinned || !g.dedicated() {
-            continue;
-        }
-        let (Some(chat), Some(id)) = (g.chat, g.nav_id) else {
-            continue;
-        };
+    let groups: Vec<_> = store
+        .active_groups()?
+        .into_iter()
+        .filter(|g| g.active && g.pinned && g.dedicated() && g.chat.is_some() && g.nav_id.is_some())
+        .collect();
+    let sweep = schedule.sweep(
+        Instant::now(),
+        groups.iter().map(|g| {
+            (
+                g.id.as_str(),
+                if g.issue_open { Tier::Warm } else { Tier::Cold },
+            )
+        }),
+    );
+    for &index in &sweep.due {
+        let g = &groups[index];
+        let chat = g.chat.as_deref().unwrap();
+        let id = g.nav_id.as_deref().unwrap();
         if verification
             .get_or_init(|| verify_identity(reader, app, &bot))
             .is_some()
@@ -289,24 +330,32 @@ fn probe_navigation(
             break;
         };
         if !store.group_profile_matches(&g.id, Some(app), &reader.owner_open_id)? {
+            schedule.retry(&g.id, Instant::now(), HOT_RECONCILE);
             continue;
         }
         // Healthy or inconclusive reads do not wake the writer. It alone
         // may repair a confirmed loss, after matching the exact observation.
-        if matches!(
-            reader
-                .bounded(Duration::from_secs(4))
-                .owns_group_navigation(&chat, &id, app),
-            Ok(false)
-        ) {
-            recovery
-                .lock()
-                .unwrap()
-                .insert(g.id, MissingNavigation { chat, id });
-            WAKE.notify();
+        match reader
+            .bounded(Duration::from_secs(4))
+            .owns_group_navigation(chat, id, app)
+        {
+            Ok(owned) => {
+                schedule.complete(&g.id, Instant::now());
+                if !owned {
+                    recovery.lock().unwrap().insert(
+                        g.id.clone(),
+                        MissingNavigation {
+                            chat: chat.to_owned(),
+                            id: id.to_owned(),
+                        },
+                    );
+                    WAKE.notify();
+                }
+            }
+            Err(_) => schedule.retry(&g.id, Instant::now(), HOT_RECONCILE),
         }
     }
-    Ok(())
+    Ok(schedule.wait(Instant::now(), sweep.has_hot))
 }
 
 fn fast_cycle(
@@ -330,6 +379,11 @@ fn fast_cycle(
     for mut g in groups {
         if g.review_url.is_some() && (!g.active || g.activated_at_ms.is_none()) {
             continue;
+        }
+        if !g.active {
+            // Creation and manual bind checks belong to this lane. Pending
+            // bindings have the same retry cadence as pending review joins.
+            timeout = timeout.min(HOT_RECONCILE);
         }
         let dedicated = g.dedicated();
         let status = if dedicated {
@@ -561,10 +615,55 @@ fn feishu_group_title(
     Ok(status.title(60))
 }
 
-fn reconcile(store: &mut Store, reader: &Reader, app: Option<&str>) -> Result<()> {
+fn history_tier(
+    active: bool,
+    open: bool,
+    dormant_review: bool,
+    realtime: bool,
+    recover: bool,
+) -> Tier {
+    if !active || recover {
+        Tier::Hot
+    } else if !open {
+        Tier::Cold
+    } else if dormant_review && realtime {
+        Tier::Warm
+    } else {
+        Tier::Hot
+    }
+}
+
+fn reconcile(
+    store: &mut Store,
+    reader: &Reader,
+    app: Option<&str>,
+    realtime_intake: bool,
+    schedule: &mut TierSchedule,
+    overlap: &mut HashMap<String, ReconciledMessages>,
+) -> Result<Duration> {
     let bot = OnceCell::new();
     let verification = OnceCell::new();
-    for g in store.active_groups()? {
+    let groups = store.active_groups()?;
+    let recover = store.groups_with_missing_progress()?;
+    let sweep = schedule.sweep(
+        Instant::now(),
+        groups.iter().map(|g| {
+            (
+                g.id.as_str(),
+                history_tier(
+                    g.active,
+                    g.issue_open,
+                    g.review_url.is_some() && g.activated_at_ms.is_none(),
+                    realtime_intake,
+                    g.dedicated() && recover.contains(&g.id),
+                ),
+            )
+        }),
+    );
+    let live_bindings: HashSet<_> = groups.iter().map(|g| g.id.as_str()).collect();
+    overlap.retain(|id, _| live_bindings.contains(id.as_str()));
+    for &index in &sweep.due {
+        let g = &groups[index];
         let Some(chat) = g
             .chat
             .as_deref()
@@ -578,21 +677,24 @@ fn reconcile(store: &mut Store, reader: &Reader, app: Option<&str>) -> Result<()
         }
         let profile_app = app.or_else(|| bot.get_or_init(|| reader.group_bot()).app_id.as_deref());
         if !store.group_profile_matches(&g.id, profile_app, &reader.owner_open_id)? {
+            schedule.retry(&g.id, Instant::now(), HOT_RECONCILE);
             continue;
         }
-        let count = if g.review_url.is_some() {
+        if g.review_url.is_some() {
             let Some(app) = app else {
                 store.group_error(&g.id, Some("dedicated_bot_profile_required"))?;
+                schedule.retry(&g.id, Instant::now(), HOT_RECONCILE);
                 continue;
             };
             let pending = store.invitation_pending(chat, app)?;
-            match reader.review_group_check(chat, app, pending) {
+            match reader.review_group_check_verified(chat, app, pending) {
                 Ok(ReviewMembership::PendingApproval) => {
                     store.review_invitation(chat, app, true)?;
                     store.group_error(
                         &g.id,
                         Some("awaiting group owner or administrator approval"),
                     )?;
+                    schedule.retry(&g.id, Instant::now(), HOT_RECONCILE);
                     continue;
                 }
                 Ok(ReviewMembership::Joined(count)) => {
@@ -612,9 +714,9 @@ fn reconcile(store: &mut Store, reader: &Reader, app: Option<&str>) -> Result<()
                         wake();
                     }
                     store.group_members_observed(&g.id, sample, count == Some(1))?;
-                    count
                 }
                 Err(err) => {
+                    schedule.retry(&g.id, Instant::now(), HOT_RECONCILE);
                     store.group_error(&g.id, Some(&err.to_string()))?;
                     continue;
                 }
@@ -624,11 +726,30 @@ fn reconcile(store: &mut Store, reader: &Reader, app: Option<&str>) -> Result<()
             if let Some(count) = reader.group_user_count(chat) {
                 store.group_members_observed(&g.id, sample, count == 1)?;
             }
-            None
-        };
-        let _ = count;
-        let received = sync_history(store, reader, &g, chat, &bot).is_ok();
-        store.group_history_result(&g.id, received)?;
+        }
+        match sync_history(
+            store,
+            reader,
+            g,
+            chat,
+            &bot,
+            overlap.entry(g.id.clone()).or_default(),
+            now(),
+        ) {
+            Ok(true) => {
+                schedule.complete(&g.id, Instant::now());
+                store.group_history_result(&g.id, true)?;
+            }
+            Ok(false) => {
+                // No window completed. Keep the previous read result and
+                // retry before the normal tier interval.
+                schedule.retry(&g.id, Instant::now(), HOT_RECONCILE);
+            }
+            Err(_) => {
+                schedule.retry(&g.id, Instant::now(), HOT_RECONCILE);
+                store.group_history_result(&g.id, false)?;
+            }
+        }
         let pending = if g.dedicated() {
             store.missing_group_progress(&g.id)?
         } else {
@@ -670,7 +791,7 @@ fn reconcile(store: &mut Store, reader: &Reader, app: Option<&str>) -> Result<()
             }
         }
     }
-    Ok(())
+    Ok(schedule.wait(Instant::now(), sweep.has_hot))
 }
 
 fn sync_navigation(
@@ -1212,16 +1333,177 @@ fn send_part(
     Ok(())
 }
 
+const RECONCILED_MESSAGE_LIMIT: usize = 512;
+
+#[derive(Default)]
+struct ReconciledMessages {
+    ids: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+#[cfg(test)]
+mod polling_tests {
+    use super::*;
+
+    #[test]
+    fn history_tiers_preserve_pending_recovery_and_poll_only_activation() {
+        assert_eq!(history_tier(false, false, true, true, false), Tier::Hot);
+        assert_eq!(history_tier(true, false, false, true, true), Tier::Hot);
+        assert_eq!(history_tier(true, true, false, true, false), Tier::Hot);
+        assert_eq!(history_tier(true, true, true, false, false), Tier::Hot);
+        assert_eq!(history_tier(true, true, true, true, false), Tier::Warm);
+        assert_eq!(history_tier(true, false, true, true, false), Tier::Cold);
+        assert_eq!(history_tier(true, false, false, false, false), Tier::Cold);
+    }
+
+    #[test]
+    fn history_cursor_at_current_second_does_not_count_as_a_read() -> Result<()> {
+        let mut store = Store::test_fixture(Path::new(":memory:"))?;
+        let reader = Reader {
+            deadline: None,
+            owner_open_id: "ou_owner".into(),
+            cli: "/unused-feishu-provider".into(),
+            profile: None,
+            gate: Default::default(),
+        };
+        let binding = Binding {
+            id: "binding".into(),
+            issue: "issue".into(),
+            chat: Some("oc_test".into()),
+            active: true,
+            issue_open: false,
+            title: String::new(),
+            number: 1,
+            since: 90,
+            cursor: 100,
+            external_since_ms: None,
+            activated_at_ms: None,
+            nav_id: None,
+            nav_text: None,
+            pinned: false,
+            review_url: None,
+            creation_key: None,
+            synced_title: None,
+            rename_attempt_title: None,
+        };
+        assert!(!sync_history(
+            &mut store,
+            &reader,
+            &binding,
+            "oc_test",
+            &OnceCell::new(),
+            &mut ReconciledMessages::default(),
+            binding.cursor,
+        )?);
+        Ok(())
+    }
+
+    fn history_message(id: &str, name: &str) -> GroupMessage {
+        GroupMessage {
+            id: id.into(),
+            author_id: "ou_user".into(),
+            author_name: name.into(),
+            created_ms: 0,
+            created_at: 0,
+            text: String::new(),
+            parent: None,
+            thread: None,
+            sender_kind: "user".into(),
+            root: None,
+            human: true,
+            mentions_tend: false,
+        }
+    }
+
+    #[test]
+    fn overlap_skips_only_named_history_own_receipts_and_history_ingests() -> Result<()> {
+        let window = [
+            ("om_named", "User"),
+            ("om_sender_id", "ou_user"),
+            ("om_generic", "飞书"),
+            ("om_empty", ""),
+        ]
+        .into_iter()
+        .map(|(id, name)| (id.into(), history_message(id, name)))
+        .collect();
+        let mut reconciled = ReconciledMessages::default();
+        reconciled.record("om_previous".into());
+        for id in ["om_named", "om_previous"] {
+            assert!(
+                reconciled.skip_search_detail(id, &window, || panic!("known before DB lookup"))?
+            );
+        }
+        assert!(reconciled.skip_search_detail("om_own", &window, || Ok(true))?);
+        // A callback-only message has neither a history observation nor an
+        // outbound receipt. It is treated like any other thread-only reply.
+        for id in [
+            "om_thread",
+            "om_callback",
+            "om_sender_id",
+            "om_generic",
+            "om_empty",
+        ] {
+            assert!(!reconciled.skip_search_detail(id, &window, || Ok(false))?);
+        }
+        reconciled.record("om_callback".into());
+        assert!(reconciled.skip_search_detail("om_callback", &window, || Ok(false))?);
+        Ok(())
+    }
+
+    #[test]
+    fn overlap_cache_bounds_distinct_ids_per_binding() {
+        let mut reconciled = ReconciledMessages::default();
+        for n in 0..=RECONCILED_MESSAGE_LIMIT {
+            let id = n.to_string();
+            reconciled.record(id.clone());
+            reconciled.record(id);
+        }
+        assert_eq!(reconciled.ids.len(), RECONCILED_MESSAGE_LIMIT);
+        assert_eq!(reconciled.order.len(), RECONCILED_MESSAGE_LIMIT);
+        assert!(!reconciled.ids.contains("0"));
+        assert!(reconciled.ids.contains("1"));
+    }
+}
+
+impl ReconciledMessages {
+    fn record(&mut self, id: String) {
+        if self.ids.insert(id.clone()) {
+            self.order.push_back(id);
+            if self.order.len() > RECONCILED_MESSAGE_LIMIT {
+                self.ids.remove(&self.order.pop_front().unwrap());
+            }
+        }
+    }
+
+    fn skip_search_detail(
+        &self,
+        id: &str,
+        window: &HashMap<String, GroupMessage>,
+        own_message: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        if self.ids.contains(id)
+            || window.get(id).is_some_and(|m| {
+                !m.author_name.is_empty() && m.author_name != m.author_id && m.author_name != "飞书"
+            })
+        {
+            Ok(true)
+        } else {
+            own_message()
+        }
+    }
+}
+
 fn sync_history(
     store: &mut Store,
     reader: &Reader,
     g: &Binding,
     chat: &str,
     bot: &OnceCell<GroupBot>,
-) -> Result<()> {
+    reconciled: &mut ReconciledMessages,
+    end: i64,
+) -> Result<bool> {
     // Only commit a window once ordinary posts and thread search have both
     // completed. Search may surface the earlier side of an interleaved reply.
-    let end = now();
     let mut cursor = g.cursor;
     // Catch up in bounded slices so another active group can make progress.
     for _ in 0..4 {
@@ -1235,10 +1517,12 @@ fn sync_history(
         let mut window = HashMap::new();
         loop {
             if !store.group_live(&g.id)? {
-                return Ok(());
+                return Ok(false);
             }
             let (messages, next) =
-                reader.group_messages(chat, start, until, page.as_deref(), bot)?;
+                reader.group_messages_verified(chat, start, until, page.as_deref(), bot, |id| {
+                    reconciled.skip_search_detail(id, &window, || store.own_group_message(chat, id))
+                })?;
             // Search mget may enrich a history entry with its sender name.
             window.extend(
                 messages
@@ -1253,7 +1537,7 @@ fn sync_history(
         }
         if g.review_url.is_some() && g.activated_at_ms.is_some() {
             let ids = store.due_review_originals(g, chat)?;
-            let originals = reader.review_originals(chat, &ids, bot)?;
+            let originals = reader.review_originals_verified(chat, &ids, bot)?;
             for id in &ids {
                 if !originals.iter().any(|message| message.id == *id) && !window.contains_key(id) {
                     store.unavailable_review_original(chat, id)?;
@@ -1272,7 +1556,7 @@ fn sync_history(
                 .then_with(|| a.id.cmp(&b.id))
         });
         for message in window {
-            store.ingest_group_history(
+            let conclusive = store.ingest_group_history(
                 g,
                 chat,
                 Incoming {
@@ -1299,11 +1583,16 @@ fn sync_history(
                         .map(|(app, bot)| (app, reader.owner_open_id.as_str(), bot))
                 },
             )?;
+            // Live callbacks never populate this cache. The first history
+            // pass can still recover a thread parent or late owner quote.
+            if conclusive {
+                reconciled.record(message.id);
+            }
         }
         store.group_checkpoint(&g.id, until)?;
         cursor = until;
     }
-    Ok(())
+    Ok(cursor > g.cursor)
 }
 
 fn sync_reactions(

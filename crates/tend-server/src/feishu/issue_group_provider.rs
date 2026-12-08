@@ -289,13 +289,13 @@ impl Reader {
         Ok(user_count(&data))
     }
 
-    pub(super) fn review_group_check(
+    // Called only by the history sweep after its profile identity check.
+    pub(super) fn review_group_check_verified(
         &self,
         chat: &str,
         app: &str,
         pending: bool,
     ) -> Result<ReviewMembership> {
-        self.group_identity()?;
         let details = self.group_details(chat)?;
         ensure!(
             matches!(details["chat_mode"].as_str(), Some("group" | "topic")),
@@ -425,19 +425,20 @@ impl Reader {
         Ok(raw.clone())
     }
 
-    pub(super) fn group_messages(
+    // Called only by the history sweep after its profile identity check.
+    pub(super) fn group_messages_verified(
         &self,
         chat: &str,
         start_seconds: i64,
         end_seconds: i64,
         page: Option<&str>,
         bot: &OnceCell<GroupBot>,
+        mut skip_search_detail: impl FnMut(&str) -> Result<bool>,
     ) -> Result<(Vec<GroupMessage>, Option<String>)> {
         ensure!(
             provider_id(chat, "oc_") && start_seconds <= end_seconds,
             "invalid Feishu group window"
         );
-        self.group_identity()?;
         // Chat history omits replies made inside threads. Search the same group and
         // window without a keyword to find activity on old roots as well as new ones.
         let (stage, token) = match page {
@@ -496,10 +497,11 @@ impl Reader {
                         meta["chat_id"].is_null() || meta["chat_id"] == chat,
                         "Feishu search returned a different group"
                     );
-                    ids.insert(
-                        id_field(meta, "message_id", "om_")
-                            .context("missing Feishu search result ID")?,
-                    );
+                    let id = id_field(meta, "message_id", "om_")
+                        .context("missing Feishu search result ID")?;
+                    if !skip_search_detail(id)? {
+                        ids.insert(id);
+                    }
                 }
                 let mut rows = Vec::new();
                 if !ids.is_empty() {
@@ -529,7 +531,8 @@ impl Reader {
         Ok((self.decode_group_messages(chat, native, bot)?, next))
     }
 
-    pub(super) fn review_originals(
+    // Called only by the history sweep after its profile identity check.
+    pub(super) fn review_originals_verified(
         &self,
         chat: &str,
         ids: &[String],
@@ -538,7 +541,6 @@ impl Reader {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        self.group_identity()?;
         let requested = ids.iter().map(String::as_str).collect::<Vec<_>>();
         let data = self
             .access()

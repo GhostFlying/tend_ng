@@ -421,6 +421,9 @@ impl Store {
             stop_subtree(&tx, issue, None)?;
         }
         super::board::commit(tx)?;
+        if !prior && request.state == "open" && matches!(result, ResultState::Found(())) {
+            crate::feishu::wake_issue_group_history();
+        }
         Ok(result)
     }
 

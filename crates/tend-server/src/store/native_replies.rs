@@ -580,7 +580,7 @@ mod tests {
         // Evidence can arrive after the original stop, but must not create a
         // second final answer or reopen an Issue that was already settled.
         db.execute("UPDATE issues SET state = 'closed' WHERE id = 'child'", [])?;
-        let mut verified = Vec::new();
+        let mut verified = run::ReceiptEffects::default();
         assert!(run::apply_receipt(
             db,
             "runner",
@@ -599,7 +599,8 @@ mod tests {
             &serde_json::from_str(&old)?,
             &mut verified
         )?);
-        assert_eq!(verified, ["run"]);
+        assert_eq!(verified.newly_stopped, ["run"]);
+        assert!(!verified.reopened_issue);
         let saved: (String, String) = db.query_row(
             "SELECT i.state, r.observation FROM issues i JOIN tasks t ON t.issue_id = i.id
              JOIN task_runs r ON r.task_id = t.id WHERE r.id = 'run'",
