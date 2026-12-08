@@ -26,6 +26,7 @@ const names: Record<string, string> = {
   timer: "登记定时等待",
   timer_state: "定时等待更新",
   pull_link: "关联 PR / MR",
+  external: "外部状态更新",
   mr_baseline: "MR 初始状态",
   report: "提交报告",
   artifact: "登记交付文件",
@@ -138,14 +139,20 @@ const states: Record<string, string> = {
   required: "必送",
   optional: "订阅",
 };
-function label(value: unknown) {
+export function issueActivityStateLabel(value: unknown) {
   return typeof value === "string" ? (states[value] ?? value) : "";
 }
 
 export function issueActivityHeading(f: Record<string, unknown>) {
   const type = String(f.type);
+  const label = issueActivityStateLabel;
   let heading = names[type] ?? "Issue 更新";
   if (type === "task" && f.previous_task) heading = "重试 Task";
+  if (type === "external") {
+    const object =
+      f.event === "ci" ? "CI" : f.event === "cq" ? "CQ" : "PR / MR";
+    heading = `${object} · ${f.error ? "观察失败" : f.state === "failure" ? "失败" : f.state === "success" ? "已通过" : label(f.state) || "状态更新"}`;
+  }
   if (type === "schedule_operation")
     heading = f.state === "rejected" ? "定时操作被拒绝" : "定时操作已生效";
   if (type === "state_request")
@@ -186,6 +193,8 @@ export function IssueActivityRow({
   embedded,
   aliases,
   substantive = false,
+  milestone = false,
+  anomaly = false,
 }: {
   delivery: IssueDeliveryEntry;
   issue: string;
@@ -193,6 +202,8 @@ export function IssueActivityRow({
   embedded?: boolean;
   aliases?: string[];
   substantive?: boolean;
+  milestone?: boolean;
+  anomaly?: boolean;
 }) {
   const event = delivery.event!;
   const f = event.fact;
@@ -225,6 +236,9 @@ export function IssueActivityRow({
       id={`message-${id}`}
       className="activity-row"
       data-activity={type}
+      data-substantive={substantive ? "" : undefined}
+      data-milestone={milestone ? "" : undefined}
+      data-anomaly={anomaly ? "" : undefined}
     >
       {aliases
         ?.filter((alias) => alias !== id)
@@ -250,7 +264,7 @@ export function IssueActivityRow({
           </span>
           {context && <span className="activity-context">{context}</span>}
           <span className="activity-meta">
-            {ownership} #{source.number} ·{" "}
+            {source.id !== issue && `子 Issue #${source.number} · `}
             {at ? (
               <time dateTime={at.toISOString()} title={at.toLocaleString()}>
                 {at.toLocaleString(undefined, {

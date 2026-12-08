@@ -502,7 +502,72 @@ fn export_redacted_issue_timeline_preview() -> Result<()> {
         "UPDATE tasks SET status='failed' WHERE id='blocked-task'",
         [],
     )?;
+    seed_event_hierarchy_preview(db, clock)?;
     db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])?;
+    Ok(())
+}
+
+// Append after the HTTP fixtures so their short numbers do not move.
+fn seed_event_hierarchy_preview(db: &Connection, clock: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO issues(id,source_seq,title,objective)
+         VALUES('hierarchy',1,'核对 Krypton 纹理释放顺序','结合代码定位纹理释放问题。')",
+        [],
+    )?;
+    for (id, kind, author, text, offset) in [
+        (
+            "hierarchy-question",
+            "user",
+            "user",
+            "不是，我的点其实是，你能结合 krypton 代码，看出到底是哪里的问题么",
+            0,
+        ),
+        (
+            "hierarchy-reply",
+            "agent",
+            "Willow",
+            "结合 krypton 里的纹理生命周期看，问题出在上下文销毁顺序。",
+            113,
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at)
+             VALUES(?1,'hierarchy',?2,?3,?4,?5)",
+            params![id, kind, author, text, clock + offset],
+        )?;
+    }
+    for (id, offset, fact) in [
+        (
+            "hierarchy-enqueued",
+            1_000,
+            json!({"type":"message_enqueued","task":"hierarchy-task","input":"hierarchy-input"}),
+        ),
+        (
+            "hierarchy-running",
+            2_000,
+            json!({"type":"task_phase","task":"hierarchy-task","previous":"waiting","state":"running"}),
+        ),
+        (
+            "hierarchy-received",
+            2_150,
+            json!({"type":"received","agent":"Willow","input":"hierarchy-input"}),
+        ),
+        (
+            "hierarchy-delivered",
+            3_000,
+            json!({"type":"group_delivery","chat":"example-group","message":"example-message"}),
+        ),
+        (
+            "hierarchy-pull",
+            114_000,
+            json!({"type":"pull_link","url":"https://github.com/example/krypton/pull/81"}),
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO activity_intake VALUES ('activity',?1,'hierarchy','fixture',?2,0,?3)",
+            params![id, clock * 1000 + offset, serde_json::to_string(&fact)?],
+        )?;
+    }
     Ok(())
 }
 

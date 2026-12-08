@@ -86,22 +86,49 @@
   flex-basis: 100%;
 }
 
-.activity-row {
+.activity-row,
+.issue-delivery-row:is([data-trace], [data-milestone]) {
   min-width: 0;
-  padding: 0.4rem 0.75rem;
-  margin: 0.15rem 0;
-  border-inline-start: 2px solid var(--border);
-  font-size: 0.86rem;
+  padding: 2px 0 2px 12px;
+  margin: 0;
+  border-inline-start: 2px solid var(--border-soft);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 21px;
   overflow-wrap: anywhere;
 }
+
+.activity-row:is([data-milestone], [data-substantive]),
+.issue-delivery-row[data-milestone] {
+  border-inline-start-color: var(--border);
+}
+
 .activity-row summary {
   cursor: pointer;
   color: var(--muted);
 }
-.activity-heading {
-  color: var(--label);
-  font-weight: 550;
+
+.activity-heading,
+.issue-delivery-row[data-trace] strong {
+  color: var(--muted);
+  font-weight: 400;
 }
+
+.activity-row[data-milestone] .activity-heading,
+.issue-delivery-row[data-milestone] .issue-delivery-heading > strong {
+  color: var(--label);
+  font-weight: 500;
+}
+
+:is(.activity-row, .issue-delivery-row)[data-anomaly] {
+  border-inline-start-color: var(--activity-alert-edge);
+}
+
+.activity-row[data-anomaly] .activity-heading,
+.issue-delivery-row[data-anomaly] .issue-delivery-heading > strong {
+  color: var(--activity-alert-text);
+}
+
 .activity-context,
 .activity-meta {
   margin-inline-start: 0.55rem;
@@ -134,19 +161,19 @@
   margin: 0;
   white-space: pre-wrap;
 }
-.activity-row[data-activity="run_stop"]:has(.activity-context) {
-  border-color: #a35b35;
-}
 @media (max-width: 600px) {
   .activity-meta {
     display: block;
-    margin: 0.15rem 0 0 1rem;
+    margin: 0 0 0 1rem;
   }
 }
 
-.issue-discussion .messages > .activity-row + .activity-row {
-  margin-block-start: -0.65rem;
+@media (forced-colors: active) {
+  :is(.activity-row, .issue-delivery-row)[data-anomaly] {
+    border-inline-start-color: Highlight;
+  }
 }
+
 .run-interval {
   color: var(--muted);
   font-size: 0.8rem;

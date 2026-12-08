@@ -1,0 +1,724 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Issue 动态视觉层级与流转折叠设计稿</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif);
+    font-size: 14px;
+    line-height: 1.5;
+    background: var(--background, #ffffff);
+    color: var(--foreground, #171717);
+  }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border, #e5e7eb);
+  }
+  .toolbar-title {
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .toolbar-sub {
+    font-size: 12px;
+    color: var(--muted-foreground, #6b7280);
+  }
+  .controls {
+    display: inline-flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .ctrl-btn {
+    appearance: none;
+    border: 1px solid var(--border, #d1d5db);
+    background: var(--secondary, #f3f4f6);
+    color: var(--secondary-foreground, #1f2937);
+    border-radius: 7px;
+    padding: 4px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .ctrl-btn[aria-pressed="true"] {
+    background: var(--primary, #111827);
+    color: var(--primary-foreground, #ffffff);
+    border-color: var(--primary, #111827);
+  }
+  .ctrl-btn:hover {
+    background: var(--accent, #e5e7eb);
+    color: var(--accent-foreground, #111827);
+  }
+
+  .grid-compare {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  .panel {
+    border: 1px solid var(--border, #e5e7eb);
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--card, #fafafa);
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    border-bottom: 1px solid var(--border, #e5e7eb);
+    background: var(--muted, #f3f4f6);
+    color: var(--foreground, #171717);
+  }
+  .badge-bad {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(220, 38, 38, 0.12);
+    color: #b91c1c;
+  }
+  .badge-good {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(22, 163, 74, 0.14);
+    color: #15803d;
+  }
+
+  /* Scoped Tend NG Web tokens (never touching :root) */
+  .tend-mockup {
+    --t-bg: #ffffff;
+    --t-sidebar: #f9fafb;
+    --t-bubble: #f0f2f5;
+    --t-label: rgb(15, 17, 21);
+    --t-muted: rgba(15, 17, 21, 0.58);
+    --t-muted-soft: rgba(15, 17, 21, 0.44);
+    --t-border: rgba(15, 17, 21, 0.1);
+    --t-border-soft: rgba(15, 17, 21, 0.07);
+    --t-active: rgba(18, 20, 23, 0.045);
+    --t-alert-text: #9c2e19;
+    --t-alert-bg: #fff0e9;
+    --t-alert-edge: #edb6a3;
+    --t-ok: #1b7f3b;
+    background: var(--t-bg);
+    color: var(--t-label);
+    padding: 16px 16px 18px;
+    display: grid;
+    gap: 12px;
+  }
+  .tend-mockup[data-theme="dark"] {
+    --t-bg: rgb(21, 21, 23);
+    --t-sidebar: rgb(27, 27, 28);
+    --t-bubble: rgb(44, 44, 47);
+    --t-label: rgb(236, 237, 240);
+    --t-muted: rgba(236, 237, 240, 0.6);
+    --t-muted-soft: rgba(236, 237, 240, 0.45);
+    --t-border: rgba(255, 255, 255, 0.11);
+    --t-border-soft: rgba(255, 255, 255, 0.08);
+    --t-active: rgba(236, 237, 240, 0.08);
+    --t-alert-text: #ffb39c;
+    --t-alert-bg: #452721;
+    --t-alert-edge: #814533;
+    --t-ok: #57c97a;
+  }
+
+  /* User message bubble (Tier 1: Dialogue) */
+  .user-msg {
+    display: grid;
+    justify-items: end;
+    gap: 4px;
+  }
+  .user-author {
+    font-size: 12px;
+    color: var(--t-muted);
+    margin-right: 6px;
+  }
+  .user-bubble {
+    background: var(--t-bubble);
+    color: var(--t-label);
+    padding: 9px 14px;
+    border-radius: 16px;
+    font-size: 14px;
+    max-width: 92%;
+  }
+  .user-actions {
+    font-size: 12px;
+    color: var(--t-muted);
+    display: grid;
+    justify-items: end;
+    gap: 2px;
+  }
+  .user-receipt {
+    font-size: 12px;
+    color: var(--t-muted);
+  }
+
+  /* Agent reply (Tier 1: Dialogue) */
+  .agent-msg {
+    display: grid;
+    gap: 4px;
+    padding-top: 2px;
+  }
+  .agent-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 13px;
+  }
+  .agent-head strong {
+    font-weight: 600;
+    color: var(--t-label);
+  }
+  .agent-head time {
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--t-muted-soft);
+    font-variant-numeric: tabular-nums;
+  }
+  .agent-body {
+    font-size: 14px;
+    color: var(--t-label);
+    line-height: 1.55;
+  }
+
+  /* BEFORE: Current heavy boxed card on origin/main */
+  .old-activity-group > details {
+    border: 1px solid var(--t-border);
+    border-radius: 12px;
+    background: var(--t-sidebar);
+  }
+  .old-activity-group > details > summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    align-items: baseline;
+    padding: 10px 12px;
+    cursor: pointer;
+    list-style: none;
+  }
+  .old-activity-group > details > summary::-webkit-details-marker { display: none; }
+  .old-title {
+    color: var(--t-label);
+    font-weight: 650;
+    font-size: 14px;
+  }
+  .old-time {
+    margin-left: auto;
+    color: var(--t-muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .old-pill {
+    padding: 1px 7px;
+    border: 1px solid var(--t-border);
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 550;
+    color: var(--t-muted);
+    background: var(--t-bg);
+  }
+  .old-list {
+    display: grid;
+    gap: 5px;
+    list-style: none;
+    margin: 0 10px 10px 16px;
+    padding: 1px 0 1px 10px;
+    border-left: 1px solid var(--t-border);
+  }
+  .old-item {
+    padding: 4px 10px;
+    border-left: 2px solid var(--t-border);
+    font-size: 12.5px;
+    color: var(--t-muted);
+  }
+  .old-item strong {
+    color: var(--t-label);
+    font-weight: 600;
+  }
+
+  /* AFTER: Quiet, borderless-card, de-emphasized trace & milestone rows */
+  .new-trace-group {
+    min-width: 0;
+  }
+  .new-trace-group > details {
+    border-left: 2px solid var(--t-border-soft);
+    padding-left: 12px;
+  }
+  .new-trace-group > details[data-anomaly] {
+    border-left-color: var(--t-alert-edge);
+  }
+  .new-trace-group > details > summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    padding: 2px 6px 2px 0;
+    cursor: pointer;
+    list-style: none;
+    color: var(--t-muted);
+    font-size: 12.5px;
+    line-height: 20px;
+    border-radius: 5px;
+  }
+  .new-trace-group > details > summary::-webkit-details-marker { display: none; }
+  .new-trace-group > details > summary:hover {
+    color: var(--t-label);
+  }
+  .chevron {
+    display: inline-block;
+    font-size: 10px;
+    color: var(--t-muted-soft);
+    transition: transform 0.12s ease;
+    width: 10px;
+  }
+  details[open] > summary > .chevron {
+    transform: rotate(90deg);
+  }
+  .trace-count {
+    color: var(--t-muted);
+    font-weight: 400;
+    white-space: nowrap;
+  }
+  .trace-preview-steps {
+    color: var(--t-muted-soft);
+    min-width: 0;
+    flex: 1 1 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .trace-time {
+    margin-left: auto;
+    color: var(--t-muted-soft);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .trace-alert {
+    color: var(--t-alert-text);
+    background: var(--t-alert-bg);
+    border: 1px solid var(--t-alert-edge);
+    border-radius: 999px;
+    padding: 0 6px;
+    font-size: 11.5px;
+    font-weight: 500;
+  }
+  .new-trace-list {
+    list-style: none;
+    margin: 3px 0 2px 0;
+    padding: 0 0 0 12px;
+    display: grid;
+    gap: 2px;
+  }
+  .new-trace-item {
+    font-size: 12.5px;
+    line-height: 20px;
+    color: var(--t-muted);
+  }
+  .new-trace-item details > summary {
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .new-trace-item details > summary::-webkit-details-marker { display: none; }
+  .new-trace-item details > summary:hover {
+    color: var(--t-label);
+  }
+  .new-trace-label {
+    color: var(--t-muted);
+    font-weight: 400;
+  }
+  .new-trace-item[data-anomaly] .new-trace-label {
+    color: var(--t-alert-text);
+    font-weight: 500;
+  }
+  .new-trace-meta {
+    color: var(--t-muted-soft);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .new-trace-evidence {
+    margin: 3px 0 5px 14px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: var(--t-sidebar);
+    font-size: 11.5px;
+    color: var(--t-muted);
+  }
+
+  /* Tier 3: Standalone Milestone Row (lightweight, single left bar, clear semantic noun) */
+  .milestone-row {
+    border-left: 2px solid var(--t-border);
+    padding: 2px 0 2px 12px;
+    font-size: 13px;
+    line-height: 21px;
+    color: var(--t-muted);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .milestone-row .ms-icon {
+    color: var(--t-ok);
+    font-weight: 600;
+  }
+  .milestone-row .ms-main {
+    color: var(--t-label);
+    font-weight: 500;
+  }
+  .milestone-row .ms-sub {
+    color: var(--t-muted);
+  }
+  .milestone-row time {
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--t-muted-soft);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Tier 2: RunRow (existing reference level) */
+  .run-row-mock {
+    border-left: 2px solid var(--t-border-soft);
+    padding: 2px 0 2px 12px;
+    font-size: 13px;
+    line-height: 21px;
+    color: var(--t-muted);
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .run-row-mock time {
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--t-muted-soft);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Spec matrix section */
+  .spec-box {
+    border: 1px solid var(--border, #e5e7eb);
+    border-radius: 10px;
+    padding: 12px 14px;
+    background: var(--card, #fafafa);
+  }
+  .spec-box h3 {
+    margin: 0 0 8px;
+    font-size: 13.5px;
+  }
+  table.matrix {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  table.matrix th, table.matrix td {
+    text-align: left;
+    vertical-align: top;
+    padding: 7px 8px;
+    border-top: 1px solid var(--border, #e5e7eb);
+  }
+  table.matrix th {
+    color: var(--muted-foreground, #6b7280);
+    font-weight: 600;
+    width: 132px;
+  }
+  code.tag {
+    display: inline-block;
+    padding: 1px 5px;
+    margin: 1px 2px;
+    border-radius: 4px;
+    background: var(--muted, #efefef);
+    font-family: var(--font-mono, monospace);
+    font-size: 11.5px;
+  }
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <div>
+      <div class="toolbar-title">Issue #355 动态视觉层级与事件分组设计稿</div>
+      <div class="toolbar-sub">可点击折叠行体验「收起 / 展开」，右上角可切换浅色 / 深色与全展开对照</div>
+    </div>
+    <div class="controls">
+      <button type="button" class="ctrl-btn" id="btn-toggle-open" aria-pressed="false">展开新方案折叠项</button>
+      <button type="button" class="ctrl-btn" id="btn-theme" aria-pressed="false">深色预览</button>
+    </div>
+  </div>
+
+  <div class="grid-compare">
+    <!-- BEFORE -->
+    <div class="panel">
+      <div class="panel-head">
+        <span>现状（#355 实际问题）</span>
+        <span class="badge-bad">标题误导 · 卡片抢焦 · 双竖线</span>
+      </div>
+      <div class="tend-mockup" data-mockup>
+        <div class="user-msg">
+          <span class="user-author">你</span>
+          <div class="user-bubble">不是，我的点其实是，你能结合 krypton 代码，看出到底是哪里的问题么</div>
+          <div class="user-actions">
+            <span>回复</span>
+            <span class="user-receipt">▸ #355 · Willow · Agent 已收到</span>
+          </div>
+        </div>
+
+        <div class="old-activity-group">
+          <details open>
+            <summary>
+              <span class="chevron">▸</span>
+              <span class="old-title">飞书群投递已确认</span>
+              <span class="old-time">12:11:13</span>
+              <span class="old-pill">前有 3 条事件</span>
+            </summary>
+            <ol class="old-list">
+              <li class="old-item">▸ <strong>消息已投递到 Task 队列</strong> 本 Issue #355 · 12/8 12:11:11</li>
+              <li class="old-item">▸ <strong>Task · 等待中 → 执行中</strong> 本 Issue #355 · 12/8 12:11:12</li>
+              <li class="old-item">▸ <strong>Agent 已收到</strong> Willow 本 Issue #355 · 12/8 12:11:12</li>
+              <li class="old-item">▸ <strong>飞书群投递已确认</strong> 本 Issue #355 · 12/8 12:11:13</li>
+            </ol>
+          </details>
+        </div>
+
+        <div class="agent-msg">
+          <div class="agent-head">
+            <strong>Willow</strong>
+            <time>12:13:04</time>
+          </div>
+          <div class="agent-body">结合 krypton 里的纹理生命周期看，问题出在上下文销毁顺序…</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- AFTER: #355 clean state -->
+    <div class="panel">
+      <div class="panel-head">
+        <span>新方案（#355 同场景 + 业务节点分层）</span>
+        <span class="badge-good">无框降权 · 中性摘要 · 关键节点独立</span>
+      </div>
+      <div class="tend-mockup" data-mockup>
+        <div class="user-msg">
+          <span class="user-author">你</span>
+          <div class="user-bubble">不是，我的点其实是，你能结合 krypton 代码，看出到底是哪里的问题么</div>
+          <div class="user-actions">
+            <span>回复</span>
+            <span class="user-receipt">▸ #355 · Willow · Agent 已收到</span>
+          </div>
+        </div>
+
+        <!-- Folded plumbing trace row: quiet, no card box, neutral count + inline muted preview -->
+        <div class="new-trace-group">
+          <details data-new-fold>
+            <summary>
+              <span class="chevron">▸</span>
+              <span class="trace-count">4 条流转记录</span>
+              <span class="trace-preview-steps">· 消息入队、Task 执行中、Willow 已收到、飞书群已同步</span>
+              <time class="trace-time">12:11:13</time>
+            </summary>
+            <ol class="new-trace-list">
+              <li class="new-trace-item">
+                <details>
+                  <summary>
+                    <span class="chevron">▸</span>
+                    <span class="new-trace-label">消息已投递到 Task 队列</span>
+                    <span class="new-trace-meta">12:11:11</span>
+                  </summary>
+                  <div class="new-trace-evidence">输入 in_9f21… · Task task_355a</div>
+                </details>
+              </li>
+              <li class="new-trace-item">
+                <details>
+                  <summary>
+                    <span class="chevron">▸</span>
+                    <span class="new-trace-label">Task · 等待中 → 执行中</span>
+                    <span class="new-trace-meta">12:11:12</span>
+                  </summary>
+                  <div class="new-trace-evidence">Task task_355a · waiting → running</div>
+                </details>
+              </li>
+              <li class="new-trace-item">
+                <details>
+                  <summary>
+                    <span class="chevron">▸</span>
+                    <span class="new-trace-label">Agent 已收到 · Willow</span>
+                    <span class="new-trace-meta">12:11:12</span>
+                  </summary>
+                  <div class="new-trace-evidence">接收 Run run_8c12… · 已在上方消息气泡回执同步体现</div>
+                </details>
+              </li>
+              <li class="new-trace-item">
+                <details>
+                  <summary>
+                    <span class="chevron">▸</span>
+                    <span class="new-trace-label">飞书群投递已确认</span>
+                    <span class="new-trace-meta">12:11:13</span>
+                  </summary>
+                  <div class="new-trace-evidence">会话 oc_7a2f… · 原投递凭证可查</div>
+                </details>
+              </li>
+            </ol>
+          </details>
+        </div>
+
+        <div class="run-row-mock">
+          <span>▸ Willow · 执行 1m52s</span>
+          <time>12:13:04</time>
+        </div>
+
+        <div class="agent-msg">
+          <div class="agent-head">
+            <strong>Willow</strong>
+            <time>12:13:04</time>
+          </div>
+          <div class="agent-body">结合 krypton 里的纹理生命周期看，问题出在上下文销毁顺序…</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Mixed scene: Milestone never swallowed by plumbing + Anomaly still stands out -->
+  <div class="panel" style="margin-bottom: 14px;">
+    <div class="panel-head">
+      <span>新方案：关键业务节点不被吞并 &amp; 异常态按需高亮预览</span>
+      <span class="toolbar-sub">业务决策单行保留；仅当流转含失败/未送达时才抬升告警色</span>
+    </div>
+    <div class="tend-mockup" data-mockup>
+      <div class="milestone-row">
+        <span class="ms-icon">✓</span>
+        <span class="ms-main">你批准了 v2</span>
+        <span class="ms-sub">· Krypton 纹理释放顺序修复方案</span>
+        <time>12:20:05</time>
+      </div>
+
+      <div class="milestone-row">
+        <span class="ms-main">Issue 改名为「Krypton 上下文销毁时纹理释放崩溃修复」</span>
+        <time>12:20:09</time>
+      </div>
+
+      <div class="new-trace-group">
+        <details data-new-fold>
+          <summary>
+            <span class="chevron">▸</span>
+            <span class="trace-count">3 条流转记录</span>
+            <span class="trace-preview-steps">· 派发 Task、Willow 已收到、飞书群已同步</span>
+            <time class="trace-time">12:20:11</time>
+          </summary>
+          <ol class="new-trace-list">
+            <li class="new-trace-item">▸ <span class="new-trace-label">派发 Task · Willow</span> <span class="new-trace-meta">12:20:10</span></li>
+            <li class="new-trace-item">▸ <span class="new-trace-label">Agent 已收到 · Willow</span> <span class="new-trace-meta">12:20:10</span></li>
+            <li class="new-trace-item">▸ <span class="new-trace-label">飞书群投递已确认</span> <span class="new-trace-meta">12:20:11</span></li>
+          </ol>
+        </details>
+      </div>
+
+      <div class="milestone-row">
+        <span class="ms-main">关联 PR #81</span>
+        <span class="ms-sub">· CI 已通过</span>
+        <time>12:28:40</time>
+      </div>
+
+      <div class="new-trace-group">
+        <details data-anomaly data-new-fold>
+          <summary>
+            <span class="chevron">▸</span>
+            <span class="trace-count">2 条流转记录</span>
+            <span class="trace-alert">含 1 项异常 · 投递未确认或未送达</span>
+            <time class="trace-time">12:29:02</time>
+          </summary>
+          <ol class="new-trace-list">
+            <li class="new-trace-item">▸ <span class="new-trace-label">外部条件命中 · 子 Issue #356</span> <span class="new-trace-meta">12:29:01</span></li>
+            <li class="new-trace-item" data-anomaly>▸ <span class="new-trace-label">送入当前回合 · 送达未确认</span> <span class="new-trace-meta">12:29:02</span></li>
+          </ol>
+        </details>
+      </div>
+    </div>
+  </div>
+
+  <!-- Classification & styling contract -->
+  <div class="spec-box">
+    <h3>四层视觉与分组契约明细</h3>
+    <table class="matrix">
+      <tbody>
+        <tr>
+          <th>1. 对话与交付<br><span class="toolbar-sub">主视觉层（不变）</span></th>
+          <td>用户/群成员留言、Agent 显式留言与原生终答、带正文的报告/独立审阅结论、待处理 Attention/方案。保持正文气泡与报告卡最高对比度。</td>
+        </tr>
+        <tr>
+          <th>2. 执行回合 Run<br><span class="toolbar-sub">次要执行层（不变）</span></th>
+          <td><code class="tag">RunRow</code> 单细左竖线 + <code class="tag">13px</code> 次要灰字，运行中置底显示实时进展。</td>
+        </tr>
+        <tr>
+          <th>3. 关键业务事件<br><span class="toolbar-sub">单行保留，不折叠</span></th>
+          <td>
+            <code class="tag">你批准了 vN</code>
+            <code class="tag">Issue 改名</code>
+            <code class="tag">撤回了问题</code>
+            <code class="tag">Issue 结案 / 取消 / 重开 / 停放 / 开工</code>
+            <code class="tag">负责人请求结案</code>
+            <code class="tag">关联 PR / MR</code>
+            <code class="tag">外部 PR / MR / CI / CQ 关键状态变化</code>
+            <code class="tag">群绑定 / 解绑状态</code>
+            <code class="tag">定时规则生效 / 拒绝</code>
+            —— 独立单行轻量展示（细左竖线 + <code class="tag">13px</code> 适度字重），绝不会被相邻的飞书群同步或入队回执吞进折叠组。
+          </td>
+        </tr>
+        <tr>
+          <th>4. 底层流转记录<br><span class="toolbar-sub">无框折叠 + 中性摘要</span></th>
+          <td>
+            <code class="tag">消息入队</code>
+            <code class="tag">创建 / 派发 Task</code>
+            <code class="tag">Task 状态切换</code>
+            <code class="tag">Agent 已收到 / Steer 送达</code>
+            <code class="tag">飞书群投递确认</code>
+            <code class="tag">Runner 交接 / 重复接手</code>
+            <code class="tag">登记 / 撤回等待与定时器</code>
+            <code class="tag">交付原件可用 / 报告镜像</code>
+            <code class="tag">进入 Router 队列</code>：<br>
+            • 相邻 ≥ 2 条折叠为无外框单行：<code class="tag">N 条流转记录 · 简短去重步骤预览</code>（不再拿最后一条冒充总标题）；<br>
+            • 单条或展开后统一用 <code class="tag">12.5–13px</code> <code class="tag">var(--muted)</code> 常规字重、单层左竖线（消除双竖线）；当前 Issue 自身记录省略冗余的 <code class="tag">本 Issue #355</code>，仅跨子项时保留 <code class="tag">子 Issue #xxx</code>；<br>
+            • 仅当存在失败、冲突、阻塞或投递未确认时，才显示告警胶囊与告警左线。
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+<script>
+  const themeBtn = document.getElementById("btn-theme");
+  const openBtn = document.getElementById("btn-toggle-open");
+  const mockups = document.querySelectorAll("[data-mockup]");
+  const folds = document.querySelectorAll("[data-new-fold]");
+
+  if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+    mockups.forEach((m) => m.setAttribute("data-theme", "dark"));
+    themeBtn.setAttribute("aria-pressed", "true");
+  }
+
+  themeBtn.addEventListener("click", () => {
+    const nextDark = themeBtn.getAttribute("aria-pressed") !== "true";
+    themeBtn.setAttribute("aria-pressed", String(nextDark));
+    mockups.forEach((m) => m.setAttribute("data-theme", nextDark ? "dark" : "light"));
+  });
+
+  openBtn.addEventListener("click", () => {
+    const nextOpen = openBtn.getAttribute("aria-pressed") !== "true";
+    openBtn.setAttribute("aria-pressed", String(nextOpen));
+    openBtn.textContent = nextOpen ? "收起新方案折叠项" : "展开新方案折叠项";
+    folds.forEach((d) => { d.open = nextOpen; });
+  });
+</script>
+</body>
+</html>

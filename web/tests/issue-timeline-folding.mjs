@@ -13,14 +13,16 @@ await mkdir(out, { recursive: true });
 const browser = await chromium.launch();
 const errors = [];
 const desktopView = { width: 1360, height: 960 };
+const mobileView = { width: 390, height: 844 };
 
-async function open(colorScheme, viewport, issue = 1, message) {
+async function open(colorScheme, viewport, issue = 1, message, forcedColors) {
   const page = await browser.newPage({
     viewport,
     deviceScaleFactor: 2,
     locale: "zh-CN",
     timezoneId: "Asia/Shanghai",
     colorScheme,
+    forcedColors,
   });
   collectPageErrors(page, errors);
   await page.goto(
@@ -83,9 +85,20 @@ async function folded(page) {
   assert.equal(await page.title(), "Tend");
   assert.equal(await page.locator("vite-error-overlay").count(), 0);
   const headline = group.locator(":scope > summary");
-  assert.match(await headline.innerText(), /Rowan 已接手/);
-  assert.match(await headline.innerText(), /前有 67 条事件/);
-  assert.match(await headline.innerText(), /含 1 项异常 · CI 失败/);
+  assert.match(await headline.innerText(), /66 条流转记录/);
+  assert.match(
+    await headline.innerText(),
+    /Runner 交接、登记等待 · CI、Rowan 已接手/,
+  );
+  assert.equal(await group.getAttribute("data-anomaly"), null);
+  const ci = feed(page).locator(
+    ":scope > .issue-delivery-row[data-milestone][data-anomaly]",
+  );
+  assert.match(await ci.innerText(), /GitHub CI · failure/);
+  assert.match(
+    await feed(page).locator(":scope > #message-root-event-68").innerText(),
+    /Rowan 已接手/,
+  );
   assert.equal(await group.getAttribute("open"), null);
   await feed(page)
     .locator(":scope > .run-row")
@@ -99,6 +112,70 @@ async function folded(page) {
   return headline;
 }
 
+async function hierarchy(page) {
+  const timeline = feed(page);
+  await timeline
+    .locator("#message-hierarchy-question")
+    .getByText(/你能结合 krypton 代码/)
+    .waitFor();
+  await timeline
+    .locator("#message-hierarchy-reply")
+    .getByText(/问题出在上下文销毁顺序/)
+    .waitFor();
+  const milestone = timeline.locator(
+    ':scope > .activity-row[data-activity="pull_link"][data-milestone]',
+  );
+  await milestone.getByText("PR #81", { exact: true }).waitFor();
+  const group = chain(page);
+  const summary = group.locator(":scope > summary");
+  assert.equal(
+    await summary.locator(".activity-group-title").innerText(),
+    "4 条流转记录",
+  );
+  assert.equal(
+    await summary.locator(".activity-group-preview").innerText(),
+    "· 消息入队、Task 执行中、Willow 已收到、飞书群已同步",
+  );
+  assert.doesNotMatch(
+    await summary.innerText(),
+    /飞书群投递已确认|前有 3 条事件/,
+  );
+  assert.equal(await group.getAttribute("open"), null);
+  assert.equal(await group.getAttribute("data-anomaly"), null);
+  await summary.evaluate((node) => node.scrollIntoView({ block: "center" }));
+  return { group, summary, milestone };
+}
+
+async function expandHierarchy(group, summary) {
+  await summary.focus();
+  await summary.press("Enter");
+  assert.equal(await group.getAttribute("open"), "");
+  const rows = group.locator(":scope > ol > li");
+  assert.deepEqual(
+    await rows.evaluateAll((nodes) => nodes.map((row) => row.dataset.activity)),
+    ["message_enqueued", "task_phase", "received", "group_delivery"],
+  );
+  assert.deepEqual(
+    await group.evaluate((node) => {
+      const edge = (element) =>
+        globalThis.getComputedStyle(element).borderInlineStartWidth;
+      const list = node.querySelector(":scope > ol");
+      return [edge(node), edge(list), ...[...list.children].map(edge)];
+    }),
+    ["2px", "0px", "0px", "0px", "0px", "0px"],
+  );
+  assert.doesNotMatch(
+    await rows.first().locator("summary").innerText(),
+    /本 Issue #/,
+  );
+  await rows.first().locator("summary").click();
+  assert.equal(
+    await rows.first().locator(".activity-evidence a").first().innerText(),
+    "本 Issue #8",
+  );
+  await rows.first().locator("summary").click();
+}
+
 try {
   const desktop = await open("light", desktopView);
   const headline = await folded(desktop);
@@ -108,7 +185,7 @@ try {
   const group = chain(desktop);
   assert.equal(await group.getAttribute("open"), "");
   const rows = group.locator(":scope > ol > li");
-  assert.equal(await rows.count(), 68);
+  assert.equal(await rows.count(), 66);
   assert.match(await rows.first().innerText(), /Runner 交接/);
   assert.match(await rows.last().innerText(), /Rowan 已接手/);
   await rows.first().locator("summary").click();
@@ -135,10 +212,39 @@ try {
   await capture(dark, "desktop-dark-timeline");
   await dark.close();
 
-  const mobile = await open("light", { width: 390, height: 844 });
+  const mobile = await open("light", mobileView);
   await folded(mobile);
   await capture(mobile, "mobile-timeline-folded");
   await mobile.close();
+
+  for (const [size, viewport] of [
+    ["desktop", desktopView],
+    ["mobile", mobileView],
+  ]) {
+    for (const [name, colorScheme, forcedColors] of [
+      ["light", "light", "none"],
+      ["dark", "dark", "none"],
+      ["forced-colors", "light", "active"],
+    ]) {
+      const scene = await open(
+        colorScheme,
+        viewport,
+        8,
+        undefined,
+        forcedColors,
+      );
+      const { group, summary, milestone } = await hierarchy(scene);
+      await capture(scene, `issue-355-${size}-${name}`);
+      if (size === "desktop" && name === "light") {
+        await expandHierarchy(group, summary);
+        await milestone.evaluate((node) =>
+          node.scrollIntoView({ block: "center" }),
+        );
+        await capture(scene, "issue-355-desktop-light-expanded");
+      }
+      await scene.close();
+    }
+  }
 
   const gap = await open("light", desktopView, 5);
   const gapFeed = feed(gap);
@@ -244,17 +350,9 @@ try {
 
   const blocked = await open("light", desktopView, 7);
   await blocked.emulateMedia({ forcedColors: "active" });
-  const blockedChain = chain(blocked);
-  const blockedHeadline = blockedChain.locator(":scope > summary");
-  await blockedHeadline
-    .getByText("批准后未继续执行", { exact: true })
-    .waitFor();
-  assert.match(await blockedHeadline.innerText(), /你批准了 v1/);
-  await blockedHeadline.click();
-  await blockedChain
-    .locator(".approval-event")
-    .getByText("批准后未继续执行", { exact: true })
-    .waitFor();
+  const approval = feed(blocked).locator(":scope > .approval-event");
+  await approval.getByText("批准后未继续执行", { exact: true }).waitFor();
+  assert.match(await approval.innerText(), /你批准了 v1/);
   await blocked.close();
   assert.deepEqual(errors, []);
 } finally {

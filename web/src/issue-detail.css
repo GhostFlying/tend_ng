@@ -811,9 +811,17 @@ p.issue-objective {
 
 .approval-event {
   align-self: stretch;
-  padding: 8px 0;
-  border-block: 1px solid var(--border);
+  padding: 2px 0 2px 12px;
+  border-inline-start: 2px solid var(--border);
+  color: var(--muted);
   font-size: 13px;
+  line-height: 21px;
+  overflow-wrap: anywhere;
+}
+
+.approval-event > strong {
+  color: var(--label);
+  font-weight: 500;
 }
 
 .approval-event time {
@@ -824,10 +832,6 @@ p.issue-objective {
 .approval-icon {
   display: grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  background: light-dark(#edf6f1, #20332c);
   color: light-dark(#125b50, #afe4d1);
 }
 

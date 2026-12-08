@@ -18,7 +18,7 @@ import {
   messageAnchorId,
   TimelineAliases,
 } from "./IssueTimelineRows";
-import { TimelinePrompt } from "./IssueDelivery";
+import { IssueDeliveryRow, TimelinePrompt } from "./IssueDelivery";
 import { beginSession } from "./webSession";
 
 const at = 1_796_320_800;
@@ -110,109 +110,201 @@ function summaries(html: string) {
 }
 
 describe("Issue timeline units", () => {
-  it("folds assignment, claim, handover, another claim, rename and approval together", () => {
+  const activity = (
+    index: number,
+    type: string,
+    fact = {},
+    kind = "activity",
+  ) => row(index, { delivery: entry(index, type, fact, kind) });
+
+  it("folds the four #355 plumbing records with a neutral count and chronological preview", () => {
     const messages = [
-      row(1, { delivery: entry(1, "assignment") }),
-      authored(2, "takeover"),
-      row(3, { delivery: entry(3, "handoff") }),
-      authored(4, "takeover"),
-      row(5, {
-        title_change: {
-          operation_id: "rename",
-          old_title: "旧标题",
-          new_title: "新标题",
-          changed_at: at + 5,
-          actor: { kind: "user" },
-        },
+      authored(0, "user", "你能结合 krypton 代码定位问题么"),
+      activity(1, "message_enqueued"),
+      activity(2, "task_phase", {
+        task: "task",
+        previous: "waiting",
+        state: "running",
       }),
-      row(6, {
-        approval: {
-          decision: { id: "answer", version: 3, decided_at: at + 6 },
-          issue_id: issue.id,
-          report_title: "交付方案",
-          before_message_id: null,
-        },
-      }),
+      activity(3, "received", { agent: "Willow" }),
+      activity(4, "group_delivery"),
+      authored(5, "agent", "定位到纹理释放顺序"),
     ];
     const html = render(messages);
-    expect(summaries(html)).toHaveLength(1);
-    expect(summaries(html)[0]).toContain("你批准了 v3");
-    expect(summaries(html)[0]).toContain("前有 5 条事件");
-    expect(summaries(html)[0]).toContain("<time");
-    expect(html).not.toContain("<details open");
+    const [summary] = summaries(html);
+    expect(summary).toContain('class="activity-group-title">4 条流转记录');
+    expect(summary).toContain(
+      "· 消息入队、Task 执行中、Willow 已收到、飞书群已同步",
+    );
+    expect(summary).not.toMatch(/飞书群投递已确认|前有 3 条事件/);
+    expect(summary).toContain(new Date((at + 4) * 1000).toISOString());
+    expect(html).not.toMatch(/<details (?:open|data-anomaly)/);
     expect(
       [...html.matchAll(/href="\/original\/(row-\d+)"/g)].map((m) => m[1]),
     ).toEqual(messages.map(({ id }) => id));
   });
 
-  it("exposes a folded CI failure even when the latest event is a healthy claim", () => {
+  it("deduplicates first-seen labels, caps the preview, and falls back to the last recorded time", () => {
     const messages = [
-      row(1, {
-        delivery: entry(
-          1,
-          "external",
-          {
-            fact: {
-              event: "ci",
-              state: "failure",
-              url: "https://github.com/example/repo/pull/52",
-            },
-          },
-          "external_fact",
-        ),
-      }),
-      row(2, {
-        delivery: entry(2, "watch", { state: "failure", event: "ci" }),
-      }),
-      authored(3, "takeover"),
+      activity(1, "message_enqueued"),
+      activity(2, "transition", { task: "task", state: "waiting" }),
+      activity(3, "message_enqueued"),
+      activity(4, "received"),
+      authored(5, "takeover"),
+      activity(6, "steer_received"),
+      row(7, { created_at: null }),
     ];
-    const [latest] = summaries(render(messages));
-    expect(latest).toContain("Rowan 已接手");
-    expect(latest).toContain("含 1 项异常 · CI 失败");
-    expect(summaries(render(messages.slice(0, 2)))).toHaveLength(1);
-    const passed = row(4, {
-      delivery: entry(
-        4,
-        "external",
-        {
-          fact: {
-            event: "ci",
-            state: "success",
-            url: "https://github.com/example/repo/pull/52",
+    const [summary] = summaries(render(messages));
+    expect(summary).toContain("7 条流转记录");
+    expect(summary).toContain(
+      "· 消息入队、Task 等待中、Agent 已收到、Rowan 已接手等",
+    );
+    expect(summary).toContain(new Date((at + 6) * 1000).toISOString());
+  });
+
+  const approval = row(3, {
+    approval: {
+      decision: {
+        id: "answer",
+        version: 3,
+        decided_at: at + 3,
+        continuation_blocked: true,
+      },
+      issue_id: issue.id,
+      report_title: "交付方案",
+      before_message_id: null,
+    },
+  });
+  const withdrawal = authored(3, "agent");
+  it.each([
+    ["approval", approval],
+    [
+      "title change",
+      row(3, {
+        title_change: {
+          operation_id: "rename",
+          old_title: "旧标题",
+          new_title: "新标题",
+          changed_at: at + 3,
+          actor: { kind: "user" },
+        },
+      }),
+    ],
+    [
+      "attention withdrawal",
+      {
+        ...withdrawal,
+        issue: {
+          ...withdrawal.issue,
+          attention_withdrawal: {
+            attention_id: "ask",
+            operation_id: "withdraw",
+            agent_id: "Rowan",
+            recorded_at: at + 3,
           },
         },
-        "external_fact",
-      ),
-    });
-    expect(summaries(render([...messages, passed]))[0]).toContain(
-      "PR #52 CI 已通过",
+      },
+    ],
+    [
+      "Issue transition",
+      activity(3, "transition", { previous: "open", state: "closed" }),
+    ],
+    ["external delivery", activity(3, "external", {}, "external_fact")],
+    ...[
+      "created",
+      "state_request",
+      "close_request",
+      "admission",
+      "pull_link",
+      "external",
+      "group_state",
+      "schedule_operation",
+    ].map((type) => [type, activity(3, type)] as const),
+  ] as const)("keeps %s standalone between trace folds", (_name, milestone) => {
+    const messages = [
+      activity(1, "assignment"),
+      authored(2, "takeover"),
+      milestone,
+      activity(4, "handoff"),
+      activity(5, "group_delivery"),
+      activity(6, "watch", { state: "failure", event: "ci" }),
+    ];
+    expect(messages.map(issueDisplayUnit)).toEqual([
+      "trace",
+      "trace",
+      "milestone",
+      "trace",
+      "trace",
+      "trace",
+    ]);
+    const html = render(messages, { anchor: milestone.id });
+    const [before, after] = summaries(html);
+    expect(summaries(html)).toHaveLength(2);
+    expect(before).toContain("2 条流转记录");
+    expect(after).toContain("3 条流转记录");
+    expect(after).not.toContain("项异常");
+    expect(html).toMatch(
+      /<\/ol><\/details><\/li><li id="message-row-3".*?<\/li><li.*?class="activity-group"/,
+    );
+    expect(html).not.toContain("<details open");
+    if (milestone === approval)
+      expect(html).toMatch(/id="message-row-3".*批准后未继续执行<\/li>/);
+  });
+
+  it.each([0, 2])(
+    "reports an anomaly at index %d, including the last trace",
+    (position) => {
+      const messages = [
+        activity(1, "assignment"),
+        activity(2, "handoff"),
+        activity(3, "group_delivery"),
+      ];
+      messages[position] = activity(position + 1, "steer_result", {
+        state: "unknown",
+      });
+      const html = render(messages);
+      expect(html).toContain('<details data-anomaly="">');
+      expect(summaries(html)[0]).toContain(
+        "含 1 项异常 · 送入当前回合 · 送达未确认",
+      );
+    },
+  );
+
+  it("counts repeated anomalies without repeating the reason", () => {
+    const first = activity(1, "steer_result", { state: "unknown" });
+    const last = activity(3, "steer_result", { state: "unknown" });
+    const other = activity(2, "watch", {}, "no_candidate");
+    expect(summaries(render([first, last]))[0]).toContain(
+      "含 2 项异常 · 送入当前回合 · 送达未确认",
+    );
+    expect(summaries(render([first, other, last]))[0]).toContain(
+      "含 3 项异常</span>",
     );
   });
 
-  it("renders a latest blocked approval in text in the summary and the expanded original", () => {
-    const messages = [
-      row(1, { delivery: entry(1, "waitfor", { state: "failure" }) }),
-      row(2, { delivery: entry(2, "subscribe", { state: "failed" }) }),
-      row(3, {
-        approval: {
-          decision: {
-            id: "blocked",
-            version: 2,
-            decided_at: at + 3,
-            continuation_blocked: true,
-          },
-          issue_id: issue.id,
-          report_title: "修订方案",
-          before_message_id: null,
-        },
-      }),
-    ];
-    const html = render(messages, { anchor: messages[2].id });
-    expect(summaries(html)[0]).toContain("你批准了 v2");
-    expect(summaries(html)[0]).toContain("批准后未继续执行");
-    expect(summaries(html)[0]).not.toContain("项异常");
-    expect(html.split("</summary>")[1]).toContain("批准后未继续执行");
-  });
+  it.each([
+    ["issue", "no_candidate", null],
+    ["parent", "no_candidate", "来源 Issue"],
+    ["issue", "external_fact", "本 Issue"],
+    ["issue", "codebase_review_comment", "本 Issue"],
+  ] as const)(
+    "shows the needed delivery provenance for %s and %s",
+    (opened, kind, provenance) => {
+      const html = renderToStaticMarkup(
+        <IssueDeliveryRow
+          delivery={entry(1, kind, {}, kind)}
+          issue={opened}
+          id="delivery"
+        />,
+      );
+      const heading = html.match(
+        /class="issue-delivery-heading">(.*?)<\/div>/,
+      )?.[1];
+      expect(heading).toBeDefined();
+      if (provenance) expect(heading).toContain(provenance);
+      else expect(heading).not.toMatch(/本 Issue|来源 Issue/);
+    },
+  );
 
   it("never folds original dialogue or a Run into neighboring events", () => {
     const messages = [
@@ -226,13 +318,13 @@ describe("Issue timeline units", () => {
       authored(8, "agent", "交付结论"),
     ];
     expect(messages.map(issueDisplayUnit)).toEqual([
-      "event",
-      "event",
+      "trace",
+      "trace",
       "dialogue",
-      "event",
-      "event",
+      "trace",
+      "trace",
       "run",
-      "event",
+      "trace",
       "dialogue",
     ]);
     const html = render(messages);
@@ -266,7 +358,7 @@ describe("Issue timeline units", () => {
         },
       },
     ]);
-    expect(rows.map(issueDisplayUnit)).toEqual(["event", "dialogue"]);
+    expect(rows.map(issueDisplayUnit)).toEqual(["trace", "dialogue"]);
     expect(rows[0].delivery?.event?.fact.original_anchor).toBe(primary.id);
   });
 
@@ -320,7 +412,7 @@ describe("Issue timeline units", () => {
     expect(html).toMatch(
       /message-row-1.*message-row-2.*读取中间动态.*<summary>.*message-row-201.*message-row-202/,
     );
-    expect(summaries(html)[0]).toContain("前有 1 条事件");
+    expect(summaries(html)[0]).toContain("2 条流转记录");
     const joined = addActivityRange(
       ranges,
       {
@@ -512,7 +604,7 @@ describe("Issue timeline units", () => {
     const settled = mergeMessages(live, [
       { ...original, delivery: { ...original.delivery!, prompt: undefined } },
     ]);
-    expect(issueDisplayUnit(settled[0])).toBe("event");
+    expect(issueDisplayUnit(settled[0])).toBe("trace");
     expect(renderCard(settled[0])).toBe("");
   });
 });

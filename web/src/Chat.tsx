@@ -11,6 +11,7 @@ import { IssueActivityRow } from "./IssueActivityRow";
 import {
   IssueTimelineRows,
   approvalBlockedText,
+  eventAnomaly,
   issueDisplayUnit,
   markTimelineMirrors,
   messageAnchorId,
@@ -623,6 +624,7 @@ const MessageRow = memo(function MessageRow({
   return (
     <li
       className={user ? "message message-user" : "message"}
+      data-withdrawal={detail?.attention_withdrawal ? "" : undefined}
       id={`message-${message.id}`}
       {...timeRow}
     >
@@ -1972,6 +1974,7 @@ export function Chat({
       );
     }
     const openedIssue = canonicalIssue ?? issue;
+    const unit = issueDisplayUnit(message);
     if (
       message.issue?.kind !== "run" &&
       message.delivery?.run_clock &&
@@ -2011,7 +2014,9 @@ export function Chat({
           issue={openedIssue}
           id={message.id}
           aliases={message.delivery.aliases}
-          substantive={issueDisplayUnit(message) === "dialogue"}
+          substantive={unit === "dialogue"}
+          milestone={unit === "milestone"}
+          anomaly={unit !== "dialogue" && Boolean(eventAnomaly(message))}
         />
       );
     }
@@ -2023,6 +2028,8 @@ export function Chat({
           issue={openedIssue}
           id={message.id}
           aliases={message.delivery.aliases}
+          unit={unit}
+          anomaly={unit !== "dialogue" && Boolean(eventAnomaly(message))}
         />
       );
     }

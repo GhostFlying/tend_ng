@@ -2,7 +2,10 @@ import type { ReactNode } from "react";
 import type { ActivityGap } from "./activityRanges";
 import type { IssueDeliveryEntry, Message } from "./api";
 import { businessTimeLabel } from "./chatTime";
-import { issueActivityHeading } from "./IssueActivityRow";
+import {
+  issueActivityHeading,
+  issueActivityStateLabel,
+} from "./IssueActivityRow";
 import { issueDeliveryHeading } from "./IssueDelivery";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -10,9 +13,20 @@ const record = (value: unknown): Record<string, unknown> =>
 const text = (value: unknown) => (typeof value === "string" ? value : "");
 const hasWords = (value: unknown) => Boolean(text(value).trim());
 
+const milestones = new Set([
+  "created",
+  "state_request",
+  "close_request",
+  "admission",
+  "pull_link",
+  "external",
+  "group_state",
+  "schedule_operation",
+]);
+
 export function issueDisplayUnit(
   message: Message,
-): "dialogue" | "event" | "run" {
+): "dialogue" | "run" | "milestone" | "trace" {
   const delivery = message.delivery;
   if (delivery?.run_clock || message.issue?.kind === "run") return "run";
   if (
@@ -20,7 +34,7 @@ export function issueDisplayUnit(
     message.title_change ||
     message.issue?.attention_withdrawal
   )
-    return "event";
+    return "milestone";
   if (delivery?.prompt || message.attention?.state === "awaiting_user")
     return "dialogue";
   if (message.issue) {
@@ -28,14 +42,17 @@ export function issueDisplayUnit(
       message.issue.kind === "takeover" ||
       delivery?.message_in_scope === false
     )
-      return "event";
+      return "trace";
     return hasWords(message.text) || message.artifacts?.length
       ? "dialogue"
-      : "event";
+      : "trace";
   }
   const event = delivery?.event;
+  if (event?.kind === "external_fact") return "milestone";
   if (event?.kind === "activity") {
     const f = event.fact;
+    if (milestones.has(text(f.type)) || (f.type === "transition" && !f.task))
+      return "milestone";
     if (
       (f.type === "report" && !f.reply_mirror && hasWords(f.summary)) ||
       (f.type === "review" && !f.reply_mirror && hasWords(f.conclusion)) ||
@@ -51,7 +68,7 @@ export function issueDisplayUnit(
     (event?.kind === "artifact_available" && hasWords(event.fact.text))
   )
     return "dialogue";
-  return "event";
+  return "trace";
 }
 
 // Keep the report evidence and its anchor, but avoid displaying another full
@@ -135,12 +152,8 @@ function externalSummary(entry: IssueDeliveryEntry) {
 }
 
 function eventSummary(message: Message) {
-  if (message.approval) return `你批准了 v${message.approval.decision.version}`;
-  if (message.title_change)
-    return `Issue 改名为「${message.title_change.new_title}」`;
   if (message.issue?.kind === "takeover")
     return `${message.issue.author} 已接手`;
-  if (message.issue?.attention_withdrawal) return "撤回了问题";
   if (message.issue?.kind === "dispatch") return "派发 Task";
   const { delivery } = message;
   const event = delivery?.event;
@@ -148,6 +161,35 @@ function eventSummary(message: Message) {
   if (delivery && event?.kind === "external_fact")
     return externalSummary(delivery);
   return issueDeliveryHeading(event?.kind) ?? "Issue 更新";
+}
+
+function traceLabel(message: Message) {
+  const event = message.delivery?.event;
+  if (event?.kind === "activity") {
+    const f = event.fact;
+    if (f.type === "task_phase" || (f.type === "transition" && f.task)) {
+      const state = issueActivityStateLabel(f.state);
+      return state ? `Task ${state}` : issueActivityHeading(f);
+    }
+    switch (f.type) {
+      case "message_enqueued":
+        return "消息入队";
+      case "received":
+        return `${text(f.agent) || "Agent"} 已收到`;
+      case "group_delivery":
+        return "飞书群已同步";
+      case "steer_received":
+        return "已送达当前回合";
+      case "handoff":
+        return "Runner 交接";
+    }
+  }
+  return eventSummary(message);
+}
+
+function tracePreview(events: Message[]) {
+  const labels = [...new Set(events.map(traceLabel))];
+  return labels.slice(0, 4).join("、") + (labels.length > 4 ? "等" : "");
 }
 
 const abnormal = new Set([
@@ -176,7 +218,7 @@ export function approvalBlockedText(message: Message) {
     : undefined;
 }
 
-function eventAnomaly(message: Message) {
+export function eventAnomaly(message: Message) {
   const approvalBlock = approvalBlockedText(message);
   if (approvalBlock) return approvalBlock;
   const { delivery } = message;
@@ -290,22 +332,22 @@ export function IssueTimelineRows({
       );
     }
     let end = start + 1;
-    if (issueDisplayUnit(message) === "event") {
+    if (issueDisplayUnit(message) === "trace") {
       while (
         end < messages.length &&
         !gaps.has(messages[end].id) &&
-        issueDisplayUnit(messages[end]) === "event"
+        issueDisplayUnit(messages[end]) === "trace"
       )
         end++;
     }
     if (end - start === 1) units.push(rows[start]);
     else {
       const events = messages.slice(start, end);
-      const latest = events[events.length - 1];
-      const at = eventTime(latest);
-      const anomalies = events.slice(0, -1).map(eventAnomaly).filter(Boolean);
-      const latestAnomaly = eventAnomaly(latest);
-      const headline = eventSummary(latest);
+      const at = events.map(eventTime).findLast((time) => time != null);
+      const anomalies = events
+        .map(eventAnomaly)
+        .filter((anomaly): anomaly is string => Boolean(anomaly));
+      const uniqueAnomalies = [...new Set(anomalies)];
       const containsAnchor =
         anchor !== "" &&
         events.some(
@@ -314,32 +356,31 @@ export function IssueTimelineRows({
         );
       units.push(
         <li key={`activity-group-${message.id}`} className="activity-group">
-          <details open={containsAnchor || undefined}>
+          <details
+            open={containsAnchor || undefined}
+            data-anomaly={anomalies.length ? "" : undefined}
+          >
             <summary>
-              <span
-                className="activity-group-title"
-                data-anomaly={latestAnomaly ? "" : undefined}
-              >
-                {headline}
+              <span className="activity-group-title">
+                {events.length} 条流转记录
               </span>
+              <span className="activity-group-preview">
+                · {tracePreview(events)}
+              </span>
+              {anomalies.length > 0 && (
+                <span className="activity-group-warning">
+                  含 {anomalies.length} 项异常
+                  {uniqueAnomalies.length === 1
+                    ? ` · ${uniqueAnomalies[0]}`
+                    : ""}
+                </span>
+              )}
               {at != null ? (
                 <time dateTime={new Date(at * 1000).toISOString()}>
                   {businessTimeLabel(at)}
                 </time>
               ) : (
                 <span className="activity-group-time">时间未记录</span>
-              )}
-              <span className="activity-group-count">
-                前有 {events.length - 1} 条事件
-              </span>
-              {latestAnomaly && !headline.includes(latestAnomaly) && (
-                <span className="activity-group-warning">{latestAnomaly}</span>
-              )}
-              {!!anomalies.length && (
-                <span className="activity-group-warning">
-                  含 {anomalies.length} 项异常
-                  {anomalies.length === 1 ? ` · ${anomalies[0]}` : ""}
-                </span>
               )}
             </summary>
             <ol>{rows.slice(start, end)}</ol>
