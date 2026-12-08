@@ -13,7 +13,17 @@ pub(super) fn migrate_dialogue(tx: &rusqlite::Transaction<'_>) -> Result<()> {
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("activity/intake.sql"))?;
     db.execute_batch(include_str!("activity/track.sql"))?;
-    let sources = include_str!("activity/sources.sql");
+    install_sources(db, include_str!("activity/sources.sql"))?;
+    let enqueue = include_str!("activity/enqueued.sql").replace("$row", "s.seq=NEW.seq");
+    db.execute_batch(&format!("CREATE TEMP TRIGGER activity_message_enqueued AFTER INSERT ON main.issue_delivery_inputs BEGIN INSERT INTO activity_intake {enqueue} END;"))?;
+    Ok(())
+}
+
+pub(super) fn initialize_preparation(db: &Connection) -> Result<()> {
+    install_sources(db, include_str!("activity/preparation.sql"))
+}
+
+fn install_sources(db: &Connection, sources: &str) -> Result<()> {
     for source in sources.split("-- source ").skip(1) {
         let (header, query) = source.trim().split_once('\n').unwrap();
         let mut fields = header.split_whitespace();
@@ -45,8 +55,6 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
             ))?;
         }
     }
-    let enqueue = include_str!("activity/enqueued.sql").replace("$row", "s.seq=NEW.seq");
-    db.execute_batch(&format!("CREATE TEMP TRIGGER activity_message_enqueued AFTER INSERT ON main.issue_delivery_inputs BEGIN INSERT INTO activity_intake {enqueue} END;"))?;
     Ok(())
 }
 

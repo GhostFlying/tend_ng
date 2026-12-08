@@ -170,6 +170,7 @@ impl Store {
     fn install_connection_tracking(db: &Connection) -> Result<()> {
         issue_deliveries::initialize(db)?;
         activity::initialize(db)?;
+        activity::initialize_preparation(db)?;
         board::install_tracking(db)
     }
 
