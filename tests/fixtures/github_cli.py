@@ -60,6 +60,8 @@ if "sha" in args:
 number = int(args["number"])
 with (root / "github-reads").open("a") as log:
     log.write(f"{number}\n")
+review = root / f"pr-review-{number}.json"
+review_fields = json.loads(review.read_text()) if review.is_file() else {}
 
 if number in {83, 84}:
     kind, sha, check = (("dry-run", "d" * 40, "dry-run") if number == 83
@@ -110,6 +112,7 @@ if number == 82:
 
 assert number in {73, 74}, number
 print(json.dumps({"data": {"repository": {"pullRequest": {
+    **review_fields,
     "title": "补充安装和验证说明",
     "state": "OPEN",
     "isDraft": False,

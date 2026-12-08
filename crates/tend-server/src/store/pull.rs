@@ -1,14 +1,26 @@
 use super::Store;
 use anyhow::Result;
-use protocol::{
-    ExternalFact, GitHubPull, LinkPull, PullFacts, PullLink, PullLinkReceipt, PullProvider, PullRef,
-};
+#[cfg(test)]
+use protocol::{ExternalFact, PullFacts};
+use protocol::{GitHubPull, LinkPull, PullLink, PullLinkReceipt, PullProvider, PullRef};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub enum Linked {
     Saved(PullLinkReceipt),
     Conflict,
     Missing,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WatchFrontier {
+    pub watches: i64,
+    pub links: i64,
+}
+
+impl WatchFrontier {
+    pub fn with_watches(self, watches: i64) -> Self {
+        Self { watches, ..self }
+    }
 }
 
 pub(super) fn ensure_observed(db: &Connection, pull: &PullRef) -> Result<()> {
@@ -38,6 +50,7 @@ pub(super) fn bind(
         params![issue, url],
     )?;
     if inserted != 0 {
+        super::pull_review::bind(db, issue, &url)?;
         // Existing links reach a new group in its initial navigation message.
         db.execute(
             "INSERT INTO issue_group_outbox(binding,kind,source)
@@ -180,20 +193,31 @@ impl Store {
         pull: &PullRef,
         observation: Result<(PullFacts, Vec<ExternalFact>), &'static str>,
     ) -> Result<()> {
-        self.finish_pull(pull, observation, None)
+        self.finish_pull(
+            pull,
+            observation.map(|(facts, checks)| crate::pull_worker::Observation {
+                facts,
+                checks,
+                review_verified: false,
+                ci_error: None,
+            }),
+            None,
+            self.pull_watch_frontier()?,
+        )
     }
 
     pub fn finish_pull(
         &mut self,
         pull: &PullRef,
-        observation: Result<(PullFacts, Vec<ExternalFact>), &'static str>,
-        sample: Option<i64>,
+        observation: Result<crate::pull_worker::Observation, &'static str>,
+        lifecycle_sample: Option<i64>,
+        frontier: WatchFrontier,
     ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if pull.provider == PullProvider::Codebase
-            && let Some(sample) = sample
+            && let Some(sample) = lifecycle_sample
             && tx.execute(
                 "UPDATE pulls SET due_at=unixepoch() WHERE url=?1
                 AND EXISTS(SELECT 1 FROM mr_latest_state WHERE url=?1 AND changed_sample>?2)",
@@ -204,19 +228,24 @@ impl Store {
             return Ok(());
         }
         match &observation {
-            Ok((facts, _)) => {
+            Ok(observed) if observed.ci_error.is_none() || observed.review_verified => {
+                let facts = &observed.facts;
                 let refresh = facts.state == "open" || facts.ci.as_deref() == Some("pending")
                     || (pull.provider == PullProvider::Codebase && tx.query_row("SELECT EXISTS(SELECT 1 FROM mr_state_links WHERE url=?)", [pull.url()], |row| row.get::<_,bool>(0))?)
                     || tx.query_row("SELECT EXISTS(SELECT 1 FROM external_watches WHERE url = ?1 AND state = 'active')
                                             OR EXISTS(SELECT 1 FROM external_routes WHERE url = ?1)",
                         [pull.url()], |row| row.get::<_, bool>(0))?;
                 tx.execute(
-                    "UPDATE pulls SET facts = ?2, observed_at = unixepoch(), observation_error = NULL,
+                    "UPDATE pulls SET facts = ?2, observed_at = unixepoch(), observation_error = ?4,
                        due_at = CASE WHEN ?3 THEN unixepoch() + 300 END WHERE url = ?1",
-                    params![pull.url(), serde_json::to_string(&facts)?, refresh],
+                    params![pull.url(), serde_json::to_string(&facts)?, refresh, observed.ci_error],
                 )?;
             }
-            Err(reason) => {
+            unavailable => {
+                let reason = match unavailable {
+                    Err(reason) => Some(*reason),
+                    Ok(observed) => observed.ci_error,
+                };
                 tx.execute(
                     "UPDATE pulls SET observation_error = ?2, due_at = unixepoch() + 300 WHERE url = ?1",
                     params![pull.url(), reason],
@@ -224,21 +253,45 @@ impl Store {
             }
         }
         let (facts, checks) = match &observation {
-            Ok((facts, checks)) => (Ok(facts), checks.as_slice()),
+            Ok(observed) => (Ok(&observed.facts), observed.checks.as_slice()),
             Err(error) => (Err(*error), &[][..]),
         };
         if let Some(github_pull) = pull.github() {
-            let frontier = sample.unwrap_or(i64::MAX);
-            super::external::observe(&tx, &github_pull, facts, checks, frontier)?;
-            // A wait registered during this read needs its own fresh observation.
-            tx.execute(
-                "UPDATE pulls SET due_at=unixepoch() WHERE url=?1 AND EXISTS(
-                SELECT 1 FROM external_watches WHERE url=?1 AND state='active' AND rowid>?2)",
-                params![pull.url(), frontier],
+            super::external::observe(&tx, &github_pull, facts, checks, frontier.watches)?;
+        }
+        let url = pull.url();
+        if let Ok(observed) = &observation {
+            super::pull_review::observe(
+                &tx,
+                &url,
+                &observed.facts,
+                observed.review_verified,
+                frontier,
             )?;
         }
+        // A wait or link registered during this read needs its own observation.
+        tx.execute(
+            "UPDATE pulls SET due_at=unixepoch() WHERE url=?1 AND (
+              EXISTS(SELECT 1 FROM external_watches WHERE url=?1 AND state='active' AND rowid>?2)
+              OR EXISTS(SELECT 1 FROM pull_review_links WHERE url=?1 AND rowid>?3 AND NOT baseline_ready))",
+            params![url, frontier.watches, frontier.links],
+        )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn pull_watch_frontier(&self) -> Result<WatchFrontier> {
+        Ok(self.db.query_row(
+            "SELECT (SELECT coalesce(max(rowid),0) FROM external_watches),
+                    (SELECT coalesce(max(rowid),0) FROM pull_review_links)",
+            [],
+            |r| {
+                Ok(WatchFrontier {
+                    watches: r.get(0)?,
+                    links: r.get(1)?,
+                })
+            },
+        )?)
     }
 
     pub fn github_watch_scope(&self, pull: &GitHubPull) -> Result<crate::github::WatchScope> {

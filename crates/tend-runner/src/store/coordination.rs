@@ -639,7 +639,7 @@ impl Store {
             condition,
             mode: protocol::WatchMode::Wait,
         } = &action
-            && !condition.mutable_ci_wait()
+            && !condition.requires_fresh_wait()
             && (condition.head_sha.is_some()
                 || condition.event == protocol::ExternalKind::Pull && condition.state == "merged")
         {
@@ -1012,6 +1012,11 @@ impl Store {
                 if condition.event == protocol::ExternalKind::Cq =>
             {
                 Some(("cq_watches", &run.assignment.issue_id))
+            }
+            WorkAction::WatchExternal { condition, .. }
+                if condition.event == protocol::ExternalKind::Review =>
+            {
+                Some(("review_watches", &run.assignment.issue_id))
             }
             WorkAction::ManageSchedule { .. } => {
                 Some(("issue_schedules", &run.assignment.issue_id))
@@ -1991,7 +1996,7 @@ mod delivery_tests {
                 assert!(
                     store
                         .accept_operation(&run, &call, &config, |op| tools::action(
-                            &run, &call, &root, &root, op, true, true
+                            &run, &call, &root, &root, op, true, true, false
                         ))?
                         .is_some()
                 );
@@ -2055,7 +2060,7 @@ mod delivery_tests {
                 arguments: args,
             };
             store.accept_operation(&run, &call, &config, |op| {
-                tools::action(&run, &call, &root, &root, op, true, true)
+                tools::action(&run, &call, &root, &root, op, true, true, false)
             })
         };
         assert!(
@@ -2111,6 +2116,7 @@ mod delivery_tests {
             true,
             true,
             true,
+            true,
         );
         let offered: std::collections::HashSet<_> = offered
             .iter()
@@ -2142,7 +2148,7 @@ mod delivery_tests {
             arguments: json!({"title":"Extra","objective":"Extra","category":"implementation"}),
         };
         assert_eq!(
-            tools::action(&run, &call, &root, &root, "op", true, true)
+            tools::action(&run, &call, &root, &root, "op", true, true, false)
                 .unwrap_err()
                 .to_string(),
             protocol::DELEGATION_DEPTH_ERROR
@@ -2167,7 +2173,7 @@ mod delivery_tests {
                 namespace: None,
                 arguments,
             };
-            crate::tools::action(&run, &call, &root, &root, "op", true, true)
+            crate::tools::action(&run, &call, &root, &root, "op", true, true, false)
         };
         for name in [
             "tend_close_issue",
@@ -2304,6 +2310,37 @@ mod delivery_tests {
                 .unwrap();
             let (guidance, _) = context.rsplit_once('\n').unwrap();
             assert!(guidance.contains(coverage));
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn review_tool_needs_the_server_capability_even_if_called_directly() -> Result<()> {
+        let (root, _, _, run) = claimed_owner()?;
+        for tool in ["tend_waitfor", "tend_subscribe"] {
+            let call = ToolCall {
+                call_id: "call".into(),
+                thread_id: "thread".into(),
+                turn_id: "turn".into(),
+                namespace: None,
+                tool: tool.into(),
+                arguments: json!({"url":"https://code.byted.org/example/guide/merge_requests/204",
+                    "event":"review","state":"approved","head_sha":"A".repeat(40)}),
+            };
+            let invoke =
+                |enabled| tools::action(&run, &call, &root, &root, "op", false, false, enabled);
+            assert!(
+                invoke(false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not support")
+            );
+            assert!(
+                matches!(invoke(true)?, WorkAction::WatchExternal { condition, .. }
+                if condition.event == protocol::ExternalKind::Review
+                    && condition.head_sha == Some("a".repeat(40)))
+            );
         }
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -2516,7 +2553,16 @@ mod delivery_tests {
         let mut accept = |call: &ToolCall| -> Result<WorkOperation> {
             Ok(store
                 .accept_operation(&run, call, &config, |id| {
-                    tools::action(&run, call, Path::new("."), Path::new("."), id, false, true)
+                    tools::action(
+                        &run,
+                        call,
+                        Path::new("."),
+                        Path::new("."),
+                        id,
+                        false,
+                        true,
+                        false,
+                    )
                 })?
                 .expect("expected an accepted operation"))
         };
@@ -2546,7 +2592,16 @@ mod delivery_tests {
         };
         let accept = |store: &mut Store, call: &ToolCall| {
             store.accept_operation(&run, call, &config, |id| {
-                tools::action(&run, call, Path::new("."), Path::new("."), id, false, false)
+                tools::action(
+                    &run,
+                    call,
+                    Path::new("."),
+                    Path::new("."),
+                    id,
+                    false,
+                    false,
+                    false,
+                )
             })
         };
         let advertised = |enabled| {
@@ -2557,6 +2612,7 @@ mod delivery_tests {
                 false,
                 false,
                 enabled,
+                false,
                 false,
                 false,
                 false,

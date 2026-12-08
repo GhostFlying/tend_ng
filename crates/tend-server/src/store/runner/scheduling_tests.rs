@@ -51,6 +51,7 @@ fn runner(id: &str, limit: u32, available: u32) -> RunnerProfile {
         direct_issue_owners: true,
         github_attempts: true,
         cq_watches: true,
+        review_watches: false,
         timer_waits: true,
         dynamic_categories: false,
         task_model_requirements: false,

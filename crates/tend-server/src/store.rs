@@ -38,6 +38,7 @@ mod notification;
 mod owner_history;
 pub(crate) mod proposals;
 pub(crate) mod pull;
+mod pull_review;
 mod reclaim;
 mod repo_guidance;
 pub(crate) mod report_revisions;

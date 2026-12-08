@@ -52,6 +52,9 @@ pub fn register(
         condition: condition.clone(),
         mode,
     };
+    if condition.event == ExternalKind::Review {
+        return request_poll(db, &condition.url);
+    }
     let mut statement = db.prepare(&format!(
         "SELECT f.id, f.fact, f.error FROM external_latest l JOIN external_facts f ON f.id = l.fact_id
          JOIN pulls p ON p.url = l.url AND l.url = ?1
@@ -71,9 +74,9 @@ pub fn register(
     )? {
         let (fact_id, data, error) = saved?;
         let fact: ExternalFact = serde_json::from_str(&data)?;
-        // Mutable CI state and PR conflicts must be observed for this registration.
+        // Mutable state and PR conflicts must be observed for this registration.
         if mode == WatchMode::Wait
-            && (condition.mutable_ci_wait() || fact.state == "conflicting" || error.is_some())
+            && (condition.requires_fresh_wait() || fact.state == "conflicting" || error.is_some())
         {
             continue;
         }
@@ -84,11 +87,15 @@ pub fn register(
             }
         }
     }
+    request_poll(db, &condition.url)
+}
+
+fn request_poll(db: &Connection, url: &str) -> Result<()> {
     // A watch on an older head or on a completed PR can still require an observation.
     db.execute(
         "UPDATE pulls SET due_at = unixepoch() WHERE url = ?1
          AND (due_at IS NULL OR due_at > unixepoch())",
-        [&condition.url],
+        [url],
     )?;
     Ok(())
 }
@@ -106,6 +113,7 @@ pub fn clear_waits(db: &Connection, task: &str) -> Result<()> {
 fn matches(watch: &Watch, fact: &ExternalFact, error: Option<&str>, pinned_only: bool) -> bool {
     if error.is_some() {
         watch.mode == WatchMode::Wait
+            && watch.condition.event != ExternalKind::Review
             && (fact.run_attempt.is_none()
                 || watch.condition.run_attempt == fact.run_attempt
                     && watch.condition.run_id == fact.run_id
@@ -141,18 +149,29 @@ pub(super) fn queue_delivery(
     fact: &str,
     delay: i64,
 ) -> Result<()> {
-    let delivery = protocol::new_id();
+    let due = db.query_row("SELECT unixepoch()+?1", [delay], |r| r.get(0))?;
+    queue_delivery_at(db, watch, task, fact, &protocol::new_id(), due)
+}
+
+pub(super) fn queue_delivery_at(
+    db: &Connection,
+    watch: &str,
+    task: &str,
+    fact: &str,
+    delivery: &str,
+    due: i64,
+) -> Result<()> {
     if db.execute(
         "INSERT INTO external_deliveries(id, watch_id, fact_id) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
         params![delivery, watch, fact],
     )? == 0 {
         return Ok(());
     }
-    coordination::record_intake(db, &delivery)?;
+    coordination::record_intake(db, delivery)?;
     db.execute(
-        "INSERT INTO external_batches(task_id, due_at) VALUES (?1, unixepoch() + ?2)
+        "INSERT INTO external_batches(task_id, due_at) VALUES (?1, ?2)
          ON CONFLICT(task_id) DO UPDATE SET due_at=excluded.due_at WHERE excluded.due_at < due_at",
-        params![task, delay],
+        params![task, due],
     )?;
     Ok(())
 }
@@ -199,6 +218,8 @@ pub fn observe(
                     event: ExternalKind::Pull,
                     state: "unavailable".to_owned(),
                     run_attempt: None,
+                    approved_by: Vec::new(),
+                    review_passed: None,
                     cq_node: None,
                     head_sha: None,
                     check: None,
@@ -220,6 +241,8 @@ pub fn observe(
         event: ExternalKind::Pull,
         state: summary.state.clone(),
         run_attempt: None,
+        approved_by: Vec::new(),
+        review_passed: None,
         cq_node: None,
         head_sha: Some(summary.head_sha.clone()),
         check: None,
@@ -311,6 +334,26 @@ fn save_fact(
     pinned_only: bool,
     watch_frontier: i64,
 ) -> Result<()> {
+    save_observed_fact(db, stream, fact, error, pinned_only, watch_frontier).map(|_| ())
+}
+
+pub(super) fn save_review_fact(
+    db: &Connection,
+    stream: &str,
+    fact: &ExternalFact,
+    watch_frontier: i64,
+) -> Result<String> {
+    save_observed_fact(db, stream, fact, None, false, watch_frontier)
+}
+
+fn save_observed_fact(
+    db: &Connection,
+    stream: &str,
+    fact: &ExternalFact,
+    error: Option<&str>,
+    pinned_only: bool,
+    watch_frontier: i64,
+) -> Result<String> {
     let data = serde_json::to_string(fact)?;
     let previous: Option<String> = db
         .query_row(
@@ -338,9 +381,12 @@ fn save_fact(
     };
     let mut statement = db.prepare(
         "SELECT id, task_id, condition, mode FROM external_watches
-        WHERE url=?1 AND state='active' AND (mode!='wait' OR rowid<=?2) AND (?3 OR mode='wait')",
+        WHERE url=?1 AND state='active'
+          AND ((mode!='wait' AND NOT ?4) OR rowid<=?2)
+          AND (?3 OR mode='wait' OR ?4)",
     )?;
-    let rows = statement.query_map(params![fact.url, watch_frontier, changed], |row| {
+    let review = fact.event == ExternalKind::Review;
+    let rows = statement.query_map(params![fact.url, watch_frontier, changed, review], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -349,6 +395,7 @@ fn save_fact(
         ))
     })?;
     let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut wait_recheck = None;
     for (watch_id, task, condition, mode) in rows {
         let watch = Watch {
             id: watch_id,
@@ -359,15 +406,30 @@ fn save_fact(
         if matches(&watch, fact, error, pinned_only) {
             if error == Some("pr_association_unknown") {
                 queue_delivery(db, &watch.id, &watch.task, &id, 300)?;
+            } else if review
+                && watch.mode == WatchMode::Wait
+                && review_already_delivered(db, &watch.task, &id)?
+            {
+                // A later explicit wait can ask for fresh confirmation of a
+                // gate it already received. Keep the subscription stream's ID.
+                if wait_recheck.is_none() {
+                    let rechecked = protocol::new_id();
+                    db.execute(
+                        "INSERT INTO external_facts(id,url,fact) VALUES(?1,?2,?3)",
+                        params![rechecked, fact.url, data],
+                    )?;
+                    wait_recheck = Some(rechecked);
+                }
+                queue(db, &watch, wait_recheck.as_ref().unwrap())?;
             } else {
                 queue(db, &watch, &id)?;
             }
         }
     }
-    if changed && error.is_none() {
+    if changed && error.is_none() && !review {
         super::external_routing::observe(db, &id, fact, pinned_only)?;
     }
-    Ok(())
+    Ok(id)
 }
 
 fn watch_mode(mode: &str) -> WatchMode {
@@ -427,6 +489,8 @@ mod ordering_tests {
                     event: ExternalKind::Pull,
                     state: "open".into(),
                     run_attempt: None,
+                    approved_by: Vec::new(),
+                    review_passed: None,
                     cq_node: None,
                     head_sha: Some(head.repeat(40)),
                     check: None,
@@ -512,7 +576,12 @@ pub(super) fn release_task_deliveries(
              JOIN external_facts f ON f.id = d.fact_id JOIN tasks t ON t.id = w.task_id
              LEFT JOIN external_routes r ON r.id = w.route_id
              LEFT JOIN chat_messages m ON m.seq = r.message_seq
-             WHERE w.task_id = ?1 AND d.released_at IS NULL ORDER BY d.rowid",
+             WHERE w.task_id = ?1 AND d.released_at IS NULL
+             ORDER BY CASE WHEN f.fact->>'event'='review' THEN min(d.rowid) OVER (PARTITION BY f.id)
+                      ELSE d.rowid END,
+                      CASE WHEN f.fact->>'event'='review' THEN
+                           CASE w.mode WHEN 'wait' THEN 0 WHEN 'required' THEN 1 ELSE 2 END END,
+                      d.rowid",
         )?;
         statement
             .query_map([task], |row| {
@@ -532,42 +601,37 @@ pub(super) fn release_task_deliveries(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    let historical = super::backlog::old_task(db, task)?;
-    let parked = super::backlog::parked_task_scope(db, task)?;
-    let stopping = !parked && !historical && super::control::stop_on_current(db, task, "pending")?;
-    let stopped = !parked && !historical && super::control::stop_on_current(db, task, "stopped")?;
+    let recipient = BatchRecipient::load(db, task)?;
     for (id, watch_id, issue, mode, state, fact_id, raw, error, task_state, origin, chat) in
         deliveries
     {
-        let mode = watch_mode(&mode);
-        // A flush changes readiness, not the original recipient or its
-        // Stop disposition. Parked work deliberately keeps its facts local.
-        let target = if parked || (historical && force) {
-            Some(task.to_owned())
-        } else if historical {
-            // A late matching fact remains auditable. It cannot readmit its
-            // old Task or wake Router via the cancelled-Task fallback.
-            if mode == WatchMode::Wait {
-                Some(task.to_owned())
-            } else {
-                coordination::latest_task(db, &issue)?.or_else(|| Some(task.to_owned()))
-            }
-        } else if state == "withdrawn" || (!stopping && (stopped || task_state == "cancelled")) {
-            None
-        } else if stopping || force {
-            Some(task.to_owned())
-        } else if matches!(task_state.as_str(), "completed" | "failed") {
-            if mode == WatchMode::Wait {
-                None
-            } else {
-                coordination::target_due_task(db, &issue)?
-            }
-        } else {
-            Some(task.to_owned())
-        };
+        let watch_mode = watch_mode(&mode);
+        let target = recipient.resolve(
+            db,
+            &issue,
+            &task_state,
+            &state,
+            watch_mode,
+            force,
+            coordination::target_due_task,
+        )?;
         if let Some(target) = target {
             let fact: ExternalFact = serde_json::from_str(&raw)?;
-            let summary = if fact.event == ExternalKind::Cq {
+            if fact.event == ExternalKind::Review
+                && (review_already_delivered(db, &target, &fact_id)?
+                    || review_has_priority_candidate(
+                        db, &recipient, &issue, &fact_id, &id, &mode, &target, force,
+                    )?)
+            {
+                db.execute(
+                    "UPDATE external_deliveries SET released_at=unixepoch() WHERE id=?1",
+                    [&id],
+                )?;
+                continue;
+            }
+            let summary = if fact.event == ExternalKind::Review {
+                super::pull_review::summary(&fact)
+            } else if fact.event == ExternalKind::Cq {
                 format!(
                     "CQ build {}: {}{} on {}",
                     fact.run_id.as_deref().unwrap_or(""),
@@ -613,7 +677,7 @@ pub(super) fn release_task_deliveries(
                     cause: IssueInputCause::ExternalFact {
                         watch_id,
                         fact_id,
-                        mode,
+                        mode: watch_mode,
                         fact,
                         error,
                     },
@@ -645,6 +709,125 @@ pub(super) fn release_task_deliveries(
     }
     db.execute("DELETE FROM external_batches WHERE task_id = ?1", [task])?;
     Ok(())
+}
+
+struct BatchRecipient<'a> {
+    task: &'a str,
+    historical: bool,
+    parked: bool,
+    stopping: bool,
+    stopped: bool,
+}
+
+impl<'a> BatchRecipient<'a> {
+    fn load(db: &Connection, task: &'a str) -> Result<Self> {
+        let historical = super::backlog::old_task(db, task)?;
+        let parked = super::backlog::parked_task_scope(db, task)?;
+        let current = !parked && !historical;
+        Ok(Self {
+            task,
+            historical,
+            parked,
+            stopping: current && super::control::stop_on_current(db, task, "pending")?,
+            stopped: current && super::control::stop_on_current(db, task, "stopped")?,
+        })
+    }
+
+    fn resolve(
+        &self,
+        db: &Connection,
+        issue: &str,
+        task_state: &str,
+        watch_state: &str,
+        mode: WatchMode,
+        force: bool,
+        due_task: fn(&Connection, &str) -> Result<Option<String>>,
+    ) -> Result<Option<String>> {
+        // A flush changes readiness, not the original recipient or its
+        // Stop disposition. Parked work deliberately keeps its facts local.
+        if self.parked || self.historical && force || self.historical && mode == WatchMode::Wait {
+            Ok(Some(self.task.to_owned()))
+        } else if self.historical {
+            // A late matching fact cannot readmit its old Task.
+            Ok(coordination::latest_task(db, issue)?.or_else(|| Some(self.task.to_owned())))
+        } else if watch_state == "withdrawn"
+            || !self.stopping && (self.stopped || task_state == "cancelled")
+        {
+            Ok(None)
+        } else if !self.stopping && !force && matches!(task_state, "completed" | "failed") {
+            if mode == WatchMode::Wait {
+                Ok(None)
+            } else {
+                due_task(db, issue)
+            }
+        } else {
+            Ok(Some(self.task.to_owned()))
+        }
+    }
+}
+
+fn review_has_priority_candidate(
+    db: &Connection,
+    recipient: &BatchRecipient<'_>,
+    issue: &str,
+    fact: &str,
+    delivery: &str,
+    mode: &str,
+    target: &str,
+    force: bool,
+) -> Result<bool> {
+    if mode == "wait" {
+        return Ok(false);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT t.id, t.status, w.state, w.mode
+         FROM tasks t JOIN external_watches w ON w.task_id=t.id
+         JOIN external_deliveries d ON d.watch_id=w.id
+         WHERE t.issue_id=?1 AND d.fact_id=?2 AND d.id!=?3 AND d.released_at IS NULL
+           AND (w.mode='wait' OR (?4='optional' AND w.mode='required'))",
+    )?;
+    let candidates = stmt.query_map(params![issue, fact, delivery, mode], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in candidates {
+        let (task, task_state, state, mode) = row?;
+        let same_batch = task == recipient.task;
+        let candidate = if same_batch {
+            recipient
+        } else {
+            &BatchRecipient::load(db, &task)?
+        };
+        if candidate
+            .resolve(
+                db,
+                issue,
+                &task_state,
+                &state,
+                watch_mode(&mode),
+                same_batch && force,
+                coordination::existing_due_task,
+            )?
+            .as_deref()
+            == Some(target)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn review_already_delivered(db: &Connection, task: &str, fact: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM issue_inputs i
+         WHERE i.task_id=?1 AND i.payload->>'kind'='external_fact' AND i.payload->>'fact_id'=?2)",
+        params![task, fact],
+        |r| r.get(0),
+    )?)
 }
 
 /// An ordinary Stop retains the flushed input on its original Task. Once the

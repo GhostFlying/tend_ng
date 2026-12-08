@@ -143,17 +143,21 @@ Codebase MR 评审评论按每个直接关联的 Issue 分别基线、去重和�
 评论结束与否不取决于 MR 是否已合并或关闭。正文及定位是外部证据，不扩大收件 Agent 的授权。
 `tend pr watches` 可查询基线、待投数和重试原因。 [Codebase MR 评审评论必送](plans/codebase-review-comments.md)
 
+开放的 GitHub PR 和 Codebase MR 分别观察当前 head 的人工批准名单与整体门槛。默认通过但没有批准者不算批准。每个直接关联使用关联后启动的首轮可信读取建立基线，之后新增批准者或整体门槛首次满足时，按五分钟外部事实窗口必送责任 Owner。跨 head 仍保留的批准不重复通知，已观察到撤回后的重新批准会产生新事实。同一 Task 对同一审批事实只收一份，优先采用明确等待，其次必送，最后可选订阅。批准事实不扩大原授权。
+
+Owner 可用 `event=review, state=approved` 和任一平台的 PR/MR URL 登记等待或订阅，可选完整 `head_sha`。等待只接受登记后启动的观察，名单非空且整体审阅通过才命中。Router 的条件不因此扩展。 [外部评审观察](plans/external-pull-review-approvals.md)
+
 看板用状态图标和短编号链接展示已保存的关联。开放 Issue 的树中有 Task 实际暂停等待某个关联的 CI 时，在对应链接旁标出等待。Issue 详情显示采集到的 CI 汇总。符合订阅、等待或必送规则的事实按已有 Issue 关联和收件登记进入待投递队列。默认路径用于尚未指定收件人的投递。CI 条件可以限定候选提交、检查名和实际运行或 attempt。
 
 | 路由依据 | 投递路径 |
 | --- | --- |
 | 命中有效的 `waitfor` | 经当前负责原 Task 接续的 Runner 直接交给登记等待的 Agent，每一层都适用。 |
 | 命中有明确收件人的订阅 | 沿原订阅投递给登记的 Agent。Router 由 Server 本地投递，其他角色经各自的 Runner 投递。 |
-| Codebase MR 状态变化或新评审评论 | 经当前责任 Task 的 Runner 分别交给每个直接关联的 Issue，不转投顶层 Issue。 |
+| Codebase MR 状态或评审评论变化、关联 PR/MR 的批准变化 | 经当前责任 Task 的 Runner 分别交给每个直接关联的 Issue，不转投顶层 Issue。 |
 | 默认投递，已有 Issue 归属 | 经该 Issue 树所属 Runner 交给顶层 顶层 Owner，保留关联的具体 Issue。 |
 | 默认投递，Issue 归属未定 | 进入 Server 本地的 Router 队列，由它判断如何关联和跟进。 |
 
-同一事实符合多笔已登记的等待、订阅或必送约定时，分别沿各自记录送达。每笔 `waitfor` 的续跑直接由原等待收件人接续。需要经 Runner 投递的输入在 Server 持久排队，Runner 离线恢复后沿原目标送达。 [Server 与 Runner 契约](server-runner.md#派发与本地接收)
+同一事实符合多笔已登记的等待、订阅或必送约定时，分别沿各自记录送达。外部审批在同一 Task 内按事实及上述优先级去重。每笔 `waitfor` 的续跑直接由原等待收件人接续。需要经 Runner 投递的输入在 Server 持久排队，Runner 离线恢复后沿原目标送达。 [Server 与 Runner 契约](server-runner.md#派发与本地接收)
 
 - **Optional** 由 Agent 主动订阅。普通观测可以更新可查询的工作状态，命中订阅的事实进入待投递队列。
 - **Required** 由明确的工作绑定或约定定义。符合条件的事实最终送达该约定的收件人。

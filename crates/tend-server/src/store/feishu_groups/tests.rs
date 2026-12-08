@@ -1018,6 +1018,8 @@ fn pull_notices_follow_the_current_binding_and_ignore_observations() -> Result<(
             draft: false,
             head_sha: "head".into(),
             ci: Some(ci.into()),
+            review: None,
+            approved_by: Vec::new(),
             head_branch: None,
             head_repository: None,
             mergeable: None,

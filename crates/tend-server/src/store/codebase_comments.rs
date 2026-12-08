@@ -850,7 +850,12 @@ mod tests {
         for _ in 0..2 {
             lifecycle::observe(&store.db, &mr.url(), merged, "merged")?;
         }
-        store.finish_pull(&mr, Err("late_ci_timeout"), Some(before_link))?;
+        store.finish_pull(
+            &mr,
+            Err("late_ci_timeout"),
+            Some(before_link),
+            store.pull_watch_frontier()?,
+        )?;
         assert_eq!(store.due_pull(PullProvider::Codebase)?, Some(mr));
         assert_eq!(
             store

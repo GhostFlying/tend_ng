@@ -263,6 +263,7 @@ impl Store {
                 ("recursive_issue_trees", reply.recursive_issue_trees),
                 ("github_attempts", reply.github_attempts),
                 ("cq_watches", reply.cq_watches),
+                ("review_watches", reply.review_watches),
                 ("timer_waits", reply.timer_waits),
                 (
                     "additional_work_delegation",

@@ -386,8 +386,8 @@ tend feishu-suggestions list | jq '.scan.peer_dm'
 
 | 入口 | 认证与只读核对 |
 | --- | --- |
-| GitHub `--github-cli`（默认 `gh`） | 配置 Server 服务用户的 GitHub CLI 登录，或注入访问 `github.com` 对应 Repo 的 `GH_TOKEN`。需读 PR（含 mergeable）、审阅、head commit、检查和状态；精确 workflow attempt 还需对应仓库的 Actions 只读权限（使用细粒度凭据时分别核对 base/head 仓库的实际可读范围）。用 `gh auth status --hostname github.com`、`gh pr view "$PR" -R "$GH_REPO" --json number,headRefOid,mergeable,reviewDecision,statusCheckRollup`，以及 `gh api "repos/$GH_HEAD_REPO/commits/$HEAD_SHA/check-runs" --jq '.total_count'` 核对。对已登记轮次用 `gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT" --jq '{id,run_attempt,head_sha,status,conclusion,pull_requests}'` 只读验收。Server 通过 `gh api graphql` 和 REST 查询，子进程禁用交互提示。 |
-| Lynx Codebase `--codebase-cli`（默认 `bytedcli`） | 按部署使用的身份授权 `bytedcli auth login`，用 `bytedcli --json auth status`、`bytedcli --json codebase mr get "$MR" -R "$LYNX_REPO"`，以及 `bytedcli --json codebase checks mr "$MR" -R "$LYNX_REPO" --commit "$HEAD_SHA" --no-step-logs` 检查。Server 固定调用 `--json codebase`，关闭自动升级。只需 MR、评论与检查读权限。 |
+| GitHub `--github-cli`（默认 `gh`） | 配置 Server 服务用户的 GitHub CLI 登录，或注入访问 `github.com` 对应 Repo 的 `GH_TOKEN`。需读 PR（含 mergeable）、审阅、head commit、检查和状态；精确 workflow attempt 还需对应仓库的 Actions 只读权限（使用细粒度凭据时分别核对 base/head 仓库的实际可读范围）。用 `gh auth status --hostname github.com`、`gh pr view "$PR" -R "$GH_REPO" --json number,headRefOid,mergeable,reviewDecision,latestReviews,statusCheckRollup`，以及 `gh api "repos/$GH_HEAD_REPO/commits/$HEAD_SHA/check-runs" --jq '.total_count'` 核对。对已登记轮次用 `gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT" --jq '{id,run_attempt,head_sha,status,conclusion,pull_requests}'` 只读验收。Server 通过 `gh api graphql` 和 REST 查询，子进程禁用交互提示。 |
+| Lynx Codebase `--codebase-cli`（默认 `bytedcli`） | 按部署使用的身份授权 `bytedcli auth login`，用 `bytedcli --json auth status`、`bytedcli --json codebase mr get "$MR" -R "$LYNX_REPO"`，`bytedcli --json codebase mr status "$MR" -R "$LYNX_REPO"`，以及 `bytedcli --json codebase checks mr "$MR" -R "$LYNX_REPO" --commit "$HEAD_SHA" --no-step-logs` 检查。Server 固定调用 `--json codebase`，关闭自动升级。只需 MR、评论与检查读权限。 |
 | CQ build/节点 `--cq-cli`（默认 `cq`） | 为 Server 安装认证后的 CQ CLI，使用该 CLI 支持的 SSO 登录（如 `cq login`）或服务管理 wrapper 提供续期的只读凭据。用 `cq job build-changes --build-id "$CQ_BUILD_ID" --json` 核对 build 与 MR。Server 仅按已登记 MR 与精确 build ID 轮询（600 秒），失败节点不是整轮结束，也不会重试 CQ。用 `tend pr watches <issue>` 查下次轮询和读取错误。 |
 | CQ 评审群发现（群配置的 `cq_cli`，默认 `dev-lynx`） | `dev-lynx auth login` 为 service 身份建立授权。用 `dev-lynx cq change show --repo "$LYNX_REPO" --change "$MR"` 核对 `Web URL`、`External ID` 和 `Review Groups`。该入口只读 MR 的群关联，实际入群是前述飞书用户 OAuth 流程。不要把接受 `cq` 前缀的 `dev-lynx` 直接填作 Server 的 `--cq-cli`，后者传入的是 `job …`。 |
 
@@ -458,6 +458,8 @@ Server schema 125 随启动迁移，保留既有 Attention 与历史输入，不
 Server schema 126 随常规启动迁移，记录新的 Run 结案意图和飞书完成编辑的重试证据，不补造旧 Issue 的结案记录。无需修改 Runner 协议、配置或平台权限。用上述只读 SQLite 命令核对版本 `126`，用 `tend issue read <issue>` 和 `tend issue messages <issue>` 核对同一次结案及终答。旧 Server 不应直接打开升级后的库。
 
 Server schema 127 随启动为飞书保存新进展占位的群收件水位，以及进展和报告分段回执中的原发送时间。保留旧进展的原消息、回执和结算状态，不补写未知历史位置。无需修改 Runner 协议、配置或平台权限。用上述只读 SQLite 命令核对版本 `127`，用 `tend issue feishu-group <issue>` 或 `tend issue telegram-topic <issue>` 核对原绑定。
+
+Server schema 128 随启动为已关联的 GitHub PR 和 Codebase MR 建立人工批准观察基线，不补发升级前的批准。无需新增凭据或写权限。Agent 先按上表核对 Server 身份可读取当前 head 和审阅，再用只读 SQLite `PRAGMA user_version` 核对版本 `128`，用 `tend pr list <issue>` 核对当前 `review` 与 `approved_by`。Runner 正常有序同步后自动协商 `review_watches`，旧 Runner 仍能继续原工作。
 
 ### Runner 常规同机接替
 

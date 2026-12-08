@@ -13,6 +13,7 @@ import type { IssueDeliveryEntry, IssueMessage, Message } from "./api";
 import {
   IssueTimelineRows,
   approvalBlockedText,
+  externalSummary,
   issueDisplayUnit,
   markTimelineMirrors,
   messageAnchorId,
@@ -305,6 +306,42 @@ describe("Issue timeline units", () => {
       else expect(heading).not.toMatch(/本 Issue|来源 Issue/);
     },
   );
+
+  it.each([
+    [
+      "https://code.byted.org/lynx/lynx/merge_requests/76627",
+      "approved",
+      "Codebase !76627 · 审批已通过",
+      "MR !76627 审批 已通过",
+    ],
+    [
+      "https://github.com/example/guide/pull/73",
+      "review_required",
+      "GitHub PR #73 · 新增审批（待补齐门禁）",
+      "PR #73 审批 待补齐",
+    ],
+    [
+      "https://code.byted.org/lynx/lynx/merge_requests/76451",
+      "changes_requested",
+      "Codebase !76451 · 请求修改",
+      "MR !76451 审批 请求修改",
+    ],
+  ])("displays the review delivery for %s", (url, state, title, summary) => {
+    const delivery = entry(
+      1,
+      "external",
+      {
+        fact: { event: "review", url, state, approved_by: ["alice", "zoe"] },
+      },
+      "external_fact",
+    );
+    expect(externalSummary(delivery)).toBe(summary);
+    const html = renderToStaticMarkup(
+      <IssueDeliveryRow delivery={delivery} issue={issue.id} id="review" />,
+    );
+    expect(html).toContain(title);
+    expect(html).toContain("批准者 · alice、zoe");
+  });
 
   it("never folds original dialogue or a Run into neighboring events", () => {
     const messages = [

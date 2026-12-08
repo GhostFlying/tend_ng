@@ -578,7 +578,7 @@ pub(super) fn bind_first_task(db: &Connection, issue: &str, task: &str) -> Resul
         "UPDATE direct_issue_admissions SET task_id=?1 WHERE issue_id=?2 AND task_id IS NULL",
         params![task, issue],
     )?;
-    Ok(())
+    super::pull_review::bind_first_task(db, issue, task)
 }
 
 pub(super) fn insert_first_task(

@@ -138,6 +138,8 @@ pub(super) fn observe(db: &Connection, url: &str, sample: i64, state: &str) -> R
             check: None,
             run_id: None,
             run_attempt: None,
+            approved_by: Vec::new(),
+            review_passed: None,
             cq_node: None,
         };
         db.execute(

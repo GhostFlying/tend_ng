@@ -12,6 +12,9 @@ const QUERY: &str = "query($owner:String!, $repo:String!, $number:Int!) {
   repository(owner:$owner, name:$repo) {
     pullRequest(number:$number) {
       title state isDraft mergeable headRefOid headRefName headRepository { nameWithOwner }
+      reviewDecision latestOpinionatedReviews(first:100) {
+        pageInfo { hasNextPage endCursor } nodes { state author { login __typename } }
+      }
       commits(last:1) { nodes { commit { oid statusCheckRollup {
         state contexts(first:100) { nodes {
           ... on CheckRun { databaseId name status conclusion }
@@ -20,6 +23,15 @@ const QUERY: &str = "query($owner:String!, $repo:String!, $number:Int!) {
       } } } }
     }
   }
+}";
+
+const REVIEW_PAGE: &str = "query($owner:String!, $repo:String!, $number:Int!, $cursor:String!) {
+  repository(owner:$owner, name:$repo) { pullRequest(number:$number) {
+    state headRefOid reviewDecision
+    latestOpinionatedReviews(first:100, after:$cursor) {
+      pageInfo { hasNextPage endCursor } nodes { state author { login __typename } }
+    }
+  } }
 }";
 
 const CHECKS_AT_COMMIT: &str = "query($owner:String!, $repo:String!, $sha:GitObjectID!) {
@@ -42,7 +54,7 @@ pub fn observe(
     program: &OsString,
     pull: &GitHubPull,
     watched: &WatchScope,
-) -> Result<(PullFacts, Vec<ExternalFact>), &'static str> {
+) -> Result<crate::pull_worker::Observation, &'static str> {
     let (owner, repo) = pull.repository.split_once('/').ok_or("invalid_reference")?;
     let output = request(
         program,
@@ -108,12 +120,44 @@ pub fn observe(
             check_facts.push(fact);
         }
     }
-    Ok((
-        PullFacts {
+    // Omitted or incomplete review fields are not evidence of a withdrawal.
+    let (review, approved_by, review_verified) = if let Some(reviews) =
+        complete_reviews(pr, |cursor| {
+            let response = request(
+                program,
+                &[
+                    "api",
+                    "graphql",
+                    "--hostname",
+                    "github.com",
+                    "-f",
+                    &format!("query={REVIEW_PAGE}"),
+                    "-f",
+                    &format!("owner={owner}"),
+                    "-f",
+                    &format!("repo={repo}"),
+                    "-F",
+                    &format!("number={}", pull.number),
+                    "-f",
+                    &format!("cursor={cursor}"),
+                ],
+            )
+            .ok()?;
+            Some(response["data"]["repository"]["pullRequest"].clone())
+        }) {
+        let (state, approvers) = review_status(pr["reviewDecision"].as_str(), &reviews);
+        (state, approvers, true)
+    } else {
+        (None, Vec::new(), false)
+    };
+    Ok(crate::pull_worker::Observation {
+        facts: PullFacts {
             title,
             state,
             draft,
             head_sha,
+            review: review.map(str::to_owned),
+            approved_by,
             ci: ci.map(str::to_owned),
             head_branch: pr["headRefName"].as_str().map(str::to_owned),
             head_repository,
@@ -124,8 +168,134 @@ pub fn observe(
             },
             merge_commit_sha: None,
         },
-        check_facts,
-    ))
+        checks: check_facts,
+        review_verified,
+        ci_error: None,
+    })
+}
+
+fn complete_reviews(pr: &Value, mut next: impl FnMut(&str) -> Option<Value>) -> Option<Vec<Value>> {
+    let first = &pr["latestOpinionatedReviews"];
+    let mut reviews = first["nodes"].as_array()?.clone();
+    let mut info = first["pageInfo"].clone();
+    let mut seen = std::collections::HashSet::new();
+    // Bound the extra work without emitting a supposedly complete approval
+    // list from a truncated or moving connection.
+    while info["hasNextPage"] == true {
+        let cursor = info["endCursor"].as_str()?.to_owned();
+        if cursor.is_empty() || seen.len() == 9 || !seen.insert(cursor.clone()) {
+            return None;
+        }
+        let page = next(&cursor)?;
+        if page["headRefOid"] != pr["headRefOid"]
+            || page["state"] != pr["state"]
+            || page["reviewDecision"] != pr["reviewDecision"]
+        {
+            return None;
+        }
+        let connection = &page["latestOpinionatedReviews"];
+        reviews.extend_from_slice(connection["nodes"].as_array()?);
+        info = connection["pageInfo"].clone();
+        info["hasNextPage"].as_bool()?;
+    }
+    Some(reviews)
+}
+
+fn review_status(decision: Option<&str>, reviews: &[Value]) -> (Option<&'static str>, Vec<String>) {
+    let mut approved = Vec::new();
+    let mut changes_requested = false;
+    for review in reviews {
+        if review["author"]["__typename"] == "Bot" {
+            continue;
+        }
+        match review["state"].as_str() {
+            Some("APPROVED") => {
+                if let Some(login) = review["author"]["login"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    approved.push(login.to_owned());
+                }
+            }
+            Some("CHANGES_REQUESTED") => changes_requested = true,
+            _ => (),
+        }
+    }
+    approved.sort_unstable();
+    approved.dedup();
+    let state = match decision {
+        Some("CHANGES_REQUESTED") => Some("changes_requested"),
+        Some("REVIEW_REQUIRED") => Some("review_required"),
+        None if changes_requested => Some("changes_requested"),
+        None | Some("APPROVED") if !approved.is_empty() => Some("approved"),
+        _ => None,
+    };
+    (state, approved)
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::{complete_reviews, review_status};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn latest_human_opinions_and_branch_gate_determine_approval() {
+        let mut pr = json!({"reviewDecision":null,"latestOpinionatedReviews":{"nodes":[]}});
+        let read = |pr: &Value| {
+            review_status(
+                pr["reviewDecision"].as_str(),
+                &complete_reviews(pr, |_| panic!("fixture fits one page")).unwrap_or_default(),
+            )
+        };
+        assert_eq!(read(&json!({})), (None, vec![]));
+        assert_eq!(read(&pr), (None, vec![]));
+        pr["reviewDecision"] = json!("APPROVED");
+        assert_eq!(read(&pr), (None, vec![]));
+        pr["latestOpinionatedReviews"]["nodes"] = json!([
+            {"state":"APPROVED","author":{"login":"zoe","__typename":"User"}},
+            {"state":"APPROVED","author":{"login":"alice"}},
+            {"state":"APPROVED","author":{"login":"zoe"}},
+            {"state":"APPROVED","author":{"login":""}},
+            {"state":"APPROVED","author":{"login":"bot","__typename":"Bot"}},
+            {"state":"DISMISSED","author":{"login":"dismissed"}}
+        ]);
+        for (decision, expected) in [
+            (json!("REVIEW_REQUIRED"), "review_required"),
+            (json!("APPROVED"), "approved"),
+            (json!(null), "approved"),
+            (json!("CHANGES_REQUESTED"), "changes_requested"),
+        ] {
+            pr["reviewDecision"] = decision;
+            assert_eq!(
+                read(&pr),
+                (Some(expected), vec!["alice".into(), "zoe".into()])
+            );
+        }
+        pr["reviewDecision"] = json!(null);
+        pr["latestOpinionatedReviews"]["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"state":"CHANGES_REQUESTED","author":{"login":"bob"}}));
+        assert_eq!(read(&pr).0, Some("changes_requested"));
+    }
+
+    #[test]
+    fn review_pages_require_the_same_head_and_gate() {
+        let first = json!({"state":"OPEN","headRefOid":"head","reviewDecision":"APPROVED",
+            "latestOpinionatedReviews":{"nodes":[{"author":{"login":"alice"},"state":"APPROVED"}],
+                "pageInfo":{"hasNextPage":true,"endCursor":"next"}}});
+        let mut second = json!({"state":"OPEN","headRefOid":"head","reviewDecision":"APPROVED",
+            "latestOpinionatedReviews":{"nodes":[{"author":{"login":"zoe"},"state":"APPROVED"}],
+                "pageInfo":{"hasNextPage":false}}});
+        let all = complete_reviews(&first, |cursor| {
+            assert_eq!(cursor, "next");
+            Some(second.clone())
+        })
+        .unwrap();
+        assert_eq!(review_status(Some("APPROVED"), &all).1, ["alice", "zoe"]);
+        second["headRefOid"] = json!("advanced");
+        assert!(complete_reviews(&first, |_| Some(second.clone())).is_none());
+    }
 }
 
 fn workflow_attempt(
@@ -153,6 +323,8 @@ fn workflow_attempt(
         check: None,
         run_id: Some(run.into()),
         run_attempt: Some(attempt),
+        approved_by: Vec::new(),
+        review_passed: None,
         cq_node: None,
     })
 }
@@ -247,6 +419,8 @@ fn candidate_checks(
             check: None,
             run_id: None,
             run_attempt: None,
+            approved_by: Vec::new(),
+            review_passed: None,
             cq_node: None,
         });
     }
@@ -287,6 +461,8 @@ fn checks(pull: &GitHubPull, head: &str, nodes: &Value) -> Vec<ExternalFact> {
                 check: Some(check.to_owned()),
                 run_id,
                 run_attempt: None,
+                approved_by: Vec::new(),
+                review_passed: None,
                 cq_node: None,
             })
         })

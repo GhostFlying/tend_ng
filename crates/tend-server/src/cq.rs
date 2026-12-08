@@ -243,6 +243,8 @@ impl Scope {
             check: None,
             run_id: Some(self.build.clone()),
             run_attempt: None,
+            approved_by: Vec::new(),
+            review_passed: None,
             cq_node: None,
         }
     }

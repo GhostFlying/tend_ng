@@ -1,10 +1,18 @@
 use crate::{codebase, codebase_comments, github, store::Store};
-use protocol::{BranchResult, PullProvider};
+use protocol::{BranchResult, ExternalFact, PullFacts, PullProvider};
 use std::{
     ffi::OsString,
     thread,
     time::{Duration, Instant},
 };
+
+pub(crate) struct Observation {
+    pub facts: PullFacts,
+    pub checks: Vec<ExternalFact>,
+    // A verified snapshot can have neither an approver nor a gate to report.
+    pub review_verified: bool,
+    pub ci_error: Option<&'static str>,
+}
 
 pub fn spawn(mut store: Store, provider: PullProvider, program: OsString) {
     // A provider that is unavailable or slow must not delay the other's observations.
@@ -14,26 +22,28 @@ pub fn spawn(mut store: Store, provider: PullProvider, program: OsString) {
                 let Some(pull) = store.due_pull(provider)? else {
                     return Ok(false);
                 };
-                let sample;
-                let observation = match pull.github() {
+                let frontier = store.pull_watch_frontier()?;
+                let (observation, lifecycle_sample, frontier) = match pull.github() {
                     Some(github_pull) => {
                         let watched = store.github_watch_scope(&github_pull)?;
-                        sample = Some(watched.frontier);
-                        github::observe(&program, &github_pull, &watched)
+                        (
+                            github::observe(&program, &github_pull, &watched),
+                            None,
+                            frontier.with_watches(watched.frontier),
+                        )
                     }
                     None => {
-                        let (read, detail) = store.read_mr_detail(
+                        let (sample, detail) = store.read_mr_detail(
                             &program,
                             &pull,
                             Instant::now() + codebase::TIMEOUT,
                         )?;
-                        sample = read;
-                        detail
-                            .and_then(|detail| codebase::observe(&program, &pull, &detail))
-                            .map(|facts| (facts, Vec::new()))
+                        let observation =
+                            detail.and_then(|detail| codebase::observe(&program, &pull, &detail));
+                        (observation, sample, frontier)
                     }
                 };
-                store.finish_pull(&pull, observation, sample)?;
+                store.finish_pull(&pull, observation, lifecycle_sample, frontier)?;
                 Ok::<_, anyhow::Error>(true)
             })();
             match result {

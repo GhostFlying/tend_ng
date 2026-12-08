@@ -496,6 +496,7 @@ impl Store {
         if new_protocol < old_protocol
             || predecessor.github_attempts && !successor.github_attempts
             || predecessor.cq_watches && !successor.cq_watches
+            || predecessor.review_watches && !successor.review_watches
             || predecessor.timer_waits && !successor.timer_waits
             || predecessor.recursive_issue_trees && !successor.recursive_issue_trees
             || (predecessor.repo_guidance && !successor.repo_guidance && super::repo_guidance::needed_for_replacement(&tx,old)?)
@@ -700,6 +701,7 @@ mod budget_tests {
             direct_issue_owners: false,
             github_attempts: false,
             cq_watches: false,
+            review_watches: false,
             timer_waits: false,
             dynamic_categories: false,
             task_model_requirements: false,

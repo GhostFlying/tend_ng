@@ -86,6 +86,7 @@ def exercise(args, root, automatic):
             sys.executable, TESTS / "fixtures/coordination_app_server.py", root, "codebase-pull",
         ], env=env)
         try:
+            wait_for(lambda: cli("runner", "list"), bool)
             cli("chat", "send", "main", REQUEST)
             delegation = root / "delegation.json"
             wait_for(delegation.exists, bool)

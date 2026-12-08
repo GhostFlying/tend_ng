@@ -53,6 +53,10 @@ def main():
             }), op)
 
         with server(server_bin, root, server_env, listen=addr, github_cli=TESTS / "fixtures/github_cli.py"):
+            # Register an eligible Owner without running it so this test can
+            # inspect queued receipts before a Runner consumes them.
+            subprocess.run([args.runner, "--config", root / "runner.json", "--db", root / "runner.sqlite",
+                            "--once", "--app-server", "/bin/false"], env=env, check=True, timeout=10)
             original = cli("chat", "send", "main", "Dispatch from Chat.")["message_id"]
             [issue] = wait_for(lambda: cli("issue", "list", "main")["issues"], bool)
             cli("pr", "link", issue["id"], PULL + "73")

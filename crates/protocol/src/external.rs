@@ -37,6 +37,7 @@ pub enum ExternalKind {
     Pull,
     Ci,
     Cq,
+    Review,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +61,10 @@ pub struct ExternalFact {
     pub run_attempt: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cq_node: Option<CqNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_passed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,14 +152,11 @@ impl ExternalCondition {
             return false;
         };
         self.url = pull.url();
-        if let Some(sha) = &mut self.head_sha {
-            if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return false;
-            }
-            sha.make_ascii_lowercase();
+        if !self.normalize_head() {
+            return false;
         }
         match self.event {
-            ExternalKind::Cq => false,
+            ExternalKind::Cq | ExternalKind::Review => false,
             ExternalKind::Pull => {
                 self.run_attempt.is_none()
                     && matches!(self.state.as_str(), "open" | "merged" | "closed")
@@ -188,18 +190,32 @@ impl ExternalCondition {
         }
     }
 
+    fn normalize_head(&mut self) -> bool {
+        if let Some(sha) = &mut self.head_sha {
+            if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return false;
+            }
+            sha.make_ascii_lowercase();
+        }
+        true
+    }
+
     pub fn normalize_owner(&mut self) -> bool {
-        if self.event != ExternalKind::Cq {
+        if !matches!(self.event, ExternalKind::Cq | ExternalKind::Review) {
             return self.normalize();
         }
         let Some(pull) = crate::PullRef::parse(&self.url) else {
             return false;
         };
         self.url = pull.url();
-        self.run_attempt.is_none()
-            && pull.provider == crate::PullProvider::Codebase
+        if self.run_attempt.is_some() || self.check.is_some() {
+            return false;
+        }
+        if self.event == ExternalKind::Review {
+            return self.state == "approved" && self.run_id.is_none() && self.normalize_head();
+        }
+        pull.provider == crate::PullProvider::Codebase
             && self.state == "terminal"
-            && self.check.is_none()
             && self.head_sha.is_none()
             && self.run_id.as_ref().is_some_and(|id| {
                 id.parse::<i64>()
@@ -207,9 +223,10 @@ impl ExternalCondition {
             })
     }
 
-    /// An unqualified commit rollup or named check can be replaced by a rerun.
-    pub fn mutable_ci_wait(&self) -> bool {
-        self.event == ExternalKind::Ci && self.run_id.is_none()
+    /// A mutable CI observation or approval can change after it was cached.
+    pub fn requires_fresh_wait(&self) -> bool {
+        self.event == ExternalKind::Review
+            || self.event == ExternalKind::Ci && self.run_id.is_none()
     }
 
     pub fn matches(&self, fact: &ExternalFact) -> bool {

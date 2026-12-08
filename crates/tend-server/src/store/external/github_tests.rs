@@ -63,8 +63,15 @@ esac
         let scope = self.store.github_watch_scope(&self.pull)?;
         let observation =
             github::observe(&self.dir.0.join("gh").into_os_string(), &self.pull, &scope);
-        self.store
-            .finish_pull(&(&self.pull).into(), observation, Some(scope.frontier))
+        self.store.finish_pull(
+            &(&self.pull).into(),
+            observation,
+            None,
+            super::super::pull::WatchFrontier {
+                watches: scope.frontier,
+                links: i64::MAX,
+            },
+        )
     }
 
     fn watch(&self, id: &str, head: &str, attempt: Option<u32>, mode: WatchMode) -> Result<()> {
@@ -157,8 +164,15 @@ fn conflict_wakes_current_ci_wait_on_fresh_observation_without_any_check() -> Re
     f.watch("waiting", SHA, None, WatchMode::Wait)?;
     f.watch("other-head", &"b".repeat(40), None, WatchMode::Wait)?;
     f.watch("only-success", SHA, None, WatchMode::Optional)?;
-    f.store
-        .finish_pull(&(&f.pull).into(), observation, Some(stale.frontier))?;
+    f.store.finish_pull(
+        &(&f.pull).into(),
+        observation,
+        None,
+        super::super::pull::WatchFrontier {
+            watches: stale.frontier,
+            links: i64::MAX,
+        },
+    )?;
     assert!(f.deliveries("waiting")?.is_empty());
     f.pr("UNKNOWN", None)?;
     f.poll()?;
@@ -317,8 +331,15 @@ fn verified_attempt_spans_registration_frontier_and_survives_late_actions_errors
     let cli = f.dir.0.join("gh").into_os_string();
     let success = github::observe(&cli, &f.pull, &scope);
     f.watch("inflight-wait", SHA, Some(2), WatchMode::Wait)?;
-    f.store
-        .finish_pull(&(&f.pull).into(), success, Some(scope.frontier))?;
+    f.store.finish_pull(
+        &(&f.pull).into(),
+        success,
+        None,
+        super::super::pull::WatchFrontier {
+            watches: scope.frontier,
+            links: i64::MAX,
+        },
+    )?;
     assert_eq!(f.deliveries("inflight-wait")?[0].state, "success");
 
     // A normal refresh has no reason to read this attempt again. Apply even
@@ -327,18 +348,32 @@ fn verified_attempt_spans_registration_frontier_and_survives_late_actions_errors
     assert!(f.store.github_watch_scope(&f.pull)?.attempts.is_empty());
     let denied = github::observe(&cli, &f.pull, &scope);
     assert_eq!(
-        denied.as_ref().unwrap().1.last().unwrap().state,
+        denied.as_ref().unwrap().checks.last().unwrap().state,
         "unavailable"
     );
-    f.store
-        .finish_pull(&(&f.pull).into(), denied, Some(scope.frontier))?;
+    f.store.finish_pull(
+        &(&f.pull).into(),
+        denied,
+        None,
+        super::super::pull::WatchFrontier {
+            watches: scope.frontier,
+            links: i64::MAX,
+        },
+    )?;
     f.watch("late-sub", SHA, Some(2), WatchMode::Required)?;
     assert_eq!(f.deliveries("late-sub")?[0].state, "success");
     f.reopen()?;
     fs::remove_file(f.dir.0.join("actions-forbidden"))?;
     let repeated = github::observe(&cli, &f.pull, &scope);
-    f.store
-        .finish_pull(&(&f.pull).into(), repeated, Some(scope.frontier))?;
+    f.store.finish_pull(
+        &(&f.pull).into(),
+        repeated,
+        None,
+        super::super::pull::WatchFrontier {
+            watches: scope.frontier,
+            links: i64::MAX,
+        },
+    )?;
     assert_eq!(f.store.db.query_row(
         "SELECT count(*),count(DISTINCT watch_id),count(DISTINCT fact_id) FROM external_deliveries",
         [], |r| Ok((r.get::<_,u32>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?)))?, (3,3,1));

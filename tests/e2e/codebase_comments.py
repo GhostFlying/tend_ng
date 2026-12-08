@@ -148,6 +148,7 @@ def exercise(args, root):
 
     with start_server():
         with start_runner():
+            wait_for(lambda: cli("runner", "list"), bool)
             cli("chat", "send", "main", REQUEST)
             path = root / "delegation.json"
             wait_for(path.exists, bool)

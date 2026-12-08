@@ -115,7 +115,7 @@ elif args[:2] == ["checks", "list"]:
         "mr_checks": {"check_count": 2, "total_count": 2, "failed_count": 0, "check_runs": rows},
     }
 else:
-    assert args[:2] in (["mr", "get"], ["checks", "mr"]) and args[3:5] == ["-R", repo["path"]]
+    assert args[:2] in (["mr", "get"], ["mr", "status"], ["checks", "mr"]) and args[3:5] == ["-R", repo["path"]]
     number = int(args[2])
     assert number in (73, 74, 76, 99, 204, 206)
     log(*args[:2], number)
@@ -133,6 +133,16 @@ else:
             merge_request.update(SourceRepoId="902", SourceRepository={"Path": "fork/guide"})
         data = {"repository": repo, "merge_request": merge_request,
                 "version": {"Number": 2, "SourceCommitId": "a" * 40}}
+    elif args[:2] == ["mr", "status"]:
+        assert not args[5:]
+        review = root / f"mr-review-{number}.json"
+        data = json.loads(review.read_text()) if review.exists() else {
+            "repository": repo,
+            "merge_request": {"id": f"801{number}", "number": number,
+                              "status": mr(number, "")["Status"], "source_commit_id": "a" * 40},
+            "mergeability": {"checks": [{"name": "checkReviewPassed", "passed": True}]},
+            "review": {"status": "passed", "approvals_required": 0, "approved_by": [], "disapproved_by": []},
+        }
     else:
         assert args[5:] == ["--commit", "a" * 40, "--no-step-logs"]
         if (root / f"denied-checks-{number}").exists():

@@ -780,6 +780,9 @@ pub fn apply(
             }
         }
         WorkAction::WatchExternal { condition, mode } => {
+            if condition.event == protocol::ExternalKind::Review && !runner.review_watches {
+                return Ok(false);
+            }
             super::external::register(
                 db,
                 &operation.operation_id,
@@ -1277,15 +1280,19 @@ pub(super) fn latest_task(db: &Connection, issue: &str) -> Result<Option<String>
 }
 
 pub(super) fn target_task(db: &Connection, issue: &str) -> Result<Option<String>> {
-    find_target_task(db, issue, true, true)
+    find_target_task(db, issue, true, true, true)
 }
 
 pub(super) fn target_answer_task(db: &Connection, issue: &str) -> Result<Option<String>> {
-    find_target_task(db, issue, true, false)
+    find_target_task(db, issue, true, false, true)
 }
 
 pub(super) fn target_due_task(db: &Connection, issue: &str) -> Result<Option<String>> {
-    find_target_task(db, issue, false, false)
+    find_target_task(db, issue, false, false, true)
+}
+
+pub(super) fn existing_due_task(db: &Connection, issue: &str) -> Result<Option<String>> {
+    find_target_task(db, issue, false, false, false)
 }
 
 fn find_target_task(
@@ -1293,6 +1300,7 @@ fn find_target_task(
     issue: &str,
     barrier: bool,
     withdraw_failure: bool,
+    admit: bool,
 ) -> Result<Option<String>> {
     let original = db
         .query_row(
@@ -1342,6 +1350,12 @@ fn find_target_task(
                 .exists([issue])?)
     {
         return Ok(None);
+    }
+    if !admit {
+        // Read-only arbitration uses the terminal Task as the continuation
+        // anchor. move_pending will carry its unconsumed non-Wait inputs to
+        // the follow-up when the winning delivery actually admits it.
+        return Ok(Some(previous));
     }
     if barrier {
         // The immediate input will group the prefix after it moves to the
@@ -1686,6 +1700,7 @@ pub(super) fn pending_inputs_at(
         codebase_review_comments,
         false,
         false,
+        false,
         now,
     )
 }
@@ -1698,6 +1713,7 @@ pub(super) fn pending_inputs_for(
     shared_reviews: bool,
     codebase_review_comments: bool,
     cq_watches: bool,
+    review_watches: bool,
     timer_waits: bool,
     now: i64,
 ) -> Result<Vec<IssueDelivery>> {
@@ -1723,6 +1739,7 @@ pub(super) fn pending_inputs_for(
              AND (?4 >= 2 OR json_extract(i.payload, '$.kind') NOT IN ('review_finished','review_requested'))
              AND (?6 OR json_extract(i.payload, '$.kind') != 'review_requested')
              AND (?8 OR i.payload->'fact'->>'event' IS NOT 'cq')
+             AND (?10 OR i.payload->'fact'->>'event' IS NOT 'review')
              AND (?9 OR i.payload->>'kind' != 'timer_due')
              AND (i.payload->>'kind' != 'child_report' OR (SELECT profile->>'recursive_issue_trees' FROM runners WHERE id=?1))
              AND (i.payload->>'kind' != 'codebase_review_comment' OR (?7 AND ?4 >= 2))
@@ -1759,6 +1776,7 @@ pub(super) fn pending_inputs_for(
                 codebase_review_comments,
                 cq_watches,
                 timer_waits,
+                review_watches,
             ],
             |row| {
                 Ok((
@@ -2003,6 +2021,7 @@ mod tests {
                 true,
                 false,
                 capable,
+                false,
                 false,
                 due,
             )?;

@@ -31,6 +31,42 @@ fn migrate(db: &mut Connection, steps: &[Migration]) -> Result<()> {
 }
 
 #[test]
+fn schema_128_seeds_link_review_baselines_without_delivering_history() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut db, &MIGRATIONS[..(127 - BASELINE) as usize])?;
+    assert_eq!(version(&db)?, 127);
+    db.execute_batch(
+        r#"INSERT INTO chat_messages(id,chat_id,text) VALUES('source','main','Work');
+         INSERT INTO issues(id,source_seq,title,objective) VALUES('issue',1,'Title','Scope');
+         INSERT INTO pulls(url,repository,number,provider,facts,due_at) VALUES
+           ('gh','example/guide',73,'github','{"state":"open"}',unixepoch()+300),
+           ('mr','example/guide',204,'codebase',NULL,unixepoch()+300);
+         INSERT INTO issue_pulls VALUES('issue','gh'),('issue','mr');"#,
+    )?;
+    migrate(&mut db, MIGRATIONS)?;
+    assert_eq!(version(&db)?, 128);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM pull_review_links WHERE issue_id='issue'
+          AND NOT baseline_ready AND head_sha IS NULL AND NOT review_passed AND approved_by='[]'",
+            [],
+            |r| r.get::<_, u32>(0),
+        )?,
+        2
+    );
+    assert!(
+        db.prepare("SELECT 1 FROM pulls WHERE url='gh' AND due_at<=unixepoch()")?
+            .exists([])?
+    );
+    assert!(
+        !db.prepare("SELECT 1 FROM external_deliveries")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
 fn schema_127_preserves_old_room_progress_without_guessing_inbox_watermarks() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     db.pragma_update(None, "foreign_keys", true)?;
@@ -61,7 +97,7 @@ fn schema_127_preserves_old_room_progress_without_guessing_inbox_watermarks() ->
     )?;
 
     for _ in 0..2 {
-        migrate(&mut db, MIGRATIONS)?;
+        migrate(&mut db, &MIGRATIONS[..(127 - BASELINE) as usize])?;
         assert_eq!(version(&db)?, 127);
         let invalid = db.query_row(
             "SELECT 4 - (
@@ -359,6 +395,7 @@ fn collaborative_upgrade_replays_an_offered_start_and_steer_with_original_ids() 
             true,
             true,
             true,
+            false,
             i64::MAX
         )?
         .is_empty()

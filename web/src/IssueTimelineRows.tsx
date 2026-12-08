@@ -119,6 +119,9 @@ export function markTimelineMirrors(messages: Message[]): Message[] {
 }
 
 const states: Record<string, string> = {
+  approved: "已通过",
+  review_required: "待补齐",
+  changes_requested: "请求修改",
   success: "已通过",
   failure: "失败",
   failed: "失败",
@@ -134,13 +137,19 @@ const states: Record<string, string> = {
   skipped: "已跳过",
 };
 
-function externalSummary(entry: IssueDeliveryEntry) {
+export function externalSummary(entry: IssueDeliveryEntry) {
   const fact = entry.event!.fact;
   const external = record(fact.fact);
   const pull = /\/(pull|merge_requests)\/(\d+)/.exec(text(external.url));
   const ref = pull && `${pull[1] === "pull" ? "PR #" : "MR !"}${pull[2]}`;
   const check =
-    external.event === "ci" ? "CI" : external.event === "cq" ? "CQ" : "";
+    external.event === "ci"
+      ? "CI"
+      : external.event === "cq"
+        ? "CQ"
+        : external.event === "review"
+          ? "审批"
+          : "";
   const state = text(external.state);
   return [
     ref || (!check ? "PR / MR" : ""),
