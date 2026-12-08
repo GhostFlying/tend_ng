@@ -628,6 +628,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         store.server_feature("inline_investigations")?,
         store.server_feature("github_attempts")?,
         store.server_feature("cq_watches")?,
+        store.server_feature("review_watches")?,
         store.server_feature("timer_waits")?,
         store.server_feature("task_model_requirements")?,
         store.server_feature("recursive_issue_trees")?,
@@ -1457,6 +1458,7 @@ impl TurnHandler for Handler<'_> {
                 body: json!({"error": error}),
             });
         }
+        let review_watches = self.store.server_feature("review_watches")?;
         match self
             .store
             .accept_operation(self.run, &call, self.config, |id| {
@@ -1468,6 +1470,7 @@ impl TurnHandler for Handler<'_> {
                     id,
                     self.proposal_approval.load(Ordering::Relaxed),
                     self.stage_attention.load(Ordering::Relaxed),
+                    review_watches,
                 )
             }) {
             Ok(Some(operation)) => Ok(ToolOutput {

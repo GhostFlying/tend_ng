@@ -172,6 +172,10 @@ pub struct PullFacts {
     pub draft: bool,
     pub head_sha: String,
     pub ci: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_by: Vec<String>,
     #[serde(default)]
     pub head_branch: Option<String>,
     #[serde(default)]

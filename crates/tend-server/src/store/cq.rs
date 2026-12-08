@@ -209,6 +209,8 @@ mod tests {
             check: Some("lint".into()),
             run_id: condition.run_id.clone(),
             run_attempt: None,
+            approved_by: Vec::new(),
+            review_passed: None,
             cq_node: Some(CqNode {
                 workflow: "build".into(),
                 workflow_run_id: 1,
@@ -242,6 +244,8 @@ mod tests {
         let terminal = ExternalFact {
             state: "failure".into(),
             run_attempt: None,
+            approved_by: Vec::new(),
+            review_passed: None,
             cq_node: None,
             check: None,
             ..failure.clone()
@@ -268,6 +272,8 @@ mod tests {
                 terminal: Some(ExternalFact {
                     state: "success".into(),
                     run_attempt: None,
+                    approved_by: Vec::new(),
+                    review_passed: None,
                     cq_node: None,
                     check: None,
                     ..failure.clone()
@@ -302,6 +308,8 @@ mod tests {
             check: None,
             run_id: condition.run_id,
             run_attempt: None,
+            approved_by: Vec::new(),
+            review_passed: None,
             cq_node: None,
         };
         store.finish_cq(

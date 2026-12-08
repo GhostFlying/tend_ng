@@ -204,6 +204,7 @@ jobs:
           python3 -B tests/e2e/issue_stop_races.py target/release/tend-server target/release/tend-runner
           python3 -B tests/e2e/control.py target/release/tend-server target/release/tend target/release/tend-runner --backlog
           python3 -B tests/e2e/external_wait.py target/release/tend-server target/release/tend target/release/tend-runner --backlog
+          python3 -B tests/e2e/pull_review.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check Issue timeline folding and snapshot paging over HTTP
         run: |
           fixture_dir=$(mktemp -d)

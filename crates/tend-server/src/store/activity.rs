@@ -243,8 +243,15 @@ pub(super) fn original(
         Some("external") => {
             fact["fact_id"] = fact["fact"].take();
             fact["error"] = fact["reason"].take();
-            fact["fact"] = serde_json::json!({"url":fact["url"],"event":fact["event"],"state":fact["state"],
-                "head_sha":fact["sha"],"check":fact["check"],"run_id":fact["build"],"cq_node":fact["cq_node"]});
+            fact["fact"] = if fact["event"] == "review" {
+                let stored: String = db
+                    .prepare_cached("SELECT fact FROM external_facts WHERE id=?1")?
+                    .query_row([fact["fact_id"].as_str()], |r| r.get(0))?;
+                serde_json::from_str(&stored)?
+            } else {
+                serde_json::json!({"url":fact["url"],"event":fact["event"],"state":fact["state"],
+                    "head_sha":fact["sha"],"check":fact["check"],"run_id":fact["build"],"cq_node":fact["cq_node"]})
+            };
             "external_fact"
         }
         Some("rename") => {

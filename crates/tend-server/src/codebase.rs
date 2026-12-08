@@ -64,27 +64,59 @@ pub(super) fn detail_facts(response: &Value, pull: &PullRef) -> Query<PullFacts>
         merge_commit_sha: nonempty(&mr["MergeCommitId"])
             .filter(|_| state == "merged")
             .map(str::to_owned),
+        review: None,
+        approved_by: Vec::new(),
         ci: None,
     })
 }
 
-pub fn observe(program: &OsStr, pull: &PullRef, response: &Value) -> Query<PullFacts> {
+pub fn observe(
+    program: &OsStr,
+    pull: &PullRef,
+    response: &Value,
+) -> Query<crate::pull_worker::Observation> {
     let number = pull.number.to_string();
     let mut facts = detail_facts(response, pull)?;
+    let ci = observe_ci(program, pull, response, &facts.head_sha, &number);
+    facts.ci = ci.as_ref().ok().copied().flatten().map(str::to_owned);
+    let review_verified = facts.state == "open"
+        && request(program, &["mr", "status", &number, "-R", &pull.repository])
+            .ok()
+            .and_then(|status| review_status(&status, pull, response, &facts.head_sha))
+            .is_some_and(|(review, approved_by)| {
+                facts.review = review.map(str::to_owned);
+                facts.approved_by = approved_by;
+                true
+            });
+    Ok(crate::pull_worker::Observation {
+        facts,
+        checks: Vec::new(),
+        review_verified,
+        ci_error: ci.err(),
+    })
+}
+
+fn observe_ci(
+    program: &OsStr,
+    pull: &PullRef,
+    response: &Value,
+    head: &str,
+    number: &str,
+) -> Query<Option<&'static str>> {
     let checks = request(
         program,
         &[
             "checks",
             "mr",
-            &number,
+            number,
             "-R",
             &pull.repository,
             "--commit",
-            &facts.head_sha,
+            head,
             "--no-step-logs",
         ],
     )?;
-    facts.ci = match ci_summary(&checks, pull, response, &facts.head_sha) {
+    Ok(match ci_summary(&checks, pull, response, head) {
         Some(CiSummary::Failure) => Some("failure"),
         Some(CiSummary::Pending) => Some("pending"),
         Some(CiSummary::NeedsSuccessEvidence(count)) => {
@@ -98,17 +130,66 @@ pub fn observe(program: &OsStr, pull: &PullRef, response: &Value) -> Query<PullF
                     "-R",
                     &pull.repository,
                     "--commit",
-                    &facts.head_sha,
+                    head,
                     "--mr",
-                    &number,
+                    number,
                 ],
             )?;
-            confirms_ci_success(&list, pull, response, &facts.head_sha, count).then_some("success")
+            confirms_ci_success(&list, pull, response, head, count).then_some("success")
         }
         None => None,
+    })
+}
+
+fn review_status(
+    status: &Value,
+    pull: &PullRef,
+    detail: &Value,
+    head: &str,
+) -> Option<(Option<&'static str>, Vec<String>)> {
+    let mr = &status["merge_request"];
+    if !matches_repository(&status["repository"], detail, pull)
+        || mr["number"] != pull.number
+        || Some(provider_id(&mr["id"])?) != provider_id(&detail["merge_request"]["Id"])
+        || mr["source_commit_id"] != head
+        || mr.get("status").is_some_and(|state| state != "open")
+    {
+        return None;
     }
-    .map(str::to_owned);
-    Ok(facts)
+    let review = &status["review"];
+    let passed = match status["mergeability"].get("checks") {
+        None | Some(Value::Null) => review["status"].as_str()? == "passed",
+        Some(checks) => checks
+            .as_array()?
+            .iter()
+            .find(|check| check["name"] == "checkReviewPassed")?["passed"]
+            .as_bool()?,
+    };
+    let mut approved: Vec<_> = review["approved_by"]
+        .as_array()?
+        .iter()
+        .filter_map(nonempty)
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    approved.sort_unstable();
+    approved.dedup();
+    let disapproved = review["disapproved_by"].as_array().is_some_and(|names| {
+        names
+            .iter()
+            .filter_map(nonempty)
+            .any(|name| !name.trim().is_empty())
+    });
+    let state = if disapproved {
+        Some("changes_requested")
+    } else if !passed {
+        Some("review_required")
+    } else if !approved.is_empty() {
+        Some("approved")
+    } else {
+        None
+    };
+    Some((state, approved))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -465,6 +546,51 @@ fn access_error(response: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn review_status_requires_human_approval_and_the_matching_candidate() {
+        let pull = PullRef::parse("https://code.byted.org/lynx/lynx/merge_requests/76627").unwrap();
+        let detail = json!({"repository":{"id":"201"},"merge_request":{"Id":"801"}});
+        let mut status = json!({
+            "repository":{"id":"201"},
+            "merge_request":{"id":"801","number":76627,"source_commit_id":"candidate","status":"open"},
+            "review":{"status":"passed","approvals_required":0,"approved_by":[],"disapproved_by":[]},
+            "mergeability":{"checks":[{"name":"checkReviewPassed","passed":true}]}
+        });
+        let read = |status: &Value| review_status(status, &pull, &detail, "candidate");
+        assert_eq!(read(&status), Some((None, vec![])));
+        status["review"]["approved_by"] = json!(["zoe", "alice", "zoe", "", " "]);
+        status["mergeability"]["checks"][0]["passed"] = json!(false);
+        let names = || vec!["alice".into(), "zoe".into()];
+        assert_eq!(read(&status), Some((Some("review_required"), names())));
+        status["mergeability"]["checks"][0]["passed"] = json!(true);
+        status["review"]["status"] = json!("pending");
+        assert_eq!(read(&status), Some((Some("approved"), names())));
+        status["review"]["disapproved_by"] = json!(["bob"]);
+        assert_eq!(read(&status), Some((Some("changes_requested"), names())));
+        status["review"]["disapproved_by"] = json!([]);
+        status["mergeability"]["checks"][0]["passed"] = json!("true");
+        assert_eq!(read(&status), None);
+        status.as_object_mut().unwrap().remove("mergeability");
+        status["review"]["status"] = json!("passed");
+        assert_eq!(read(&status), Some((Some("approved"), names())));
+        for (key, wrong) in [
+            ("source_commit_id", json!("new")),
+            ("id", json!("other")),
+            ("number", json!(7)),
+        ] {
+            let mut wrong_status = status.clone();
+            wrong_status["merge_request"][key] = wrong;
+            assert_eq!(read(&wrong_status), None);
+        }
+        status["merge_request"]
+            .as_object_mut()
+            .unwrap()
+            .remove("id");
+        assert_eq!(read(&status), None);
+        status["repository"]["id"] = json!("other");
+        assert_eq!(read(&status), None);
+    }
 
     #[test]
     fn codebase_ci_distinguishes_unknown_pending_and_failure() {

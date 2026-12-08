@@ -50,6 +50,7 @@ pub fn catalogue(
     inline_investigations: bool,
     github_attempts: bool,
     cq_watches: bool,
+    review_watches: bool,
     timer_waits: bool,
     task_model_requirements: bool,
     recursive_issue_trees: bool,
@@ -134,6 +135,15 @@ pub fn catalogue(
         condition_schema["event"]["enum"] = json!(["pull", "ci", "cq"]);
         condition_schema["run_id"]["description"] = json!(
             "For cq, supply the exact CQ build ID on the Codebase MR, state terminal; omit check and head_sha. Delivers failed node attempts before the build result."
+        );
+    }
+    if review_watches {
+        condition_schema["event"]["enum"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("review"));
+        condition_schema["state"]["description"] = json!(
+            "For review, supply approved, a GitHub PR or Codebase MR URL, and optionally the full head SHA. Omit CI and CQ fields."
         );
     }
     let mut waitfor = json!({
@@ -608,6 +618,7 @@ pub fn action(
     operation: &str,
     proposal_approval: bool,
     stage_attention: bool,
+    review_watches: bool,
 ) -> Result<WorkAction> {
     if run.assignment.role() == Some(AgentRole::Review) {
         ensure!(
@@ -751,6 +762,10 @@ pub fn action(
             }
             let mut condition: protocol::ExternalCondition = serde_json::from_value(args)?;
             ensure!(
+                condition.event != protocol::ExternalKind::Review || review_watches,
+                "This Server does not support external review watches"
+            );
+            ensure!(
                 call.tool != "tend_waitfor"
                     || condition.run_attempt.is_none()
                     || condition.state == "terminal",
@@ -758,7 +773,7 @@ pub fn action(
             );
             ensure!(
                 condition.normalize_owner(),
-                "Use a GitHub PR/CI condition or a Codebase CQ build ID with state terminal"
+                "Use a GitHub PR/CI condition, a Codebase CQ build ID with state terminal, or a PR/MR review with state approved"
             );
             let mode = match call.tool.as_str() {
                 "tend_waitfor" => protocol::WatchMode::Wait,
@@ -1152,6 +1167,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             true,
         )
     }
@@ -1167,6 +1183,7 @@ mod tests {
         ] {
             let (instructions, tools) = catalogue(
                 &assignment(category, role, parent),
+                true,
                 true,
                 true,
                 true,

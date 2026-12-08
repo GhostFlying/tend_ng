@@ -34,6 +34,8 @@ Runner 在 Agent 原生工具调用时，通过只读 `GET /api/v1/runners/{runn
 
 `independent_group_posts` 同样沿有序回执声明。顶层 Owner 可在显式留言上设置 `independent: true`，表示该留言独立于报告，可在回合中出群。旧操作缺省不带此字段，序列化及原身份重放不变。未确认能力时，Runner 不提供或受理该独立投递标记。
 
+`review_watches` 由 Runner 声明，Server 在同步回执回显。未从有序同步确认能力时，Runner 不公布或受理 `event=review` 的等待与订阅。Server 不把该事件发送给未声明能力的 Runner，已持久收件保留给支持能力的 Runner。协议代不变，仍沿原 Task 接续。已声明的 Runner 不接替到缺少该能力的后继。
+
 以目标 Server 的协议代确定升代窗口。在停止当前 Server 前，预检读取本机数据库中各未退役 Runner 的协议登记，包括暂时离线及仍在收尾的实例。若仍有 Runner 使用 `N−2` 或更早的协议，拒绝本次 Server 升级，报告 Host、Runner、已登记协议和目标兼容范围。窗口内的 Runner 可以带着已领取的工作跨过 Server 重启。
 
 `tend server upgrade-check <target-protocol>` 返回 `target_protocol`、`compatible_range`（含 `min` 和 `max`，两端均包含）、`allowed` 及 `blockers`。每个阻塞项包含 `host_id`、`runner_id` 和已登记的 `protocol`。例如目标 3 的兼容范围为 2–3。

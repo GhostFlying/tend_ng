@@ -172,6 +172,8 @@ pub struct RunnerProfile {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cq_watches: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_watches: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timer_waits: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dynamic_categories: bool,
@@ -495,6 +497,8 @@ pub struct RunnerSyncReply {
     pub recursive_issue_trees: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cq_watches: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_watches: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timer_waits: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

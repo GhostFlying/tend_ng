@@ -29,6 +29,12 @@ const modeLabels: Record<string, string> = {
   review_assignment: "首次审阅派发",
 };
 
+const reviewState: Record<string, string> = {
+  approved: "审批已通过",
+  review_required: "新增审批（待补齐门禁）",
+  changes_requested: "请求修改",
+};
+
 function receiptLabel(receipt: IssueDeliveryReceipt) {
   return receipt.mode === "steer" && receipt.state === "received"
     ? "已送达当前回合"
@@ -442,10 +448,18 @@ export function IssueDeliveryRow({
   const mr = kind === "codebase_review_comment";
   const external = kind === "external_fact";
   const cq = external && observation.event === "cq";
+  const externalReview = external && observation.event === "review";
   const linkedMr =
-    external && observation.event === "pull"
+    external && (observation.event === "pull" || externalReview)
       ? /^https:\/\/code\.byted\.org\/.+\/merge_requests\/(\d+)$/.exec(url)
       : null;
+  const githubReview = externalReview
+    ? /^https:\/\/github\.com\/.+\/pull\/(\d+)$/.exec(url)
+    : null;
+  const approvers =
+    externalReview && Array.isArray(observation.approved_by)
+      ? observation.approved_by.map(text).filter(Boolean).join("、")
+      : "";
   const state = text(observation.state);
   const mrState: Record<string, string> = {
     open: "重新打开",
@@ -460,32 +474,36 @@ export function IssueDeliveryRow({
   };
   const title = mr
     ? `Codebase !${String(comment.number ?? "")} · 评审评论`
-    : linkedMr
-      ? `Codebase !${linkedMr[1]} · ${mrState[state] ?? state}`
-      : cq
-        ? `Codebase CQ #${text(observation.run_id)} · ${cqState[state] ?? state}`
-        : external
-          ? `GitHub ${observation.event === "ci" ? "CI" : "PR"} · ${fact.error ? "观察失败" : state}`
-          : issueDeliveryHeading(kind);
+    : externalReview
+      ? `${linkedMr ? `Codebase !${linkedMr[1]}` : githubReview ? `GitHub PR #${githubReview[1]}` : "PR / MR"} · ${reviewState[state] ?? state}`
+      : linkedMr
+        ? `Codebase !${linkedMr[1]} · ${mrState[state] ?? state}`
+        : cq
+          ? `Codebase CQ #${text(observation.run_id)} · ${cqState[state] ?? state}`
+          : external
+            ? `GitHub ${observation.event === "ci" ? "CI" : "PR"} · ${fact.error ? "观察失败" : state}`
+            : issueDeliveryHeading(kind);
   const body =
     kind === "review_finished" && text(record(fact.result).conclusion)
       ? text(record(fact.result).conclusion)
       : mr
         ? text(comment.body)
-        : cq
-          ? [
-              text(record(observation.cq_node).workflow),
-              text(observation.check),
-            ]
-              .filter(Boolean)
-              .join(" · ")
-          : external
-            ? text(fact.error) ||
-              [text(observation.check), state].filter(Boolean).join(" · ")
-            : text(fact.user_text) ||
-              text(fact.answer) ||
-              text(fact.text) ||
-              text(fact.summary);
+        : externalReview
+          ? approvers && `批准者 · ${approvers}`
+          : cq
+            ? [
+                text(record(observation.cq_node).workflow),
+                text(observation.check),
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : external
+              ? text(fact.error) ||
+                [text(observation.check), state].filter(Boolean).join(" · ")
+              : text(fact.user_text) ||
+                text(fact.answer) ||
+                text(fact.text) ||
+                text(fact.summary);
   return (
     <li id={`message-${id}`} {...appearance}>
       {anchors}

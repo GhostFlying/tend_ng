@@ -55,6 +55,7 @@ const MIGRATIONS: &[Migration] = &[
     owner_message_attention_clear,
     super::issue_completion::migrate,
     feishu_room_progress_order,
+    super::pull_review::migrate,
 ];
 
 fn feishu_room_progress_order(tx: &Transaction<'_>) -> Result<()> {

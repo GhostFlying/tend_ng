@@ -49,6 +49,7 @@ def exercise(args, root, address, env):
     assert registration["profile"]["runner_id"] == v1, registration
     assert registration["profile"]["host_id"] == host_id, registration
     assert registration["protocol"] == 2, registration
+    assert registration["profile"]["review_watches"] is True, registration
     check_upgrade(1, 1, [{"host_id": host_id, "runner_id": v1, "protocol": 2}])
     check_upgrade(2, 1, [])
     print("PASS real v2 Runner registration and target 1 and 2 upgrade preflight")
@@ -140,8 +141,31 @@ def exercise(args, root, address, env):
         assert ledger.execute("""SELECT source,binding,reply_id FROM issue_group_outbox WHERE source IN
              ('legacy-post','legacy-unquoted','legacy-mixed') ORDER BY source""").fetchall() == [
             ("legacy-post", "legacy-room", None), ("legacy-unquoted", "legacy-room", None)]
+        ledger.execute("INSERT INTO issue_inputs(id,task_id,payload) VALUES('review','legacy-task',?)", (
+            json.dumps({"kind": "external_fact", "input_id": "review", "child_issue_id": "legacy-issue",
+                        "child_task_id": "legacy-task", "summary": "Human approval",
+                        "mode": "required", "watch_id": "linked", "fact_id": "approval",
+                        "fact": {"url": "https://github.com/example/guide/pull/73", "event": "review",
+                                 "state": "approved", "approved_by": ["alice"], "review_passed": True}}),
+        ))
+    for capable in (False, True):
+        profile = registration["profile"].copy()
+        if not capable:
+            profile.pop("review_watches")
+        payload = {"protocol": 2, "profile": profile, "receipts": [], "records": []}
+        with closing(HTTPConnection(address, timeout=5)) as connection:
+            connection.request("POST", f"/api/v1/runners/{v1}/sync", json.dumps(payload), {
+                "Authorization": f"Bearer {env['TEND_TOKEN']}", "Content-Type": "application/json",
+            })
+            response = connection.getresponse()
+            body = json.load(response)
+            assert response.status == 200, body
+            assert body.get("review_watches", False) is capable, body
+            assert any(entry["input_id"] == "review" for entry in body.get("inputs", [])) is capable, body
+    with sqlite3.connect(root / "server.sqlite") as ledger:
         ledger.execute("UPDATE tasks SET status='completed' WHERE id='legacy-task'")
     print("PASS older quoted and unquoted replies replay once in their verified room without publishing mixed context")
+    print("PASS an older Runner does not receive the review event and a capable Runner receives the same pending fact")
 
     # Register valid records with the v2 binary. Only the temporary Server database
     # supplies the simulated v2 and v3 declarations used by upgrade preflight.
