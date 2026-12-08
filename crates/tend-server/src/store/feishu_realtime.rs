@@ -8,6 +8,17 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+
+const DUE_GROUP_PROGRESS: &str = "FROM issue_group_progress p
+    JOIN task_runs r ON r.id=p.run_id
+    WHERE NOT p.finished AND p.provider_id IS NULL AND p.reconcile_after<=unixepoch() AND (
+        p.fenced OR (p.attempt_thread IS NULL AND r.observation->>'$.phase.state'='started')
+        OR (r.observation->>'$.phase.state'='stopped' AND NOT EXISTS(
+            SELECT 1 FROM issue_group_outbox o JOIN issue_native_replies n ON n.run_id=p.run_id
+            WHERE o.binding=p.binding AND o.source=coalesce(n.explicit_message_id,
+               CASE WHEN n.result_id IS NULL THEN n.message_id END)
+            AND o.provider_id IS NULL AND NOT o.skipped)))";
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
@@ -815,19 +826,20 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn groups_with_missing_progress(&self) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .db
+            .prepare_cached(&format!("SELECT DISTINCT p.binding {DUE_GROUP_PROGRESS}"))?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn missing_group_progress(&self, binding: &str) -> Result<Vec<MissingProgress>> {
-        let mut stmt = self.db.prepare_cached(
-            "SELECT p.run_id,p.reply_to,p.first_attempt,p.attempt_thread FROM issue_group_progress p
-             JOIN task_runs r ON r.id=p.run_id
-             WHERE p.binding=? AND NOT p.finished AND p.provider_id IS NULL AND p.reconcile_after<=unixepoch() AND (
-                 p.fenced OR (p.attempt_thread IS NULL AND r.observation->>'$.phase.state'='started')
-                 OR (r.observation->>'$.phase.state'='stopped' AND NOT EXISTS(
-                    SELECT 1 FROM issue_group_outbox o JOIN issue_native_replies n ON n.run_id=p.run_id
-                    WHERE o.binding=p.binding AND o.source=coalesce(n.explicit_message_id,
-                       CASE WHEN n.result_id IS NULL THEN n.message_id END)
-                    AND o.provider_id IS NULL AND NOT o.skipped)))
-             ORDER BY p.reconcile_after,p.first_attempt LIMIT 4",
-        )?;
+        let mut stmt = self.db.prepare_cached(&format!(
+            "SELECT p.run_id,p.reply_to,p.first_attempt,p.attempt_thread {DUE_GROUP_PROGRESS}
+             AND p.binding=? ORDER BY p.reconcile_after,p.first_attempt LIMIT 4",
+        ))?;
         Ok(stmt
             .query_map([binding], |r| {
                 Ok(MissingProgress {

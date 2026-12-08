@@ -344,6 +344,7 @@ pub(crate) struct Binding {
     pub issue: String,
     pub chat: Option<String>,
     pub active: bool,
+    pub issue_open: bool,
     pub title: String,
     pub number: i64,
     pub since: i64,
@@ -592,7 +593,7 @@ impl Store {
         }
     }
     pub fn active_groups(&self) -> Result<Vec<Binding>> {
-        let mut stmt=self.db.prepare_cached("SELECT b.id,b.issue_id,b.chat_id,b.state,i.title,n.number,b.since_time,b.cursor,b.nav_id,b.nav_text,b.pinned,b.review_url,b.creation_key,g.first_ms,b.synced_title,b.activated_at_ms,b.rename_attempt_title
+        let mut stmt=self.db.prepare_cached("SELECT b.id,b.issue_id,b.chat_id,b.state,i.title,n.number,b.since_time,b.cursor,b.nav_id,b.nav_text,b.pinned,b.review_url,b.creation_key,g.first_ms,b.synced_title,b.activated_at_ms,b.rename_attempt_title,i.state='open'
             FROM issue_group_bindings b JOIN issues i ON i.id=b.issue_id JOIN issue_short_numbers n ON n.issue_id=i.id LEFT JOIN issue_group_origins g ON g.binding=b.id
             WHERE b.state!='stopped' ORDER BY b.rowid")?;
         Ok(stmt
@@ -602,6 +603,7 @@ impl Store {
                     issue: r.get(1)?,
                     chat: r.get(2)?,
                     active: r.get::<_, String>(3)? == "active",
+                    issue_open: r.get(17)?,
                     title: r.get(4)?,
                     number: r.get(5)?,
                     since: r.get(6)?,
@@ -779,6 +781,7 @@ impl Store {
         self.db.execute("UPDATE issue_group_bindings SET last_error=CASE WHEN ?2 THEN NULL ELSE 'read_group_history_failed' END
             WHERE id=?1 AND state='active' AND (last_error IS NULL OR last_error='read_group_history_failed'
                 OR last_error='awaiting group owner or administrator approval'
+                OR (?2 AND last_error IN ('owner_identity_unavailable','bot_identity_unavailable'))
                 OR (?2 AND last_error LIKE 'review group invitation declined (%'))", params![id,received])?;
         Ok(())
     }
@@ -824,6 +827,18 @@ impl Store {
         )?;
         Ok(())
     }
+
+    pub fn own_group_message(&self, chat: &str, id: &str) -> Result<bool> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.chat_id=?1 AND (
+                EXISTS(SELECT 1 FROM issue_group_navigation n WHERE n.binding=b.id AND n.provider_id=?2)
+                OR EXISTS(SELECT 1 FROM issue_group_outbox o WHERE o.binding=b.id AND o.provider_id=?2)
+                OR EXISTS(SELECT 1 FROM issue_group_progress p WHERE p.binding=b.id AND p.provider_id=?2)))
+             OR EXISTS(SELECT 1 FROM issue_group_report_parts p JOIN issue_group_outbox o ON o.seq=p.seq
+                JOIN issue_group_bindings b ON b.id=o.binding WHERE p.provider_id=?2 AND b.chat_id=?1)",
+        )?;
+        Ok(stmt.query_row([chat, id], |r| r.get(0))?)
+    }
     #[cfg(test)]
     pub fn ingest_group_message(
         &mut self,
@@ -832,15 +847,17 @@ impl Store {
         m: Incoming<'_>,
     ) -> Result<()> {
         self.ingest_group_history(binding, chat, m, None)
+            .map(|_| ())
     }
 
+    /// Returns whether history can skip future detail reads for this binding.
     pub fn ingest_group_history(
         &mut self,
         binding: &Binding,
         chat: &str,
         m: Incoming<'_>,
         identity: Option<(&str, &str, &str)>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -853,7 +870,7 @@ impl Store {
                 params![binding.id, m.created_ms, chat, m.id],
             )?;
         }
-        Self::ingest_group_in_tx(
+        let conclusive = Self::ingest_group_in_tx(
             &tx,
             &binding.id,
             binding.review_url.is_some(),
@@ -863,7 +880,7 @@ impl Store {
         )?;
         tx.commit()?;
         crate::feishu::wake_issue_groups();
-        Ok(())
+        Ok(conclusive)
     }
 
     pub(super) fn ingest_group_in_tx(
@@ -873,18 +890,18 @@ impl Store {
         chat: &str,
         mut m: Incoming<'_>,
         identity: Option<(&str, &str, &str)>,
-    ) -> Result<()> {
-        let echo_or_seen:bool=tx.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM issue_group_bindings WHERE id=?1 AND state='active' AND chat_id=?2)
-                 OR EXISTS(SELECT 1 FROM issue_group_seen_mentions m WHERE m.chat=?2 AND m.provider_id=?3)
+    ) -> Result<bool> {
+        let (active, echo_or_seen): (bool, bool) = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM issue_group_bindings WHERE id=?1 AND state='active' AND chat_id=?2),
+                 EXISTS(SELECT 1 FROM issue_group_seen_mentions m WHERE m.chat=?2 AND m.provider_id=?3)
                  OR EXISTS(SELECT 1 FROM issue_group_inbox WHERE chat=?2 AND provider_id=?3)
                  OR EXISTS(SELECT 1 FROM issue_group_bindings b WHERE b.chat_id=?2 AND (
                      EXISTS(SELECT 1 FROM issue_group_navigation n WHERE n.binding=b.id AND n.provider_id=?3)
                      OR EXISTS(SELECT 1 FROM issue_group_outbox o WHERE o.binding=b.id AND o.provider_id=?3)))
                  OR EXISTS(SELECT 1 FROM issue_group_report_parts p JOIN issue_group_outbox o ON o.seq=p.seq
                     JOIN issue_group_bindings b ON b.id=o.binding WHERE p.provider_id=?3 AND b.chat_id=?2)",
-                params![binding_id,chat,m.id],|r|r.get(0))?;
-        if echo_or_seen {
+                params![binding_id,chat,m.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        if !active || echo_or_seen {
             // Use the first verified provider parent and the original stored
             // author, text and local identity. Do not run ordinary intake twice.
             let late_owner_quote = if m.human && m.owner && m.parent.is_some() {
@@ -922,7 +939,7 @@ impl Store {
                     super::board::refresh(tx)?;
                 }
             }
-            return Ok(());
+            return Ok(active);
         }
         let recipient = review::recipient(tx, chat, &m)?;
         let thread = m.thread.or(m.root).or(m.parent);
@@ -949,20 +966,24 @@ impl Store {
                             params![chat,m.id,m.parent,m.root,m.thread])?;
                 }
             }
-            return Ok(());
+            return Ok(false);
         };
         if !review_binding && recipient.review_url.is_some() {
-            return Ok(());
+            // Resolved away from this binding. The review alias has its
+            // own history cursor and cache and still needs the original.
+            return Ok(true);
         }
         let binding = recipient;
         if let Some((app, owner, bot)) = identity {
             if !super::group_source::profile_matches(tx, &binding.id, Some(app), owner, Some(bot))?
             {
-                return Ok(());
+                return Ok(false);
             }
         }
-        if !collaborative::admit(tx, &binding, &m, identity)? {
-            return Ok(());
+        match collaborative::admit(tx, &binding, &m, identity)? {
+            collaborative::Admission::Admitted => {}
+            collaborative::Admission::BeforeActivation => return Ok(true),
+            collaborative::Admission::Dormant => return Ok(false),
         }
         let single: bool = tx.query_row(
             "SELECT single_human FROM issue_group_bindings WHERE id=?",
@@ -1010,7 +1031,7 @@ impl Store {
             let task = super::feishu_realtime::start_blank(tx, &binding.issue, &local, m.text)?;
             super::feishu_realtime::stage_reaction(tx, &binding.id, &local, None, Some(&task))?;
             super::board::refresh(tx)?;
-            return Ok(());
+            return Ok(true);
         }
         tx.execute("INSERT INTO issue_messages(id,issue_id,kind,author,text,created_at) VALUES(?,?,'user',?,?,?)",
                 params![local,binding.issue,author,m.text,m.time])?;
@@ -1114,7 +1135,7 @@ impl Store {
             }
         }
         super::board::refresh(tx)?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn group_outgoing(&self, binding: &Binding, origin: &str) -> Result<Option<Outgoing>> {

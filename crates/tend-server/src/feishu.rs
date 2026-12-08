@@ -136,6 +136,9 @@ pub fn serve(
             events.groups(reader, app, gateway.clone(), db)?;
         }
     }
+    let realtime_intake = gateway
+        .as_ref()
+        .is_some_and(|gateway| gateway.long_connection() || gateway.webhook());
     let source_access = source_reads::SourceAccess {
         user: config
             .as_ref()
@@ -143,7 +146,14 @@ pub fn serve(
             .or_else(|| group_reader.clone()),
         gateway,
     };
-    issue_groups::spawn(db, group_reader, group_app, cq_cli, web_origin)?;
+    issue_groups::spawn(
+        db,
+        group_reader,
+        group_app,
+        cq_cli,
+        web_origin,
+        realtime_intake,
+    )?;
     let (owner, assessor) = if let Some(config) = &mut config {
         if let Some(assessment) = config.agent.take() {
             let name = assessment.id.clone();

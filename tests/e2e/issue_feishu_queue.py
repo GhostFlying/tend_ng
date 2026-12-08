@@ -32,6 +32,7 @@ def run(args, root, *, first_task_user_count=None):
     env, provider, config = setup_provider(root, address)
     ledger = root / "server.sqlite"
     trace = root / "queue-inputs.jsonl"
+    group_chat = "oc_group"
     (root / "queue-mode").touch()
 
     def start():
@@ -68,15 +69,16 @@ def run(args, root, *, first_task_user_count=None):
         p.write_text(json.dumps(data))
         p.replace(root / "group-counts.json")
 
-    def publish(rows):
+    def publish(rows, *, stamp=None):
         # Ages differ within one second. Insertion below is reverse chronological
         # and some messages are only visible in the thread-search/mget path.
-        stamp = int(time.time()) * 1000
+        if stamp is None:
+            stamp = int(time.time()) * 1000
         with sqlite3.connect(provider) as db:
             for n, (id, text, who, parent, kind, extra) in reversed(list(enumerate(rows))):
                 name = "Ada" if who == "ou_ada" else "Owner" if who == "ou_owner" else "Other"
-                db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,'oc_group')",
-                           (id, stamp + n, kind, who, name, text, parent))
+                db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                           (id, stamp + n, kind, who, name, text, parent, group_chat))
                 if extra:
                     db.execute("INSERT INTO message_meta VALUES(?,?)", (id, json.dumps(extra)))
 
@@ -100,13 +102,22 @@ def run(args, root, *, first_task_user_count=None):
         (root / "queue-finish-blocker").touch()
         set_count({"user_count": str(first_task_user_count), "bot_count": "4"})
         with start():
+            # Register the real catalog, then take the Runner offline before
+            # any Issue exists so admission can succeed without a claim.
+            with running_runner(args.runner, root, env):
+                wait_for(lambda: cli("runner", "list"), bool)
+            sql(ledger, "UPDATE runners SET last_seen=0 WHERE id='demo-runner'")
             cli("chat", "send", "main", BACKLOG)
             [(issue,)] = wait_for(lambda: sql(ledger, "SELECT id FROM issues"), bool)
             assert "task_id" not in cli("issue", "read", issue)
-            binding = cli("issue", "feishu-group", issue, "bind", "oc_group", "backlog-binding")
+            binding = cli("issue", "feishu-group", issue, "bind", group_chat, "backlog-binding")
             assert binding["state"] in {"pending", "active"}, binding
+            wait_for(lambda: cli("issue", "feishu-group", issue), lambda g: g["state"] == "active")
         provider_id = "om_before_first_task"
-        publish([row(provider_id, "Feishu A before the Issue has a Task")])
+        # Do not backdate this first message to before the bind's millisecond
+        # admission boundary when publishing within the same second.
+        publish([row(provider_id, "Feishu A before the Issue has a Task", who="ou_owner")],
+                stamp=int(time.time() * 1000))
         time.sleep(1.1)
         with start():
             [(first, received)] = wait_for(
@@ -154,28 +165,33 @@ def run(args, root, *, first_task_user_count=None):
                             CAST(unixepoch('subsec') * 1000 AS INTEGER), NEW.wake_at);
                     END;
                 """)
-            cli("issue", "feishu-group", "#1", "bind", "oc_group", "fixture-binding")
+            # Only dedicated groups publish internal Attention, whose exact
+            # quote and approval routes are part of this scenario.
+            cli("issue", "feishu-group", "#1", "create", "fixture-binding")
+            binding = wait_for(lambda: cli("issue", "feishu-group", "#1"), lambda g: g["state"] == "active")
+            group_chat = binding["chat_id"]
             (root / "queue-ask").touch()
             wait_for(lambda: sql(ledger, "SELECT count(*) FROM issue_group_outbox WHERE kind='attention'"),
                      lambda rows: rows == [(2,)], timeout=25)
         set_count({"user_count": "1", "bot_count": "6"})
         solo = ["om_z_solo", "om_a_solo_reply"]
         publish([
-            row(solo[0], "Solo text"),
-            row(solo[1], "Solo topic reply", parent=solo[0]),
+            row(solo[0], "Solo text", who="ou_owner"),
+            row(solo[1], "Solo topic reply", who="ou_owner", parent=solo[0]),
             row("om_join", "System join", msg_type="system"),
             row("om_pin", "System pin", kind="system"),
             row("om_echo_app", "Tend send with no local receipt", who="cli_group", kind="app"),
             row("om_echo_bot", "Tend bot with no local receipt", who="internal", kind="bot",
                 sender={"sender_type": "bot", "id": "internal", "open_bot_id": "ou_tend"}),
-        ])
+        ], stamp=int(time.time() * 1000))
         time.sleep(1.1)
         with start():
             [s1, s2] = await_intake(solo)
             assert all(r[2:4] == (original_task, None) for r in [s1, s2])
             # Binding checks, reaction identity and periodic history now run
             # independently, so total CLI calls no longer equal the poll count.
-            membership_reads = group_calls("/open-apis/im/v1/chats/oc_group")
+            membership_path = f"/open-apis/im/v1/chats/{group_chat}"
+            membership_reads = group_calls(membership_path)
             assert membership_reads >= 1
             assert group_calls("/open-apis/bot/v3/info") >= 1
             wait_for(questions, lambda rows: rows.keys() == {None, 1})
@@ -199,7 +215,7 @@ def run(args, root, *, first_task_user_count=None):
                 row(negative[6], "@_user_1 from another bot", who="cli_other", kind="app", **at("ou_tend")),
             ])
             batched = await_intake(negative)
-            next_membership_reads = group_calls("/open-apis/im/v1/chats/oc_group")
+            next_membership_reads = group_calls(membership_path)
             assert next_membership_reads > membership_reads
             [(batch_task, deadline)] = {r[2:4] for r in batched}
             assert batch_task == original_task and before_receipt + 300_000 <= deadline <= int(time.time() * 1000) + 300_000
@@ -223,7 +239,7 @@ def run(args, root, *, first_task_user_count=None):
                 row("om_same_batch_tail", "Still delayed after the tags", who="ou_owner"),
             ])
             ordered = await_intake(negative + [later] + tagged + ["om_same_batch_tail"])
-            assert group_calls("/open-apis/im/v1/chats/oc_group") > next_membership_reads
+            assert group_calls(membership_path) > next_membership_reads
             assert all(r[3] is None for r in ordered[:-1]) and ordered[-1][3] > deadline
             assert len({r[4] for r in ordered[:len(negative) + 2]}) == 1 and ordered[0][4]
             [(later_received, later_wake)] = sql(ledger, "SELECT received_ms,first_wake_at FROM fixture_intake WHERE id=?", ordered[len(negative)][1])
@@ -234,7 +250,9 @@ def run(args, root, *, first_task_user_count=None):
             web = cli("issue", "message", "#1", "Web Queue flush", "fixture-web-queue")["message_id"]
             live = [json.loads(line) for line in (root / "group-steers.jsonl").read_text().splitlines()]
             assert [i["message"]["owner_source"]["message_id"] for i in live] == [*solo, "om_first_tag"]
-            assert all(i["message"]["owner_source"]["origin"] == "feishu_participant" for i in live)
+            assert [i["message"]["owner_source"]["origin"] for i in live] == [
+                "feishu_owner", "feishu_owner", "feishu_participant",
+            ]
             expected = [r[1] for r in ordered] + [web]
             wait_for(lambda: inputs_on_runner(expected), lambda got: len(got) == len(expected))
             assert all(run is None for _, run in inputs_on_runner(expected)) and turns() == [first]

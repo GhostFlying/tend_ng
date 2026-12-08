@@ -39,7 +39,15 @@ def arg(flag):
     return json.load(sys.stdin) if raw == "-" else json.loads(raw)
 
 
+def observe_poll(kind, value=None):
+    if (root / "observe-polling").exists():
+        with sqlite3.connect(root / "provider.sqlite", timeout=10) as trace:
+            trace.execute("INSERT INTO poll_observations VALUES(?,?,?)",
+                          (kind, value, time.monotonic()))
+
+
 if args == ["whoami"]:
+    observe_poll("whoami")
     available = not (root / "source-user-expired").exists()
     emit({"brand": "feishu", "identity": "user", "available": available, "onBehalfOf": {"openId": owner}})
 if args == ["whoami", "--as", "bot"]:
@@ -358,6 +366,7 @@ elif method == "POST" and path.endswith("/messages/search"):
         items = []
     else:
         [chat] = filters["chat_ids"]
+        observe_poll("search", chat)
         assert chat in chats
         window = filters["time_range"]
         start, end = [int(datetime.fromisoformat(window[key].replace("Z", "+00:00")).timestamp()) * 1000
@@ -646,6 +655,8 @@ elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1
         assert params["card_msg_content_type"] == "raw_card_content"
         ids = params["message_ids"]
         for mid in ids:
+            observe_poll("mget", mid)
+        for mid in ids:
             hold = root / f"hold-navigation-read-{mid}"
             if hold.exists():
                 (root / f"navigation-reading-{mid}").write_text(str(time.monotonic()))
@@ -655,6 +666,7 @@ elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1
         rows = [row for i in ids if (row := db.execute("SELECT * FROM messages WHERE id=?", (i,)).fetchone()) is not None]
     else:
         chat = params["container_id"]
+        observe_poll("history", chat)
         assert chat in chats and params["container_id_type"] == "chat" and params["with_sender_name"]
         if realtime and (root / "slow-history").exists():
             (root / "history-reading").touch()

@@ -1273,9 +1273,9 @@ impl Store {
         }
         let mut confirmed_runs = Vec::new();
         let mut observations = Vec::new();
-        let mut newly_stopped = Vec::new();
+        let mut run_effects = run::ReceiptEffects::default();
         for observation in request.runs {
-            if !run::apply_receipt(&tx, &profile.runner_id, &observation, &mut newly_stopped)? {
+            if !run::apply_receipt(&tx, &profile.runner_id, &observation, &mut run_effects)? {
                 return Ok(None);
             }
             confirmed_runs.push(observation.event_id.clone());
@@ -1286,12 +1286,8 @@ impl Store {
         for record in request.records {
             match record {
                 RunnerRecord::Run(observation) => {
-                    if !run::apply_receipt(
-                        &tx,
-                        &profile.runner_id,
-                        &observation,
-                        &mut newly_stopped,
-                    )? {
+                    if !run::apply_receipt(&tx, &profile.runner_id, &observation, &mut run_effects)?
+                    {
                         return Ok(None);
                     }
                     confirmed_runs.push(observation.event_id.clone());
@@ -1344,7 +1340,7 @@ impl Store {
             &observations,
             &request.token_usage,
         )?;
-        for run in newly_stopped {
+        for run in run_effects.newly_stopped {
             super::token_usage::backfill::queue_stopped(&tx, &run)?;
         }
 
@@ -1478,6 +1474,9 @@ impl Store {
         let execution_slot_limit = super::handoff::execution_slot_limit(&tx, profile)?;
         super::board::refresh(&tx)?;
         super::timing::commit(tx, timing)?;
+        if run_effects.reopened_issue {
+            crate::feishu::wake_issue_group_history();
+        }
         if !confirmed_runs.is_empty()
             || !confirmed_operations.is_empty()
             || !confirmed_commentary.is_empty()

@@ -421,11 +421,19 @@ def run(args, root, pass_fds, *, rereview=False):
             # one-human count. An owner callback in this room is tested separately below.
             older = incoming(chat, "om_race_parent", "Older original", sender="ou_other")
             time.sleep(0.02)
-            younger = incoming(chat, "om_race_child","Younger reply",sender="ou_other",parent="om_race_parent")
+            younger = incoming(chat, "om_race_child", "Younger reply", sender="ou_other",
+                               parent="om_race_parent", thread="omt_race")
+            # The callback was durable without its quote metadata. Only
+            # search + mget can recover it because history omits thread replies.
+            younger["event"]["message"].update(parent_id=None, root_id=None, thread_id=None)
             group_intake_latency(younger, "om_race_child")
+            def quote_metadata():
+                return sql(db, """SELECT parent_id,root_id,thread_id FROM issue_group_inbox
+                    WHERE provider_id='om_race_child'""")
+            assert quote_metadata() == [(None, None, None)]
             time.sleep(1.05)  # complete the fixture's provider read window
             (root / f"release-count-{chat}").touch()
-            wait_for(lambda: sql(db, "SELECT local_id FROM issue_group_inbox WHERE provider_id='om_race_parent'"), bool)
+            wait_for(quote_metadata, lambda rows: rows == [("om_race_parent", "om_race_parent", "omt_race")])
             assert sql(db, "SELECT single_human FROM issue_group_bindings WHERE id=?", dedicated["binding_id"]) == [(0,)]
             orig = dict(sql(db, "SELECT provider_id,local_id FROM issue_group_inbox WHERE binding=?", dedicated["binding_id"]))
             replay_before = cli("issue","messages","#13")["messages"]

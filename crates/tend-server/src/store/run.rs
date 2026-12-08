@@ -4,14 +4,20 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 #[cfg(test)]
 pub fn apply(db: &Connection, runner: &str, observation: &RunObservation) -> Result<bool> {
-    apply_receipt(db, runner, observation, &mut Vec::new())
+    apply_receipt(db, runner, observation, &mut ReceiptEffects::default())
+}
+
+#[derive(Default)]
+pub(super) struct ReceiptEffects {
+    pub newly_stopped: Vec<String>,
+    pub reopened_issue: bool,
 }
 
 pub(super) fn apply_receipt(
     db: &Connection,
     runner: &str,
     observation: &RunObservation,
-    newly_stopped: &mut Vec<String>,
+    effects: &mut ReceiptEffects,
 ) -> Result<bool> {
     if observation.stopped_execution.is_some()
         && (observation.phase == RunPhase::Started
@@ -41,7 +47,12 @@ pub(super) fn apply_receipt(
         return if observation.phase == RunPhase::Started {
             compatible_start_receipt(&prior, &original)
         } else {
-            super::native_replies::reconcile_stop(db, &prior, observation, newly_stopped)
+            super::native_replies::reconcile_stop(
+                db,
+                &prior,
+                observation,
+                &mut effects.newly_stopped,
+            )
         };
     }
 
@@ -212,6 +223,7 @@ pub(super) fn apply_receipt(
             super::notification::reopen_on_start(db, &observation.task_id, &observation.run_id)?
         {
             super::board::record_reopen(db, issue)?;
+            effects.reopened_issue = true;
         }
     } else {
         super::native_replies::record(db, effective)?;
@@ -239,7 +251,7 @@ pub(super) fn apply_receipt(
     };
     super::coordination::report_task_stop(db, effective, &pending_owner)?;
     if previous.is_some() && observation.stopped_execution.is_some() {
-        newly_stopped.push(observation.run_id.clone());
+        effects.newly_stopped.push(observation.run_id.clone());
     }
     Ok(true)
 }
