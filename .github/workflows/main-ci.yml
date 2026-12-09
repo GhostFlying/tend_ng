@@ -90,6 +90,8 @@ jobs:
         run: python3 -B tests/e2e/attention_withdrawal.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check ordinary Attention follow-up from Web and Feishu
         run: python3 -B tests/e2e/conversational_attention.py target/release/tend-server target/release/tend target/release/tend-runner
+      - name: Check Router failure fallback to the source Chat
+        run: python3 -B tests/e2e/router_failure_fallback.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check on-demand Router repository ownership
         run: python3 -B tests/e2e/registered_repo_dispatch.py target/release/tend-server target/release/tend
       - name: Check live main Chat routing feedback

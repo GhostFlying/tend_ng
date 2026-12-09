@@ -282,20 +282,11 @@ pub(super) fn is_origin(db: &Connection, chat: &str) -> Result<bool> {
 }
 
 pub(super) fn record_failed_start(db: &Connection, run: &protocol::RunObservation) -> Result<bool> {
-    use protocol::{RunPhase, StartupRetry};
+    use protocol::RunPhase;
     let RunPhase::Stopped { error, .. } = &run.phase else {
         return Ok(false);
     };
-    let retry = match &run.startup_retry {
-        None => "not reported by Runner".to_owned(),
-        Some(StartupRetry::NotRetried) => "not retried".to_owned(),
-        Some(StartupRetry::Retried { first_error }) => {
-            format!("retried once\n\nFirst error\n\n{first_error}")
-        }
-        Some(StartupRetry::Interrupted { first_error }) => {
-            format!("retry interrupted\n\nFirst error\n\n{first_error}")
-        }
-    };
+    let retry = super::run::describe_startup_retry(run.startup_retry.as_ref());
     let id = format!("startup-failure-{}", run.run_id);
     let text = format!(
         "Runner startup failed before the model turn.\n\nRun `{}`\n\n{}\n\nFetch retry status: {}.",

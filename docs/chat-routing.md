@@ -94,6 +94,10 @@ Router 空闲时按这个顺序选取已到达的输入。一轮可处理多条�
 
 进程仍运行或停妥证据暂不可用时，原尝试保持待查。同一 Chat 的实际执行保持串行，其他 Chat 的 Router 可以继续。原 thread 无法继续时，新 session 从已保存的对话和工作事实接续。用户可以在原 Chat 重新交代处理失败的请求。
 
+后台 Router 回合结算为 `failed` 时，Server 不再调用模型，直接在源 Chat 发布仍未发布且未决的普通 Attention 原问题。若问题依赖 `after_report_id`，先等确切报告发布。若报告晚于失败结算发布，则在报告挂接的同一事务补发，调查评阅问题仍引用原结论。已通过工具发布的问题不重复发出。看板和飞书、Telegram、主渠道私聊继续消费原 Attention 及原 Chat 消息，不另建平台回执。正常 `completed` 的普通 Attention 回合、结构化方案和飞书看板评阅的既有发布规则不变。
+
+转述未进入模型回合的 Run 启动失败时，若 Router 也失败且没有答复，Server 引用原交办，在源 Chat 写入 Issue 链接、原 Run、启动失败原因和 Runner 记录的拉取重试状态。原因解决后可在该 Issue 留言继续。这两类兜底均保留 Router 实际的失败结算。
+
 旧 Tend 为原生输入保存关联，`turn/start` 结果未知时保留原投递。旧 #387 还暴露了终态查证受实时交付锁阻塞的路径。新版允许历史查证独立读取和补齐原尝试，收件、原进度读取及其他 Issue 的 Runner 同步继续走自己的持久记录。 [旧原生输入和启动结果](https://github.com/GhostFlying/tend/blob/2096f5c213e7c64dfd52c3d0ba6709dd287e8fae/internal/mainthread/mainthread.go#L1468-L1505) · [旧历史回执取锁](https://github.com/GhostFlying/tend/blob/2096f5c213e7c64dfd52c3d0ba6709dd287e8fae/internal/mainthread/turn_receipt.go#L225-L244)
 
 ## 从消息确定工作归属

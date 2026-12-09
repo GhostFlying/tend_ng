@@ -88,7 +88,7 @@ impl super::Store {
                 SELECT corrects,message_id,corrects,message_id FROM investigation_conclusions
                 WHERE message_id=? AND corrects IS NOT NULL", [report])?;
         }
-        tx.commit()?;
+        super::board::commit(tx)?;
         Ok(true)
     }
 }
@@ -312,6 +312,7 @@ pub fn attach(db: &Connection, message: &str, input: i64) -> Result<()> {
     )?;
     if let Some(report) = published {
         super::proposals::publish_waiting_question(db, &report)?;
+        super::attention::publish_failed_questions_for_report(db, &report)?;
     }
     Ok(())
 }
@@ -959,6 +960,179 @@ mod tests {
             store.finish(input.seq, &[], None)?;
         }
         assert!(store.next_input("main")?.is_none());
+        assert!(!store.db.prepare(
+            "SELECT 1 FROM attentions WHERE id IN ('plain','review','also') AND question_seq IS NOT NULL"
+        )?.exists([])?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_ordinary_attention_respects_report_publication_in_either_order() -> Result<()> {
+        use protocol::WorkAction::{AskStageAttention, PublishInvestigation};
+        for report_first in [false, true] {
+            let mut store = scheduled_report_store()?;
+            apply(
+                &mut store,
+                "conclusion",
+                PublishInvestigation {
+                    text: "Investigation conclusion".into(),
+                    corrects: None,
+                    artifact_ids: vec![],
+                },
+            )?;
+            apply(
+                &mut store,
+                "review",
+                AskStageAttention {
+                    request: decision(),
+                    report_id: "conclusion".into(),
+                    investigation_review: true,
+                },
+            )?;
+            let report = store.next_input("main")?.unwrap();
+            assert_eq!(report.report_id.as_deref(), Some("conclusion"));
+            let seq = store.db.query_row(
+                "SELECT seq FROM router_inputs WHERE attention_id='review'",
+                [],
+                |r| r.get(0),
+            )?;
+            if report_first {
+                store.publish_investigation(report.seq, "conclusion")?;
+            }
+            store.finish(seq, &[], Some("Router 429"))?;
+            if !report_first {
+                assert!(
+                    store
+                        .next_input("main")?
+                        .is_some_and(|input| input.seq == report.seq)
+                );
+                assert!(
+                    store
+                        .attention("main", "review")?
+                        .unwrap()
+                        .question_message_id
+                        .is_none()
+                );
+                store.publish_investigation(report.seq, "conclusion")?;
+            }
+            // A settlement replay must not duplicate the question or overwrite its failure.
+            store.finish(seq, &[], None)?;
+            assert!(store.db.prepare(
+                "SELECT 1 FROM attentions a JOIN router_inputs i ON i.attention_id=a.id
+                 JOIN chat_messages q ON q.seq=a.question_seq JOIN chat_messages c ON c.id='conclusion'
+                 WHERE a.id='review' AND i.outcome='failed' AND i.error='Router 429'
+                   AND q.chat_id='main' AND q.reply_to=c.id AND q.seq>c.seq AND q.text=?"
+            )?.exists([decision().question])?);
+            assert_eq!(
+                store.db.query_row(
+                    "SELECT count(*) FROM chat_messages WHERE reply_to='conclusion'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_ordinary_attention_preserves_existing_publication_and_resolution() -> Result<()> {
+        for state in ["published", "answered", "withdrawn", "cleared"] {
+            let mut store = scheduled_report_store()?;
+            apply(
+                &mut store,
+                "ask",
+                protocol::WorkAction::AskAttention {
+                    request: decision(),
+                    proposal: None,
+                },
+            )?;
+            let input = store.next_input("main")?.unwrap();
+            match state {
+                "published" => {
+                    let call = start_question_attempt(&store, input.seq)?;
+                    assert!(
+                        store
+                            .publish_attention("attempt", &call, "ask", "First attempt's question")?
+                            .is_some()
+                    );
+                }
+                "answered" => store.db.execute_batch(
+                    "INSERT INTO issue_inputs(id,task_id,payload) VALUES ('answer','task','{}');
+                     UPDATE attentions SET answer_input_id='answer' WHERE id='ask';",
+                )?,
+                "withdrawn" => store.db.execute_batch(
+                    "UPDATE attentions SET withdrawal_operation_id='ask' WHERE id='ask';",
+                )?,
+                "cleared" => store.db.execute_batch(
+                    "INSERT INTO issue_messages(id,issue_id,kind,author,text)
+                         VALUES ('feedback','root','user','Owner','Continue without a formal answer');
+                     UPDATE attentions SET cleared_by_message_id='feedback' WHERE id='ask';",
+                )?,
+                _ => unreachable!(),
+            }
+            store.finish(input.seq, &[], Some("Router 429"))?;
+            let messages = store
+                .db
+                .prepare("SELECT text FROM chat_messages WHERE reply_to='source'")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if state == "published" {
+                assert_eq!(messages, ["First attempt's question"]);
+            } else {
+                assert!(messages.is_empty(), "unexpected publication for {state}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_notice_fallback_requires_failed_settlement_without_answers() -> Result<()> {
+        for (error, with_answer) in [
+            (None, false),
+            (Some("Router 429"), true),
+            (Some("Router 429"), false),
+        ] {
+            let mut store = scheduled_report_store()?;
+            store.db.execute_batch(
+                r#"UPDATE task_runs SET observation='{"phase":{"error":"Run startup diagnostic"},"startup_retry":{"status":"interrupted","first_error":"First fetch diagnostic"}}' WHERE id='run';
+                   INSERT INTO router_inputs(chat_id,message_seq,failed_start_run) VALUES('main',1,'run');"#,
+            )?;
+            let input = store.next_input("main")?.unwrap();
+            let answers = [Answer {
+                item_id: "answer",
+                text: "Already relayed",
+            }];
+            store.finish(input.seq, if with_answer { &answers } else { &[] }, error)?;
+            store.finish(input.seq, &[], Some("Repeated terminal observation"))?;
+            let messages = store
+                .db
+                .prepare(
+                    "SELECT text FROM chat_messages WHERE chat_id='main' AND reply_to='source'",
+                )?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if with_answer {
+                assert_eq!(messages, ["Already relayed"]);
+            } else if error.is_some() {
+                let [notice] = messages.as_slice() else {
+                    panic!("expected one notice: {messages:?}")
+                };
+                for detail in [
+                    "[#1](/issues/1)",
+                    "Run `run`",
+                    "Run startup diagnostic",
+                    "retry interrupted",
+                    "First fetch diagnostic",
+                    "leave a message on the Issue",
+                ] {
+                    assert!(notice.contains(detail), "missing {detail}: {notice}");
+                }
+                assert!(!notice.contains("Router 429"));
+            } else {
+                assert!(messages.is_empty());
+            }
+        }
         Ok(())
     }
 

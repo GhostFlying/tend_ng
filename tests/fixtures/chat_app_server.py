@@ -367,7 +367,8 @@ for line in sys.stdin:
             elif text.startswith("Tend Runner startup failure."):
                 failure = json.loads(text.split("\n", 1)[1])
                 assert failure["stage"] == "before_model_turn" and failure["reason"]
-                case = {"answer": f"Run {failure['run_id']} stopped. {failure['reason']} {failure['issue_url']}"}
+                case = {"answer": f"Run {failure['run_id']} stopped. {failure['reason']} {failure['issue_url']}",
+                        "fail_startup_relay": release.with_suffix(".fail-startup-relay").exists()}
             elif text.startswith("Tend external facts collected for this Chat.\n"):
                 case = {"answer": "TEND_NO_UPDATE"}
                 facts = json.loads(text.split("\n", 1)[1])
@@ -453,6 +454,15 @@ for line in sys.stdin:
             ).fetchone()[0]
             if starts <= case.get("drop_before_start", 0):
                 sys.exit(0)
+            if case.get("fail_startup_relay"):
+                turn = {"id": turn_id, "status": "failed", "error": {"message": "429 synthetic Router failure"},
+                        "items": [{"type": "userMessage", "clientId": params["clientUserMessageId"]}]}
+                with database:
+                    database.execute("INSERT INTO turns(thread_id,turn,held) VALUES(?,?,0)",
+                                     (thread_id, json.dumps(turn)))
+                respond(request, {"turn": {"id": turn_id, "status": "inProgress", "items": []}})
+                notify("turn/completed", threadId=thread_id, turn={**turn, "items": []})
+                continue
             if case.get("selected", {}).get("todo", {}).get("id") == "recover":
                 assert not routing_only and "fixture-original" in context
                 if release.with_suffix(".board-turn-failure").exists():

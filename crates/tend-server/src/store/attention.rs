@@ -654,6 +654,47 @@ pub(super) fn insert_question(
     Ok(())
 }
 
+pub(super) fn publish_failed_question_for_input(db: &Connection, seq: i64) -> Result<()> {
+    publish_failed_questions(db, "i.seq=?1", seq)
+}
+
+pub(super) fn publish_failed_questions_for_report(db: &Connection, report: &str) -> Result<()> {
+    publish_failed_questions(
+        db,
+        "a.id IN (SELECT attention_id FROM attention_report_dependencies WHERE report_id=?1)",
+        report,
+    )
+}
+
+// Shared by settlement and report publication so either arrival order can
+// complete the same Attention without re-running the Router or losing its error.
+fn publish_failed_questions(db: &Connection, scope: &str, key: impl rusqlite::ToSql) -> Result<()> {
+    let pending = db
+        .prepare_cached(&format!(
+            "SELECT a.id, source.chat_id, source.id, a.request->>'question'
+             FROM router_inputs i JOIN attentions a ON a.id=i.attention_id AND a.source_seq=i.message_seq
+             JOIN chat_messages source ON source.seq=a.source_seq AND source.chat_id=i.chat_id
+             WHERE {scope} AND i.outcome='failed'
+               AND a.question_seq IS NULL AND a.answer_input_id IS NULL
+               AND a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM proposal_versions v WHERE v.attention_id=a.id)
+               AND ({REPORT_DELIVERED}) ORDER BY i.seq"
+        ))?
+        .query_map([key], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, chat, source, question) in pending {
+        insert_question(db, &id, &chat, &source, &question)?;
+    }
+    Ok(())
+}
+
 pub(super) fn publish_board_review_fallback(
     tx: &rusqlite::Transaction<'_>,
     seq: i64,
