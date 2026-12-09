@@ -1458,6 +1458,7 @@ pub(crate) fn finish(store: &mut Store, input: &Input, turn: Turn) -> Result<()>
             let mut answers = turn.answers()?;
             if input.external_batch.is_some()
                 || input.report_id.is_some()
+                || input.feishu_forward
                 || (answers
                     .iter()
                     .any(|answer| strip_no_update(answer.text).is_some())

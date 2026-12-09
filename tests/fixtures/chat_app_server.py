@@ -436,7 +436,8 @@ for line in sys.stdin:
                 assert routing_only and "quoted context only" in context
                 assert "Dispatch selection" not in context
                 assert "Files attached to this message" not in context
-                case = {"answer": "TEND_NO_UPDATE", "forwarded_record": True}
+                answer = "Fixture forward acknowledged.\n\nTEND_NO_UPDATE" if "\n> poll first" in text else "TEND_NO_UPDATE"
+                case = {"answer": answer, "forwarded_record": True}
             elif text == "Storage measurement reply to forwarded record":
                 assert not routing_only and "Dispatch selection" in context
                 quoted = json.loads(context.split("replies to this saved Chat message.\n", 1)[1].splitlines()[0])
