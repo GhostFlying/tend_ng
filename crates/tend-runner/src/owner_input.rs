@@ -12,10 +12,47 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const ATTACHMENTS: &str = "issue-attachments";
+
+#[derive(Clone, Copy)]
+struct AttachmentTimeouts {
+    connect: Duration,
+    idle: Duration,
+    total: Duration,
+}
+
+const ATTACHMENT_TIMEOUTS: AttachmentTimeouts = AttachmentTimeouts {
+    connect: Duration::from_secs(5),
+    idle: Duration::from_secs(8),
+    total: Duration::from_secs(90),
+};
+
+struct AttachmentBody<R> {
+    source: R,
+    deadline: Instant,
+}
+
+impl<R: Read> Read for AttachmentBody<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let available = || {
+            if Instant::now() >= self.deadline {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Issue attachment exceeded its total transfer budget",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        available()?;
+        let read = self.source.read(buf)?;
+        available()?;
+        Ok(read)
+    }
+}
 
 pub(crate) fn read_issue_attachment(
     store: &Store,
@@ -45,7 +82,7 @@ pub(crate) fn read_issue_attachment(
             "Attachment is not registered on that Issue message received by this assignment",
         ));
     };
-    match originals.issue_attachment(server, &run.id, &file) {
+    match originals.issue_attachment(server, &run.id, &file, ATTACHMENT_TIMEOUTS) {
         Ok(path) => Ok(ToolOutput {
             success: true,
             body: json!({"id":file.id,"name":file.name,"bytes":file.bytes,"read_only_file":path}),
@@ -57,7 +94,7 @@ pub(crate) fn read_issue_attachment(
                 file.id, run.id
             );
             Ok(fail(
-                "Could not read the Issue attachment original. Retry when Tend Server is reachable.",
+                "Could not finish reading the Issue attachment. Try again; if it keeps failing, check the Runner connection or the original file.",
             ))
         }
     }
@@ -474,6 +511,7 @@ impl Originals {
         server: &Server,
         run: &str,
         file: &protocol::Artifact,
+        timeouts: AttachmentTimeouts,
     ) -> Result<PathBuf> {
         ensure!(
             protocol::valid_issue_attachment_id(&file.id),
@@ -506,9 +544,14 @@ impl Originals {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+        let deadline = Instant::now() + timeouts.total;
+        // ureq's whole-request timeout overrides the socket idle timeout.
+        // Keep idle checks on the socket and a separate monotonic body budget.
         let response = ureq::AgentBuilder::new()
             .redirects(0)
-            .timeout(Duration::from_secs(8))
+            .timeout_connect(timeouts.connect)
+            .timeout_read(timeouts.idle)
+            .timeout_write(timeouts.idle)
             .build()
             .get(&format!(
                 "{}{}",
@@ -532,7 +575,11 @@ impl Originals {
             .mode(0o400)
             .open(&temporary)?;
         let result = (|| {
-            let size = io::copy(&mut response.into_reader().take(bytes + 1), &mut target)?;
+            let mut body = AttachmentBody {
+                source: response.into_reader().take(bytes + 1),
+                deadline,
+            };
+            let size = io::copy(&mut body, &mut target)?;
             ensure!(size == bytes, "incomplete Issue attachment");
             target.sync_all()?;
             fs::rename(&temporary, &path)?;
@@ -635,6 +682,115 @@ fn private_directory(path: &Path, create: bool) -> io::Result<bool> {
 mod tests {
     use super::*;
 
+    fn paced_attachment(
+        request: tiny_http::Request,
+        bytes: usize,
+        pause: Duration,
+    ) -> io::Result<()> {
+        let mut response = request.into_writer();
+        write!(
+            response,
+            "HTTP/1.1 200 OK\r\nContent-Length: {bytes}\r\n{}: {bytes}\r\nConnection: close\r\n\r\n",
+            protocol::ARTIFACT_BYTES_HEADER
+        )?;
+        let chunk = vec![0xa5; 256 * 1024];
+        let mut left = bytes;
+        while left != 0 {
+            let count = left.min(chunk.len());
+            response.write_all(&chunk[..count])?;
+            response.flush()?;
+            left -= count;
+            if left != 0 {
+                std::thread::sleep(pause);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_copy_distinguishes_sustained_stream_idle_socket_and_total_budget() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("tend-issue-transfer-{}", protocol::new_id()));
+        fs::create_dir(&root)?;
+        let originals = Originals::new(&root.join("runner.sqlite"), "runner");
+        let http = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server = Server {
+            proposal_approval: Default::default(),
+            stage_attention: Default::default(),
+            legacy_token_server: Default::default(),
+            base: format!("http://{}", http.server_addr()),
+            auth: "Bearer fixture".into(),
+            http: ureq::Agent::new(),
+        };
+        let bytes = 12 * 1024 * 1024;
+        let file = protocol::Artifact {
+            id: format!("{}{}", protocol::ISSUE_UPLOAD_PREFIX, "7".repeat(64)),
+            name: "large.txt".into(),
+            bytes: bytes as u64,
+            available: true,
+        };
+        let served = std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                for (index, pause) in [250, 2000, 80].into_iter().enumerate() {
+                    let request = http.recv_timeout(Duration::from_secs(15)).unwrap().unwrap();
+                    scope.spawn(move || {
+                        let result = paced_attachment(request, bytes, Duration::from_millis(pause));
+                        if index == 0 {
+                            result.unwrap();
+                        }
+                    });
+                }
+            });
+        });
+
+        let started = Instant::now();
+        let path =
+            originals.issue_attachment(&server, "progressing", &file, ATTACHMENT_TIMEOUTS)?;
+        assert!(started.elapsed() > Duration::from_secs(8));
+        let body = fs::read(path)?;
+        assert_eq!(body.len(), bytes);
+        assert!(body.iter().all(|&byte| byte == 0xa5));
+
+        let idle = AttachmentTimeouts {
+            idle: Duration::from_millis(480),
+            total: Duration::from_secs(4),
+            ..ATTACHMENT_TIMEOUTS
+        };
+        let stall = originals
+            .issue_attachment(&server, "idle", &file, idle)
+            .unwrap_err();
+        assert!(
+            matches!(
+                stall.downcast_ref::<io::Error>().map(io::Error::kind),
+                Some(io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+            ),
+            "{stall:#}"
+        );
+        assert!(
+            !stall.to_string().contains("total transfer budget"),
+            "{stall:#}"
+        );
+        let limited = AttachmentTimeouts {
+            total: Duration::from_millis(440),
+            ..idle
+        };
+        let deadline = originals
+            .issue_attachment(&server, "deadline", &file, limited)
+            .unwrap_err();
+        assert!(
+            deadline.to_string().contains("total transfer budget"),
+            "{deadline:#}"
+        );
+        for run in ["idle", "deadline"] {
+            assert_eq!(
+                fs::read_dir(originals.directory.join(run).join(ATTACHMENTS))?.count(),
+                0
+            );
+        }
+        served.join().unwrap();
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[test]
     fn issue_copy_is_not_published_until_registered_length_matches() -> Result<()> {
         let root = std::env::temp_dir().join(format!("tend-issue-original-{}", protocol::new_id()));
@@ -670,15 +826,22 @@ mod tests {
             }
         });
         for _ in 0..2 {
-            assert!(originals.issue_attachment(&server, "run", &file).is_err());
+            assert!(
+                originals
+                    .issue_attachment(&server, "run", &file, ATTACHMENT_TIMEOUTS)
+                    .is_err()
+            );
             let directory = originals.directory.join("run").join(ATTACHMENTS);
             assert_eq!(fs::read_dir(directory)?.count(), 0);
         }
-        let path = originals.issue_attachment(&server, "run", &file)?;
+        let path = originals.issue_attachment(&server, "run", &file, ATTACHMENT_TIMEOUTS)?;
         served.join().unwrap();
         assert_eq!(fs::read(&path)?, b"data");
         assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("PNG"));
-        assert_eq!(originals.issue_attachment(&server, "run", &file)?, path);
+        assert_eq!(
+            originals.issue_attachment(&server, "run", &file, ATTACHMENT_TIMEOUTS)?,
+            path
+        );
         originals.remove("run")?;
         assert!(!path.exists());
         fs::remove_dir_all(root)?;

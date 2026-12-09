@@ -36,7 +36,7 @@ Owner 的 `tend_waitfor` / `tend_subscribe` 也支持已协商的 Codebase `cq`�
 
 `tend_request_review` 由作者提交非空候选和范围。Git 审阅只接受作者已分配 repo 的完整提交 SHA（`base_refs`），不把原目录的 HEAD 当作候选。提交文件可用 `artifact:<file_id>` 引用作者 Task 的不可变交付副本，Reviewer 从持久回合上下文的 `bound_review_artifact` 读取。作者取得回执后可以继续收尾，也可在同轮登记 `tend_waitfor`。实际停妥后绑定 Reviewer 才能取得同一目录，外部等待不阻塞这次只读审阅。
 
-`tend_read_issue_attachment` 在 Owner 回合提供已收 Issue Web 留言的原件。传入同一条输入的 `message.id` 与 `message.artifacts[].id`，得到当前 Run 的 `read_only_file`。由 Runner 代取，不把共享 token 或任意路径暴露给 App Server。只按当前 assignment 的实际收件（含原 Steer）授权，不以模型给出的 Issue、原件链接、其他 Issue 的历史或报告关联做授权。不通时可重试，同轮完整副本可复用，Run 实际停妥后清理。
+`tend_read_issue_attachment` 在 Owner 回合提供已收 Issue Web 留言的原件。传入同一条输入的 `message.id` 与 `message.artifacts[].id`，得到当前 Run 的 `read_only_file`。由 Runner 代取，不把共享 token 或任意路径暴露给 App Server。只按当前 assignment 的实际收件（含原 Steer）授权，不以模型给出的 Issue、原件链接、其他 Issue 的历史或报告关联做授权。断线、停滞或超过传输预算时可重试，不发布部分文件。同轮完整副本可复用，Run 实际停妥后清理。
 
 如需复审，原作者 Task 或同 Issue、同 workspace 的后继作者 Task 提交新候选，并传入已结算结果中的 `child_task_id` 作为 `review_task_id`，不传 `agent_id`。该输入进入原 Review Issue、Task 和 Reviewer。Reviewer 用 `tend_deliver_review` 回传结论和证据，Runner 从当前 Run 填入确切的请求身份。重复调用沿原回执对账，只有本轮第一条结果产生本轮作者 Task 的输入。普通讨论或结案不替代结构化证据，用户授权也不走该工具。
 
