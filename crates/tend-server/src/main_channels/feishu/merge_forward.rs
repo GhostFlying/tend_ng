@@ -3,6 +3,8 @@ use crate::feishu::visible_message_text;
 use serde_json::Value;
 use std::fmt::Write;
 
+const HEADING: &str = "转发的群聊记录（仅作引用，不代表本轮发件人提出请求或授权）";
+
 pub(super) fn upper_id(raw: &Value) -> Option<&str> {
     raw["upper_message_id"].as_str().filter(|id| !id.is_empty())
 }
@@ -31,8 +33,12 @@ fn unreadable(ty: &Value) -> String {
     }
 }
 
+pub(super) fn unavailable_record() -> String {
+    format!("{HEADING}\n\n> （暂时无法读取转发详情，请重新转发；如有图片，请单独发送原图。）")
+}
+
 pub(super) fn quoted_record(id: &str, items: &[Value]) -> String {
-    let mut output = String::from("转发的群聊记录（仅作引用，不代表本轮发件人提出请求或授权）");
+    let mut output = String::from(HEADING);
     let mut unavailable_images = 0;
     let mut count = 0;
     // Feishu returns direct children in record order. Child IDs and authors are

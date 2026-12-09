@@ -434,8 +434,8 @@ def merge_forward_checks(args, root, fds):
             CREATE TABLE reaction_calls(method,target,path,params);
         """)
 
-    def event(mid, text, *, ty="text", parent=None, queued=True):
-        created = int(time.time() * 1000)
+    def event(mid, text, *, ty="text", parent=None, queued=True, created=None):
+        created = int(time.time() * 1000) if created is None else created
         with sqlite3.connect(provider) as conn:
             conn.execute("INSERT INTO messages VALUES(?,?,'user','ou_owner','Fixture',?,?,?)",
                          (mid, created, text, parent, "oc_main"))
@@ -507,6 +507,13 @@ def merge_forward_checks(args, root, fds):
             assert sql(root / "app.sqlite", "SELECT routing_only FROM start_requests WHERE input=?", text) == [(1,)]
             assert sql(provider, "SELECT count(*) FROM calls WHERE method='GET' AND path=?",
                        "/open-apis/im/v1/messages/" + mid) == [(1,)]
+            expected = [("Fixture forward acknowledged.",)] if payload == second_forward else []
+            assert sql(db, "SELECT text FROM chat_messages WHERE reply_to=? AND operation_id IS NULL", local) == expected
+        wait_for(lambda: sql(provider, "SELECT text FROM messages WHERE parent=? AND author_type='app'",
+                             second_forward["message_id"]),
+                 lambda rows: rows == [("Fixture forward acknowledged.",)], timeout=8)
+        assert not sql(provider, "SELECT text FROM messages WHERE parent=? AND author_type='app'",
+                       first_forward["message_id"])
         reply_text = "Storage measurement reply to forwarded record"
         wait_for(lambda: sql(root / "app.sqlite", "SELECT routing_only FROM start_requests WHERE input=?", reply_text),
                  lambda rows: rows == [(0,)], timeout=8)
@@ -516,7 +523,30 @@ def merge_forward_checks(args, root, fds):
         assert not sql(provider, "SELECT 1 FROM calls WHERE path LIKE '%fixture%forward%/resources/%'")
         assert not sql(db, "SELECT 1 FROM main_channel_received WHERE event GLOB 'om_fixture_*_forward_*'")
         assert sql(db, "SELECT count(*) FROM issues") == [(0,)]
-    print("PASS main Chat merge-forward order, unavailable resources, reference-only Router, and live/history dedup")
+
+    # The history API and its ordinary text row remain available while one
+    # detail permanently fails. Both rows become visible in the same window.
+    config = json.loads(channels.read_text())
+    config["feishu"]["event_mode"] = "poll"
+    channels.write_text(json.dumps(config))
+    with server(args.server, root, env, listen=address, main_channels_config=channels, pass_fds=fds):
+        broken = "om_fixture_unavailable_forward"
+        (root / f"lark-detail-offline-{broken}").touch()
+        created = (int(time.time()) + 1) * 1000
+        event(broken, "Unavailable detail", ty="merge_forward", queued=False, created=created)
+        event("om_fixture_after_unavailable", "Storage measurement after unavailable record",
+              queued=False, created=created + 1)
+        assert received("om_fixture_after_unavailable", timeout=10) == [("",)]
+        assert received(broken) == [("",)]
+        [(text, marker)] = sql(db, """SELECT m.text,f.feishu_forward
+            FROM main_channel_map f JOIN chat_messages m ON m.id=f.message WHERE f.provider_id=?""", broken)
+        assert marker == 1 and "暂时无法读取转发详情，请重新转发" in text
+        assert "张图片" not in text
+        wait_for(lambda: sql(db, "SELECT CAST(cursor AS INTEGER) FROM main_channel_bindings WHERE platform='feishu'"),
+                 lambda rows: rows and rows[0][0] > created + 1, timeout=8)
+        assert sql(provider, "SELECT count(*) FROM calls WHERE method='GET' AND path=?",
+                   "/open-apis/im/v1/messages/" + broken) == [(1,)]
+    print("PASS main Chat merge-forward order, unavailable resources and detail, reference-only Router, and live/history dedup")
 
 
 def generation_checks(args, root, fds):

@@ -190,13 +190,10 @@ impl Feishu {
             if !self.from_bound_owner(raw) {
                 return Ok(IncomingKind::Ignore);
             }
-            return Ok(IncomingKind::Message {
-                text: merge_forward::quoted_record(id, items.map_or(&[], Vec::as_slice)),
-                reply_to: Self::parent(raw),
-                individual_reaction: true,
-                files: Vec::new(),
-                feishu_forward: true,
-            });
+            return Ok(Self::forward_input(
+                merge_forward::quoted_record(id, items.map_or(&[], Vec::as_slice)),
+                Self::parent(raw),
+            ));
         }
         self.user_input(raw, id)
     }
@@ -208,17 +205,36 @@ impl Feishu {
             .map(str::to_owned)
     }
 
+    fn forward_input(text: String, reply_to: Option<String>) -> IncomingKind {
+        IncomingKind::Message {
+            text,
+            reply_to,
+            individual_reaction: true,
+            files: Vec::new(),
+            feishu_forward: true,
+        }
+    }
+
+    fn history_input(&self, raw: &Value, id: &str) -> Result<IncomingKind> {
+        if raw["msg_type"] != "merge_forward" {
+            return self.user_input(raw, id);
+        }
+        if !self.from_bound_owner(raw) {
+            return Ok(IncomingKind::Ignore);
+        }
+        // History already identifies a verified outer message. A failed detail
+        // read must not prevent committing this page or accepting later inputs.
+        Ok(self.detail_input(id, true).unwrap_or_else(|_| {
+            Self::forward_input(merge_forward::unavailable_record(), Self::parent(raw))
+        }))
+    }
+
     fn user_input(&self, raw: &Value, id: &str) -> Result<IncomingKind> {
         if !self.from_bound_owner(raw) {
             return Ok(IncomingKind::Ignore);
         }
         let parent = Self::parent(raw);
         let ty = raw["msg_type"].as_str().unwrap_or_default();
-        if ty == "merge_forward" {
-            // History lists the outer message. Resolve the same bundle used by
-            // realtime intake only after the outer sender has been verified.
-            return self.detail_input(id, true);
-        }
         let text = visible_message_text(raw).unwrap_or_default();
         if ty == "text" {
             return Ok(Self::text_input(text, parent));
@@ -343,7 +359,7 @@ impl Feishu {
             if received(id)? {
                 continue;
             }
-            let kind = self.user_input(raw, id)?;
+            let kind = self.history_input(raw, id)?;
             if !matches!(kind, IncomingKind::Ignore) {
                 incoming.push(Incoming {
                     event_id: id.into(),
@@ -739,6 +755,11 @@ mod tests {
         data["items"][1]["sender"]["id"] = json!("ou_fixture_not_owner");
         assert!(matches!(
             cli.read_detail(&data, "om_fixture_forward", true).unwrap(),
+            IncomingKind::Ignore
+        ));
+        assert!(matches!(
+            cli.history_input(&data["items"][1], "om_fixture_forward")
+                .unwrap(),
             IncomingKind::Ignore
         ));
         assert!(matches!(
