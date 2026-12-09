@@ -24,6 +24,7 @@ fn turn<'a>(store: &'a mut Store, chat: &str, message: &'a str) -> Result<Dispat
         store,
         attempt_id: message,
         handoff_background: false,
+        feishu_forward: false,
         startup_failure: false,
         board_source: None,
         feishu_reader: None,

@@ -28,11 +28,20 @@ pub(super) fn migrate_feishu_references(tx: &rusqlite::Transaction<'_>) -> Resul
     Ok(())
 }
 
+pub(super) fn migrate_feishu_forwards(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE main_channel_map ADD COLUMN feishu_forward INTEGER NOT NULL DEFAULT 0",
+    )?;
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 enum DeferredReference {
     Quote {
         text: String,
         attachments: Vec<String>,
+        #[serde(default)]
+        feishu_forward: bool,
     },
     Approval {
         version: u32,
@@ -60,6 +69,15 @@ pub(super) fn origins_on_page(
 }
 
 impl Store {
+    pub(super) fn is_feishu_forward(&self, message: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT 1 FROM main_channel_map WHERE message=?1 AND incoming AND feishu_forward",
+            )?
+            .exists([message])?)
+    }
+
     pub fn configure_main_channels(&mut self, active: &[(&str, String)]) -> Result<()> {
         let tx = self
             .db
@@ -136,12 +154,14 @@ impl Store {
             IncomingKind::Message {
                 text,
                 reply_to: Some(target),
+                feishu_forward,
                 ..
             } => (
                 target,
                 DeferredReference::Quote {
                     text: text.clone(),
                     attachments: attachments.to_vec(),
+                    feishu_forward: *feishu_forward,
                 },
             ),
             IncomingKind::Approve {
@@ -197,12 +217,17 @@ impl Store {
                 break;
             };
             let (kind, attachments) = match serde_json::from_str(&body)? {
-                DeferredReference::Quote { text, attachments } => (
+                DeferredReference::Quote {
+                    text,
+                    attachments,
+                    feishu_forward,
+                } => (
                     IncomingKind::Message {
                         text,
                         reply_to: Some(target),
                         individual_reaction: true,
                         files: Vec::new(),
+                        feishu_forward,
                     },
                     attachments,
                 ),
@@ -282,6 +307,7 @@ impl Store {
                     text,
                     reply_to,
                     individual_reaction,
+                    feishu_forward,
                     ..
                 } => {
                     let reply = reply_to
@@ -305,9 +331,9 @@ impl Store {
                         } else if let Accepted::Received(receipt) =
                             Self::accept_in_transaction(&tx, "main", &request)?
                         {
-                            tx.execute("INSERT INTO main_channel_map(binding,provider_id,message,incoming,individual_reaction)
-                                        VALUES(?1,?2,?3,1,?4)",
-                                params![binding,input.message_id,receipt.message_id,individual_reaction])?;
+                            tx.execute("INSERT INTO main_channel_map(binding,provider_id,message,incoming,individual_reaction,feishu_forward)
+                                        VALUES(?1,?2,?3,1,?4,?5)",
+                                params![binding,input.message_id,receipt.message_id,individual_reaction,feishu_forward])?;
                             // The INSERT trigger fires before the ingress receipt exists.
                             tx.execute("DELETE FROM main_channel_events WHERE binding=?1 AND message=?2 AND kind='message'",
                                 params![binding,receipt.message_id])?;
@@ -1330,21 +1356,27 @@ mod tests {
         let mut store = Store::test_fixture(&root.0.join("channels.sqlite"))?;
         let binding = "feishu:cli_fixture:oc_fixture:ou_owner";
         store.configure_main_channels(&[("feishu", binding.into())])?;
-        let message = |id: &str, parent: Option<&str>, cursor: &str| Incoming {
+        let (leaf, parent, root) = ("om_0_leaf", "om_1_parent", "om_2_root");
+        let message = |id: &str, reply_to: Option<&str>, cursor: &str| Incoming {
             event_id: id.into(),
             message_id: id.into(),
             cursor: cursor.into(),
             kind: IncomingKind::Message {
                 text: id.into(),
-                reply_to: parent.map(str::to_owned),
+                reply_to: reply_to.map(str::to_owned),
                 individual_reaction: true,
+                feishu_forward: id == parent,
                 files: Vec::new(),
             },
         };
-        let (leaf, parent, root) = ("om_0_leaf", "om_1_parent", "om_2_root");
         assert!(store.defer_feishu_reference(binding, &message(leaf, Some(parent), ""), &[])?);
         assert!(store.defer_feishu_reference(binding, &message(parent, Some(root), ""), &[])?);
-        store.db.execute("UPDATE main_channel_feishu_references SET first_seen_ms=CASE event WHEN ?1 THEN 100 ELSE 300 END", [leaf])?;
+        store.db.execute(
+            "UPDATE main_channel_feishu_references SET
+            first_seen_ms=CASE event WHEN ?1 THEN 100 ELSE 300 END,
+            body=CASE event WHEN ?1 THEN json_remove(body,'$.Quote.feishu_forward') ELSE body END",
+            [leaf],
+        )?;
         store.db.execute(
             "UPDATE main_channel_bindings SET cursor='200' WHERE id=?1",
             [binding],
@@ -1358,10 +1390,11 @@ mod tests {
             let id = mapped(&store.db, binding, child)?.unwrap().0;
             let referenced = store.db.query_row(
                 "SELECT reply_to FROM chat_messages WHERE id=?1",
-                [id],
+                [&id],
                 |r| r.get::<_, String>(0),
             )?;
             assert_eq!(referenced, mapped(&store.db, binding, target)?.unwrap().0);
+            assert_eq!(store.is_feishu_forward(&id)?, child == parent);
         }
         Ok(())
     }
@@ -1394,6 +1427,7 @@ mod tests {
                 text: "Original reply".into(),
                 reply_to: Some(target.into()),
                 individual_reaction: true,
+                feishu_forward: false,
                 files: vec![],
             },
         };
@@ -1464,6 +1498,7 @@ mod tests {
                 reply_to: None,
                 files: vec![],
                 individual_reaction: true,
+                feishu_forward: false,
             },
         };
         assert!(!store.channel_event_seen(binding, "om_live")?);

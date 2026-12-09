@@ -400,6 +400,7 @@ impl Telegram {
             .as_i64()
             .map(|id| id.to_string());
         Ok(IncomingKind::Message {
+            feishu_forward: false,
             individual_reaction: message["media_group_id"].is_null(),
             text,
             files,

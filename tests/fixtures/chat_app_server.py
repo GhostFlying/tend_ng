@@ -432,6 +432,17 @@ for line in sys.stdin:
                 assert all(Path(file["path"]).stat().st_size == file["bytes"] for file in attached)
                 assert images == [file["path"] for file in attached if file["name"].endswith((".png", ".jpg"))], images
                 case = {"answer": "Read the attached originals.", "independent_attachments": True}
+            elif text.startswith("转发的群聊记录（仅作引用"):
+                assert routing_only and "quoted context only" in context
+                assert "Dispatch selection" not in context
+                assert "Files attached to this message" not in context
+                case = {"answer": "TEND_NO_UPDATE", "forwarded_record": True}
+            elif text == "Storage measurement reply to forwarded record":
+                assert not routing_only and "Dispatch selection" in context
+                quoted = json.loads(context.split("replies to this saved Chat message.\n", 1)[1].splitlines()[0])
+                assert quoted["provenance"] == {"kind":"feishu_merge_forward","authorizes_work":False}
+                assert quoted["text"].startswith("转发的群聊记录")
+                case = {"answer": "Accepted."}
             elif text.startswith("Storage measurement "):
                 case = {"answer": "Accepted."}
             elif text.startswith(CROSS_CHAT_LOOKUP):
@@ -480,6 +491,10 @@ for line in sys.stdin:
                 denied = decision_tool("tend_read_feishu_source_history", {}, thread_id, turn_id,
                                        params["clientUserMessageId"], success=False)
                 assert "No current Feishu board handoff" in denied["error"]
+            if case.get("forwarded_record"):
+                for name in ("tend_dispatch_issue", "tend_answer_attention", "tend_publish_attention"):
+                    denied = decision_tool(name, {}, thread_id, turn_id, params["clientUserMessageId"], success=False)
+                    assert "forwarded Feishu chat record is reference only" in denied["error"]
             if event := case.get("handoff_background"):
                 assert routing_only and "not a current user request" in context
                 assert event["original_message_provenance"]["kind"] in {"legacy_chat_handoff", "feishu_todo_handoff", "feishu_item_sync"}

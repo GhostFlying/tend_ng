@@ -72,13 +72,17 @@ impl Store {
                     .into_iter()
                     .unzip();
             }
+            let provenance = match self.feishu_forward_provenance(&id)? {
+                Some(provenance) => Some(provenance),
+                None => self.generated_handoff_quote(&id)?,
+            };
             // Project the published message, excluding mutable queue/Attention state.
             return Ok(Some(json!({"message":{
                 "id": m.id, "text": m.text, "author": m.author, "created_at": m.created_at,
                 "reply_to": m.reply_to, "channel_origin": m.channel_origin, "artifacts": m.artifacts,
                 "issue_ids": m.issue_ids, "issue_numbers": m.issue_numbers,
                 "attention_id": m.attention.map(|a| a.id),
-                "provenance": self.generated_handoff_quote(&id)?,
+                "provenance": provenance,
             }})));
         }
 

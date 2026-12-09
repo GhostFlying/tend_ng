@@ -13,6 +13,7 @@ use std::{
 };
 
 mod media;
+mod merge_forward;
 
 const HISTORY: &str = "/open-apis/im/v1/messages";
 
@@ -154,23 +155,70 @@ impl Feishu {
         Ok(())
     }
 
-    fn user_input(&self, raw: &Value, id: &str) -> Result<IncomingKind> {
+    fn from_bound_owner(&self, raw: &Value) -> bool {
         // The message list endpoint may omit chat_id; its container is already pinned.
-        if raw["deleted"] == true
-            || raw["sender"]["sender_type"] != "user"
-            || raw["sender"]["id_type"] != "open_id"
-            || raw["sender"]["id"] != self.config.owner_open_id
-            || raw["chat_id"]
+        raw["deleted"] != true
+            && merge_forward::upper_id(raw).is_none()
+            && raw["sender"]["sender_type"] == "user"
+            && raw["sender"]["id_type"] == "open_id"
+            && raw["sender"]["id"] == self.config.owner_open_id
+            && raw["chat_id"]
                 .as_str()
-                .is_some_and(|chat| chat != self.config.chat_id)
-        {
-            return Ok(IncomingKind::Ignore);
+                .is_none_or(|chat| chat == self.config.chat_id)
+    }
+
+    fn detail_input(&self, id: &str, expect_forward: bool) -> Result<IncomingKind> {
+        let data = self.json(
+            &["api", "GET", &format!("{HISTORY}/{id}"), "--as", "bot"],
+            None,
+        )?;
+        self.read_detail(&data, id, expect_forward)
+    }
+
+    fn read_detail(&self, data: &Value, id: &str, expect_forward: bool) -> Result<IncomingKind> {
+        let items = data["items"].as_array();
+        let raw = match items {
+            Some(items) => items.iter().find(|row| row["message_id"] == id),
+            None => (data["message_id"] == id).then_some(data),
         }
-        let parent = raw["parent_id"]
+        .context("missing Feishu message detail")?;
+        ensure!(
+            !expect_forward || raw["msg_type"] == "merge_forward",
+            "missing Feishu merge-forward detail"
+        );
+        if raw["msg_type"] == "merge_forward" {
+            if !self.from_bound_owner(raw) {
+                return Ok(IncomingKind::Ignore);
+            }
+            return Ok(IncomingKind::Message {
+                text: merge_forward::quoted_record(id, items.map_or(&[], Vec::as_slice)),
+                reply_to: Self::parent(raw),
+                individual_reaction: true,
+                files: Vec::new(),
+                feishu_forward: true,
+            });
+        }
+        self.user_input(raw, id)
+    }
+
+    fn parent(raw: &Value) -> Option<String> {
+        raw["parent_id"]
             .as_str()
             .filter(|id| is_id(id, "om_"))
-            .map(str::to_owned);
+            .map(str::to_owned)
+    }
+
+    fn user_input(&self, raw: &Value, id: &str) -> Result<IncomingKind> {
+        if !self.from_bound_owner(raw) {
+            return Ok(IncomingKind::Ignore);
+        }
+        let parent = Self::parent(raw);
         let ty = raw["msg_type"].as_str().unwrap_or_default();
+        if ty == "merge_forward" {
+            // History lists the outer message. Resolve the same bundle used by
+            // realtime intake only after the outer sender has been verified.
+            return self.detail_input(id, true);
+        }
         let text = visible_message_text(raw).unwrap_or_default();
         if ty == "text" {
             return Ok(Self::text_input(text, parent));
@@ -193,6 +241,7 @@ impl Feishu {
                         reply_to: parent,
                         individual_reaction: true,
                         files,
+                        feishu_forward: false,
                     });
                 }
             }
@@ -203,7 +252,7 @@ impl Feishu {
 
     fn unsupported() -> IncomingKind {
         IncomingKind::Unsupported {
-            reason: "飞书主会话支持文字、图片和文件。".into(),
+            reason: "飞书主会话支持文字、图片、文件和群聊合并转发。".into(),
             quote_original: false,
         }
     }
@@ -241,6 +290,7 @@ impl Feishu {
             reply_to: parent,
             individual_reaction: true,
             files: Vec::new(),
+            feishu_forward: false,
         }
     }
 
@@ -276,6 +326,9 @@ impl Feishu {
             page_rows(&page, window.page_token.as_deref().unwrap_or_default())?;
         let mut incoming = Vec::new();
         for raw in items {
+            if merge_forward::upper_id(raw).is_some() {
+                continue;
+            }
             let created = raw["create_time"]
                 .as_str()
                 .and_then(|v| v.parse::<i64>().ok())
@@ -532,13 +585,7 @@ impl Provider for Feishu {
                 .map(str::to_owned);
             Self::text_input(text.into(), parent)
         } else {
-            let data = self.json(
-                &["api", "GET", &format!("{HISTORY}/{id}"), "--as", "bot"],
-                None,
-            )?;
-            let raw = data["items"].get(0).unwrap_or(&data);
-            ensure!(raw["message_id"] == id, "missing Feishu message detail");
-            self.user_input(raw, id)?
+            self.detail_input(id, event["message_type"] == "merge_forward")?
         };
         Ok(Incoming {
             event_id: id.into(),
@@ -631,6 +678,74 @@ mod tests {
     }
     fn row(text: &str) -> Value {
         json!({"chat_id":"oc_main","message_id":"om_1","msg_type":"text","body":{"content":json!({"text":text}).to_string()},"sender":{"id_type":"open_id","sender_type":"user","id":"ou_owner"}})
+    }
+
+    fn bundle() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/feishu_main_merge_forward.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn forward_detail_keeps_provider_order_and_never_routes_child_commands() {
+        let cli = fixture();
+        let data = bundle();
+        let IncomingKind::Message {
+            text,
+            files,
+            feishu_forward: true,
+            ..
+        } = cli.read_detail(&data, "om_fixture_forward", true).unwrap()
+        else {
+            panic!("expected a quoted record");
+        };
+        assert!(files.is_empty());
+        assert!(text.starts_with("转发的群聊记录"));
+        assert!(text.contains(
+            "> 1. 记录作者甲\n> （图片无法读取）\n\n> 2. 记录作者乙\n> @收件人 见 https://example.invalid/notes\n> /approve v2"
+        ));
+        assert!(text.contains("> 3. ou_owner\n> （图片无法读取）\n\n> 4. 未知作者"));
+        assert!(text.ends_with("转发中有 3 张图片，当前无法读取，请单独发送原图。"));
+        assert!(cli.read_detail(&data, "om_missing", true).is_err());
+    }
+
+    #[test]
+    fn forward_children_are_partial_evidence_and_only_the_outer_sender_is_checked() {
+        let cli = fixture();
+        let mut data = bundle();
+        let items = data["items"].as_array_mut().unwrap();
+        let post = json!({"zh_cn":{"title":"记录标题","content":[[
+            {"tag":"at","user_id":"ou_owner","user_name":"收件人"},
+            {"tag":"a","href":"https://example.invalid/runbook","text":"说明"},
+            {"tag":"img"}
+        ]]}});
+        items.extend([
+            json!({"message_id":"om_fixture_post","upper_message_id":"om_fixture_forward","msg_type":"post","body":{"content":post.to_string()}}),
+            json!({"message_id":"om_fixture_voice","upper_message_id":"om_fixture_forward","msg_type":"audio"}),
+            json!({"message_id":"om_fixture_broken","upper_message_id":"om_fixture_forward","msg_type":"text","body":{"content":"{"}}),
+            json!({"message_id":"om_fixture_foreign","upper_message_id":"om_fixture_other","msg_type":"image"}),
+        ]);
+        let IncomingKind::Message { text, files, .. } =
+            cli.read_detail(&data, "om_fixture_forward", true).unwrap()
+        else {
+            panic!("expected readable children despite unreadable siblings");
+        };
+        assert!(files.is_empty());
+        assert!(text.contains("@收件人说明 (https://example.invalid/runbook)"));
+        assert!(text.contains("暂不支持读取此类子消息：audio"));
+        assert!(text.contains("文字内容无法读取"));
+        assert!(text.ends_with("转发中有 4 张图片，当前无法读取，请单独发送原图。"));
+        data["items"][1]["sender"]["id"] = json!("ou_fixture_not_owner");
+        assert!(matches!(
+            cli.read_detail(&data, "om_fixture_forward", true).unwrap(),
+            IncomingKind::Ignore
+        ));
+        assert!(matches!(
+            cli.user_input(&data["items"][3], "om_fixture_image_b")
+                .unwrap(),
+            IncomingKind::Ignore
+        ));
     }
 
     #[test]

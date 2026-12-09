@@ -45,7 +45,7 @@ fn image_extension(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn media_nodes(body: &Value) -> Vec<&Value> {
+pub(super) fn media_nodes(body: &Value) -> Vec<&Value> {
     // Feishu returns either a rendered language or a localized dictionary.
     let post = if body["content"].is_array() {
         Some(body)
