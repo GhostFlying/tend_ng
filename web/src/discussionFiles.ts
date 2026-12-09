@@ -18,6 +18,16 @@ const extensions = [
   ".md",
   ".csv",
   ".json",
+  ".rtf",
+  ".doc",
+  ".docx",
+  ".xls",
+  ".xlsx",
+  ".ppt",
+  ".pptx",
+  ".odt",
+  ".ods",
+  ".odp",
 ];
 export const issueFileAccept = extensions.join(",");
 

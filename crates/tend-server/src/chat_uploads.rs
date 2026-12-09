@@ -1,6 +1,6 @@
 //! Immutable, Server-owned originals attached to Chat and Issue messages.
 use anyhow::{Result, ensure};
-use protocol::Artifact;
+use protocol::{Artifact, ISSUE_ATTACHMENT_MAX_BYTES as ISSUE_FILE_BYTES, ISSUE_UPLOAD_PREFIX};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
@@ -11,7 +11,6 @@ use std::{
 };
 
 pub const ISSUE_DIRECTORY: &str = "issue-discussion";
-pub const ISSUE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const ISSUE_MESSAGE_BYTES: u64 = 32 * 1024 * 1024;
 pub const ISSUE_MESSAGE_FILES: usize = 8;
 const ISSUE_CAPACITY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -87,6 +86,16 @@ fn issue_mime(name: &str) -> Option<&'static str> {
             "md" => "text/markdown",
             "csv" => "text/csv",
             "json" => "application/json",
+            "rtf" => "application/rtf",
+            "doc" => "application/msword",
+            "xls" => "application/vnd.ms-excel",
+            "ppt" => "application/vnd.ms-powerpoint",
+            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "odt" => "application/vnd.oasis.opendocument.text",
+            "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+            "odp" => "application/vnd.oasis.opendocument.presentation",
             _ => return None,
         },
     )
@@ -103,7 +112,12 @@ fn matches_signature(mime: &str, prefix: &[u8]) -> bool {
                 && matches!(prefix.get(8..12), Some(b"avif" | b"avis"))
         }
         "application/pdf" => prefix.starts_with(b"%PDF-"),
-        "application/zip" => prefix.starts_with(b"PK\x03\x04") || prefix.starts_with(b"PK\x05\x06"),
+        mime if mime == "application/zip"
+            || mime.starts_with("application/vnd.openxmlformats-")
+            || mime.starts_with("application/vnd.oasis.opendocument.") =>
+        {
+            prefix.starts_with(b"PK\x03\x04") || prefix.starts_with(b"PK\x05\x06")
+        }
         _ => true,
     }
 }
@@ -199,7 +213,7 @@ fn write_original(
             // Expiring an unsent registration must not let different bytes,
             // names or scopes reuse its old immutable reference.
             let identity = format!("{scope}\0{key}\0{name}\0{signature}");
-            format!("issue-upload-{:x}", Sha256::digest(identity))
+            format!("{ISSUE_UPLOAD_PREFIX}{:x}", Sha256::digest(identity))
         } else {
             format!("upload-{key}")
         };

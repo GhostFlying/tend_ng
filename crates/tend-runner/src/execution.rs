@@ -976,6 +976,7 @@ fn launch(store: &mut Store, runtime: &Runtime, run: &LocalRun, config: &Config)
         may_have_started = true;
         let mut handler = Handler {
             server: &runtime.server,
+            originals: &runtime.originals,
             store,
             run,
             cwd: &cwd,
@@ -1145,6 +1146,7 @@ fn turn_parts<'a>(assignment: &'a str, records: Option<&'a str>) -> (&'a str, Op
 
 struct Handler<'a> {
     server: &'a crate::Server,
+    originals: &'a crate::owner_input::Originals,
     store: &'a mut Store,
     run: &'a LocalRun,
     cwd: &'a Path,
@@ -1379,6 +1381,15 @@ impl TurnHandler for Handler<'_> {
     }
 
     fn tool(&mut self, call: ToolCall) -> Result<ToolOutput> {
+        if call.tool == tools::READ_ISSUE_ATTACHMENT && call.namespace.is_none() {
+            return crate::owner_input::read_issue_attachment(
+                self.store,
+                self.run,
+                self.server,
+                self.originals,
+                call.arguments,
+            );
+        }
         if call.tool == tools::READ_ISSUE && call.namespace.is_none() {
             return Ok(self
                 .server

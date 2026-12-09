@@ -1,6 +1,7 @@
 """Verify Issue uploads against an isolated Tend Server and optional real browser."""
 import argparse
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import sqlite3
 import subprocess
 import tempfile
 from urllib.parse import urlencode
+import zipfile
 
 from main_chat_web import TOKEN, WEB, instance
 
@@ -15,6 +17,22 @@ ISSUE = "fixture-owner"
 CHILD = "fixture-child"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 MIB = 1024 * 1024
+
+
+def office_document():
+    result = io.BytesIO()
+    with zipfile.ZipFile(result, "w") as archive:
+        archive.writestr("[Content_Types].xml", """<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+ <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+ <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>""")
+        archive.writestr("_rels/.rels", """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+ <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>""")
+        archive.writestr("word/document.xml", """<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+ <w:body><w:p><w:r><w:t>Original discussion attachment</w:t></w:r></w:p></w:body>
+</w:document>""")
+    return result.getvalue()
 
 
 def setup(root):
@@ -97,6 +115,15 @@ def check_api(address, number, root):
     assert headers["x-content-type-options"] == "nosniff"
     assert headers["content-disposition"].startswith("attachment; filename*=UTF-8''")
     assert "%20" in headers["content-disposition"]
+    doc = office_document()
+    document = stage("office", "验收记录.docx", doc)
+    code, headers, original = request(address, "GET", f"/api/v1/artifacts/{document['id']}")
+    headers = {key.lower(): value for key, value in headers.items()}
+    assert code == 200 and original == doc
+    assert headers["content-type"] == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    assert headers["content-disposition"].startswith("attachment;")
+    assert headers["x-content-type-options"] == "nosniff"
+    assert request(address, "PUT", endpoint("mislabelled-doc", "broken.docx"), data)[0] == 415
 
     raw_message = {"operation_id": "issue-has-files", "text": "", "reply_to": "fixture-child-note",
                    "attachment_ids": [first["id"], other["id"]]}
@@ -145,12 +172,15 @@ def main():
             with instance(args.server, dist, root / "api") as address:
                 check_api(address, setup(root / "api"), root / "api")
             return
+        office = root / "acceptance.docx"
+        office.write_bytes(office_document())
         for width in (1440, 390):
             run = root / f"web-{width}"
             with instance(args.server, WEB / "dist", run) as address:
                 number = setup(run)
                 env = {**os.environ, "TEND_URL": f"http://{address}", "TEND_TOKEN": TOKEN,
-                       "TEND_ISSUE_NUMBER": str(number), "TEND_ISSUE_ID": ISSUE}
+                       "TEND_ISSUE_NUMBER": str(number), "TEND_ISSUE_ID": ISSUE,
+                       "TEND_OFFICE_FIXTURE": str(office)}
                 if args.screenshots:
                     env["TEND_SCREENSHOTS"] = str(args.screenshots)
                 subprocess.run(["node", WEB / "tests/issue-web-attachments.mjs", str(width)],

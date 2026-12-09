@@ -2,7 +2,7 @@ use crate::{
     Server,
     store::{Store, run::LocalRun},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use codex_app::ToolOutput;
 use protocol::{IssueInputCause, OwnerHistorySnapshot, OwnerMessageHistory, owner_history_path};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -14,6 +14,54 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+const ATTACHMENTS: &str = "issue-attachments";
+
+pub(crate) fn read_issue_attachment(
+    store: &Store,
+    run: &LocalRun,
+    server: &Server,
+    originals: &Originals,
+    args: Value,
+) -> Result<ToolOutput> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ReadAttachment {
+        message_id: String,
+        artifact_id: String,
+    }
+    let fail = |error| ToolOutput {
+        success: false,
+        body: json!({"error": error}),
+    };
+    let Ok(args) = serde_json::from_value::<ReadAttachment>(args) else {
+        return Ok(fail(
+            "Expected the received Issue message ID and its attachment ID",
+        ));
+    };
+    let Some(file) = store.received_issue_attachment(run, &args.message_id, &args.artifact_id)?
+    else {
+        return Ok(fail(
+            "Attachment is not registered on that Issue message received by this assignment",
+        ));
+    };
+    match originals.issue_attachment(server, &run.id, &file) {
+        Ok(path) => Ok(ToolOutput {
+            success: true,
+            body: json!({"id":file.id,"name":file.name,"bytes":file.bytes,"read_only_file":path}),
+        }),
+        Err(error) => {
+            // Do not expose transport diagnostics or credentials to the App Server.
+            eprintln!(
+                "Cannot prepare Issue attachment {} for Run {}: {error:#}",
+                file.id, run.id
+            );
+            Ok(fail(
+                "Could not read the Issue attachment original. Retry when Tend Server is reachable.",
+            ))
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct History {
@@ -400,12 +448,17 @@ impl Originals {
         }
     }
 
-    fn write(&self, run: &str, text: &str) -> Result<PathBuf> {
+    fn run_directory(&self, run: &str) -> Result<PathBuf> {
         ensure!(protocol::valid_id(run), "invalid Owner original Run ID");
         private_directory(&self.root, true)?;
         private_directory(&self.directory, true)?;
         let directory = self.directory.join(run);
         private_directory(&directory, true)?;
+        Ok(directory)
+    }
+
+    fn write(&self, run: &str, text: &str) -> Result<PathBuf> {
+        let directory = self.run_directory(run)?;
         let path = directory.join("original.txt");
         OpenOptions::new()
             .write(true)
@@ -414,6 +467,81 @@ impl Originals {
             .open(&path)?
             .write_all(text.as_bytes())?;
         Ok(path)
+    }
+
+    fn issue_attachment(
+        &self,
+        server: &Server,
+        run: &str,
+        file: &protocol::Artifact,
+    ) -> Result<PathBuf> {
+        ensure!(
+            protocol::valid_issue_attachment_id(&file.id),
+            "invalid Issue attachment identity"
+        );
+        let directory = self.run_directory(run)?.join(ATTACHMENTS);
+        private_directory(&directory, true)?;
+        let directory = directory.canonicalize()?;
+        let extension = file
+            .name
+            .rsplit_once('.')
+            .map(|(_, ext)| ext)
+            .filter(|ext| {
+                !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            });
+        let path = match extension {
+            Some(ext) => directory.join(format!("{}.{ext}", file.id)),
+            None => directory.join(&file.id),
+        };
+        match path.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_file()
+                        && meta.len() == file.bytes
+                        && meta.permissions().mode() & 0o222 == 0,
+                    "existing Issue attachment copy differs from receipt"
+                );
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let response = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(Duration::from_secs(8))
+            .build()
+            .get(&format!(
+                "{}{}",
+                server.base,
+                protocol::artifact_path(&file.id)
+            ))
+            .set("Authorization", &server.auth)
+            .call()?;
+        let bytes: u64 = response
+            .header(protocol::ARTIFACT_BYTES_HEADER)
+            .context("missing attachment length")?
+            .parse()?;
+        ensure!(
+            response.status() == 200 && bytes == file.bytes,
+            "attachment receipt length or response differs"
+        );
+        let temporary = directory.join(format!("{}.part", protocol::new_id()));
+        let mut target = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(&temporary)?;
+        let result = (|| {
+            let size = io::copy(&mut response.into_reader().take(bytes + 1), &mut target)?;
+            ensure!(size == bytes, "incomplete Issue attachment");
+            target.sync_all()?;
+            fs::rename(&temporary, &path)?;
+            Ok(path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
     }
 
     fn remove(&self, run: &str) -> io::Result<()> {
@@ -427,6 +555,10 @@ impl Originals {
             }
         }
         ignore_missing(fs::remove_file(directory.join("original.txt")))?;
+        let attachments = directory.join(ATTACHMENTS);
+        if private_directory(&attachments, false)? {
+            ignore_missing(fs::remove_dir_all(&attachments))?;
+        }
         ignore_missing(fs::remove_dir(directory))
     }
 
@@ -502,6 +634,56 @@ fn private_directory(path: &Path, create: bool) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_copy_is_not_published_until_registered_length_matches() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("tend-issue-original-{}", protocol::new_id()));
+        fs::create_dir(&root)?;
+        let originals = Originals::new(&root.join("runner.sqlite"), "runner");
+        let http = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server = Server {
+            proposal_approval: Default::default(),
+            stage_attention: Default::default(),
+            legacy_token_server: Default::default(),
+            base: format!("http://{}", http.server_addr()),
+            auth: "Bearer fixture".into(),
+            http: ureq::Agent::new(),
+        };
+        let file = protocol::Artifact {
+            id: format!("{}{}", protocol::ISSUE_UPLOAD_PREFIX, "9".repeat(64)),
+            name: "Screenshot.PNG".into(),
+            bytes: 4,
+            available: true,
+        };
+        let endpoint = protocol::artifact_path(&file.id);
+        let served = std::thread::spawn(move || {
+            for (length, content) in [("3", "raw"), ("4", "cut"), ("4", "data")] {
+                let request = http.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                assert_eq!(request.url(), endpoint);
+                assert!(request.headers().iter().any(|header| {
+                    header.field.equiv("Authorization") && header.value.as_str() == "Bearer fixture"
+                }));
+                let response = tiny_http::Response::from_string(content).with_header(
+                    tiny_http::Header::from_bytes(protocol::ARTIFACT_BYTES_HEADER, length).unwrap(),
+                );
+                request.respond(response).unwrap();
+            }
+        });
+        for _ in 0..2 {
+            assert!(originals.issue_attachment(&server, "run", &file).is_err());
+            let directory = originals.directory.join("run").join(ATTACHMENTS);
+            assert_eq!(fs::read_dir(directory)?.count(), 0);
+        }
+        let path = originals.issue_attachment(&server, "run", &file)?;
+        served.join().unwrap();
+        assert_eq!(fs::read(&path)?, b"data");
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("PNG"));
+        assert_eq!(originals.issue_attachment(&server, "run", &file)?, path);
+        originals.remove("run")?;
+        assert!(!path.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn source_read_keeps_structured_errors_and_only_falls_back_for_the_old_route() {

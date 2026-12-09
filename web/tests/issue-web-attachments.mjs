@@ -9,9 +9,10 @@ const {
   TEND_TOKEN: token,
   TEND_ISSUE_NUMBER: number,
   TEND_ISSUE_ID: issue,
+  TEND_OFFICE_FIXTURE: office,
   TEND_SCREENSHOTS: screenshots,
 } = process.env;
-assert(url && token && number && issue);
+assert(url && token && number && issue && office);
 const width = Number(process.argv[2]);
 const mobile = width === 390;
 const png = await readFile(
@@ -28,9 +29,10 @@ const removed = {
 };
 const pasted = { ...selected, name: "剪贴板截图.png" };
 const dragged = {
-  name: "验收 说明.txt",
-  mimeType: "text/plain",
-  buffer: Buffer.from("附件下载测试。\n"),
+  name: "验收 说明.docx",
+  mimeType:
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  buffer: await readFile(office),
 };
 const message =
   '请核对截图和验收说明。\n\n<b id="raw-html-fixture">原始标签不会渲染</b>';

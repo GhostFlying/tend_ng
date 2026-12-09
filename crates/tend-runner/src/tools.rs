@@ -36,6 +36,7 @@ const FIND_PULL: &str = "tend_find_pull_request";
 const LINK_PULL: &str = "tend_link_pull_request";
 const POST: &str = "tend_post_issue_message";
 pub const READ_ISSUE: &str = "tend_read_issue";
+pub const READ_ISSUE_ATTACHMENT: &str = "tend_read_issue_attachment";
 pub const MOUNT_REPO: &str = "tend_mount_repo";
 
 pub fn catalogue(
@@ -409,6 +410,13 @@ pub fn catalogue(
         }
     }
     if assignment.uses_owner_input() {
+        catalogue.push(json!({
+            "type":"function","name":READ_ISSUE_ATTACHMENT,
+            "description":"Open an attachment from an Issue Web message received by this assignment. Pass the original message.id and the matching message.artifacts[].id. Returns a temporary read-only local file for this Run, including for images and office files. Use that path to read the original bytes. No CLI token is needed.",
+            "inputSchema":{"type":"object","properties":{
+                "message_id":{"type":"string"},"artifact_id":{"type":"string"}
+            },"required":["message_id","artifact_id"],"additionalProperties":false}
+        }));
         let message_time = json!({"type":["integer","string"],
             "description":"Unix epoch seconds. Search also accepts RFC 3339."});
         catalogue.push(json!({"type":"function","name":"tend_read_group_source",
