@@ -590,7 +590,8 @@ elif method == "GET" and identity == "bot" and path.startswith("/open-apis/im/v1
     item = dm_raw(row)
     if content := db.execute("SELECT content FROM posts WHERE id=?", (mid,)).fetchone():
         item.update(msg_type="post", body={"content": content["content"]})
-    data = {"items": [item]}
+    bundle = root / f"message-detail-{mid}.json"
+    data = json.loads(bundle.read_text()) if bundle.exists() else {"items": [item]}
 elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bot":
     if (root / "hold-dm-history").exists() and params.get("container_id") == "oc_main" and "start_time" in params:
         sys.exit(1)

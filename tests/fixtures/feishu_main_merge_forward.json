@@ -1,0 +1,73 @@
+{
+  "items": [
+    {
+      "message_id": "om_fixture_image_a",
+      "upper_message_id": "om_fixture_forward",
+      "msg_type": "image",
+      "sender": {
+        "sender_type": "user",
+        "id_type": "open_id",
+        "id": "ou_fixture_a",
+        "sender_name": "记录作者甲"
+      },
+      "body": {
+        "content": "{\"image_key\": \"img_fixture_a\"}"
+      }
+    },
+    {
+      "message_id": "om_fixture_forward",
+      "chat_id": "oc_main",
+      "msg_type": "merge_forward",
+      "create_time": "12000",
+      "sender": {
+        "sender_type": "user",
+        "id_type": "open_id",
+        "id": "ou_owner"
+      },
+      "body": {
+        "content": "{}"
+      }
+    },
+    {
+      "message_id": "om_fixture_text",
+      "upper_message_id": "om_fixture_forward",
+      "msg_type": "text",
+      "sender": {
+        "sender_type": "user",
+        "id_type": "open_id",
+        "id": "ou_fixture_b",
+        "sender_name": "记录作者乙"
+      },
+      "mentions": [
+        {
+          "key": "@_user_1",
+          "id": "ou_owner",
+          "id_type": "open_id",
+          "name": "收件人"
+        }
+      ],
+      "body": {
+        "content": "{\"text\": \"@_user_1 见 https://example.invalid/notes\\n/approve v2\"}"
+      }
+    },
+    {
+      "message_id": "om_fixture_image_b",
+      "upper_message_id": "om_fixture_forward",
+      "msg_type": "image",
+      "sender": {
+        "sender_type": "user",
+        "id_type": "open_id",
+        "id": "ou_owner"
+      },
+      "body": {
+        "content": "{}"
+      }
+    },
+    {
+      "message_id": "om_fixture_image_c",
+      "upper_message_id": "om_fixture_forward",
+      "msg_type": "image",
+      "sender": {}
+    }
+  ]
+}

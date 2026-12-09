@@ -118,6 +118,7 @@ pub enum Change<T> {
 pub struct Input {
     pub board_handoff: Option<feishu::board_recovery::BoardInput>,
     pub handoff_background: bool,
+    pub feishu_forward: bool,
     pub seq: i64,
     pub message_seq: i64,
     pub message_id: String,
@@ -218,6 +219,12 @@ impl Store {
             [message], |r| Ok(json!({"handoff_message_id":r.get::<_,String>(0)?,
                 "kind":r.get::<_,String>(1)?, "mode":r.get::<_,Option<String>>(2)?, "authorizes_work":false})),
         ).optional()?)
+    }
+
+    fn feishu_forward_provenance(&self, message: &str) -> Result<Option<serde_json::Value>> {
+        Ok(self
+            .is_feishu_forward(message)?
+            .then(|| json!({"kind":"feishu_merge_forward", "authorizes_work":false})))
     }
 
     pub fn archived_chats(&self) -> Result<Vec<String>> {
@@ -530,6 +537,7 @@ impl Store {
                         Input {
                             board_handoff: None,
                             handoff_background: false,
+                            feishu_forward: false,
                             seq: row.get(0)?,
                             message_id: row.get(8)?,
                             message_seq: row.get(9)?,
@@ -549,6 +557,9 @@ impl Store {
         let Some((mut input, reply_to)) = row else {
             return Ok(None);
         };
+        if chat_id == "main" {
+            input.feishu_forward = self.is_feishu_forward(&input.message_id)?;
+        }
         let provenance = if input.report_id.is_some()
             || input.attention_id.is_some()
             || input.failed_start_run.is_some()
@@ -641,6 +652,8 @@ impl Store {
                     "message_id": reply_to, "text": text, "issue_ids": issues, "issue_numbers": numbers,
                 });
                 if let Some(source) = self.generated_handoff_quote(&reply_to)? {
+                    payload["provenance"] = source;
+                } else if let Some(source) = self.feishu_forward_provenance(&reply_to)? {
                     payload["provenance"] = source;
                 } else if self.db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM maintenance_notes WHERE message_id=?1)",

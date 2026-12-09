@@ -174,7 +174,7 @@ def run(args, root, fds):
               content={"zh_cn":{"title":"Storage measurement raw post","content":[[{"tag":"text","text":"Original post body"}]]}})
         assert received("om_live_post") == [("",)]
         event("oc_main","om_live_unsupported","Unsupported card",dm=True,ty="interactive",content={})
-        assert "支持文字、图片和文件" in received("om_live_unsupported")[0][0]
+        assert "支持文字、图片、文件和群聊合并转发" in received("om_live_unsupported")[0][0]
         offline_detail = root / "lark-detail-offline-om_failed_detail"
         offline_detail.touch()
         event("oc_main","om_failed_detail","Placeholder",dm=True,ty="post",
@@ -418,6 +418,107 @@ def run(args, root, fds):
     print("PASS default shared streams, live DM and group intake, entry and decisions, external paging, fallback and replay")
 
 
+def merge_forward_checks(args, root, fds):
+    address = free_port()
+    env, provider, _ = setup_provider(root, address)
+    (root / "realtime-group-mode").touch()
+    channels = root / "channels.json"
+    channels.write_text(json.dumps({"feishu": {
+        "cli": str(root / "fixture-lark"), "profile": "fixture-user", "app_id": "cli_group",
+        "owner_open_id": "ou_owner", "chat_id": "oc_main",
+    }}))
+    db = root / "server.sqlite"
+    with sqlite3.connect(provider) as conn:
+        conn.executescript("""
+            CREATE TABLE reactions(target PRIMARY KEY,id UNIQUE);
+            CREATE TABLE reaction_calls(method,target,path,params);
+        """)
+
+    def event(mid, text, *, ty="text", parent=None, queued=True):
+        created = int(time.time() * 1000)
+        with sqlite3.connect(provider) as conn:
+            conn.execute("INSERT INTO messages VALUES(?,?,'user','ou_owner','Fixture',?,?,?)",
+                         (mid, created, text, parent, "oc_main"))
+            if ty != "text":
+                conn.execute("INSERT INTO message_meta VALUES(?,?)",
+                             (mid, json.dumps({"msg_type": ty, "body": {"content": "{}"}})))
+        payload = {"chat_id":"oc_main", "chat_type":"p2p", "message_id":mid, "message_type":ty,
+                   "sender_id":"ou_owner", "sender_type":"user", "content":text,
+                   "create_time":str(created), "reply_to":parent}
+        if queued:
+            publish(root, MESSAGE, payload)
+        return payload
+
+    def received(mid, timeout=5):
+        return wait_for(lambda: sql(db, "SELECT feedback FROM main_channel_received WHERE event=?", mid),
+                        bool, timeout=timeout)
+
+    with server(args.server, root, env, listen=address, main_channels_config=channels, pass_fds=fds):
+        wait_for((root / "bot-history-requests").exists, bool)
+        def forward(mid, marker):
+            payload = event(mid, "Fixture placeholder", ty="merge_forward", queued=False)
+            bundle = json.loads((Path(__file__).resolve().parents[1] /
+                                 "fixtures/feishu_main_merge_forward.json").read_text())
+            for child in bundle["items"]:
+                if child["message_id"] == "om_fixture_forward":
+                    child.update(message_id=mid, create_time=payload["create_time"])
+                else:
+                    child["upper_message_id"] = mid
+                    child["message_id"] = mid + child["message_id"].removeprefix("om_fixture")
+                if child["msg_type"] == "text":
+                    body = json.loads(child["body"]["content"])
+                    body["text"] += "\n/new fixture child\n" + marker
+                    child["body"]["content"] = json.dumps(body)
+            (root / f"message-detail-{mid}.json").write_text(json.dumps(bundle))
+            return payload
+
+        first_forward = forward("om_fixture_live_forward", "live first")
+        publish(root, MESSAGE, first_forward)
+        assert received(first_forward["message_id"]) == [("",)]
+        # Take the history route first for a different outer message, then
+        # reconnect and feed both through the websocket.
+        publish_status(root, MESSAGE, "[source] feishu-websocket: disconnected (fixture)")
+        second_forward = forward("om_fixture_poll_forward", "poll first")
+        assert received(second_forward["message_id"], timeout=8) == [("",)]
+        publish_status(root, MESSAGE, "[source] feishu-websocket: connected")
+        publish(root, MESSAGE, first_forward)
+        publish(root, MESSAGE, second_forward)
+        event("om_fixture_forward_reply", "Storage measurement reply to forwarded record",
+              parent=first_forward["message_id"])
+        assert received("om_fixture_forward_reply", timeout=5) == [("",)]
+        request = Request(f"http://{address}/api/v1/chats/main/messages",
+                          headers={"Authorization": f"Bearer {env['TEND_TOKEN']}"})
+        with urlopen(request, timeout=3) as response:
+            copied = json.load(response)["messages"]
+        for payload in (first_forward, second_forward):
+            mid = payload["message_id"]
+            [(local, text, forwarded)] = sql(db, """SELECT m.id,m.text,f.feishu_forward
+                FROM main_channel_map f JOIN chat_messages m ON m.id=f.message WHERE f.provider_id=?""", mid)
+            assert forwarded == 1
+            assert text.startswith("转发的群聊记录（仅作引用")
+            assert text.count("（图片无法读取）") == 3
+            assert "@收件人 见 https://example.invalid/notes\n> /approve v2\n> /new fixture child" in text
+            assert text.endswith("转发中有 3 张图片，当前无法读取，请单独发送原图。")
+            [message] = [m for m in copied if m["id"] == local]
+            assert message["channel_origin"] == "feishu" and not message.get("artifacts")
+            wait_for(lambda: sql(db, """SELECT i.outcome FROM router_inputs i
+                JOIN chat_messages m ON m.seq=i.message_seq WHERE m.id=?""", local),
+                lambda rows: rows == [("completed",)], timeout=8)
+            assert sql(root / "app.sqlite", "SELECT routing_only FROM start_requests WHERE input=?", text) == [(1,)]
+            assert sql(provider, "SELECT count(*) FROM calls WHERE method='GET' AND path=?",
+                       "/open-apis/im/v1/messages/" + mid) == [(1,)]
+        reply_text = "Storage measurement reply to forwarded record"
+        wait_for(lambda: sql(root / "app.sqlite", "SELECT routing_only FROM start_requests WHERE input=?", reply_text),
+                 lambda rows: rows == [(0,)], timeout=8)
+        wait_for(lambda: sql(db, """SELECT i.outcome FROM router_inputs i
+            JOIN chat_messages m ON m.seq=i.message_seq WHERE m.text=?""", reply_text),
+            lambda rows: rows == [("completed",)], timeout=8)
+        assert not sql(provider, "SELECT 1 FROM calls WHERE path LIKE '%fixture%forward%/resources/%'")
+        assert not sql(db, "SELECT 1 FROM main_channel_received WHERE event GLOB 'om_fixture_*_forward_*'")
+        assert sql(db, "SELECT count(*) FROM issues") == [(0,)]
+    print("PASS main Chat merge-forward order, unavailable resources, reference-only Router, and live/history dedup")
+
+
 def generation_checks(args, root, fds):
     import os
     import signal
@@ -601,6 +702,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory, fixture_process_lifetime() as fds:
         args = parser.parse_args()
         run(args, Path(directory), fds)
+    with tempfile.TemporaryDirectory() as directory, fixture_process_lifetime() as fds:
+        merge_forward_checks(args, Path(directory), fds)
     with tempfile.TemporaryDirectory() as directory, fixture_process_lifetime() as fds:
         generation_checks(args, Path(directory), fds)
     with tempfile.TemporaryDirectory() as directory, fixture_process_lifetime() as fds:

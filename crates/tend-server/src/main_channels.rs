@@ -66,6 +66,7 @@ pub(crate) enum IncomingKind {
         reply_to: Option<String>,
         files: Vec<IncomingFile>,
         individual_reaction: bool,
+        feishu_forward: bool,
     },
     NewTelegramIssue(NewSession),
     TelegramRoom(RoomInput),
