@@ -38,7 +38,7 @@ Router 在 Server 本地提交派发并取得操作 ID。主 Chat 在同一事�
 
 ### 主 Chat 的个人消息渠道
 
-配置 Web 入口后，飞书和 Telegram 私聊主 Chat、专用飞书 Issue 群和专用 Telegram Issue 话题在投递非用户正文时，把裸 `#N` 链接到已有 Tend Issue。每条消息首次引用带标题，重复引用仅带编号；已有详情链接也算首次引用。用户原话（含转发到 Issue 的留言）、外部协作群和 Web 记录保留原文。
+配置 Web 入口后，飞书和 Telegram 私聊主 Chat、专用飞书 Issue 群和专用 Telegram Issue 话题在投递非用户正文时，把裸 `#N` 链接到已有 Tend Issue。每条消息首次引用带标题，重复引用仅带编号；已有详情链接也算首次引用。内联 Markdown 链接的规范 `/issues/N` 相对路径按配置的 Web 入口转成绝对地址，其他相对路径不改写。用户原话（含转发到 Issue 的留言）、外部协作群和 Web 记录保留原文。
 
 引用仅在 Markdown 正文中展开。外部 PR、MR、Issue 或构建的限定词覆盖连续编号。同条消息的仓库引用（如 `repo#66`）或外部链接、当前 Issue 树的关联 PR/MR，以及主 Chat 回复链上已登记的外部路由，都能标明外部编号。引用具体派单、报告或 Attention 回执时，关联工作按所引用的 Issue 定位。显式 `Tend #N` 或独立的 `Issue #N` 可指定同号的 Tend Issue。
 

@@ -57,6 +57,21 @@ fn screenshot_and_preexisting_local_links() -> Result<()> {
 }
 
 #[test]
+fn only_canonical_inline_issue_paths_are_resolved_for_im() -> Result<()> {
+    let store = fixture()?;
+    let text = "[#1](/issues/1) [Open](/issues/2) [External](https://elsewhere.example/issues/1) \
+                [Other](/settings) [Alias](/issues/01) [Zero](/issues/0) \
+                [Unsafe](//elsewhere.example/issues/1) [Details](/issues/1?view=all) \
+                ![Image](/issues/1) `[#1](/issues/1)`\n\n```md\n[#1](/issues/1)\n```";
+    assert_eq!(
+        expand(&store.db, Scope::Issue("1"), ORIGIN, text.into())?,
+        text.replacen("(/issues/1)", &format!("({ORIGIN}/issues/1)"), 1)
+            .replacen("(/issues/2)", &format!("({ORIGIN}/issues/2)"), 1),
+    );
+    Ok(())
+}
+
+#[test]
 fn only_unambiguous_markdown_text_is_replaced() -> Result<()> {
     let store = fixture()?;
     let project = |body: &str| expand(&store.db, Scope::Issue("1"), ORIGIN, body.into());
