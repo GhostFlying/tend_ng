@@ -114,6 +114,8 @@ def issue_chat(turn, assignment, items, tools):
             if message["text"] == "请把验证命令也放进去。":
                 assert assignment["task_id"] == first_task
                 assert input["message"]["reply_to"] == original["operation_id"]
+                if message.get("artifacts"):
+                    read_issue_attachments(message, assignment, tools)
                 text = "验证命令已补进指南。"
                 tool("tend_close_issue", {"summary": "快速上手指南已完成。"}, "close", "close")
             elif message["kind"] == "user":
@@ -140,6 +142,32 @@ def issue_chat(turn, assignment, items, tools):
     if worker and context is None:
         for line in sys.stdin:
             issue_chat_control(json.loads(line), {**history, "itemsView": "full"})
+
+
+def read_issue_attachments(message, assignment, tools):
+    assert "TEND_TOKEN" not in os.environ
+    reader = "tend_read_issue_attachment"
+    assert reader in tools
+    files = message["artifacts"]
+    assert [file["name"] for file in files] == ["screen.png", "acceptance.docx"], files
+    wrong = {"message_id": message["reply_to"], "artifact_id": files[0]["id"]}
+    assert "not registered" in tool(reader, wrong, "wrong-source", "wrong-source", success=False)["error"]
+    paths = []
+    for index, file in enumerate(files):
+        args = {"message_id": message["id"], "artifact_id": file["id"]}
+        original = tool(reader, args, f"read-{index}", f"read-{index}")
+        again = tool(reader, args, f"again-{index}", f"again-{index}")
+        assert original == again
+        path = Path(original["read_only_file"])
+        expected = root / "attachment-fixture-originals" / file["name"]
+        assert path.is_absolute() and path.read_bytes() == expected.read_bytes()
+        assert path.stat().st_mode & 0o777 == 0o400
+        assert original["id"] == file["id"] and original["bytes"] == expected.stat().st_size
+        paths.append(str(path))
+    (root / "read-issue-attachment.json").write_text(json.dumps({
+        "message_id": message["id"], "issue_id": assignment["issue_id"],
+        "ids": [file["id"] for file in files], "paths": paths,
+    }))
 
 
 def recursive_turn(assignment, facts):

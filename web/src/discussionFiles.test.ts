@@ -17,6 +17,21 @@ describe("Issue composer files", () => {
     ).toContain("32 MiB");
   });
 
+  it("accepts common office formats as download-only files", () => {
+    expect(
+      issueFileError(
+        [],
+        [
+          file("acceptance.docx"),
+          file("checklist.xlsx"),
+          file("slides.pptx"),
+          file("design.odt"),
+          file("legacy.doc"),
+        ],
+      ),
+    ).toBe("");
+  });
+
   it("rejects unsupported extensions, oversized files, and more than eight files", () => {
     expect(issueFileError([], [file("page.html")])).toContain("不支持");
     expect(issueFileError([], [file("art.svg")])).toContain("不支持");

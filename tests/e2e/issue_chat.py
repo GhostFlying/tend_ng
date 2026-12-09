@@ -8,10 +8,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from child_windows import expire_child_window
 from chat import lose_first_response, seed_archived_input, server, wait_for
+from issue_web_attachments import office_document
 
 TESTS = Path(__file__).resolve().parents[1]
 WEB = TESTS.parent / "web"
@@ -57,11 +59,44 @@ def prepare(root, inspect, readme="Fixture quickstart repository.\n"):
     }))
 
 
+def send_web_attachments(address, token, root, parent_number, quote):
+    base = f"http://{address}"
+    headers = {"Origin": base, "X-Tend-Web": "1"}
+    login = Request(base + "/api/v1/web/session", method="POST", data=b'{"remember":false}',
+                    headers={**headers, "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    with urlopen(login, timeout=6) as response:
+        assert response.status == 204
+        headers["Cookie"] = response.headers["Set-Cookie"].split(";", 1)[0]
+    discussion = base + f"/api/v1/issues/{parent_number}"
+    image = TESTS.parent / "docs/plans/designs/artifact-image-preview/chat-png-preview-design.png"
+    originals = root / "attachment-fixture-originals"
+    originals.mkdir()
+    ids = []
+    for index, (name, mime, content) in enumerate([
+        ("screen.png", "image/png", image.read_bytes()),
+        ("acceptance.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", office_document()),
+    ]):
+        (originals / name).write_bytes(content)
+        upload = Request(discussion + f"/uploads/owner-fixture-{index}?" + urlencode({"name": name}),
+                         method="PUT", headers={**headers, "Content-Type": mime}, data=content)
+        with urlopen(upload, timeout=6) as response:
+            ids.append(json.load(response)["id"])
+    payload = {"operation_id": "issue-chat-reply", "text": REPLY, "reply_to": quote, "attachment_ids": ids}
+    message = Request(discussion + "/messages", method="POST", data=json.dumps(payload).encode(),
+                      headers={**headers, "Content-Type": "application/json", "X-Tend-Chat-Client": "web"})
+    with urlopen(message, timeout=6) as response:
+        received = json.load(response)
+    with urlopen(message, timeout=6) as response:
+        assert json.load(response) == received
+    return received["message_id"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for executable in ("server", "cli", "runner"):
         parser.add_argument(executable, type=lambda value: Path(value).resolve())
     parser.add_argument("--web", action="store_true")
+    parser.add_argument("--attachments", action="store_true", help="Check real Owner attachment delivery and stop after acceptance")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tend-issue-chat-") as directory:
         root = Path(directory)
@@ -81,7 +116,7 @@ def main():
         }}
         config.write_text(json.dumps(settings))
         env = {**os.environ, "TEND_TOKEN": "issue-chat-fixture", "TEND_URL": f"http://{address}",
-               "CODEX_HOME": str(default_home)}
+               "CODEX_HOME": str(default_home), "PYTHONDONTWRITEBYTECODE": "1"}
         runner_command = [
             args.runner, "--config", config, "--db", root / "runner.sqlite",
             "--app-server", sys.executable, TESTS / "fixtures/coordination_app_server.py",
@@ -133,8 +168,11 @@ def main():
                     assert not (root / "inspection.jsonl").exists()
 
                     command = ("issue", "message", f"#{parent_number}", REPLY, "issue-chat-reply", "--reply-to", first["id"])
-                    reply = cli(*command)["message_id"]
-                    assert cli("issue", "message", parent, *command[3:])["message_id"] == reply
+                    if args.attachments:
+                        reply = send_web_attachments(address, env["TEND_TOKEN"], root, parent_number, first["id"])
+                    else:
+                        reply = cli(*command)["message_id"]
+                        assert cli("issue", "message", parent, *command[3:])["message_id"] == reply
                     cli("issue", "message", parent, "other text", "issue-chat-reply", error="HTTP 409")
                     cli("issue", "message", child, "unrelated quote", "--reply-to", rows(parent)[0]["id"],
                         error="HTTP 404")
@@ -153,6 +191,15 @@ def main():
                     assert answer["run_id"] != first["run_id"]
                     wait_for(lambda: cli("issue", "read", child),
                              lambda issue: issue["status"] == "completed")
+                    if args.attachments:
+                        record = json.loads((root / "read-issue-attachment.json").read_text())
+                        assert record["message_id"] == reply and record["issue_id"] == child
+                        files = wait_message(child, REPLY)["artifacts"]
+                        assert record["ids"] == [file["id"] for file in files]
+                        assert len(record["paths"]) == 2
+                        wait_for(lambda: all(not Path(path).exists() for path in record["paths"]), bool)
+                        print("PASS Web reply to child Issue, claimed Runner reads original image and DOCX without exposing token, stopped Run cleans copies")
+                        return
                     [combined] = [row for row in rows(child) if row["id"] == answer["id"]]
                     assert combined["native_reply"]["primary"] == "message"
                     assert combined["native_reply"]["original_text"] == "本轮答复已给出。"

@@ -1483,6 +1483,53 @@ pub(super) fn has_unread_input(db: &Connection, assignment: &str) -> Result<bool
     )?)
 }
 
+impl Store {
+    pub(crate) fn received_issue_attachment(
+        &self,
+        run: &LocalRun,
+        message_id: &str,
+        artifact_id: &str,
+    ) -> Result<Option<protocol::Artifact>> {
+        if !run.assignment.uses_owner_input()
+            || !protocol::valid_id(message_id)
+            || !protocol::valid_issue_attachment_id(artifact_id)
+        {
+            return Ok(None);
+        }
+        // Use a receipt from the current assignment, not a caller-provided
+        // path, filename or Issue. An in-flight Steer is scoped to this Run.
+        let payload: Option<String> = self
+            .0
+            .query_row(
+                "SELECT i.payload FROM local_issue_inputs i WHERE i.id=?1 AND i.assignment_id=?2
+             AND (i.run_id IS NOT NULL OR EXISTS(
+                 SELECT 1 FROM local_issue_steers s WHERE s.input_id=i.id
+                   AND s.run_id=?3 AND s.state='sending'))",
+                params![message_id, run.assignment.placement.assignment_id, run.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let input: IssueInput = serde_json::from_str(&payload)?;
+        let IssueInputCause::IssueMessage { message } = input.cause else {
+            return Ok(None);
+        };
+        if message.id != message_id
+            || message.issue_id != run.assignment.issue_id
+            || message.kind != protocol::IssueMessageKind::User
+        {
+            return Ok(None);
+        }
+        Ok(message.artifacts.into_iter().find(|file| {
+            file.id == artifact_id
+                && file.available
+                && file.bytes <= protocol::ISSUE_ATTACHMENT_MAX_BYTES
+        }))
+    }
+}
+
 pub(super) const OPEN_ATTENTION_WAIT: &str =
     "json_extract(o.operation, '$.action.kind') IN ('ask_attention', 'ask_stage_attention')
      AND json_extract(o.operation, '$.action.proposal.replaces') IS NULL
@@ -2436,6 +2483,52 @@ mod delivery_tests {
             .expect("continuation RunObservation");
         assert_eq!(observed.phase, protocol::RunPhase::Started);
         assert_eq!(observed.input_ids, expected);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn issue_attachment_read_follows_run_binding_and_live_steer() -> Result<()> {
+        let (root, config, mut store, run) = claimed_owner()?;
+        let id = format!("{}{}", protocol::ISSUE_UPLOAD_PREFIX, "1".repeat(64));
+        let input = json!({
+            "assignment_id":"assignment", "input_id":"message", "child_issue_id":"issue",
+            "child_task_id":"task", "kind":"issue_message", "summary":"Example",
+            "message":{"id":"message", "issue_id":"issue", "issue_title":"Fixture",
+                       "kind":"user", "author":"user", "text":"Example",
+                       "artifacts":[{"id":id,"name":"note.txt","bytes":4,"available":true}]},
+            "order_seq":25, "steer_run_id":run.id
+        });
+        store.apply_sync(
+            &config,
+            serde_json::from_value(json!({
+                "assignments":[], "confirmed_receipts":[], "inputs":[input]
+            }))?,
+            true,
+        )?;
+        assert!(
+            store
+                .received_issue_attachment(&run, "message", &id)?
+                .is_none()
+        );
+        assert_eq!(
+            store.begin_issue_steer(&run.id, "assignment")?.unwrap().0,
+            "message"
+        );
+        assert!(
+            store
+                .received_issue_attachment(&run, "other", &id)?
+                .is_none()
+        );
+        let file = store
+            .received_issue_attachment(&run, "message", &id)?
+            .unwrap();
+        assert_eq!(file.name, "note.txt");
+        store.observe_issue_steer(&run.id, "message")?;
+        assert_eq!(
+            store.received_issue_attachment(&run, "message", &id)?,
+            Some(file)
+        );
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

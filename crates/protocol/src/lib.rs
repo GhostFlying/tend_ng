@@ -280,6 +280,17 @@ pub fn artifact_path(id: &str) -> String {
 }
 
 pub const ARTIFACT_BYTES_HEADER: &str = "X-Tend-Artifact-Bytes";
+pub const ISSUE_UPLOAD_PREFIX: &str = "issue-upload-";
+pub const ISSUE_ATTACHMENT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn valid_issue_attachment_id(id: &str) -> bool {
+    id.strip_prefix(ISSUE_UPLOAD_PREFIX).is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
 
 pub fn artifact_upload_path(runner: &str, id: &str) -> String {
     format!("/api/v1/runners/{runner}/artifacts/{id}")
