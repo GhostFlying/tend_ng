@@ -62,8 +62,14 @@ pub(super) fn expand(
     db: &Connection,
     scope: Scope<'_>,
     origin: &str,
-    text: String,
+    mut text: String,
 ) -> Result<String> {
+    // The Web transcript uses same-origin Issue paths. Native IM renderers
+    // accept absolute links only. Resolve just canonical inline Issue paths
+    // before interpreting numbered mentions or filtering Markdown links.
+    if text.contains("(/issues/") {
+        resolve_inline_issue_paths(&mut text, origin);
+    }
     if !text.contains('#') {
         return Ok(text);
     }
@@ -91,4 +97,44 @@ pub(super) fn expand(
         })?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
     Ok(refs.render(&text, origin, &titles))
+}
+
+fn resolve_inline_issue_paths(text: &mut String, origin: &str) {
+    use pulldown_cmark::{Event, LinkType, Tag};
+
+    let mut insertions = Vec::new();
+    let mut skip_until = 0;
+    for (event, range) in crate::main_channels::markdown::parse(text).into_offset_iter() {
+        if range.start < skip_until {
+            continue;
+        }
+        match event {
+            Event::Start(Tag::Image { .. }) => skip_until = range.end,
+            Event::Start(Tag::Link {
+                link_type: LinkType::Inline,
+                dest_url,
+                ..
+            }) => {
+                let Some(number) = dest_url.strip_prefix("/issues/") else {
+                    continue;
+                };
+                if number.starts_with('0')
+                    || !number.bytes().all(|b| b.is_ascii_digit())
+                    || number.parse::<i64>().is_err()
+                {
+                    continue;
+                }
+                // Check the actual source before replacing. The parser can
+                // decode escapes and entities in the destination.
+                let suffix = format!("({dest_url})");
+                if text[range.clone()].ends_with(&suffix) {
+                    insertions.push(range.end - suffix.len() + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    for at in insertions.into_iter().rev() {
+        text.insert_str(at, origin);
+    }
 }

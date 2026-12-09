@@ -14,6 +14,7 @@ import tempfile
 from chat import lose_first_response, server, wait_for
 from direct_owner import CI, MERGE, MULTI
 from issue_chat import TESTS, free_port, prepare
+from main_chat_channels import Channels, eventually, telegram
 
 
 # Installed only on the two fixture Runners' PATH. The real Git still resolves
@@ -96,7 +97,11 @@ def exercise(args, root):
         process.wait(timeout=8)
 
     with ExitStack() as stack:
-        stack.enter_context(server(args.server, root, env, listen=address))
+        tg = stack.enter_context(telegram())
+        bridge = Channels(root, tg)
+        origin = "https://tend.example"
+        stack.enter_context(server(args.server, root, env, listen=address, web_origin=origin,
+                                   main_channels_config=bridge.file))
         # Lose the first failed stop's acknowledgement; capture its real retry.
         def failed_stop(post):
             return [r["data"] for r in post.get("records", [])
@@ -180,7 +185,8 @@ def exercise(args, root):
                    transient["run"]["run_id"])[0][0].count("but expected") == 1
         reset("always")
         (root / "app.fail-startup-relay").touch()
-        failed = dispatch("Start the persistent fetch fixture.")
+        persistent = "Start the persistent fetch fixture."
+        failed = dispatch(persistent)
         failed_view = state(failed, "failed")
         failed_run = failed_view["run"]
         assert len(fetched()) == 2 and not failed_run.get("turn_id")
@@ -207,6 +213,18 @@ def exercise(args, root):
         for part in (f"[#{number}](/issues/{number})", run, payload["reason"], "retried once",
                      failed_run["startup_retry"]["first_error"], "leave a message on the Issue"):
             assert part in notice["text"], part
+        # Provider receipts, not just the Web transcript, must preserve the usable link and original quote.
+        headline = "Runner startup failed before the model turn for Issue"
+        location = f"[#{number}]({origin}/issues/{number})"
+        feishu_source = eventually(lambda: bridge.feishu_text(persistent))
+        feishu_notice = eventually(lambda: bridge.feishu_text(headline))
+        feishu_body = json.loads(feishu_notice["body"]["content"])["zh_cn"]["content"]
+        assert any(location in part.get("text", "") for line in feishu_body for part in line), feishu_body
+        assert feishu_notice["parent_id"] == feishu_source["message_id"]
+        tg_source, _ = eventually(lambda: bridge.telegram_text(persistent))
+        _, tg_notice = eventually(lambda: bridge.telegram_text(headline))
+        assert location in tg_notice["rich_message"]["markdown"], tg_notice
+        assert tg_notice["reply_parameters"]["message_id"] == tg_source["message_id"]
         assert sql("server", "SELECT count(*) FROM attentions") == [(0,)]
         reset("ok")
         cli("issue", "message", failed, "Repository repaired. Continue the original work.", "recover")
