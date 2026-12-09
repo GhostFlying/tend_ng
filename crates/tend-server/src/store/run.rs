@@ -353,6 +353,58 @@ pub(super) fn enqueue_failed_start(db: &Connection, observation: &RunObservation
     Ok(())
 }
 
+pub(super) fn describe_startup_retry(retry: Option<&protocol::StartupRetry>) -> String {
+    use protocol::StartupRetry;
+    match retry {
+        None => "not reported by Runner".to_owned(),
+        Some(StartupRetry::NotRetried) => "not retried".to_owned(),
+        Some(StartupRetry::Retried { first_error }) => {
+            format!("retried once\n\nFirst error\n\n{first_error}")
+        }
+        Some(StartupRetry::Interrupted { first_error }) => {
+            format!("retry interrupted\n\nFirst error\n\n{first_error}")
+        }
+    }
+}
+
+pub(super) fn publish_failed_start_fallback(db: &Connection, input: i64) -> Result<()> {
+    let evidence = db
+        .prepare_cached(
+            "SELECT source.chat_id, source.id, n.number, r.id,
+                    r.observation->'phase'->>'error', r.observation->>'startup_retry'
+             FROM router_inputs i JOIN chat_messages source ON source.seq=i.message_seq
+             JOIN task_runs r ON r.id=i.failed_start_run JOIN tasks t ON t.id=r.task_id
+             JOIN issue_short_numbers n ON n.issue_id=t.issue_id
+             WHERE i.seq=?1 AND i.outcome='failed'",
+        )?
+        .query_row([input], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })
+        .optional()?;
+    if let Some((chat, source, issue, run, reason, retry)) = evidence {
+        let retry = retry.as_deref().map(serde_json::from_str).transpose()?;
+        let retry = describe_startup_retry(retry.as_ref());
+        let reason = reason.as_deref().unwrap_or("No cause reported.");
+        let text = format!(
+            "Runner startup failed before the model turn for Issue [#{issue}](/issues/{issue}).\n\n\
+             Run `{run}`\n\n{reason}\n\nFetch retry status: {retry}\n\n\
+             Once the cause is resolved, leave a message on the Issue to continue."
+        );
+        db.execute(
+            "INSERT INTO chat_messages(id,chat_id,text,reply_to) VALUES(?1,?2,?3,?4)",
+            params![protocol::new_id(), chat, text, source],
+        )?;
+    }
+    Ok(())
+}
+
 // An old Server or Runner omits the optional clock evidence on replay.
 fn compatible_start_receipt(prior: &str, supplied: &str) -> Result<bool> {
     let mut prior: RunObservation = serde_json::from_str(prior)?;

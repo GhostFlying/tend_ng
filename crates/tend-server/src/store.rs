@@ -940,6 +940,9 @@ impl Store {
         }
         if answers.is_empty() {
             reports::publish_fallback(&tx, seq)?;
+            if error.is_some() {
+                run::publish_failed_start_fallback(&tx, seq)?;
+            }
         }
         let mut final_replies = Vec::new();
         for (index, answer) in answers.iter().enumerate() {
@@ -965,6 +968,9 @@ impl Store {
         }
         attention::publish_board_review_fallback(&tx, seq)?;
         proposals::publish_waiting_question_for_input(&tx, seq)?;
+        if error.is_some() {
+            attention::publish_failed_question_for_input(&tx, seq)?;
+        }
         main_processing::finished(&tx, seq, &final_replies, error.is_some())?;
         board::commit(tx)
     }

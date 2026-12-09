@@ -179,22 +179,34 @@ def exercise(args, root):
         assert sql("first", "SELECT first_error FROM local_fetch_retries WHERE run_id=?",
                    transient["run"]["run_id"])[0][0].count("but expected") == 1
         reset("always")
+        (root / "app.fail-startup-relay").touch()
         failed = dispatch("Start the persistent fetch fixture.")
-        failed_run = state(failed, "failed")["run"]
+        failed_view = state(failed, "failed")
+        failed_run = failed_view["run"]
         assert len(fetched()) == 2 and not failed_run.get("turn_id")
         assert "selected diagnostics" in failed_run["phase"]["error"]
         assert failed_run["startup_retry"]["status"] == "retried"
         assert "0001 but expected" in failed_run["startup_retry"]["first_error"]
         assert "0002 but expected" in failed_run["phase"]["error"]
         run = failed_run["run_id"]
-        wait_for(lambda: sql("server", "SELECT outcome FROM router_inputs WHERE failed_start_run=?", run),
-                 lambda rows: rows == [("completed",)])
+        [(outcome, router_error, source)] = wait_for(lambda: sql("server", """
+            SELECT r.outcome,r.error,m.id FROM router_inputs r JOIN chat_messages m ON m.seq=r.message_seq
+            WHERE r.failed_start_run=? AND r.outcome IS NOT NULL""", run), bool)
+        assert outcome == "failed" and "429" in router_error
+        (root / "app.fail-startup-relay").unlink()
         wait_for(lambda: [event for post, _, _ in posts for event in failed_stop(post)
                           if event["run_id"] == run], lambda rows: len(rows) >= 2)
         payloads = sql("app", "SELECT input FROM start_requests WHERE input LIKE 'Tend Runner startup failure.%'")
         [payload] = [json.loads(text.split("\n", 1)[1]) for text, in payloads]
         assert payload["issue_id"] == failed and payload["fetch_retry"] == failed_run["startup_retry"]
         assert payload["reason"] == failed_run["phase"]["error"] and payload["run_id"] == run
+        notices = [m for m in cli("chat", "read", "main")["messages"]
+                   if m.get("reply_to") == source and "Runner startup failed before the model turn" in m["text"]]
+        [notice] = notices
+        number = failed_view["short_number"]
+        for part in (f"[#{number}](/issues/{number})", run, payload["reason"], "retried once",
+                     failed_run["startup_retry"]["first_error"], "leave a message on the Issue"):
+            assert part in notice["text"], part
         assert sql("server", "SELECT count(*) FROM attentions") == [(0,)]
         reset("ok")
         cli("issue", "message", failed, "Repository repaired. Continue the original work.", "recover")

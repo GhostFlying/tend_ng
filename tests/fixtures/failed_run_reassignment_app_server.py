@@ -22,6 +22,11 @@ OLD_CHILD = "child before retirement"
 NEW_CHILD = "child after reassignment"
 UNPINNED_CHILD = "unnamed child after reassignment"
 MODELS = ["fixture-worker", "fixture-alternate", "fixture-remote", "fixture-coordinator"]
+FALLBACK_CASES = ("fallback auto", "fallback ordinary", "fallback stage", "fallback published", "fallback quiet")
+ROUTER_FAILURE = "429 synthetic Router model failure"
+MAIN_ANSWER = "Retry the run whose Router failed"
+TOOL_QUESTION = "Question already published by the first Router attempt?"
+STAGE_REPORT = "Original stage report for the Router fallback fixture."
 
 
 def read(name):
@@ -30,15 +35,38 @@ def read(name):
 
 def router(text, tools):
     assert "tend_assign_issue" in tools
-    if text in (ROUTER_RETRY, ROUTER_SWITCH):
+    if text in FALLBACK_CASES:
+        app.save(f"{text}.json", app.call("tend_dispatch_issue", {
+            "title": text, "objective": text, "category": "implementation", "agent": {"id": "worker"},
+            "create_feishu_group": True,
+        }))
+    elif text in (ROUTER_RETRY, ROUTER_SWITCH):
         app.save(f"{text}.json", app.call("tend_dispatch_issue", {
             "title": text, "objective": text, "category": "implementation", "agent": {"id": "worker"},
         }))
     elif text.startswith("Tend Attention for"):
         fact = json.loads(text.split("\n", 1)[1])
+        original = fact["original_request"]
+        if original == "fallback published":
+            if not (app.root / "fallback-first-publication.json").exists():
+                app.save("fallback-first-publication.json", app.call("tend_publish_attention", {
+                    "attention_id": fact["attention_id"], "text": TOOL_QUESTION,
+                }))
+                # Lose the first App Server before turn/completed, but after
+                # the question tool has committed. The recovery turn fails.
+                sys.exit(0)
+            return True
+        if original in FALLBACK_CASES:
+            return original != "fallback quiet"
         assert FAILURE in fact["request"]["context"], fact
         app.call("tend_publish_attention", {"attention_id": fact["attention_id"],
                                              "text": fact["request"]["question"]})
+    elif text.startswith("Tend Issue report for"):
+        assert json.loads(text.split("\n", 1)[1])["summary"] == STAGE_REPORT
+        return True  # Exercise the existing stage report fallback before the question.
+    elif text == MAIN_ANSWER:
+        att = read("router-answer-target.json")
+        app.call("tend_answer_attention", {"attention_id": att, "answer": text})
     elif text == "Retry the failed Router Issue":
         att = read("router-answer-target.json")
         app.save("router-answered.json", app.call("tend_answer_attention", {
@@ -72,6 +100,18 @@ def worker(params, tools, launch, model):
         "marker_existed": existed, "inputs": inputs,
     })
     messages = [i.get("message", {}).get("text") for i in inputs]
+
+    if title in FALLBACK_CASES:
+        if inputs:
+            return False
+        if title == "fallback auto":
+            return True
+        request = {"question": f"Continue {title}?"}
+        if title == "fallback stage":
+            report = app.call("tend_report_result", {"summary": STAGE_REPORT})
+            request["after_report_id"] = report["operation_id"]
+        app.call("tend_request_attention", request)
+        return False
 
     if title == PARENT:
         assert "tend_assign_child_issue" in tools
@@ -171,13 +211,13 @@ def main():
                 if is_router:
                     app.send(method="item/started", params={"threadId": app.thread, "turnId": app.turn,
                         "item": {"type": "userMessage", "clientId": params["clientUserMessageId"], "content": []}})
-                    router(params["input"][-1]["text"], tools)
+                    failed = router(params["input"][-1]["text"], tools)
                 else:
                     failed = worker(params, tools, launch, model)
                 terminal = {"id": app.turn, "status": "failed" if failed else "completed", "itemsView": "full",
                             "items": [{"type": "userMessage", "clientId": params["clientUserMessageId"]}]}
                 if failed:
-                    terminal["error"] = {"message": FAILURE}
+                    terminal["error"] = {"message": ROUTER_FAILURE if is_router else FAILURE}
                 app.save(f"history-{app.thread}.json", terminal)
                 app.send(method="turn/completed", params={"threadId": app.thread, "turn": terminal})
             case _:
