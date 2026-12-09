@@ -85,6 +85,9 @@ pub(super) fn message(db: &Connection, id: &str) -> Result<IssueMessage> {
 
 pub(super) fn input_message(db: &Connection, id: &str) -> Result<IssueMessage> {
     let mut message = message(db, id)?;
+    message.artifacts = crate::chat_uploads::issue_files(db, [id])?
+        .remove(id)
+        .unwrap_or_default();
     message.cleared_attentions = super::attention::cleared_by_message(db, id)?;
     Ok(message)
 }
@@ -705,6 +708,8 @@ impl Store {
         };
         super::native_replies::enrich_page(&tx, &mut page)?;
         project_agent_attribution(&tx, &mut page)?;
+        let mut uploads =
+            crate::chat_uploads::issue_files(&tx, page.iter().map(|(_, message)| &message.id))?;
         for (_, message) in &mut page {
             if delivery
                 && matches!(
@@ -715,6 +720,9 @@ impl Store {
                 project_message_source(&tx, message)?;
             } else {
                 super::feishu_groups::project_report_quote(&tx, message)?;
+            }
+            if let Some(files) = uploads.remove(&message.id) {
+                message.artifacts.extend(files);
             }
         }
         if !delivery {
@@ -917,7 +925,11 @@ pub(super) fn post_message(
         ).optional()?;
     if let Some((message_id, viewed, text, reply)) = prior {
         return Ok(Some(
-            if viewed == issue && text == request.text && reply == request.reply_to {
+            if viewed == issue
+                && text == request.text
+                && reply == request.reply_to
+                && crate::chat_uploads::issue_ids(db, &message_id)? == request.attachment_ids
+            {
                 Accepted::Received(Receipt { message_id })
             } else {
                 Accepted::Conflict
@@ -944,6 +956,12 @@ pub(super) fn post_message(
     } else {
         issue.to_owned()
     };
+    if !request.attachment_ids.is_empty()
+        && (!matches!(intake, MessageIntake::DeploymentOwner)
+            || !crate::chat_uploads::issue_ready(db, issue, &request.attachment_ids)?)
+    {
+        return Ok(Some(Accepted::InvalidAttachment));
+    }
     let message_id = protocol::new_id();
     if db.execute(
             "INSERT INTO issue_messages (id, issue_id, kind, author, text, reply_to, operation_id, viewed_issue_id)
@@ -963,6 +981,9 @@ pub(super) fn post_message(
     if let Some(reply) = &request.reply_to {
         super::feishu_groups::quote_work_group_reply(db, &message_id, reply, false)?;
     }
+    if !request.attachment_ids.is_empty() {
+        crate::chat_uploads::attach_to_issue(db, &message_id, &request.attachment_ids)?;
+    }
     let message = IssueMessage {
         short_number: None,
         ..input_message(db, &message_id)?
@@ -974,7 +995,22 @@ pub(super) fn post_message(
             input_id: message_id.clone(),
             child_issue_id: target,
             child_task_id: task.clone(),
-            summary: input_summary(&message, message.text.clone()),
+            summary: input_summary(
+                &message,
+                if message.text.is_empty() && !message.artifacts.is_empty() {
+                    format!(
+                        "Attachments: {}",
+                        message
+                            .artifacts
+                            .iter()
+                            .map(|file| file.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                } else {
+                    message.text.clone()
+                },
+            ),
             cause: IssueInputCause::IssueMessage { message },
         },
     )?;

@@ -51,6 +51,8 @@ jobs:
         run: python3 -B tests/e2e/web_session.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check main Chat validators and static asset variants
         run: python3 -B tests/e2e/main_chat_web.py target/release/tend-server
+      - name: Check Issue discussion upload and receipt boundaries
+        run: python3 -B tests/e2e/issue_web_attachments.py target/release/tend-server
       - name: Check Server schema baseline and read-only ordinary Chat archives
         run: |
           cargo test --release --locked -p tend-server store::schema::

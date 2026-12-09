@@ -54,8 +54,43 @@ impl Store {
         name: &str,
         input: &mut dyn std::io::Read,
         expected: Option<usize>,
+        issue: Option<&str>,
     ) -> Result<Artifact> {
-        crate::chat_uploads::write(&self.db, root, key, name, input, expected)
+        if let Some(issue) = issue {
+            crate::chat_uploads::write_issue(&self.db, root, issue, key, name, input, expected)
+        } else {
+            crate::chat_uploads::write(&self.db, root, key, name, input, expected)
+        }
+    }
+
+    pub fn issue_upload_scope(&self, reference: &str) -> Result<Option<String>> {
+        let number = crate::pull_issue_number(reference);
+        let Some(id) = self.resolve_issue(number.as_deref().unwrap_or(reference))? else {
+            return Ok(None);
+        };
+        Ok(self
+            .db
+            .query_row("SELECT id FROM issues WHERE id=?1", [id.as_ref()], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn issue_upload_receipt(
+        &self,
+        issue: &str,
+        key: &str,
+        name: &str,
+    ) -> Result<Option<Artifact>> {
+        crate::chat_uploads::issue_upload_receipt(&self.db, issue, key, name)
+    }
+
+    pub fn recover_issue_uploads(&self, root: &std::path::Path) -> Result<()> {
+        crate::chat_uploads::recover_issue_files(&self.db, root)
+    }
+
+    pub fn prune_issue_uploads(&self, root: &std::path::Path) -> Result<()> {
+        crate::chat_uploads::prune_issue_drafts(&self.db, root)
     }
 
     pub fn router_input_files(&self, message: &str) -> Result<Vec<Artifact>> {
@@ -151,12 +186,17 @@ impl Store {
     }
 
     pub fn artifact(&self, id: &str) -> Result<Option<Artifact>> {
+        Ok(self.download_artifact(id)?.map(|(file, _)| file))
+    }
+
+    pub fn download_artifact(&self, id: &str) -> Result<Option<(Artifact, Option<String>)>> {
         Ok(self
             .db
             .query_row(
-                "SELECT id, name, bytes, available FROM artifacts WHERE id = ?1 UNION ALL SELECT id, name, bytes, 1 FROM chat_uploads WHERE id = ?1",
+                "SELECT id, name, bytes, 1, content_type FROM chat_uploads WHERE id = ?1
+                 UNION ALL SELECT id, name, bytes, available, NULL FROM artifacts WHERE id = ?1",
                 [id],
-                artifact,
+                |row| Ok((artifact(row)?, row.get(4)?)),
             )
             .optional()?)
     }

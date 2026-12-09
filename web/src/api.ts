@@ -646,6 +646,7 @@ function messagePath(issue?: string, chat = "main") {
 export type PendingMessage = {
   attachment_ids?: string[];
   attachment_names?: string[];
+  attachment_sizes?: number[];
   operation_id: string;
   text: string;
   reply_to?: string;
@@ -1341,18 +1342,36 @@ export async function readAdditionalWorkIssues(
   ).json() as Promise<AdditionalWorkIssues>;
 }
 
+function chatUploadPath(key: string, name: string, issue?: string) {
+  const query = new URLSearchParams({ name });
+  const scope = issue ? `issues/${encodeURIComponent(issue)}` : "chats/main";
+  return `/api/v1/${scope}/uploads/${encodeURIComponent(key)}?${query}`;
+}
+
+export async function issueUploadReceipt(
+  key: string,
+  name: string,
+  issue: string,
+) {
+  try {
+    return (
+      await request(chatUploadPath(key, name, issue))
+    ).json() as Promise<Artifact>;
+  } catch (error) {
+    if (error instanceof ApiRequestError && error.status === 404) return null;
+    throw error;
+  }
+}
+
 export async function uploadChatFile(
   key: string,
   file: File,
+  issue?: string,
 ): Promise<Artifact> {
-  const query = new URLSearchParams({ name: file.name });
-  const response = await request(
-    `/api/v1/chats/main/uploads/${encodeURIComponent(key)}?${query}`,
-    {
-      method: "PUT",
-      body: file,
-    },
-  );
+  const response = await request(chatUploadPath(key, file.name, issue), {
+    method: "PUT",
+    body: file,
+  });
   return response.json() as Promise<Artifact>;
 }
 

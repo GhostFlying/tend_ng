@@ -17,13 +17,30 @@ use tiny_http::{Header, Method, Response, ResponseBox};
 
 pub enum Endpoint {
     Download(String),
-    ChatUpload { key: String, name: String },
-    Upload { runner: String, id: String },
+    ChatUpload {
+        key: String,
+        name: String,
+        issue: Option<String>,
+    },
+    Upload {
+        runner: String,
+        id: String,
+    },
 }
 
 impl Endpoint {
     pub fn parse(path: &str) -> Option<Self> {
-        if let Some(rest) = path.strip_prefix("/api/v1/chats/main/uploads/") {
+        let chat = path
+            .strip_prefix("/api/v1/chats/main/uploads/")
+            .map(|rest| (rest, None));
+        let issue = || {
+            let (issue, rest) = path
+                .strip_prefix("/api/v1/issues/")?
+                .split_once("/uploads/")?;
+            (protocol::valid_id(issue) || crate::pull_issue_number(issue).is_some())
+                .then(|| (rest, Some(issue.to_owned())))
+        };
+        if let Some((rest, issue)) = chat.or_else(issue) {
             let (key, query) = rest.split_once('?')?;
             let name = url::form_urlencoded::parse(query.as_bytes())
                 .find(|(k, _)| k == "name")?
@@ -32,6 +49,7 @@ impl Endpoint {
             return Some(Self::ChatUpload {
                 key: key.to_owned(),
                 name,
+                issue,
             });
         }
         if let Some(id) = path
@@ -57,11 +75,21 @@ pub fn serve(db: &Path) -> Result<SyncSender<(Request, Endpoint)>> {
     let root = db.with_extension("artifacts");
     fs::create_dir_all(&root)?;
     let audit = Store::open(db)?;
+    audit.recover_issue_uploads(&root)?;
     let audit_root = root.clone();
     thread::spawn(move || {
         let mut after = 0;
+        let mut last_prune = None;
         loop {
             thread::sleep(Duration::from_secs(1));
+            if last_prune
+                .is_none_or(|at: std::time::Instant| at.elapsed() >= Duration::from_secs(60))
+            {
+                if let Err(error) = audit.prune_issue_uploads(&audit_root) {
+                    eprintln!("Clean expired Issue uploads: {error:#}");
+                }
+                last_prune = Some(std::time::Instant::now());
+            }
             match audit.audit_artifact_files(&audit_root, after) {
                 Ok(next) => after = next,
                 Err(error) => eprintln!("Audit delivery files: {error:#}"),
@@ -102,21 +130,37 @@ fn handle(
 ) -> Result<ResponseBox> {
     match endpoint {
         Endpoint::Download(id) if request.method() == &Method::Get => {
-            let Some(artifact) = store.artifact(&id)? else {
+            let Some((artifact, mime)) = store.download_artifact(&id)? else {
                 return Ok(error_response(404, "Delivery file not found"));
             };
             if !artifact.available {
                 return Ok(error_response(409, "Delivery file is pending upload"));
             }
-            let path = root.join(&id);
+            let (path, disposition) = if mime.is_some() {
+                let name: String =
+                    url::form_urlencoded::byte_serialize(artifact.name.as_bytes()).collect();
+                (
+                    root.join(crate::chat_uploads::ISSUE_DIRECTORY).join(&id),
+                    format!("attachment; filename*=UTF-8''{}", name.replace('+', "%20")),
+                )
+            } else {
+                (root.join(&id), "attachment".to_owned())
+            };
             match File::open(&path) {
                 Ok(file) if file.metadata()?.len() == artifact.bytes => {
                     Ok(Response::from_file(file)
                         .with_header(
-                            Header::from_bytes("Content-Type", "application/octet-stream").unwrap(),
+                            Header::from_bytes(
+                                "Content-Type",
+                                mime.as_deref().unwrap_or("application/octet-stream"),
+                            )
+                            .unwrap(),
                         )
                         .with_header(
-                            Header::from_bytes("Content-Disposition", "attachment").unwrap(),
+                            Header::from_bytes("Content-Disposition", disposition).unwrap(),
+                        )
+                        .with_header(
+                            Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap(),
                         )
                         .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
                         .with_header(
@@ -138,21 +182,63 @@ fn handle(
                 Err(error) => Err(error.into()),
             }
         }
-        Endpoint::ChatUpload { key, name } if request.method() == &Method::Put => {
+        Endpoint::ChatUpload { key, name, issue }
+            if request.method() == &Method::Put
+                || request.method() == &Method::Get && issue.is_some() =>
+        {
+            let name = if issue.is_some() {
+                name.trim_matches(' ')
+            } else {
+                &name
+            };
             if !protocol::valid_id(&key)
                 || key.len() > 120
-                || !crate::chat_uploads::valid_name(&name)
+                || !crate::chat_uploads::valid_name(name)
             {
                 return Ok(error_response(400, "Invalid upload key or filename"));
             }
+            let issue = if let Some(reference) = issue {
+                let Some(id) = store.issue_upload_scope(&reference)? else {
+                    return Ok(error_response(404, "Issue not found"));
+                };
+                Some(id)
+            } else {
+                None
+            };
+            if request.method() == &Method::Get {
+                let Some(file) =
+                    store.issue_upload_receipt(issue.as_deref().unwrap(), &key, name)?
+                else {
+                    return Ok(error_response(404, "Issue attachment upload not found"));
+                };
+                return Ok(json_response(200, &serde_json::to_value(file)?)?.boxed());
+            }
             let expected = request.body_length();
-            match store.receive_chat_upload(root, &key, &name, request.as_reader(), expected) {
+            match store.receive_chat_upload(
+                root,
+                &key,
+                name,
+                request.as_reader(),
+                expected,
+                issue.as_deref(),
+            ) {
                 Ok(file) => Ok(json_response(200, &serde_json::to_value(file)?)?.boxed()),
                 Err(e) if e.is::<crate::chat_uploads::Conflict>() => Ok(error_response(
                     409,
                     "Upload operation conflicts with an existing file",
                 )),
-                Err(e) => Err(e),
+                Err(e) => {
+                    use crate::chat_uploads::Rejection;
+                    let Some(rejected) = e.downcast_ref::<Rejection>() else {
+                        return Err(e);
+                    };
+                    let status = match rejected {
+                        Rejection::Size => 413,
+                        Rejection::Type => 415,
+                        Rejection::Capacity => 507,
+                    };
+                    Ok(error_response(status, &rejected.to_string()))
+                }
             }
         }
         Endpoint::Upload { runner, id } if request.method() == &Method::Put => {

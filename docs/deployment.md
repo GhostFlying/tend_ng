@@ -116,7 +116,9 @@ Server 数据库 v120 将已保存目录中的 `issue-router` 设为停用，升
 
 远程浏览器走同源 HTTPS。部署者设置专用域名和可信证书，Agent 配置同机 TLS 入口保留来访 `Host`，上游指向回环 HTTP（如 `127.0.0.1:8832`），Server 传入与浏览器完全一致的 `--web-origin`。Server 不靠转发头推断 HTTPS，Web 会话从非回环 peer 到达或 Host 不符都会被拒绝。代理不要记录 `Authorization`、`Cookie` 或 `Set-Cookie`。私有 tailnet 可用于默认的飞书长连接部署，origin 只需用户浏览器能到达。只有显式使用飞书 webhook 时，才另设飞书云端可达的公共 HTTPS 入口，不暴露 Runner 端口。
 
-不配 `--web-origin` 时，只允许 `localhost`、`127.0.0.1`、`[::1]` 的本机 HTTP 入口，用非持久 Cookie。配置后仅认指定入口。Server 校验浏览器登录提交的共享 token 后签发 HttpOnly 会话，浏览器不持久存储共享 token。HTTPS 默认会话 12 小时，主动勾选记住时固定 30 天。同库同 token 重启不主动注销，轮换 token 会使旧会话失效，需同时更新 CLI 和 Runner。浏览器 Main Chat 的文件上传（`PUT`）可用同源会话 Cookie，写请求须带匹配入口的 `Origin` 和 `X-Tend-Web: 1`，代理和浏览器都不需要为上传附加部署 token。CLI、Runner 同步与交付原件上传、Server 对 Runner 的 inspect 继续用 Bearer。 [Web 会话契约](web-session.md) · [上传路由](../crates/tend-server/src/routes.rs)
+不配 `--web-origin` 时，只允许 `localhost`、`127.0.0.1`、`[::1]` 的本机 HTTP 入口，用非持久 Cookie。配置后仅认指定入口。Server 校验浏览器登录提交的共享 token 后签发 HttpOnly 会话，浏览器不持久存储共享 token。HTTPS 默认会话 12 小时，主动勾选记住时固定 30 天。同库同 token 重启不主动注销，轮换 token 会使旧会话失效，需同时更新 CLI 和 Runner。浏览器主 Chat 和 Issue 讨论的文件上传（`PUT`）可用同源会话 Cookie，写请求须带匹配入口的 `Origin` 和 `X-Tend-Web: 1`，代理和浏览器都不需要为上传附加部署 token。CLI、Runner 同步与交付原件上传、Server 对 Runner 的 inspect 继续用 Bearer。 [Web 会话契约](web-session.md) · [上传路由](../crates/tend-server/src/routes.rs)
+
+Issue 讨论附件随正常 Server 和 Web 版本一并更新，无需新 token、第三方权限或 Runner 配置。TLS 入口需允许对应 Issue 上传路径的 PUT（单文件最多 16 MiB，不含 HTTP 开销）、同路径 GET 回执及原件 GET；旧页面需刷新才会显示入口。保留 Server DB 相邻的同名 `.artifacts/issue-discussion/` 子目录，与数据库配套备份；不要手工清理已关联的原件。默认 2 GiB 和 4096 件包含已发送原件，容量用尽返回 507，未关联草稿到期后由 Server 回收。部署 Agent 可运行 `sqlite3 -readonly /srv/tend/server.sqlite 'PRAGMA user_version;'` 核对 schema 至少为 130，并用 `du -sh /srv/tend/server.artifacts/issue-discussion`（按实际 DB 路径替换）检查占用。已知原件可在已登录页面打开，或用 `tend issue messages '#123'` 只读核对关联。 [存储边界](storage.md#讨论附件)
 
 可用可信 LAN、宿主机 `tailscaled`，或独立的 `tend-tsnet`。以下参数来自 [Go 入口](../transport/tsnet/main.go)。两代 Runner 可共用出站拨号，但各自的 inspect 入站地址必须可区分。
 
