@@ -102,7 +102,9 @@ impl<'a> Route<'a> {
         } else if let Some(e) = artifacts::Endpoint::parse(url) {
             let cookie = match &e {
                 artifacts::Endpoint::Download(_) => method == &Get,
-                artifacts::Endpoint::ChatUpload { key, .. } => method == &Put && valid_id(key),
+                artifacts::Endpoint::ChatUpload { key, issue, .. } => {
+                    (method == &Put || method == &Get && issue.is_some()) && valid_id(key)
+                }
                 artifacts::Endpoint::Upload { .. } => false,
             };
             (Transfer(e), cookie)

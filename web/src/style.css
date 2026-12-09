@@ -2432,3 +2432,31 @@ a.agent-name-link:focus-visible {
   padding: 0.25rem;
   cursor: pointer;
 }
+.composer-dragging {
+  outline: 2px dashed var(--accent);
+  outline-offset: 3px;
+}
+.composer-files li .composer-file-thumb {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 4px;
+  object-fit: cover;
+}
+.composer-file-size {
+  color: var(--muted);
+  white-space: nowrap;
+}
+.message .discussion-file {
+  max-width: 100%;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bubble);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.message .discussion-file:hover:not(:disabled) {
+  border-color: var(--muted);
+}

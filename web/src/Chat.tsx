@@ -37,6 +37,7 @@ import {
   chatLink,
   download,
   issueLink,
+  issueUploadReceipt,
   issueTitle,
   mergeMessages,
   mergeMainChatMessages,
@@ -64,6 +65,8 @@ import type {
 import { AgentName } from "./AgentName";
 import { ArtifactGallery } from "./ArtifactGallery";
 import { ArtifactImage, isImageArtifactName } from "./ArtifactImage";
+import { ComposerFileThumbnail } from "./ComposerFileThumbnail";
+import { fileSize, issueFileAccept, issueFileError } from "./discussionFiles";
 import {
   businessTimeLabel,
   ChatLineTime,
@@ -197,7 +200,7 @@ function pendingKey(chat: string, issue?: string) {
     : `tend.pending-message.v1:${chat}`;
 }
 
-type SendOutcome = "received" | "retry" | "retry-unsaved";
+type SendOutcome = "received" | "retry" | "retry-unsaved" | "retry-attachment";
 type ActiveSend = { message: PendingMessage; receipt: Promise<SendOutcome> };
 type FailedSend = {
   message: PendingMessage;
@@ -207,6 +210,17 @@ type FailedSend = {
 // Preserve the original operation even if the composer is replaced and
 // browser storage is unavailable. A new explicit send replaces this record.
 const unconfirmedSends = new Map<string, ActiveSend | FailedSend>();
+
+type IssueUpload = {
+  text: string;
+  reply: string | null;
+  files: MainChatFile[];
+  pending: boolean;
+  receipt: Promise<{ delivery: ActiveSend } | { error: string }>;
+};
+// A Composer can unmount during the file request. Keep the draft and its
+// already staged IDs available in that Issue until its message starts.
+const issueUploads = new Map<string, IssueUpload>();
 
 // Upload begins before startMessageSend and can outlive its Composer during
 // SPA navigation. Hold the same document-wide slot through receipt settlement.
@@ -223,6 +237,8 @@ function setMainSendBusy(busy: boolean) {
 }
 
 function retryMessage(outcome: FailedSend["failure"]) {
+  if (outcome === "retry-attachment")
+    return "附件未送达。若暂存已过期，请移除过期附件后重新选择原件。";
   return outcome === "retry"
     ? "暂未确认送达，可重试。再次发送会沿原消息重试。"
     : "暂未确认送达，可重试。浏览器未保存草稿，请在刷新或关闭标签前重试。";
@@ -254,7 +270,112 @@ function pendingFiles(message: PendingMessage | null): MainChatFile[] {
     key: id,
     id,
     name: message?.attachment_names?.[i] ?? id,
+    bytes: message?.attachment_sizes?.[i],
   }));
+}
+
+function pendingReply(chat: string, issue?: string) {
+  const upload = issueUploads.get(pendingKey(chat, issue));
+  return upload ? upload.reply : (savedMessage(chat, issue)?.reply_to ?? null);
+}
+
+function attachmentMessage(
+  text: string,
+  reply: string | null,
+  files: MainChatFile[],
+  previous: PendingMessage | null,
+): PendingMessage {
+  const ids = files.map((file) => file.id!);
+  const reply_to = reply ?? undefined;
+  if (
+    previous?.text === text &&
+    previous.reply_to === reply_to &&
+    JSON.stringify(previous.attachment_ids ?? []) === JSON.stringify(ids)
+  )
+    return previous;
+  return {
+    operation_id: operationId(),
+    text,
+    reply_to,
+    ...(ids.length
+      ? {
+          attachment_ids: ids,
+          attachment_names: files.map((file) => file.name),
+          attachment_sizes: files.map((file) => file.bytes ?? 0),
+        }
+      : {}),
+  };
+}
+
+async function stageFiles(
+  files: MainChatFile[],
+  update: (index: number, file: MainChatFile) => void,
+  issue?: string,
+) {
+  const staged = [...files];
+  for (const [index, item] of staged.entries()) {
+    if (item.id) continue;
+    const original = item.file!;
+    const receipt =
+      issue && item.tried
+        ? await issueUploadReceipt(item.key, original.name, issue)
+        : null;
+    if (!receipt && issue) update(index, { ...item, tried: true });
+    const uploaded =
+      receipt ?? (await uploadChatFile(item.key, original, issue));
+    staged[index] = {
+      ...item,
+      id: uploaded.id,
+      name: uploaded.name,
+      bytes: uploaded.bytes,
+    };
+    update(index, staged[index]);
+  }
+  return staged;
+}
+
+function startIssueUpload(
+  key: string,
+  issue: string,
+  chat: string,
+  text: string,
+  reply: string | null,
+  files: MainChatFile[],
+  previous: PendingMessage | null,
+) {
+  const draft = [...files];
+  const receipt = stageFiles(
+    draft,
+    (index, file) => {
+      draft[index] = file;
+    },
+    issue,
+  )
+    .then(
+      (staged) => {
+        const delivery = startMessageSend(
+          key,
+          attachmentMessage(text, reply, staged, previous),
+          issue,
+          chat,
+        );
+        issueUploads.delete(key);
+        return { delivery };
+      },
+      (reason: unknown) => ({ error: `附件尚未发送：${errorText(reason)}` }),
+    )
+    .finally(() => {
+      upload.pending = false;
+    });
+  const upload: IssueUpload = {
+    text,
+    reply,
+    files: draft,
+    pending: true,
+    receipt,
+  };
+  issueUploads.set(key, upload);
+  return upload;
 }
 
 function startMessageSend(
@@ -277,8 +398,16 @@ function startMessageSend(
       }
       return "received";
     },
-    () => {
-      const failure = saved ? "retry" : "retry-unsaved";
+    (reason: unknown) => {
+      const failure =
+        issue &&
+        message.attachment_ids?.length &&
+        reason instanceof ApiRequestError &&
+        reason.status === 400
+          ? "retry-attachment"
+          : saved
+            ? "retry"
+            : "retry-unsaved";
       unconfirmedSends.set(key, { message, failure });
       return failure;
     },
@@ -725,7 +854,7 @@ const MessageRow = memo(function MessageRow({
       )}
       {otherFiles.map((file) => (
         <button
-          className="download"
+          className={detail && user ? "download discussion-file" : "download"}
           key={file.id}
           type="button"
           disabled={!file.available || downloading !== null}
@@ -855,20 +984,27 @@ function Composer({
 }) {
   const key = pendingKey(chatId, issue);
   const [pending] = useState(() => savedMessage(chatId, issue));
+  const [initialUpload] = useState(() => issueUploads.get(key));
+  const [issueUpload, setIssueUpload] = useState(initialUpload);
   const attempt = useRef(pending);
-  const [text, setText] = useState(pending?.text ?? "");
+  const [text, setText] = useState(initialUpload?.text ?? pending?.text ?? "");
   const [delivery, setDelivery] = useState<ActiveSend | undefined>(() => {
     const record = unconfirmedSends.get(key);
     return record && "receipt" in record ? record : undefined;
   });
-  const acceptsFiles = !issue && chatId === "main";
+  const mainComposer = !issue && chatId === "main";
+  const acceptsFiles = !!issue || mainComposer;
   const mainBusy =
-    useSyncExternalStore(subscribeMainSend, isMainSendBusy) && acceptsFiles;
-  const update = useWebUpdate(acceptsFiles);
+    useSyncExternalStore(subscribeMainSend, isMainSendBusy) && mainComposer;
+  const update = useWebUpdate(mainComposer);
   const filePicker = useRef<HTMLInputElement>(null);
   const uploadingNow = useRef(false);
-  const [uploading, setUploading] = useState(false);
-  const [files, setFiles] = useState(() => pendingFiles(pending));
+  const [mainUploading, setUploading] = useState(false);
+  const uploading = mainUploading || issueUpload?.pending === true;
+  const [files, setFiles] = useState(() =>
+    initialUpload ? [...initialUpload.files] : pendingFiles(pending),
+  );
+  const [dragging, setDragging] = useState(false);
   const sending = delivery !== undefined || uploading;
   const preparing = useRef<AbortController | null>(null);
   const composing = useRef(false);
@@ -881,16 +1017,34 @@ function Composer({
 
   function markEdited() {
     if (draftEdited) draftEdited.current = true;
+    if (issue && issueUploads.get(key)?.pending === false)
+      issueUploads.delete(key);
   }
 
   function selectFiles(selected: File[]) {
-    if (!selected.length || sending || editingLocked?.current) return;
+    if (
+      !selected.length ||
+      sending ||
+      draftBusy ||
+      editingLocked?.current ||
+      issueUploads.get(key)?.pending
+    )
+      return;
+    if (issue) {
+      const invalid = issueFileError(files, selected);
+      if (invalid) {
+        setError(invalid);
+        return;
+      }
+      setError("");
+    }
     markEdited();
     setFiles((old) => [
       ...old,
       ...selected.map((file) => ({
         key: operationId(),
         name: file.name,
+        bytes: file.size,
         file,
       })),
     ]);
@@ -1049,6 +1203,30 @@ function Composer({
     };
   }, [delivery]);
 
+  const finishUpload = useEffectEvent(
+    (upload: IssueUpload, result: Awaited<IssueUpload["receipt"]>) => {
+      setFiles([...upload.files]);
+      if ("delivery" in result) {
+        attempt.current = result.delivery.message;
+        setDelivery(result.delivery);
+      } else {
+        setError(result.error);
+      }
+      setIssueUpload(undefined);
+    },
+  );
+
+  useEffect(() => {
+    if (!issueUpload) return;
+    let mounted = true;
+    void issueUpload.receipt.then((result) => {
+      if (mounted) finishUpload(issueUpload, result);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [issueUpload]);
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const value = text.trim();
@@ -1058,53 +1236,38 @@ function Composer({
       uploadingNow.current ||
       sending ||
       editingLocked?.current ||
-      (acceptsFiles && isMainSendBusy()) ||
+      (mainComposer && isMainSendBusy()) ||
+      issueUploads.get(key)?.pending ||
       (record && "receipt" in record)
     )
       return;
+    const previous = record?.message ?? attempt.current;
+    if (issue && files.length) {
+      setError("");
+      setIssueUpload(
+        startIssueUpload(key, issue, chatId, value, replyId, files, previous),
+      );
+      return;
+    }
     uploadingNow.current = true;
-    if (acceptsFiles) setMainSendBusy(true);
+    if (mainComposer) setMainSendBusy(true);
     setUploading(true);
     setError("");
     let active: ActiveSend | undefined;
     try {
-      const attachmentIds: string[] = [];
-      for (const item of files) {
-        const id = item.id ?? (await uploadChatFile(item.key, item.file!)).id;
-        attachmentIds.push(id);
-        if (!item.id)
-          setFiles((current) =>
-            current.map((entry) =>
-              entry.key === item.key ? { ...entry, id } : entry,
-            ),
-          );
-      }
-      const quote = replyId ?? undefined;
-      const previous = record?.message ?? attempt.current;
-      const message: PendingMessage =
-        previous?.text === value &&
-        previous.reply_to === quote &&
-        JSON.stringify(previous.attachment_ids ?? []) ===
-          JSON.stringify(attachmentIds)
-          ? previous
-          : {
-              operation_id: operationId(),
-              text: value,
-              reply_to: quote,
-              ...(attachmentIds.length
-                ? {
-                    attachment_ids: attachmentIds,
-                    attachment_names: files.map((file) => file.name),
-                  }
-                : {}),
-            };
+      const staged = await stageFiles(files, (index, file) => {
+        setFiles((current) =>
+          current.map((entry, i) => (i === index ? file : entry)),
+        );
+      });
+      const message = attachmentMessage(value, replyId, staged, previous);
       attempt.current = message;
       active = startMessageSend(key, message, issue, chatId);
       setDelivery(active);
     } catch (reason) {
       setError(`附件尚未发送：${errorText(reason)}`);
     } finally {
-      if (acceptsFiles) {
+      if (mainComposer) {
         if (active) void active.receipt.then(() => setMainSendBusy(false));
         else setMainSendBusy(false);
       }
@@ -1219,7 +1382,42 @@ function Composer({
             发消息…
           </button>
         )}
-        <form className="composer" onSubmit={submit}>
+        <form
+          className={dragging ? "composer composer-dragging" : "composer"}
+          onSubmit={submit}
+          onDragOver={
+            issue
+              ? (event) => {
+                  if (!event.dataTransfer.types.includes("Files")) return;
+                  event.preventDefault();
+                  const available = !sending && !draftBusy;
+                  event.dataTransfer.dropEffect = available ? "copy" : "none";
+                  setDragging(available);
+                }
+              : undefined
+          }
+          onDragLeave={
+            issue
+              ? (event) => {
+                  if (
+                    !(event.relatedTarget instanceof Node) ||
+                    !event.currentTarget.contains(event.relatedTarget)
+                  )
+                    setDragging(false);
+                }
+              : undefined
+          }
+          onDrop={
+            issue
+              ? (event) => {
+                  if (!event.dataTransfer.types.includes("Files")) return;
+                  event.preventDefault();
+                  setDragging(false);
+                  selectFiles(Array.from(event.dataTransfer.files));
+                }
+              : undefined
+          }
+        >
           {replyId && (
             <div className="composer-reply">
               <span>回复：{replyText ?? "原问题"}</span>
@@ -1237,7 +1435,13 @@ function Composer({
             <ul className="composer-files" aria-label="待发送附件">
               {files.map((item) => (
                 <li key={item.key}>
+                  {issue && <ComposerFileThumbnail file={item} />}
                   <span>{item.name}</span>
+                  {issue && item.bytes !== undefined && (
+                    <small className="composer-file-size">
+                      {fileSize(item.bytes)}
+                    </small>
+                  )}
                   <button
                     type="button"
                     aria-label={`移除 ${item.name}`}
@@ -1268,6 +1472,7 @@ function Composer({
                 <input
                   ref={filePicker}
                   type="file"
+                  accept={issue ? issueFileAccept : undefined}
                   multiple
                   hidden
                   aria-label="选择附件"
@@ -1400,9 +1605,7 @@ export function Chat({
   const [error, setError] = useState("");
   const [historyError, setHistoryError] = useState("");
   const [anchorError, setAnchorError] = useState("");
-  const [replyId, setReplyId] = useState(
-    () => savedMessage(chatId, issue)?.reply_to ?? null,
-  );
+  const [replyId, setReplyId] = useState(() => pendingReply(chatId, issue));
   const mainChat = !issue && chatId === "main";
   const [initialRefreshDraft] = useState(() =>
     mainChat ? refreshDraftId() : null,
@@ -1600,7 +1803,7 @@ export function Chat({
             const id = page.issue_id ?? issue;
             setCanonicalIssue(id);
             if (id !== issue) {
-              const savedReply = savedMessage(chatId, id)?.reply_to ?? null;
+              const savedReply = pendingReply(chatId, id);
               setReplyId((current) => current ?? savedReply);
             }
           }

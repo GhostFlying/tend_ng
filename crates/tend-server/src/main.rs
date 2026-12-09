@@ -1225,7 +1225,7 @@ impl Foreground {
                 {
                     return Ok(api_error(400, "valid reply message ID required"));
                 }
-                if !message.attachment_ids.is_empty() && (issue || id != "main") {
+                if !message.attachment_ids.is_empty() && !issue && id != "main" {
                     return Ok(api_error(400, "File uploads require the main Chat"));
                 }
                 let accepted = if issue {
@@ -1247,9 +1247,14 @@ impl Foreground {
                         409,
                         "operation ID is already used for a different message",
                     )),
-                    Accepted::InvalidAttachment => {
-                        Ok(api_error(400, "Unknown or duplicate Chat attachment"))
-                    }
+                    Accepted::InvalidAttachment => Ok(api_error(
+                        400,
+                        if issue {
+                            "Issue attachments must be available uploads for this discussion, up to 8 files and 32 MiB total. Reselect expired files before sending."
+                        } else {
+                            "Unknown or duplicate Chat attachment"
+                        },
+                    )),
                     Accepted::InvalidReply => Ok(api_error(
                         404,
                         "Quoted message not found in this conversation",

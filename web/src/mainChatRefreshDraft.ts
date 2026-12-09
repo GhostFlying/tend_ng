@@ -3,6 +3,8 @@ import type { PendingMessage } from "./api";
 export type MainChatFile = {
   key: string;
   name: string;
+  bytes?: number;
+  tried?: boolean;
   file?: File;
   id?: string;
 };
@@ -69,7 +71,9 @@ export async function saveRefreshDraft(draft: RefreshDraft) {
   const id = crypto.randomUUID();
   const now = Date.now();
   const files = draft.files.map((file) =>
-    file.id ? { key: file.key, name: file.name, id: file.id } : file,
+    file.id
+      ? { key: file.key, name: file.name, id: file.id, bytes: file.bytes }
+      : file,
   );
   const record: StoredDraft = { ...draft, files, id, expires: now + lifetime };
   await transaction("readwrite", (store) => {
