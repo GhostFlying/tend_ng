@@ -14,6 +14,9 @@ from failed_run_reassignment_app_server import (
     FALLBACK_CASES, FAILURE, MAIN_ANSWER, ROUTER_FAILURE, STAGE_REPORT, TOOL_QUESTION,
 )
 
+LIVE_QUESTION = "待你决定"
+HISTORY_QUESTION = "历史记录 · 待决定问题"
+
 
 def exercise(args, root, pass_fds):
     app = TESTS / "fixtures/failed_run_reassignment_app_server.py"
@@ -29,6 +32,16 @@ def exercise(args, root, pass_fds):
 
     def card(issue):
         return next(row for row in f.cli("issue", "list")["issues"] if row["id"] == issue)
+
+    def active_group(issue):
+        return wait_for(lambda: f.cli("issue", "feishu-group", issue),
+                        lambda row: row["state"] == "active", timeout=20)["chat_id"]
+
+    def group_delivery(issue, attention):
+        return f.sql("""SELECT b.state,b.chat_id,o.provider_id FROM issue_group_outbox o
+                        JOIN issue_group_bindings b ON b.id=o.binding
+                        WHERE b.issue_id=? AND o.kind='attention' AND o.source=? AND NOT o.skipped""",
+                     issue, attention)
 
     def answer_in_group(chat, parent, text):
         mid = "om_stage_answer"
@@ -49,19 +62,36 @@ def exercise(args, root, pass_fds):
                 github_cli="/bin/false", codebase_cli="/bin/false", pass_fds=pass_fds), f.run():
         f.owners_ready()
         for title in FALLBACK_CASES:
+            historical = title == "fallback stage"
+            live = title == "fallback ordinary"
+            if historical:
+                f.gate("delay-group-create-receipt")
             source = f.send(title)
             issue = f.read(f"{title}.json")["issue_id"]
-            group = wait_for(lambda: f.cli("issue", "feishu-group", issue),
-                             lambda row: row["state"] == "active", timeout=20)["chat_id"]
+            if historical:
+                wait_for((root / "group-create-receipt-waiting").exists, bool)
+            else:
+                group = active_group(issue)
+                if live:
+                    f.gate("fallback-live-group-ready")
             [(att, seq, outcome, error)] = wait_for(lambda: f.sql("""
                 SELECT a.id,i.seq,i.outcome,i.error FROM router_inputs i JOIN attentions a ON a.id=i.attention_id
                 WHERE a.issue_id=? AND i.outcome IS NOT NULL""", issue), bool, timeout=30)
+            if historical:
+                # Hold the receipt until the exact fallback question is queued.
+                assert group_delivery(issue, att) == [("pending", None, None)]
+                f.gate("release-group-create-receipt")
+                group = active_group(issue)
+                (root / "delay-group-create-receipt").unlink()
             fact = f.cli("attention", "read", "main", att)
             first = f.cli("issue", "read", issue)
             if title == "fallback quiet":
                 assert outcome == "completed" and fact["state"] == "pending"
                 assert fact["question_message_id"] is None and "attention" not in card(issue)
-                assert not sql(provider, "SELECT id FROM messages WHERE chat=? AND instr(text,'待你决定')>0", group)
+                assert not group_delivery(issue, att)
+                assert not any(set(body.splitlines()) & {LIVE_QUESTION, HISTORY_QUESTION}
+                               for body, in sql(provider, "SELECT text FROM messages WHERE chat=? AND author_type='app'",
+                                                group))
                 continue
 
             assert outcome == "failed" and error == ROUTER_FAILURE
@@ -75,10 +105,18 @@ def exercise(args, root, pass_fds):
                 assert f.sql("SELECT number FROM router_attempts WHERE seq=? ORDER BY number", seq) == [(1,), (2,)]
                 expected = TOOL_QUESTION
             assert question["text"] == expected
-            [(group_question, body)] = wait_for(lambda: sql(provider, """
-                SELECT id,text FROM messages WHERE chat=? AND author_type='app' AND instr(text,'待你决定')>0""", group),
-                bool, timeout=20)
-            assert expected in body
+            [(state, delivered_group, group_question)] = wait_for(
+                lambda: group_delivery(issue, att), lambda rows: any(row[2] for row in rows), timeout=20)
+            assert (state, delivered_group) == ("active", group)
+            [(body,)] = sql(provider, "SELECT text FROM messages WHERE chat=? AND id=? AND author_type='app'",
+                            group, group_question)
+            # The provider fixture flattens a rich post's title onto its first line.
+            heading, _, rest = body.removeprefix("Issue\n").partition("\n")
+            assert heading in (LIVE_QUESTION, HISTORY_QUESTION) and rest.startswith(expected + "\n"), body
+            if historical:
+                assert heading == HISTORY_QUESTION, body
+            if live:
+                assert heading == LIVE_QUESTION, body
             [decision] = f.request(f"/api/v1/issues/{issue}/overview")["decisions"]
             assert decision["reply"]["attention_id"] == att and card(issue)["attention"]
 

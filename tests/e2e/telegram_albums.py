@@ -247,6 +247,11 @@ def run_report(root, args, tg):
     env = {**os.environ, "TEND_TOKEN": TOKEN, "CODEX_HOME": str(root / "codex")}
     with server(args.server, root, env, router_fixture=case.__file__, main_channels_config=config) as address:
         with runner(args.runner, root, env, address):
+            # Popen does not mean the Server can dispatch to the fixture.
+            wait_for(lambda: api(address, "/api/v1/agent-candidates", {
+                "category": "implementation-economy", "agent_id": "writer",
+            }), lambda result: any(candidate["runner_id"] == "file-runner" and candidate["available"]
+                                   for candidate in result["candidates"]))
             source = api(address, CHAT, {"operation_id": "report", "text": case.ALBUM})["message_id"]
             [report] = wait_for(lambda: [m for m in api(address, CHAT)["messages"]
                                         if m.get("reply_to") == source and m.get("artifacts")], bool, timeout=25)
