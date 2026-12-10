@@ -45,36 +45,26 @@ fn image_extension(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-pub(super) fn media_nodes(body: &Value) -> Vec<&Value> {
-    // Feishu returns either a rendered language or a localized dictionary.
-    let has_content = |post: &Value| post["content"].is_array() || post["content_v2"].is_array();
-    let post = if has_content(body) {
+pub(super) fn image_nodes(lines: &[Value]) -> Vec<&Value> {
+    lines
+        .iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter(|node| node["tag"] == "img")
+        .collect()
+}
+
+fn media_nodes(body: &Value) -> Vec<&Value> {
+    // Ordinary Bot media keeps its existing rendered-language behavior.
+    let post = if body["content"].is_array() {
         Some(body)
     } else {
         body.get("zh_cn")
-            .filter(|p| has_content(p))
             .or_else(|| body.get("en_us"))
-            .filter(|p| has_content(p))
-            .or_else(|| body.as_object()?.values().find(|v| has_content(v)))
+            .or_else(|| body.as_object()?.values().find(|v| v["content"].is_array()))
     };
-    fn images(content: &Value) -> Vec<&Value> {
-        content
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_array)
-            .flatten()
-            .filter(|node| node["tag"] == "img")
-            .collect()
-    }
-    let Some(post) = post else { return Vec::new() };
-    let primary = images(&post["content"]);
-    // These are two representations of the same post, not separate rows.
-    if primary.is_empty() {
-        images(&post["content_v2"])
-    } else {
-        primary
-    }
+    post.and_then(|post| post["content"].as_array())
+        .map_or_else(Vec::new, |lines| image_nodes(lines))
 }
 
 pub(super) fn download_original_image(
