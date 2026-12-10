@@ -1,6 +1,6 @@
 use super::{
     PAGE_SIZE, Store, artifacts,
-    attention::{LIVE_TARGET, ORDINARY_ROUTED},
+    attention::{ISSUE_REPLY_TARGET, ORDINARY_ROUTED},
     pull, reports,
     work::read_list,
 };
@@ -197,7 +197,7 @@ impl Store {
             let mut query = tx.prepare(&format!(
                 "{TREE}
                  SELECT question.id, question.text,
-                   CASE WHEN ({LIVE_TARGET}) AND ({ORDINARY_ROUTED})
+                   CASE WHEN ({ISSUE_REPLY_TARGET}) AND ({ORDINARY_ROUTED})
                      AND question.chat_id = origin.chat_id
                    THEN a.id END, CASE WHEN ?4 THEN a.request END
                  FROM tree JOIN attentions a ON a.issue_id = tree.issue

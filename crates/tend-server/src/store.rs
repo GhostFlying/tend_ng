@@ -173,6 +173,7 @@ impl Store {
         issue_deliveries::initialize(db)?;
         activity::initialize(db)?;
         activity::initialize_preparation(db)?;
+        activity::initialize_user_close(db)?;
         board::install_tracking(db)
     }
 

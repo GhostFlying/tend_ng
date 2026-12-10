@@ -9,6 +9,7 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
              id TEXT PRIMARY KEY,
              issue_id TEXT NOT NULL REFERENCES issues(id),
              review_attention_id TEXT NOT NULL UNIQUE REFERENCES attentions(id),
+             transition_seq INTEGER NOT NULL UNIQUE REFERENCES issue_activity(seq),
              recorded_ms INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000 AS INTEGER))
          );
          ALTER TABLE attentions ADD COLUMN closed_by_user_id TEXT REFERENCES issue_user_closures(id);
@@ -178,7 +179,9 @@ impl Store {
             [issue],
         )?;
         tx.execute(
-            "INSERT INTO issue_user_closures(id,issue_id,review_attention_id) VALUES (?1,?2,?3)",
+            "INSERT INTO issue_user_closures(id,issue_id,review_attention_id,transition_seq)
+             VALUES (?1,?2,?3,(SELECT max(seq) FROM issue_activity
+                   WHERE issue_id=?2 AND task_id IS NULL AND previous='open' AND current='closed'))",
             params![id, issue, attention_id],
         )?;
         tx.execute(

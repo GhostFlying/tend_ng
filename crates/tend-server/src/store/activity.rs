@@ -23,6 +23,10 @@ pub(super) fn initialize_preparation(db: &Connection) -> Result<()> {
     install_sources(db, include_str!("activity/preparation.sql"))
 }
 
+pub(super) fn initialize_user_close(db: &Connection) -> Result<()> {
+    install_sources(db, include_str!("activity/user_close.sql"))
+}
+
 fn install_sources(db: &Connection, sources: &str) -> Result<()> {
     for source in sources.split("-- source ").skip(1) {
         let (header, query) = source.trim().split_once('\n').unwrap();

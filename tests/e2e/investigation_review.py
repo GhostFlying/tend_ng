@@ -81,6 +81,51 @@ def check_user_close(args, f, issue, first, question, other, initial, origin, en
 
 
 
+def verify_direct_reply(f, state):
+    created = f.cli("issue", "create", case.DIRECT_CLOSE, "--category", "investigation")
+    issue, task = created["issue_id"], created["task_id"]
+    path = f"/api/v1/issues/{issue}"
+    review = f.read("direct-close.json")
+    original = state(issue, "waiting", runs=1, issue_state="open")
+    assert original["task_id"] == task
+
+    def pending():
+        view = f.request(path + "/overview")
+        assert view["direct_origin"]
+        return view, {d["reply"]["attention_id"] for d in view["decisions"] if d.get("reply")}
+
+    before, _ = wait_for(pending, lambda pair: pair[1] == {review["review"], review["other"]})
+    assert before["user_close"] == {"status": "available", "attention_id": review["review"]}
+    closed = f.cli("issue", "close", issue, review["review"])
+    assert closed["issue_state"] == "closed"
+    after, still_usable = pending()
+    assert after["reports"] == before["reports"]
+    assert still_usable == {review["other"]}
+
+    def reply(attention_id, operation, status=200):
+        return f.request(path + f"/attentions/{attention_id}/answer",
+                         {"operation_id": operation, "text": case.DIRECT_ANSWER}, status=status)
+
+    assert "error" in reply(review["review"], "review-ended", status=409)
+    assert state(issue, "waiting", runs=1, issue_state="closed")["run"] == original["run"]
+    answer = reply(review["other"], "keep-independent")
+    assert answer == reply(review["other"], "keep-independent")
+    running = state(issue, "running", issue_state="open")
+    assert running["task_id"] == task and running["run"]["run_id"] != original["run"]["run_id"]
+    f.gate("direct-reply-finished")
+    finished = state(issue, "completed", runs=2, issue_state="open")
+    [record] = f.sql("SELECT run_id,payload->>'kind',payload->>'attention_id',payload->>'answer'"
+                     " FROM issue_inputs WHERE id=(SELECT answer_input_id FROM attentions WHERE id=?)",
+                     review["other"])
+    assert record == (finished["run"]["run_id"], "attention_answered", review["other"], case.DIRECT_ANSWER)
+    assert f.sql("SELECT operation_id FROM local_attention_withdrawals WHERE attention_id=?",
+                 review["review"], database="runner") == [(closed["id"],)]
+    assert f.sql("SELECT count(*) FROM router_attempts r JOIN router_inputs i USING(seq)"
+                 " WHERE i.chat_id=(SELECT m.chat_id FROM issues i JOIN chat_messages m ON m.seq=i.source_seq"
+                 " WHERE i.id=?)", issue) == [(0,)]
+    print("PASS direct Issue keeps independent reply available after closure and reopens on its real Run")
+
+
 def exercise(args, root):
     f = Fixture(args, root, TESTS / "fixtures/investigation_review_app_server.py")
     selected = "research-lab" if args.custom_category else "investigation"
@@ -214,6 +259,7 @@ def exercise(args, root):
                              first["review"], database="runner")
                 assert f.cli("issue", "close", issue, first["review"])["issue_state"] == "open"
                 assert f.cli("issue", "read", issue)["issue_state"] == "open"
+                verify_direct_reply(f, state)
                 return
             # The only slot can now run a separate investigation with explicit close-on-delivery.
             immediate_source = f.send(case.CLOSE)
