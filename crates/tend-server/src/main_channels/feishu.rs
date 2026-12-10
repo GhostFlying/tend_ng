@@ -205,16 +205,12 @@ impl Feishu {
             .map(str::to_owned)
     }
 
-    fn forward_input(
-        text: String,
-        reply_to: Option<String>,
-        files: Vec<super::IncomingFile>,
-    ) -> IncomingKind {
+    fn forward_input(text: String, reply_to: Option<String>) -> IncomingKind {
         IncomingKind::Message {
             text,
             reply_to,
             individual_reaction: true,
-            files,
+            files: Vec::new(),
             feishu_forward: true,
         }
     }
@@ -229,11 +225,7 @@ impl Feishu {
         // History already identifies a verified outer message. A failed detail
         // read must not prevent committing this page or accepting later inputs.
         Ok(self.detail_input(id, true).unwrap_or_else(|_| {
-            Self::forward_input(
-                merge_forward::unavailable_record(),
-                Self::parent(raw),
-                Vec::new(),
-            )
+            Self::forward_input(merge_forward::unavailable_record(), Self::parent(raw))
         }))
     }
 
@@ -585,24 +577,20 @@ impl Provider for Feishu {
         self.generation = None;
     }
 
-    fn resolve_incoming(
-        &mut self,
-        event: &mut Incoming,
-        _store: &crate::Store,
-        _binding: &str,
-    ) -> Result<()> {
-        if let IncomingKind::FeishuForward(record) = &mut event.kind {
-            let owner = record
-                .has_image_lookups()
-                .then(|| {
-                    self.entry_reader()
-                        .main_owner(&self.config.app_id, INTAKE_CALL_LIMIT)
-                })
-                .flatten();
-            let (text, files) = record.render(owner.as_ref());
-            event.kind = Self::forward_input(text, record.reply_to.take(), files);
-        }
-        Ok(())
+    fn resolve_feishu_forward(
+        &self,
+        record: &mut ForwardRecord,
+        attach: &mut dyn FnMut(&str, &super::IncomingFile) -> Result<bool>,
+    ) -> Result<IncomingKind> {
+        let owner = record
+            .has_image_lookups()
+            .then(|| {
+                self.entry_reader()
+                    .main_owner(&self.config.app_id, INTAKE_CALL_LIMIT)
+            })
+            .flatten();
+        let text = record.render(owner.as_ref(), attach)?;
+        Ok(Self::forward_input(text, record.reply_to.take()))
     }
 
     fn receive_live(&mut self, live: &event_hub::LiveMessage, id: &str) -> Result<Incoming> {
@@ -740,8 +728,7 @@ mod tests {
         else {
             panic!("expected a quoted record");
         };
-        let (text, files) = record.render(None);
-        assert!(files.is_empty());
+        let text = record.render(None, &mut |_, _| panic!("no owner")).unwrap();
         assert!(text.starts_with("转发的群聊记录"));
         assert!(text.contains(
             "> 1. 记录作者甲\n> （图片无法读取）\n\n> 2. 记录作者乙\n> @收件人 见 https://example.invalid/notes\n> /approve v2"
@@ -772,8 +759,7 @@ mod tests {
         else {
             panic!("expected readable children despite unreadable siblings");
         };
-        let (text, files) = record.render(None);
-        assert!(files.is_empty());
+        let text = record.render(None, &mut |_, _| panic!("no owner")).unwrap();
         assert!(text.contains("@收件人说明 (https://example.invalid/runbook)"));
         assert!(text.contains("暂不支持读取此类子消息：audio"));
         assert!(text.contains("文字内容无法读取"));

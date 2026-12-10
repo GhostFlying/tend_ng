@@ -1,6 +1,7 @@
 """Verify default Feishu long connections with the real Server, Runner and CLI."""
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -580,8 +581,8 @@ def merge_forward_original_checks(args, root, fds):
         return {"message_id": mid, "msg_type": ty, "body": {"content": json.dumps(body)},
                 "sender": {"sender_type": "user", "id_type": "open_id", "id": "ou_owner"}, **source}
 
-    def inbound(mid, ty, body):
-        stamp = int(time.time() * 1000)
+    def inbound(mid, ty, body, stamp=None):
+        stamp = stamp if stamp is not None else int(time.time() * 1000)
         with sqlite3.connect(provider) as conn:
             conn.execute("INSERT INTO messages VALUES(?,?,'user','ou_owner','Fixture','',null,'oc_main')",
                          (mid, stamp))
@@ -590,9 +591,9 @@ def merge_forward_original_checks(args, root, fds):
                 "sender_type": "user", "sender_id": "ou_owner", "content": "",
                 "create_time": str(stamp)}
 
-    def forward(label, *, fail=(), mismatch=False, text_only=False):
+    def forward(label, *, fail=(), mismatch=False, text_only=False, edited=False, stamp=None):
         mid = "om_original_fixture_" + label
-        payload = inbound(mid, "merge_forward", {})
+        payload = inbound(mid, "merge_forward", {}, stamp)
         parent = row(mid, "merge_forward", {}, chat_id="oc_main")
         text = row(mid + "_text", "text", {"text": f"Synthetic record {label}"}, upper_message_id=mid)
         items = [parent, text]
@@ -600,17 +601,21 @@ def merge_forward_original_checks(args, root, fds):
             def post(prefix, alternate_only=False):
                 lines = [[{"tag": "text", "text": "Ordered original pictures"}],
                          *[[{"tag": "img", "image_key": f"img_{prefix}_{n}"}] for n in range(1, 6)]]
+                if edited and prefix == "original":
+                    # Same ID, type and image count, but the original was
+                    # edited to put the second image before the opening text.
+                    lines.insert(0, lines.pop(2))
                 return ({"content_v2": lines} if alternate_only else {"content": lines, "content_v2": lines})
 
             post_id, single_id = mid + "_rich", mid + "_single"
             items = [
-                row(post_id, "post", post("forward"), upper_message_id=mid),
+                row(post_id, "post", post("forward", alternate_only=label == "history"), upper_message_id=mid),
                 parent, text,
                 row(single_id, "image", {"image_key": "img_forward_6"}, upper_message_id=mid),
                 row(mid + "_foreign", "image", {"image_key": "img_forward_7"}, upper_message_id="om_other"),
             ]
             lookup = [(post_id, row(post_id if not mismatch else "om_wrong_original", "post",
-                                    post("original", alternate_only=label == "history"), chat_id="oc_private")),
+                                    post("original"), chat_id="oc_private")),
                       (single_id, row(single_id, "image", {"image_key": "img_original_6"}, chat_id="oc_private"))]
             for key, original in lookup:
                 (root / f"original-message-{key}.json").write_text(json.dumps([original]))
@@ -655,7 +660,7 @@ def merge_forward_original_checks(args, root, fds):
         verify(live, range(1, 7), 0)
         publish_status(root, MESSAGE, "[source] feishu-websocket: disconnected (fixture)")
         history = forward("history")
-        verify(history, range(1, 7), 0)
+        assert "Ordered original pictures" in verify(history, range(1, 7), 0)
         publish_status(root, MESSAGE, "[source] feishu-websocket: connected")
         publish(root, MESSAGE, live)
         publish(root, MESSAGE, history)
@@ -666,8 +671,11 @@ def merge_forward_original_checks(args, root, fds):
         all_failed = forward("failed", fail=[6], mismatch=True)
         publish(root, MESSAGE, all_failed)
         verify(all_failed, [], 6, fetched=[6])
+        edited = forward("edited", edited=True)
+        publish(root, MESSAGE, edited)
+        assert "Ordered original pictures" in verify(edited, [6], 5)
         lookup_file = root / "forward-original-lookups"
-        expected_ids = [f"{item['message_id']}_{kind}" for item in (live, history, partial, all_failed)
+        expected_ids = [f"{item['message_id']}_{kind}" for item in (live, history, partial, all_failed, edited)
                         for kind in ("rich", "single")]
         assert lookup_file.read_text().splitlines() == expected_ids
         for flag in ("source-user-expired", "source-user-mismatch"):
@@ -687,7 +695,42 @@ def merge_forward_original_checks(args, root, fds):
             text = verify(payload, range(1, 7), 0)
             assert sql(root / "app.sqlite", "SELECT count(*) FROM start_requests WHERE input=?", text) == [(1,)]
             assert sql(db, "SELECT count(*) FROM main_channel_received WHERE event=?", payload["message_id"]) == [(1,)]
-    print("PASS Feishu merged-forward original images reach one read-only Router input in source order")
+
+        # Model the exact persisted state between staging and receipt. Use the
+        # real upload path, not a synthetic ledger row or a timing-based kill.
+        retry_id = "om_original_fixture_retry"
+        headers = {"Authorization": f"Bearer {env['TEND_TOKEN']}"}
+        seeded = []
+        for n, pixels in [(1, png(1)), (2, png(123))]:
+            slot = f"feishu-forward-1-{n}"
+            name = slot + ".png"
+            digest = hashlib.sha256()
+            for value in ("feishu:cli_group:oc_main:ou_owner", retry_id, slot):
+                encoded = value.encode()
+                digest.update(struct.pack(">Q", len(encoded)) + encoded)
+            request = Request(f"http://{address}/api/v1/chats/main/uploads/channel-{digest.hexdigest()}?name={name}",
+                              headers=headers, method="PUT", data=pixels)
+            with urlopen(request, timeout=3) as response:
+                seeded.append(json.load(response)["id"])
+        assert not sql(db, "SELECT feedback FROM main_channel_received WHERE event=?", retry_id)
+
+    config = json.loads(channels.read_text())
+    config["feishu"]["event_mode"] = "poll"
+    channels.write_text(json.dumps(config))
+    created = (int(time.time()) + 1) * 1000
+    retry = forward("retry", stamp=created)
+    following = "om_fixture_after_stage_conflict"
+    inbound(following, "text", {"text": "Storage measurement after forward stage conflict"}, created + 1)
+    with server(args.server, root, env, listen=address, main_channels_config=channels, pass_fds=fds):
+        verify(retry, [1, 3, 4, 5, 6], 1, fetched=range(1, 7))
+        assert wait_for(lambda: sql(db, "SELECT feedback FROM main_channel_received WHERE event=?", following),
+                        bool) == [("",)]
+        wait_for(lambda: sql(db, "SELECT CAST(cursor AS INTEGER) FROM main_channel_bindings WHERE platform='feishu'"),
+                 lambda rows: rows and rows[0][0] > created + 1)
+        assert sql(db, "SELECT count(*) FROM chat_message_uploads WHERE upload_id IN (?,?)", *seeded) == [(1,)]
+        assert (db.with_suffix(".artifacts") / seeded[1]).read_bytes() == png(123)
+        assert sql(db, "SELECT count(*) FROM chat_message_uploads WHERE upload_id=?", seeded[0]) == [(1,)]
+    print("PASS Feishu merged-forward byte order, layout checks and retry-safe delivery")
 
 
 def generation_checks(args, root, fds):

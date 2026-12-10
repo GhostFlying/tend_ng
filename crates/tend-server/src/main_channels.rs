@@ -154,6 +154,13 @@ pub(crate) trait Provider: Send {
     ) -> Result<()> {
         Ok(())
     }
+    fn resolve_feishu_forward(
+        &self,
+        _record: &mut feishu::ForwardRecord,
+        _attach: &mut dyn FnMut(&str, &IncomingFile) -> Result<bool>,
+    ) -> Result<IncomingKind> {
+        anyhow::bail!("this channel does not support Feishu forwards")
+    }
     fn telegram_forum(&self) -> Option<i64> {
         None
     }
@@ -575,12 +582,32 @@ fn accept(
     mut event: Incoming,
     live: bool,
 ) -> Result<()> {
-    // A history page can contain duplicate rows before any of its events
-    // have been accepted. Do not consume a receipt for a pending quote.
-    if matches!(event.kind, IncomingKind::FeishuForward(_))
-        && store.feishu_input_known(binding, &event.event_id)?
-    {
-        return Ok(());
+    let mut files = Vec::new();
+    if let IncomingKind::FeishuForward(record) = &mut event.kind {
+        // A history page can contain duplicate rows before any of its events
+        // have been accepted. Do not consume a receipt for a pending quote.
+        if store.feishu_input_known(binding, &event.event_id)? {
+            return Ok(());
+        }
+        event.kind = provider.resolve_feishu_forward(record, &mut |position, file| {
+            // Use the source slot, not its compacted index or file format. A
+            // previous process may have staged bytes before saving the receipt.
+            let id = operation_key(
+                binding,
+                &event.event_id,
+                &format!("feishu-forward-{position}"),
+            );
+            match crate::chat_uploads::stage(path, &id, &file.name, &file.bytes) {
+                Ok(staged) => {
+                    files.push(staged.id);
+                    Ok(true)
+                }
+                // The retried bytes need not match if the origin was edited.
+                // Preserve immutable staged bytes and skip only this slot.
+                Err(error) if error.is::<crate::chat_uploads::Conflict>() => Ok(false),
+                Err(error) => Err(error),
+            }
+        })?;
     }
     provider.resolve_incoming(&mut event, store, binding)?;
     if let IncomingKind::Message { files, .. } = &event.kind
@@ -593,27 +620,13 @@ fn accept(
             quote_original: false,
         };
     }
-    let mut files = Vec::new();
     let incoming = match &event.kind {
         IncomingKind::Message { files, .. } => files.as_slice(),
         _ => &[],
     };
     {
         for (i, file) in incoming.iter().enumerate() {
-            let position = if matches!(
-                &event.kind,
-                IncomingKind::Message {
-                    feishu_forward: true,
-                    ..
-                }
-            ) {
-                // The successful subset may change after a crash before receipt.
-                // Its compacted index is not the identity of a source slot.
-                file.name.clone()
-            } else {
-                i.to_string()
-            };
-            let id = operation_key(binding, &event.event_id, &position);
+            let id = operation_key(binding, &event.event_id, &i.to_string());
             files.push(crate::chat_uploads::stage(path, &id, &file.name, &file.bytes)?.id);
         }
     }

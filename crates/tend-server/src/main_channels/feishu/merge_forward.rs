@@ -1,10 +1,10 @@
 use super::{
     is_id,
-    media::{DOWNLOAD_LIMIT, download_original_image, media_nodes},
+    media::{DOWNLOAD_LIMIT, download_original_image, image_nodes},
 };
-use crate::feishu::Reader;
-use crate::feishu::visible_message_text;
+use crate::feishu::{Reader, forwarded_post_text, post_view, visible_message_text};
 use crate::main_channels::IncomingFile;
+use anyhow::Result;
 use serde_json::Value;
 use std::fmt::Write;
 
@@ -55,6 +55,57 @@ struct Child {
     image_count: usize,
     kind: Option<&'static str>,
     lookup_id: Option<String>,
+    post_layout: Option<PostLayout>,
+}
+
+type PostLayout = Vec<Vec<Anchor>>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Anchor {
+    Text(String),
+    Image,
+    Link(String, String),
+    Mention,
+    Other(String),
+}
+
+fn post_layout(body: &Value) -> Option<PostLayout> {
+    let (_, lines) = post_view(body)?;
+    Some(
+        lines
+            .iter()
+            .filter_map(Value::as_array)
+            .map(|line| {
+                let mut anchors = Vec::new();
+                for part in line {
+                    let field = |key: &str| part[key].as_str().unwrap_or_default();
+                    match field("tag") {
+                        "text" | "md" => {
+                            let text = field("text").replace("\r\n", "\n").replace('\r', "\n");
+                            if let Some(Anchor::Text(previous)) = anchors.last_mut() {
+                                previous.push_str(&text);
+                            } else if !text.is_empty() {
+                                anchors.push(Anchor::Text(text));
+                            }
+                        }
+                        "img" => anchors.push(Anchor::Image),
+                        "a" => {
+                            let href = field("href");
+                            let text = part["text"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(href);
+                            anchors.push(Anchor::Link(text.into(), href.into()));
+                        }
+                        // Name/ID decorations can differ between representations.
+                        "at" => anchors.push(Anchor::Mention),
+                        tag => anchors.push(Anchor::Other(tag.into())),
+                    }
+                }
+                anchors
+            })
+            .collect(),
+    )
 }
 
 fn body(row: &Value) -> Option<Value> {
@@ -70,19 +121,28 @@ impl Record {
             .filter(|row| upper_id(row) == Some(id))
             .map(|row| {
                 let ty = &row["msg_type"];
-                let (kind, image_count, text) = if row["deleted"] == true {
-                    (None, 0, "（子消息已撤回）".into())
+                let (kind, image_count, text, layout) = if row["deleted"] == true {
+                    (None, 0, "（子消息已撤回）".into(), None)
                 } else if ty == "image" {
-                    (Some("image"), 1, String::new())
+                    (Some("image"), 1, String::new(), None)
                 } else {
                     let post = (ty == "post").then_some("post");
-                    let count = post
-                        .and_then(|_| body(row))
-                        .map_or(0, |body| media_nodes(&body).len());
-                    let text = visible_message_text(row)
-                        .filter(|text| !text.trim().is_empty())
-                        .unwrap_or_else(|| unreadable(ty));
-                    (post, count, text)
+                    let post_body = post.and_then(|_| body(row));
+                    let layout = post_body.as_ref().and_then(post_layout);
+                    let count = layout
+                        .iter()
+                        .flatten()
+                        .flatten()
+                        .filter(|anchor| **anchor == Anchor::Image)
+                        .count();
+                    let text = if let Some(body) = &post_body {
+                        forwarded_post_text(row, body)
+                    } else {
+                        visible_message_text(row)
+                    }
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| unreadable(ty));
+                    (post, count, text, layout)
                 };
                 let lookup_id = row["message_id"]
                     .as_str()
@@ -94,6 +154,7 @@ impl Record {
                     image_count,
                     kind,
                     lookup_id,
+                    post_layout: layout,
                 }
             })
             .collect();
@@ -104,9 +165,12 @@ impl Record {
         self.children.iter().any(|child| child.lookup_id.is_some())
     }
 
-    pub(super) fn render(&self, owner: Option<&Reader>) -> (String, Vec<IncomingFile>) {
+    pub(super) fn render(
+        &self,
+        owner: Option<&Reader>,
+        attach: &mut dyn FnMut(&str, &IncomingFile) -> Result<bool>,
+    ) -> Result<String> {
         let mut output = String::from(HEADING);
-        let mut files = Vec::new();
         let mut remaining = DOWNLOAD_LIMIT;
         let mut unavailable_images = 0;
         for (i, child) in self.children.iter().enumerate() {
@@ -115,40 +179,35 @@ impl Record {
             for line in child.text.replace("\r\n", "\n").replace('\r', "\n").lines() {
                 let _ = write!(output, "\n> {line}");
             }
-            let before = files.len();
-            if remaining > 0
-                && let Some(owner) = owner
-                && let Some(id) = child.lookup_id.as_deref()
-                && let Some(body) = child.original_body(owner, id)
-            {
-                let nodes = if child.kind == Some("image") {
-                    vec![&body]
-                } else {
-                    media_nodes(&body)
-                };
-                // A different layout cannot be mapped to positions in the
-                // quoted record. Do not silently attach edited/extra slots.
-                if nodes.len() == child.image_count {
-                    for (j, node) in nodes.into_iter().enumerate() {
-                        let position = format!("{number}-{}", j + 1);
-                        if let Some(file) =
-                            download_original_image(owner, id, node, &position, remaining)
-                        {
-                            remaining -= file.bytes.len() as u64;
-                            let _ = write!(output, "\n> （原图附件：{}）", file.name);
-                            files.push(file);
-                        } else {
-                            output.push_str("\n> （图片无法读取）");
-                        }
-                    }
-                    unavailable_images += child.image_count - (files.len() - before);
-                    continue;
+            let original = owner
+                .zip(child.lookup_id.as_deref())
+                .filter(|_| remaining > 0)
+                .and_then(|(reader, id)| Some((reader, id, child.original_body(reader, id)?)));
+            let nodes = match &original {
+                Some((_, _, body)) if child.kind == Some("image") => vec![body],
+                // Image keys do not compare across forward and original. An
+                // edited image/text layout cannot establish slot correspondence.
+                Some((_, _, body)) if post_layout(body) == child.post_layout => {
+                    post_view(body).map_or_else(Vec::new, |(_, lines)| image_nodes(lines))
                 }
-            }
-            for _ in 0..child.image_count {
+                _ => Vec::new(),
+            };
+            for index in 0..child.image_count {
+                let position = format!("{number}-{}", index + 1);
+                if let Some((reader, id, _)) = &original
+                    && let Some(node) = nodes.get(index)
+                    && let Some(file) =
+                        download_original_image(reader, id, node, &position, remaining)
+                {
+                    remaining -= file.bytes.len() as u64;
+                    if attach(&position, &file)? {
+                        let _ = write!(output, "\n> （原图附件：{}）", file.name);
+                        continue;
+                    }
+                }
+                unavailable_images += 1;
                 output.push_str("\n> （图片无法读取）");
             }
-            unavailable_images += child.image_count;
         }
         if self.children.is_empty() {
             output.push_str("\n\n> （未返回可读取的子消息）");
@@ -159,7 +218,7 @@ impl Record {
                 "\n\n转发中有 {unavailable_images} 张图片，当前无法读取，请单独发送原图。"
             );
         }
-        (output, files)
+        Ok(output)
     }
 }
 

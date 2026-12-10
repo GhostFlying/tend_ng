@@ -765,6 +765,27 @@ impl MessageText {
     }
 }
 
+fn post_lines(post: &Value) -> Option<&[Value]> {
+    let primary = post["content"].as_array();
+    primary
+        .filter(|lines| !lines.is_empty())
+        .or_else(|| post["content_v2"].as_array())
+        .or(primary)
+        .map(Vec::as_slice)
+}
+
+/// Select one representation and one locale for a forwarded post's text and media.
+pub(crate) fn post_view(body: &Value) -> Option<(&Value, &[Value])> {
+    if let Some(lines) = post_lines(body) {
+        return Some((body, lines));
+    }
+    ["zh_cn", "en_us"]
+        .into_iter()
+        .filter_map(|key| body.get(key))
+        .chain(body.as_object()?.values())
+        .find_map(|post| post_lines(post).map(|lines| (post, lines)))
+}
+
 fn message_text(raw: &Value) -> Option<MessageText> {
     let body: Value = serde_json::from_str(raw["body"]["content"].as_str()?).ok()?;
     let marks = raw["mentions"].as_array().into_iter().flatten();
@@ -822,17 +843,21 @@ fn message_text(raw: &Value) -> Option<MessageText> {
                     .find(|post| post["content"].is_array())
             })?
     };
+    Some(render_post_text(raw, post, post["content"].as_array()?))
+}
+
+pub(crate) fn forwarded_post_text(raw: &Value, body: &Value) -> Option<String> {
+    let (post, lines) = post_view(body)?;
+    Some(render_post_text(raw, post, lines).text)
+}
+
+fn render_post_text(raw: &Value, post: &Value, lines: &[Value]) -> MessageText {
     let mut output = MessageText::default();
     if let Some(title) = post["title"].as_str().filter(|t| !t.is_empty()) {
         output.push(title);
         output.push("\n");
     }
-    for (index, line) in post["content"]
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_array)
-        .enumerate()
-    {
+    for (index, line) in lines.iter().filter_map(Value::as_array).enumerate() {
         if index != 0 {
             output.push("\n");
         }
@@ -845,7 +870,7 @@ fn message_text(raw: &Value) -> Option<MessageText> {
             }
         }
     }
-    Some(output)
+    output
 }
 
 fn push_link(output: &mut MessageText, part: &Value) {
