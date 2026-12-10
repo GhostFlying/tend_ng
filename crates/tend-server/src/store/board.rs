@@ -89,6 +89,10 @@ impl Store {
         };
         let mut issue = serde_json::to_value(issue)?;
         self.include_issue_group(id, &mut issue)?;
+        if let Some(state) = issue["issue_state"].as_str() {
+            issue["user_close"] =
+                serde_json::to_value(super::issue_user_close::availability(&tx, id, state)?)?;
+        }
         issue["reports"] = serde_json::to_value(reports::delivery_reports(&tx, id)?)?;
         tx.commit()?;
         Ok(Some(issue))
@@ -201,7 +205,7 @@ impl Store {
                  JOIN chat_messages origin ON origin.seq = a.source_seq
                  JOIN issues i ON i.id = a.issue_id
                  JOIN tasks t ON t.id = a.task_id AND t.issue_id = i.id
-                 WHERE a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL AND question.chat_id = ?2
+                 WHERE a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL AND a.closed_by_user_id IS NULL AND question.chat_id = ?2
                    AND (a.issue_id != ?3 OR NOT EXISTS
                         (SELECT 1 FROM proposal_versions WHERE attention_id = a.id))
                  ORDER BY a.rowid"
@@ -229,12 +233,14 @@ impl Store {
         };
         let history = reply_history(&tx, &roots, &chat_id, i64::MAX, direct_origin)?;
         decisions.extend(history.decisions);
+        let user_close = super::issue_user_close::availability(&tx, id, &card.issue_state)?;
         tx.commit()?;
         Ok(Some(IssueOverview {
             id: card.id,
             short_number: card.short_number,
             title: card.title,
             stage: card.stage,
+            user_close: Some(user_close),
             owner_agent_id,
             owner_agent_link: owner.link,
             owner_agent_preview: owner.preview,
@@ -559,7 +565,7 @@ fn read_attentions(
 ) -> Result<HashMap<String, BoardAttention>> {
     // The schema 124 board backfill runs before the clear column is added.
     let open = if has_clear_column {
-        "AND a.cleared_by_message_id IS NULL"
+        "AND a.cleared_by_message_id IS NULL AND a.closed_by_user_id IS NULL"
     } else {
         ""
     };

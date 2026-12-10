@@ -286,7 +286,7 @@ fn register_failed_turn(db: &Connection, observation: &RunObservation) -> Result
            AND NOT EXISTS(SELECT 1 FROM schedule_occurrences x WHERE x.task_id=t.id)
            AND NOT EXISTS(SELECT 1 FROM attentions a WHERE a.issue_id=i.id
                            AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
-                           AND a.cleared_by_message_id IS NULL)
+                           AND a.cleared_by_message_id IS NULL AND a.closed_by_user_id IS NULL)
            AND t.id=(SELECT latest.id FROM admitted_tasks latest WHERE latest.issue_id=i.id ORDER BY latest.rowid DESC LIMIT 1)",
         [&observation.task_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),

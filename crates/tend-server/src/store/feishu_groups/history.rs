@@ -46,7 +46,7 @@ const WITHDRAWN_QUESTION: &str = "SELECT o.seq FROM issue_group_outbox o
     JOIN issue_group_bindings b ON b.id=o.binding
     WHERE o.kind='attention' AND o.proposal_version IS NULL AND b.creation_key IS NOT NULL
       AND b.review_url IS NULL AND NOT EXISTS(SELECT 1 FROM issue_group_origins g WHERE g.binding=b.id)
-      AND (a.withdrawal_operation_id IS NOT NULL OR a.cleared_by_message_id IS NOT NULL)";
+      AND (a.withdrawal_operation_id IS NOT NULL OR a.cleared_by_message_id IS NOT NULL OR a.closed_by_user_id IS NOT NULL)";
 
 pub(crate) struct PartAttempt {
     pub started: i64,

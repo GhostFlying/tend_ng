@@ -294,6 +294,33 @@ impl IssueBoardCursor {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum IssueCloseAvailability {
+    Available { attention_id: String },
+    Closed,
+    Cancelled,
+    Running,
+    Queued,
+    NotReviewing,
+    ReviewChanged,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct IssueUserClose {
+    pub attention_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IssueUserCloseReceipt {
+    pub id: String,
+    pub issue_state: String,
+}
+
+pub fn issue_user_close_path(issue: &str) -> String {
+    format!("/api/v1/issues/{issue}/close")
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct IssueOverview {
     pub id: String,
@@ -301,6 +328,8 @@ pub struct IssueOverview {
     pub short_number: Option<i64>,
     pub title: String,
     pub stage: BoardStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_close: Option<IssueCloseAvailability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

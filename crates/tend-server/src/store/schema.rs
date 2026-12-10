@@ -59,6 +59,7 @@ const MIGRATIONS: &[Migration] = &[
     super::preparation::migrate,
     crate::chat_uploads::migrate,
     super::main_channels::migrate_feishu_forwards,
+    super::issue_user_close::migrate,
 ];
 
 fn feishu_room_progress_order(tx: &Transaction<'_>) -> Result<()> {

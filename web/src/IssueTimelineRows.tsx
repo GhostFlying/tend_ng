@@ -17,6 +17,7 @@ const milestones = new Set([
   "created",
   "state_request",
   "close_request",
+  "user_closed",
   "admission",
   "pull_link",
   "external",

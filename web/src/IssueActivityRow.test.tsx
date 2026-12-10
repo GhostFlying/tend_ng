@@ -67,3 +67,28 @@ it.each([
     );
   },
 );
+
+it("shows the user closure as its own event without labeling it as an answer", () => {
+  const html = renderToStaticMarkup(
+    <IssueActivityRow
+      delivery={{
+        seq: 1,
+        message_id: null,
+        recorded_ms: 1796860800000,
+        event: {
+          kind: "activity",
+          source_issue: { id: "issue", title: "Issue", number: 1 },
+          source_task: null,
+          source_run: null,
+          fact: { type: "user_closed", actor: "你" },
+        },
+        approval: null,
+        receipts: { receipts: [], next_after: null },
+      }}
+      issue="issue"
+      id="user-closed"
+    />,
+  );
+  expect(html).toContain("你已将 Issue 结案");
+  expect(html).not.toMatch(/已答复|已批准|负责人请求/);
+});

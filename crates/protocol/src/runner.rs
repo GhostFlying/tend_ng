@@ -750,8 +750,17 @@ pub struct IssueDelivery {
     /// Server intake order, independent of when the input becomes deliverable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_seq: Option<i64>,
+    /// Non-input reconciliation facts, supplied only with a real continuation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_review_waits: Vec<ClosedReviewWait>,
     #[serde(flatten)]
     pub input: IssueInput,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ClosedReviewWait {
+    pub attention_id: String,
+    pub closure_id: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]

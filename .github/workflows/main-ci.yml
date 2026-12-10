@@ -78,6 +78,8 @@ jobs:
       - name: Investigation report review
         run: |
           python3 -B tests/e2e/investigation_review.py target/release/tend-server target/release/tend target/release/tend-runner --custom-category
+      - name: Check manual Issue closure and genuine follow-up
+        run: python3 -B tests/e2e/investigation_review.py target/release/tend-server target/release/tend target/release/tend-runner --user-close
       - name: Check actual Owner continuation input on reused and replacement sessions
         run: python3 -B tests/e2e/owner_continuation.py target/release/tend-server target/release/tend target/release/tend-runner
       - name: Check guarded Owner continuation across execution context changes

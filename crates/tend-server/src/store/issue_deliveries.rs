@@ -441,7 +441,7 @@ fn activity_prompt(
             "SELECT a.id,q.id,coalesce(v.question,q.text),v.version
          FROM attentions a JOIN chat_messages q ON q.seq=a.question_seq
          LEFT JOIN proposal_versions v ON v.attention_id=a.id
-         WHERE a.id=?1 AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL
+         WHERE a.id=?1 AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL AND a.closed_by_user_id IS NULL
          ORDER BY v.version DESC LIMIT 1",
         )?
         .query_row([id], |r| {

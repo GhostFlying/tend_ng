@@ -1554,6 +1554,7 @@ export function Chat({
     header: ReactNode;
     work: ReactNode;
     properties: ReactNode;
+    toolbar?: ReactNode;
     refresh?: number;
     structured?: boolean;
   };
@@ -2400,9 +2401,11 @@ export function Chat({
 
   return (
     <ChatTimeScope enabled={showLineTimes}>
+      {detail?.toolbar}
       <main
         ref={timeline}
         className="timeline"
+        data-issue-detail={detail ? "" : undefined}
         data-main-chat={mainChat ? "" : undefined}
         data-line-times={showLineTimes ? "" : undefined}
         onScroll={(event) => {

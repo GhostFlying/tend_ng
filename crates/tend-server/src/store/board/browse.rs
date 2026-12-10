@@ -32,7 +32,7 @@ const STAGE: &str = "CASE WHEN i.board_ready_at <= ?1 THEN 'todo' ELSE base_stag
 const DECISIONS: &str = "WITH RECURSIVE decisions(id) AS (
     SELECT a.issue_id FROM attentions a
     WHERE ?3 AND a.question_seq IS NOT NULL AND a.answer_input_id IS NULL
-      AND a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL
+      AND a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL AND a.closed_by_user_id IS NULL
     UNION
     SELECT i.parent_issue_id FROM decisions d JOIN issues i ON i.id = d.id
     WHERE i.parent_issue_id IS NOT NULL

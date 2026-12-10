@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   artifactUnavailableText,
   chatLink,
+  closeIssue,
   download,
   issueLink,
   issueStageLabels,
@@ -13,6 +14,7 @@ import {
 import { PullAssociation, pullSectionTitle } from "./PullAssociation";
 import type {
   Artifact,
+  IssueCloseAvailability,
   IssueDelivery,
   IssueDeliveryReport,
   IssueGroupStatus,
@@ -403,10 +405,12 @@ function DeliveredReports({
 
 function IssueSummary({
   data,
+  wide,
   onRefresh,
   onGroupAccepted,
 }: {
   data: IssueOverviewData;
+  wide: boolean;
   onRefresh: () => void;
   onGroupAccepted: (receipt: IssueGroupStatus) => void;
 }) {
@@ -434,7 +438,7 @@ function IssueSummary({
             </span>
           )}
           <span className="detail-stage" data-stage={data.stage}>
-            {issueStageLabels[data.stage]}
+            {overviewStage(data)}
           </span>
         </div>
         <h1>
@@ -451,7 +455,7 @@ function IssueSummary({
           {proposals.length === 0 && (
             <>
               <a href="#issue-discussion">跳到 Issue 动态</a>
-              <a href="#issue-properties">工作属性</a>
+              {wide && <a href="#issue-properties">工作属性</a>}
             </>
           )}
           {data.feishu_group && (
@@ -591,19 +595,72 @@ function WorkDeliveries({ data }: { data: IssueOverviewData }) {
   );
 }
 
+const closeBlockedLabels = {
+  cancelled: "Issue 已取消",
+  running: "仍有工作正在运行",
+  queued: "仍有待执行或正在停止的工作",
+  not_reviewing: "当前没有已交付、等待你评阅的报告",
+} as const;
+
+function overviewStage(data: IssueOverviewData) {
+  return data.user_close?.status === "closed"
+    ? "已结案"
+    : issueStageLabels[data.stage];
+}
+
+function IssueCloseAction({
+  availability,
+  onClose,
+  compact = false,
+}: {
+  availability?: IssueCloseAvailability;
+  onClose: (attention: string) => void;
+  compact?: boolean;
+}) {
+  if (!availability) return null;
+  if (availability.status === "closed")
+    return (
+      <span className="issue-close-status" role="status">
+        已结案
+      </span>
+    );
+  if (availability.status !== "available")
+    return (
+      <span className="detail-muted">
+        {closeBlockedLabels[availability.status]}
+      </span>
+    );
+  const { attention_id } = availability;
+  return (
+    <>
+      <button
+        className="issue-action-button issue-close-button"
+        type="button"
+        aria-haspopup="dialog"
+        onClick={() => onClose(attention_id)}
+      >
+        {!compact && (
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 16 16"
+            width="14"
+            height="14"
+            fill="none"
+            stroke="currentColor"
+          >
+            <circle cx="8" cy="8" r="5.8" />
+            <path d="m5.4 8.1 1.7 1.7 3.5-3.5" />
+          </svg>
+        )}
+        结案
+      </button>
+      {!compact && <span className="detail-muted">本次操作不会启动 Agent</span>}
+    </>
+  );
+}
+
 function IssueProperties({ data }: { data: IssueOverviewData }) {
   const structured = Boolean(data.proposals?.length);
-  const [wide, setWide] = useState(
-    () => window.matchMedia("(min-width: 861px)").matches,
-  );
-  useEffect(() => {
-    if (!structured) return;
-    const viewport = window.matchMedia("(min-width: 861px)");
-    const update = () => setWide(viewport.matches);
-    viewport.addEventListener("change", update);
-    return () => viewport.removeEventListener("change", update);
-  }, [structured]);
-
   const children = (
     <ul>
       {data.children.map((child) => (
@@ -615,13 +672,12 @@ function IssueProperties({ data }: { data: IssueOverviewData }) {
       ))}
     </ul>
   );
-  const body = (
-    <div className="detail-properties">
-      <h2>工作属性</h2>
+  return (
+    <>
       <dl>
         <div>
           <dt>阶段</dt>
-          <dd>{issueStageLabels[data.stage]}</dd>
+          <dd>{overviewStage(data)}</dd>
         </div>
         <div>
           <dt>负责人</dt>
@@ -695,15 +751,7 @@ function IssueProperties({ data }: { data: IssueOverviewData }) {
           )}
         </section>
       )}
-    </div>
-  );
-  return !structured || wide ? (
-    body
-  ) : (
-    <details className="proposal-mobile-properties">
-      <summary>工作属性</summary>
-      {body}
-    </details>
+    </>
   );
 }
 
@@ -720,17 +768,59 @@ export function IssueDetail({
 }) {
   const [data, setData] = useState<IssueOverviewData | null>(null);
   const [refresh, setRefresh] = useState(0);
-  const groupRevision = useRef(0);
+  const overviewRevision = useRef(0);
   const [error, setError] = useState("");
+  const [wide, setWide] = useState(
+    () => window.matchMedia("(min-width: 861px)").matches,
+  );
+  const propertiesDialog = useRef<HTMLDialogElement>(null);
+  const closeDialog = useRef<HTMLDialogElement>(null);
+  const review = useRef<string>(null);
+  const [closing, setClosing] = useState(false);
+  const [closeError, setCloseError] = useState("");
+
+  useEffect(() => {
+    const viewport = window.matchMedia("(min-width: 861px)");
+    const update = () => setWide(viewport.matches);
+    viewport.addEventListener("change", update);
+    return () => viewport.removeEventListener("change", update);
+  }, []);
+
+  function confirmClose(attention: string) {
+    review.current = attention;
+    setCloseError("");
+    closeDialog.current?.showModal();
+  }
+
+  async function submitClose() {
+    if (!data || !review.current || closing) return;
+    setClosing(true);
+    try {
+      await closeIssue(data.id, review.current);
+      setCloseError("");
+    } catch (error) {
+      setCloseError(
+        error instanceof Error ? error.message : "暂时无法结案，请重试。",
+      );
+    } finally {
+      closeDialog.current?.close();
+      setClosing(false);
+      overviewRevision.current++;
+      setRefresh((value) => value + 1);
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController();
     let timer: number;
     async function update() {
-      const revision = groupRevision.current;
+      const revision = overviewRevision.current;
       try {
         const result = await readIssueOverview(issue, controller.signal);
-        if (!controller.signal.aborted && revision === groupRevision.current) {
+        if (
+          !controller.signal.aborted &&
+          revision === overviewRevision.current
+        ) {
           setData(result);
           setError("");
           onOverview(result);
@@ -777,8 +867,9 @@ export function IssueDetail({
               {data ? (
                 <IssueSummary
                   data={data}
+                  wide={wide}
                   onGroupAccepted={(receipt) => {
-                    groupRevision.current++;
+                    overviewRevision.current++;
                     setData((current) =>
                       current?.feishu_group &&
                       !current.feishu_group.group_url &&
@@ -802,9 +893,107 @@ export function IssueDetail({
             </>
           ),
           work: data && <WorkDeliveries data={data} />,
-          properties: data && <IssueProperties data={data} />,
+          properties: data && wide && (
+            <div className="detail-properties">
+              <h2>工作属性</h2>
+              <div className="issue-property-values">
+                <IssueProperties data={data} />
+              </div>
+              {data.user_close && (
+                <div className="issue-property-actions">
+                  <IssueCloseAction
+                    availability={data.user_close}
+                    onClose={confirmClose}
+                  />
+                  {closeError && (
+                    <span className="error" role="alert">
+                      {closeError}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          ),
+          toolbar: data && !wide && (
+            <div
+              className="issue-mobile-bar"
+              role="group"
+              aria-label="Issue 操作"
+            >
+              <button
+                type="button"
+                className="issue-action-button"
+                aria-haspopup="dialog"
+                onClick={() => propertiesDialog.current?.showModal()}
+              >
+                工作属性
+              </button>
+              <IssueCloseAction
+                availability={data.user_close}
+                onClose={confirmClose}
+                compact
+              />
+              {closeError && (
+                <span className="error" role="alert">
+                  {closeError}
+                </span>
+              )}
+            </div>
+          ),
         }}
       />
+      {data && !wide && (
+        <dialog
+          ref={propertiesDialog}
+          className="issue-detail-dialog"
+          aria-labelledby="issue-mobile-properties-title"
+        >
+          <h2 id="issue-mobile-properties-title">工作属性</h2>
+          <div className="detail-properties issue-properties-panel">
+            <IssueProperties data={data} />
+          </div>
+          <form method="dialog" className="issue-dialog-actions">
+            <button className="issue-action-button">返回</button>
+          </form>
+        </dialog>
+      )}
+      {data && (
+        <dialog
+          ref={closeDialog}
+          className="issue-detail-dialog"
+          aria-labelledby="issue-close-title"
+          aria-describedby="issue-close-description"
+          aria-busy={closing}
+          onCancel={(event) => {
+            if (closing) event.preventDefault();
+          }}
+        >
+          <h2 id="issue-close-title">
+            {data.short_number ? `结案 #${data.short_number}？` : "结案？"}
+          </h2>
+          <p id="issue-close-description">
+            结束当前评阅，保留报告与历史。本次操作不会启动 Agent。
+          </p>
+          <div className="issue-dialog-actions">
+            <button
+              type="button"
+              className="issue-action-button"
+              disabled={closing}
+              onClick={() => closeDialog.current?.close()}
+            >
+              返回
+            </button>
+            <button
+              type="button"
+              className="issue-action-button issue-confirm-button"
+              disabled={closing}
+              onClick={() => void submitClose()}
+            >
+              {closing ? "正在结案…" : "确认结案"}
+            </button>
+          </div>
+        </dialog>
+      )}
     </AgentPreviewRosterContext>
   );
 }

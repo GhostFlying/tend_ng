@@ -313,7 +313,12 @@ export type IssueTitleHistory = {
   next_before?: number | null;
 };
 
+export type IssueCloseAvailability =
+  | { status: "available"; attention_id: string }
+  | { status: "closed" | "cancelled" | "running" | "queued" | "not_reviewing" };
+
 export type IssueOverviewData = {
+  user_close?: IssueCloseAvailability;
   schedules?: Schedule[];
   id: string;
   short_number?: number;
@@ -1007,6 +1012,14 @@ export async function readIssueTitleHistory(
 export async function readIssueOverview(issue: string, signal: AbortSignal) {
   const path = `/api/v1/issues/${encodeURIComponent(issue)}/overview?agent_roster=1`;
   return (await request(path, { signal })).json() as Promise<IssueOverviewData>;
+}
+
+export async function closeIssue(issue: string, attention: string) {
+  await request(`/api/v1/issues/${encodeURIComponent(issue)}/close`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ attention_id: attention }),
+  });
 }
 
 export type IssueGroupStatus = {

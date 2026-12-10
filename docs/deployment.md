@@ -482,6 +482,8 @@ Server schema 128 随启动为已关联的 GitHub PR 和 Codebase MR 建立人�
 
 Server schema 131 随常规启动自动迁移，在主 Chat 渠道映射中保存飞书合并转发的只读引用标记。旧映射和旧待决引用默认为未标记，保留原消息、绑定、游标和回执，不回放历史。无需新权限、配置或 Runner 协议。部署 Agent 可用 `sqlite3 -readonly /srv/tend/server.sqlite "PRAGMA user_version; SELECT name,dflt_value FROM pragma_table_info('main_channel_map') WHERE name='feishu_forward';"` 核对 schema 至少为 131 且该字段默认值为 0。旧 Server 不应打开迁移后的库，回退沿用本节的快照恢复范围。
 
+Server schema 132 随常规启动迁移，保存部署者结束评阅并结案的事实，不补写旧结案。现有凭据和平台权限不变。可用 `tend issue read '#123'` 只读检查 `user_close`，已登录 Web 和 CLI `tend issue close '#123' <review-attention-id>` 共用 Server 门禁。由于结案没有执行输入，随常规升级 Runner 后，下一条真实接续输入才附带已结束的评阅事实。旧 Runner 忽略这项附带元数据，仍可正常同步与接续。迁移后用只读 SQLite `PRAGMA user_version` 核对至少为 132，回退沿用本节的快照约定。
+
 ### Runner 常规同机接替
 
 1. 先确认 Server 支持共享接替预算和退役确认，`tend runner list` 可见前驱在线、`execution_slot_limit` 和 `host_data_policy: 1`。首次接替要求前驱配置里的 `slot_limit` 大于 0，且注册记录里的 `successor` 为 `null`；已有接替则按原 journal 恢复。解出目标 main-build，保留完整 `bin/` 与 40 位提交 `REVISION`，不覆盖前驱二进制。必须在前驱所在 Linux 主机、相同服务用户和 PID 命名空间运行，保持前驱运行。

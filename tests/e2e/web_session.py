@@ -103,7 +103,8 @@ def check_loopback(root, address):
     check(403, call(address, "POST", CHAT, auth, "{}"))
     check(403, call(address, "POST", CHAT, {**auth, **headers, "Origin": "http://other.invalid"}, "{}"))
     check(400, call(address, "POST", CHAT, {**auth, **headers}, "{}"))
-    for route in ("/api/v1/issues/42/start", "/api/v1/issues/42/state", "/api/v1/issues/42/backlog"):
+    for route in ("/api/v1/issues/42/start", "/api/v1/issues/42/state", "/api/v1/issues/42/backlog",
+                  "/api/v1/issues/42/close"):
         check(403, call(address, "POST", route, auth, "{}"))
         check(401, call(address, "GET", route, auth))
         check(401, call(address, "HEAD", route, auth))
@@ -124,6 +125,12 @@ def check_loopback(root, address):
     overview = call(address, "GET", "/api/v1/issues/park-fixture/overview", auth)
     check(200, overview)
     assert json.loads(overview[2])["stage"] == "backlog"
+    close_path = "/api/v1/issues/park-fixture/close"
+    payload = '{"attention_id":"missing-review"}'
+    check(403, call(address, "POST", close_path, {**auth, **headers, "Origin": "http://other.invalid"}, payload))
+    not_reviewing = call(address, "POST", close_path, {**auth, **headers}, payload)
+    check(409, not_reviewing)
+    assert json.loads(not_reviewing[2])["user_close"] == {"status": "not_reviewing"}
     reply = "/api/v1/issues/fixture-issue/attentions/fixture-attention/answer"
     history = "/api/v1/issues/fixture-issue/attention-replies"
     check(403, call(address, "POST", reply, auth, "{}"))

@@ -81,7 +81,11 @@ function dispatchRow(page, text) {
 }
 
 async function verifyOwner(page, expected, size, capture = false) {
-  const properties = page.getByRole("complementary", { name: "工作属性" });
+  const compact = size === "mobile";
+  const properties = page.getByRole(compact ? "dialog" : "complementary", {
+    name: "工作属性",
+  });
+  if (compact) await page.getByRole("button", { name: "工作属性" }).click();
   const labels = properties.locator("dl dt");
   const owner = properties.getByText(expected, { exact: true });
   await owner.waitFor();
@@ -101,18 +105,15 @@ async function verifyOwner(page, expected, size, capture = false) {
     }),
     "the Owner label fits on one line",
   );
-  if (!capture) return;
+  if (!capture) {
+    if (compact) await properties.getByRole("button", { name: "返回" }).click();
+    return;
+  }
 
   const panel = await properties.boundingBox();
   const summary = await page.locator(".issue-detail-summary").boundingBox();
-  if (size === "mobile") {
-    assert.equal(panel.x, summary.x);
-    assert(panel.y > summary.y + summary.height);
-    await page
-      .getByRole("navigation", { name: "Issue 入口" })
-      .getByRole("link", { name: "工作属性" })
-      .click();
-    await page.waitForURL(/#issue-properties$/);
+  if (compact) {
+    assert(panel.x >= 0 && panel.x + panel.width <= 390);
   } else {
     assert(panel.x > summary.x + summary.width);
   }
@@ -124,6 +125,7 @@ async function verifyOwner(page, expected, size, capture = false) {
       path: join(screenshots, `issue-owner-${size}.png`),
     });
   }
+  if (compact) await properties.getByRole("button", { name: "返回" }).click();
 }
 
 try {

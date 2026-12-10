@@ -1212,7 +1212,7 @@ pub(super) fn report_task_stop(
                 AND NOT EXISTS (SELECT 1 FROM issue_attention_replies r WHERE r.input_id = issue_inputs.id)
                 AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.task_id=issue_inputs.task_id
                     AND a.id GLOB 'run-failed-*' AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
-                    AND a.cleared_by_message_id IS NULL)
+                    AND a.cleared_by_message_id IS NULL AND a.closed_by_user_id IS NULL)
                 AND ({})
                 AND (wake_at IS NULL OR wake_at <= CAST(unixepoch('subsec') * 1000 AS INTEGER)))", super::external::CAN_FOLLOW_TASK),
             [&observation.task_id],
@@ -1544,7 +1544,7 @@ fn due_terminal() -> String {
        AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id = t.issue_id)
        AND NOT EXISTS(SELECT 1 FROM attentions a WHERE a.task_id=t.id AND a.id GLOB 'run-failed-*'
                        AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
-                       AND a.cleared_by_message_id IS NULL)
+                       AND a.cleared_by_message_id IS NULL AND a.closed_by_user_id IS NULL)
        AND NOT EXISTS(SELECT 1 FROM task_controls c WHERE c.task_id = t.id AND c.state = 'pending'
          AND json_extract(c.action, '$.kind') = 'stop') LIMIT 32", super::external::CAN_FOLLOW_TASK)
 }
@@ -1804,6 +1804,10 @@ pub(super) fn pending_inputs_for(
                 }
             }
             Ok(IssueDelivery {
+                closed_review_waits: super::issue_user_close::waits_for_delivery(
+                    db,
+                    &assignment_id,
+                )?,
                 steer_run_id,
                 order_seq: (received > 0).then_some(received),
                 assignment_id,

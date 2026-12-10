@@ -1725,7 +1725,7 @@ fn quoted_delivery(
             "SELECT CASE o.kind WHEN 'report_parts' THEN 'report' WHEN 'message_post' THEN 'message' ELSE o.kind END,
                     o.source, o.proposal_version,
                     CASE WHEN o.seq<=b.history_end AND (a.answer_input_id IS NOT NULL OR
-                        a.withdrawal_operation_id IS NOT NULL OR a.cleared_by_message_id IS NOT NULL OR o.proposal_version<(
+                        a.withdrawal_operation_id IS NOT NULL OR a.cleared_by_message_id IS NOT NULL OR a.closed_by_user_id IS NOT NULL OR o.proposal_version<(
                         SELECT max(version) FROM proposal_versions WHERE attention_id=a.id))
                     THEN NULL ELSE a.id END, origin.chat_id
              FROM issue_group_outbox o JOIN issue_group_bindings b ON b.id=o.binding
@@ -1769,7 +1769,7 @@ fn recoverable_attention_quote(
                 "SELECT 1 FROM issue_group_outbox o JOIN attentions a ON a.id=o.source
                  WHERE o.binding=?1 AND o.kind='attention' AND o.provider_id IS NULL AND NOT o.skipped
                    AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL
-                   AND a.cleared_by_message_id IS NULL",
+                   AND a.cleared_by_message_id IS NULL AND a.closed_by_user_id IS NULL",
             )?
             .exists([&binding.id])?);
     }

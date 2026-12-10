@@ -13,6 +13,7 @@ CLOSE = "只读调查并交报告，交完就关，不用等我。"
 PARENT = "请汇总子调查材料，汇总后就关。"
 GOAL = REQUEST + "交付报告后保持开放，等待用户评阅。"
 CATEGORY = os.environ.get("TEND_FIXTURE_CATEGORY", "investigation")
+USER_CLOSE = os.environ.get("TEND_FIXTURE_USER_CLOSE") == "1"
 RECORD = "> [record]:\n> https://example.invalid/a"
 STANDALONE_RECORD = "[record]: <https://example.invalid/a>"
 V1 = "旋转后尺寸晚了一帧。[录屏 A][record] 记录了这个现象。白帧的原因仍未确定。\n\n" + RECORD
@@ -51,6 +52,8 @@ def router():
         args = {"title": text, "objective": goal}
         if text != PARENT:
             args["category"] = CATEGORY
+        if USER_CLOSE and text == REQUEST:
+            args["repo_ids"] = ["example"]
         app.save(text + ".json", app.call("tend_dispatch_issue", args))
     elif text.startswith("Tend Attention for"):
         fact = json.loads(text.split("\n", 1)[1])
@@ -154,6 +157,13 @@ def owner(assignment):
         assert other != first
         app.save("v1.json", {"report": report, "review": first, "other": other})
         receive_steer(DURATION)
+        if USER_CLOSE:
+            for note in (
+                "已整理两端样本的录制信息，区分已确认与待验证项。",
+                "Android 现场记录可打开，iOS 暂没有同口径样本。",
+                "对照录屏时间戳，补充报告中的最小验证方法。",
+            ):
+                app.call("tend_post_issue_message", {"text": note})
         native_final("调查结论：" + V1 + "\n\n" + DURATION_ANSWER)
     elif inputs[0]["kind"] == "attention_answered":
         [decision] = inputs
@@ -166,6 +176,12 @@ def owner(assignment):
     else:
         [message] = [i["message"] for i in inputs if i["kind"] == "issue_message"]
         initial = receipt("v1.json")
+        if USER_CLOSE:
+            assert message["text"] == QUERY
+            assert message["cleared_attentions"] == [{"attention_id": initial["other"], "question": QUESTION}]
+            assert (records.get("recovery") or {}).get("pending_owned_attentions", []) == []
+            native_final(QUERY_ANSWER)
+            return
         [prior] = [p for p in records["recovery"]["pending_owned_attentions"] if p.get("report_review")]
         assert prior["after_report_id"] == initial["report"] and prior["attention_id"] == initial["review"]
         if message["text"] == QUERY:
