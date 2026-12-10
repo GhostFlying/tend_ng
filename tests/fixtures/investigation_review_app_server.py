@@ -23,6 +23,9 @@ DURATION_ANSWER = "[同期记录][record]只覆盖两周，无法确定首次出
 QUERY = "是否仅一端发生？"
 CONTINUATION = "续查使用的[补充录屏][record]也来自 Android。"
 QUERY_ANSWER = "只核对了 Android 的记录，iOS 尚无样本。"
+DIRECT_CLOSE = "直接调查并发布结论，交付后等我评阅。"
+DIRECT_ANSWER = "请继续保留这份记录。"
+DIRECT_REPLIED = "已收到这条独立答复。"
 EARLY = "调查覆盖了哪些记录？"
 EARLY_ANSWER = "手头有录屏 A 和一份时钟记录。"
 GROUP = "核对录屏里的校时依据，并等我评阅。"
@@ -104,6 +107,23 @@ def owner(assignment):
     goal = assignment["work"]["objective"]
     records = context([{"text": app.text}])
     inputs = records.get("child_inputs", [])
+    if goal == DIRECT_CLOSE:
+        if inputs:
+            [answer] = inputs
+            stored = receipt("direct-close.json")
+            assert answer["kind"] == "attention_answered"
+            assert answer["attention_id"] == stored["other"] and answer["answer"] == DIRECT_ANSWER
+            assert (records.get("recovery") or {}).get("pending_owned_attentions", []) == []
+            app.wait("direct-reply-finished")
+            native_final(DIRECT_REPLIED)
+        else:
+            report = app.call("tend_publish_investigation", {"text": V1})["operation_id"]
+            explicit = review(report)
+            other = app.call("tend_request_attention", {
+                "after_report_id": report, "question": QUESTION,
+            })["operation_id"]
+            app.save("direct-close.json", {"report": report, "review": explicit, "other": other})
+        return
     if assignment.get("parent_issue_id"):
         assert "upstream caller" in app.instructions and "tend_publish_investigation" not in app.tools
         assert "after_report_id" not in app.tools["tend_request_attention"]["inputSchema"]["properties"]

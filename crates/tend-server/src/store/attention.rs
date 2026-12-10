@@ -223,17 +223,34 @@ pub(super) fn depend_on_report(db: &Connection, id: &str, report: &str) -> Resul
     Ok(())
 }
 
-// The live-target guard used by structured approvals and direct Issue replies.
-// Ordinary Chat replies keep their existing Router validation and semantics.
-pub(super) const LIVE_TARGET: &str =
-    "i.state = 'open' AND (t.status IN ('accepted','waiting','running') OR (
-        t.status='failed' AND t.id=(SELECT latest.id FROM admitted_tasks latest
-            WHERE latest.issue_id=i.id ORDER BY latest.rowid DESC LIMIT 1)
-        AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=i.id)
-        AND NOT EXISTS(SELECT 1 FROM proposal_versions v WHERE v.attention_id=a.id)))
-    AND t.current_assignment IS NOT NULL AND a.question_seq IS NOT NULL
-    AND NOT EXISTS (SELECT 1 FROM task_controls c WHERE c.assignment_id = t.current_assignment
-                    AND c.state = 'pending' AND json_extract(c.action, '$.kind') = 'stop')";
+// The same assigned-task checks apply to approvals and ordinary replies.
+macro_rules! assigned_target {
+    () => {
+        " AND (t.status IN ('accepted','waiting','running') OR (
+              t.status='failed' AND t.id=(SELECT latest.id FROM admitted_tasks latest
+                 WHERE latest.issue_id=i.id ORDER BY latest.rowid DESC LIMIT 1)
+              AND NOT EXISTS(SELECT 1 FROM issue_parks p WHERE p.issue_id=i.id)
+              AND NOT EXISTS(SELECT 1 FROM proposal_versions v WHERE v.attention_id=a.id)))
+          AND t.current_assignment IS NOT NULL AND a.question_seq IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM task_controls c WHERE c.assignment_id = t.current_assignment
+                          AND c.state = 'pending' AND json_extract(c.action, '$.kind') = 'stop')"
+    };
+}
+
+pub(super) const LIVE_TARGET: &str = concat!("i.state = 'open'", assigned_target!());
+
+// A manual close withdraws exactly its review. Keep other ordinary replies
+// available for that closed epoch. An earlier manual close must not affect
+// a later Owner close or cancellation.
+pub(super) const ISSUE_REPLY_TARGET: &str = concat!(
+    "(i.state='open' OR (i.state='closed' AND EXISTS (
+        SELECT 1 FROM issue_user_closures c WHERE c.issue_id=i.id AND c.transition_seq=(
+            SELECT max(s.seq) FROM issue_activity s
+            WHERE s.issue_id=i.id AND s.task_id IS NULL AND s.current IN ('open','closed','cancelled')
+        )
+    )))",
+    assigned_target!()
+);
 
 pub(super) const ORDINARY_ROUTED: &str =
     "NOT EXISTS (SELECT 1 FROM proposal_versions v WHERE v.attention_id = a.id)
@@ -1143,7 +1160,7 @@ pub(super) fn record_issue_answer(
                     UNION ALL SELECT p.id, p.parent_issue_id, p.source_seq FROM issues p
                     JOIN ancestors child ON child.parent_issue_id = p.id
                  )
-                 SELECT a.issue_id, a.task_id, ({LIVE_TARGET}) AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL AND a.closed_by_user_id IS NULL
+                 SELECT a.issue_id, a.task_id, ({ISSUE_REPLY_TARGET}) AND a.answer_input_id IS NULL AND a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL AND a.closed_by_user_id IS NULL
                  FROM attentions a JOIN issues i ON i.id = a.issue_id
                  JOIN tasks t ON t.id = a.task_id AND t.issue_id = i.id
                  JOIN chat_messages question ON question.seq = a.question_seq

@@ -116,6 +116,10 @@ fn records_only_the_user_closure_and_preserves_the_original_review_and_reports()
             .collect::<Vec<_>>(),
         ["unrelated-note"]
     );
+    assert_eq!(
+        after.decisions[0].reply.as_ref().unwrap().attention_id,
+        "unrelated"
+    );
     let attention = store.attention("main", "review")?.unwrap();
     assert_eq!(attention.status.state, AttentionState::Withdrawn);
     let withdrawal = attention.status.withdrawal.unwrap();
@@ -236,6 +240,44 @@ fn two_simultaneous_confirms_share_one_committed_receipt() -> Result<()> {
             "review",
             &protocol::AnswerIssueAttention {
                 operation_id: "late-answer".into(),
+                text: "should not be delivered".into(),
+            },
+        )?,
+        attention::IssueReply::Conflict(_)
+    ));
+    assert_eq!(counts(&store.db)?, before);
+    Ok(())
+}
+
+#[test]
+fn only_the_current_manual_close_keeps_unrelated_replies_available() -> Result<()> {
+    let mut store = Store::test_fixture(Path::new(":memory:"))?;
+    fixture(&mut store)?;
+    recorded(store.user_close_issue("issue", "review")?);
+    assert!(
+        store.issue_overview("issue")?.unwrap().decisions[0]
+            .reply
+            .is_some()
+    );
+
+    // A later round opens the Issue. An unrelated Owner close must not
+    // inherit the prior manual closure's reply policy.
+    store.db.execute_batch(
+        "UPDATE issues SET state='open' WHERE id='issue';
+         UPDATE issues SET state='closed' WHERE id='issue';",
+    )?;
+    assert!(
+        store.issue_overview("issue")?.unwrap().decisions[0]
+            .reply
+            .is_none()
+    );
+    let before = counts(&store.db)?;
+    assert!(matches!(
+        store.answer_issue_attention(
+            "issue",
+            "unrelated",
+            &protocol::AnswerIssueAttention {
+                operation_id: "after-owner-close".into(),
                 text: "should not be delivered".into(),
             },
         )?,

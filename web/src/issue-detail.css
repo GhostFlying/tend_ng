@@ -903,7 +903,12 @@ p.issue-objective {
 }
 
 .proposal-history summary,
-.proposal-children summary,
+.proposal-children summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 650;
+}
+
 .issue-detail[data-proposal="true"] .detail-properties {
   background: var(--bg);
   border: 0;
