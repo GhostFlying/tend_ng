@@ -13,6 +13,16 @@ from chat import lose_first_response, server, wait_for
 from issue_chat import TESTS, free_port, prepare
 
 
+def cached_guidance(path, version):
+    if not path.exists():
+        return []
+    with closing(sqlite3.connect(path)) as connection:
+        # The Runner opens the file before creating the schema.
+        if not connection.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='edits'").fetchone():
+            return []
+        return connection.execute("SELECT guidance FROM edits WHERE repo='example' AND version=?", (version,)).fetchall()
+
+
 def exercise(root, server_bin, cli_bin, runner_bin):
     prepare(root, free_port())
     address = free_port()
@@ -102,9 +112,8 @@ def exercise(root, server_bin, cli_bin, runner_bin):
     guidance.write_text(json.dumps({"repositories": {"example": "Abandoned fixture note"}}))
     with serve(), runner("runner"):
         [(abandoned,)] = wait_for(lambda: sql("server", "SELECT id FROM repo_guidance_snapshots WHERE seq=1"), bool)
-        cache = "runner.runs/.tend-host/demo-host/repo-guidance"
-        wait_for(lambda: sql(cache, "SELECT guidance FROM edits WHERE repo='example' AND version=?", abandoned)
-                 if (root / f"{cache}.sqlite").exists() else [], lambda rows: rows == [("Abandoned fixture note",)])
+        cache = root / "runner.runs/.tend-host/demo-host/repo-guidance.sqlite"
+        wait_for(lambda: cached_guidance(cache, abandoned), lambda rows: rows == [("Abandoned fixture note",)])
     backup("before-guidance.sqlite", "server.sqlite")
     guidance.write_text(json.dumps({"repositories": {"example": "First fixture note", "late": "Old late note"}}))
     with serve(), ExitStack() as runners:

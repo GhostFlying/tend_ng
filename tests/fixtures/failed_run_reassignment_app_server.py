@@ -106,6 +106,9 @@ def worker(params, tools, launch, model):
             return False
         if title == "fallback auto":
             return True
+        if title == "fallback ordinary":
+            # This case publishes live. The stage case holds the create receipt instead.
+            app.wait("fallback-live-group-ready")
         request = {"question": f"Continue {title}?"}
         if title == "fallback stage":
             report = app.call("tend_report_result", {"summary": STAGE_REPORT})
