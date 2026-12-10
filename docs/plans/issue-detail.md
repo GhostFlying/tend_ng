@@ -1,5 +1,7 @@
 # Issue 详情与原讨论同页
 
+后续支持[固定工作属性与手动结案](issue-user-close.md)。
+
 时间线的派发来源和只读接手事件见 [Issue 时间线的派发来源与确认接手](issue-timeline-dispatch-provenance.md)。
 
 ## 目标和边界

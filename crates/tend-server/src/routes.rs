@@ -60,6 +60,7 @@ pub enum Issue<'a> {
     ScheduleHistory(&'a str),
     TitleHistory,
     State,
+    Close,
     Usage,
     Overview,
     Answer(&'a str),
@@ -210,6 +211,7 @@ impl<'a> User<'a> {
                     }
                     ["title-history"] => (I::TitleHistory, get),
                     ["state"] => (I::State, post),
+                    ["close"] => (I::Close, post),
                     ["token-usage"] => (I::Usage, get),
                     ["attention-replies"] => (I::Replies, get),
                     ["attentions", att, "answer"] if valid_id(att) => (I::Answer(att), post),

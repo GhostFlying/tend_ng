@@ -784,6 +784,35 @@ impl Foreground {
                     store::control::ResultState::Missing => store::control::ResultState::Missing,
                 })
             }
+            Issue(issue, I::Close) => {
+                let issue = issue.to_owned();
+                let Some(bytes) = request_bytes(request)? else {
+                    return Ok(api_error(413, "request too large"));
+                };
+                let Ok(input) = serde_json::from_slice::<protocol::IssueUserClose>(&bytes) else {
+                    return Ok(api_error(400, "expected attention_id"));
+                };
+                if !protocol::valid_id(&input.attention_id) {
+                    return Ok(api_error(400, "a valid Attention ID is required"));
+                }
+                use protocol::IssueCloseAvailability::*;
+                use store::issue_user_close::CloseResult;
+                Ok(match store.user_close_issue(&issue, &input.attention_id)? {
+                    CloseResult::Missing => api_error(404, "Issue not found"),
+                    CloseResult::Recorded(receipt) => (200, serde_json::to_value(receipt)?),
+                    CloseResult::Blocked(availability) => {
+                        let error = match availability {
+                            Closed => "Issue 已结案。",
+                            Cancelled => "Issue 已取消。",
+                            Running => "仍有工作正在运行，暂不能结案。",
+                            Queued => "仍有待执行或正在停止的工作，暂不能结案。",
+                            ReviewChanged => "当前评阅已变更，请查看最新评阅后再试。",
+                            NotReviewing | Available { .. } => "当前没有已交付、等待你评阅的报告。",
+                        };
+                        (409, json!({ "error": error, "user_close": availability }))
+                    }
+                })
+            }
             Issue(issue_id, I::Usage) => Ok(match store.issue_token_usage(issue_id)? {
                 Some(usage) => (200, serde_json::to_value(usage)?),
                 None => api_error(404, "Issue not found"),

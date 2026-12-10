@@ -132,7 +132,7 @@ pub(super) fn publish_waiting_question(db: &Connection, report: &str) -> Result<
              JOIN chat_messages source ON source.seq=routed.message_seq
              WHERE v.report_id=? AND i.state='open' AND routed.outcome IS NOT NULL
                AND a.question_seq IS NULL AND a.answer_input_id IS NULL
-               AND a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL
+               AND a.withdrawal_operation_id IS NULL AND a.cleared_by_message_id IS NULL AND a.closed_by_user_id IS NULL
                AND NOT EXISTS (SELECT 1 FROM proposal_versions latest
                                WHERE latest.attention_id=a.id AND latest.version>v.version)
                AND EXISTS (SELECT 1 FROM issue_report_publications p WHERE p.report_id=v.report_id)",

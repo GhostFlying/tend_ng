@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import urllib.error
+import urllib.request
 import sqlite3
 import time
 import subprocess
@@ -18,6 +20,65 @@ from child_windows import expire_child_window
 from issue_title import Fixture, TESTS
 from runtime_agent_categories import category
 import investigation_review_app_server as case
+
+
+def check_user_close(args, f, issue, first, question, other, initial, origin, env, posted):
+    issue_path = f"/api/v1/issues/{issue}"
+    view = f.request(issue_path + "/overview")
+    assert view["user_close"] == {"status": "available", "attention_id": first["review"]}, (
+        view["user_close"], first, view["stage"])
+
+    request = urllib.request.Request(env["TEND_URL"] + issue_path + "/close",
+                                     data=json.dumps({"attention_id": first["review"]}).encode(),
+                                     headers={"Content-Type": "application/json", "Origin": origin,
+                                              "X-Tend-Web": "1"})
+    try:
+        urllib.request.urlopen(request, timeout=5)
+        raise AssertionError("unauthenticated request accepted")
+    except urllib.error.HTTPError as error:
+        assert error.code == 401
+    invalid = f.request(issue_path + "/close", {"attention_id": first["other"]}, status=409)
+    assert invalid["user_close"]["status"] == "review_changed"
+    wait_for(lambda: f.sql("SELECT count(*) FROM router_inputs WHERE outcome IS NULL"), lambda rows: rows == [(0,)])
+
+    def work_ledger():
+        return (
+            tuple(f.sql(f"SELECT count(*) FROM {table}")[0][0] for table in
+                  ("tasks", "task_runs", "issue_inputs", "router_inputs", "router_attempts",
+                   "runner_operations", "task_controls", "issue_reports", "proposal_decisions")),
+            f.sql("SELECT count(*) FROM local_runs", database="runner"),
+        )
+
+    before = work_ledger()
+    if args.screenshot:
+        args.screenshot.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["node", WEB / "tests/issue-user-close.mjs"], check=True, timeout=60, env={
+            **env, "TEND_URL": origin, "TEND_ISSUE": str(view["short_number"]),
+            "TEND_ISSUE_ID": issue, "TEND_REVIEW": question["question_message_id"],
+            "TEND_OTHER_REVIEW": other["question_message_id"], "TEND_SCREENSHOTS": str(args.screenshot),
+        })
+    receipt = f.cli("issue", "close", issue, first["review"])
+    assert receipt["issue_state"] == "closed"
+    assert f.cli("issue", "close", issue, first["review"]) == receipt
+    samples = len(posted)
+    wait_for(lambda: len(posted), lambda n: n >= samples + 3)
+    assert work_ledger() == before, (before, work_ledger())
+    closed = f.cli("issue", "read", issue)
+    assert closed["issue_state"] == "closed" and closed["status"] == "waiting"
+    assert closed["run"] == initial["run"]
+    view_after = f.request(issue_path + "/overview")
+    assert view_after["stage"] == "done" and view_after["reports"] == view["reports"]
+    assert [d["message_id"] for d in view_after["decisions"]] == [other["question_message_id"]]
+    review = f.cli("attention", "read", "main", first["review"])
+    assert review["state"] == "withdrawn" and review["answer"] is None
+    assert f.cli("attention", "read", "main", first["other"])["state"] == "awaiting_user"
+    assert f.sql("SELECT id FROM issue_user_closures WHERE issue_id=?", issue) == [(receipt["id"],)]
+    events = f.request(issue_path + "/messages?timeline=activity")["delivery_entries"]
+    assert [r["event"]["fact"]["operation"] for r in events
+            if (r.get("event") or {}).get("fact", {}).get("type") == "user_closed"] == [receipt["id"]]
+    assert f.sql("SELECT id FROM issue_inputs WHERE payload->>'kind'='attention_answered'") == []
+    print("PASS manual close, unchanged Task/Run/Router/Owner input ledgers, replay and preserved independent Attention")
+
 
 
 def exercise(args, root):
@@ -40,6 +101,8 @@ def exercise(args, root):
     lost = Event()
     env, _, config = setup_provider(root, f.address)
     env["TEND_FIXTURE_CATEGORY"] = selected
+    if args.user_close:
+        env["TEND_FIXTURE_USER_CLOSE"] = "1"
     f.env = env
     (root / "lose-report-receipt").write_text("交付报告")
     (root / "group-counts.json").write_text('{"user_count":"2"}')
@@ -80,14 +143,15 @@ def exercise(args, root):
                      version["review"]) == [(report["id"],)]
         return question
 
-    browser = nullcontext(("https://tend.example", None))
-    if args.screenshot:
+    browser = nullcontext((env["TEND_URL"] if args.user_close else "https://tend.example", None))
+    if args.screenshot and not args.user_close:
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                         "-subj", "/CN=tend-fixture", "-keyout", root / "key.pem", "-out", root / "cert.pem"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         browser = tls_proxy(root, "cert.pem", "key.pem")
     with browser as (origin, tls), fixture_process_lifetime() as fds, server(
-                args.server, root, env, pass_fds=fds, listen=f.address, feishu_config=config, web_origin=origin,
+                args.server, root, env, pass_fds=fds, listen=f.address, feishu_config=config,
+                web_origin=None if args.user_close else origin,
                 web_dir=WEB / "dist" if args.screenshot else None,
                 router_fixture=f.app_fixture, category_config=catalogue,
                 github_cli="/bin/false", codebase_cli="/bin/false"), lose_first_response(
@@ -101,7 +165,8 @@ def exercise(args, root):
                 assert categories["research-lab"]["enabled"] and not categories["investigation"]["enabled"]
             source = f.send(case.REQUEST)
             issue = f.read(case.REQUEST + ".json")["issue_id"]
-            f.cli("issue", "feishu-group", issue, "create", "fixture-dedicated")
+            if not args.user_close:
+                f.cli("issue", "feishu-group", issue, "create", "fixture-dedicated")
             state(issue, "running")
             assert f.read("initial-ready.json")["issue"] == issue
             early = f.send(case.EARLY)
@@ -116,6 +181,11 @@ def exercise(args, root):
             first = f.read("v1.json")
             state(issue, "running")
             wait_for(lambda: f.sql("SELECT id FROM issue_reports WHERE id=?", first["report"]), bool)
+            if args.user_close:
+                attention(first["review"], "awaiting_user")
+                blocked = f.request(f"/api/v1/issues/{issue}/close",
+                                    {"attention_id": first["review"]}, status=409)
+                assert blocked["user_close"]["status"] == "running"
             during = f.cli("issue", "message", issue, case.DURATION)["message_id"]
             q = delivery(source, first, case.V1)
             assert f.sql("SELECT id FROM chat_messages WHERE reply_to=? AND text=?", early, case.EARLY_ANSWER) == [(early_reply,)]
@@ -135,6 +205,16 @@ def exercise(args, root):
             assert card["stage"] == "waiting" and card["running"] == 0, card
             assert card["attention"]["chat_id"] == "main"
             assert card["attention"]["question_message_id"] in (q["question_message_id"], other["question_message_id"])
+            if args.user_close:
+                check_user_close(args, f, issue, first, q, other, initial, origin, env, posted)
+                f.send(case.QUERY)
+                resumed = state(issue, "completed", runs=3, issue_state="open")
+                assert resumed["task_id"] == task
+                assert f.sql("SELECT operation_id FROM local_attention_withdrawals WHERE attention_id=?",
+                             first["review"], database="runner")
+                assert f.cli("issue", "close", issue, first["review"])["issue_state"] == "open"
+                assert f.cli("issue", "read", issue)["issue_state"] == "open"
+                return
             # The only slot can now run a separate investigation with explicit close-on-delivery.
             immediate_source = f.send(case.CLOSE)
             immediate = f.read(case.CLOSE + ".json")["issue_id"]
@@ -247,6 +327,9 @@ if __name__ == "__main__":
         parser.add_argument(executable, type=lambda p: Path(p).resolve())
     parser.add_argument("--screenshot", type=lambda path: Path(path).resolve())
     parser.add_argument("--custom-category", action="store_true")
+    parser.add_argument("--user-close", action="store_true")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tend-investigation-review-") as directory:
-        exercise(parser.parse_args(), Path(directory))
-    print("PASS report review publication, released slot, retry, recovery, feedback, revision and parent acceptance")
+        exercise(args, Path(directory))
+    print("PASS manual closure and genuine follow-up" if args.user_close else
+          "PASS report review publication, released slot, retry, recovery, feedback, revision and parent acceptance")

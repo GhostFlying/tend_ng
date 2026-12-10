@@ -1236,6 +1236,7 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
         input,
         steer_run_id,
         order_seq,
+        closed_review_waits,
     } = delivery;
     let received_order: Option<i64> = db
         .query_row(
@@ -1247,6 +1248,14 @@ pub(super) fn accept_input(db: &Connection, delivery: &IssueDelivery) -> Result<
     let Some(received_order) = received_order else {
         return Ok(());
     };
+    for closed in closed_review_waits {
+        db.execute(
+            "INSERT INTO local_attention_withdrawals(attention_id, operation_id)
+             SELECT id,?3 FROM local_task_intents WHERE assignment_id=?1 AND id=?2
+             ON CONFLICT(attention_id) DO NOTHING",
+            params![assignment_id, closed.attention_id, closed.closure_id],
+        )?;
+    }
     if let IssueInputCause::TimerDue { watch_id, .. } = &input.cause
         && !db.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM local_task_intents o WHERE o.assignment_id=?1 AND o.id=?2 AND {OPEN_EXTERNAL_WAIT})"),

@@ -86,11 +86,10 @@ try {
   await width(desktop, 1440);
   await screenshot(desktop, "inline-approval-desktop.png");
 
-  const properties = mobile.locator(".proposal-mobile-properties");
-  assert.equal(await properties.getAttribute("open"), null);
-  await properties.locator("summary").first().click();
+  const properties = mobile.getByRole("dialog", { name: "工作属性" });
+  await mobile.getByRole("button", { name: "工作属性" }).click();
   await properties.getByText("example", { exact: true }).waitFor();
-  await properties.locator("summary").first().click();
+  await properties.getByRole("button", { name: "返回" }).click();
   await width(mobile, 390);
   await screenshot(mobile, "inline-approval-mobile.png");
 

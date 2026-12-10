@@ -16,6 +16,7 @@ const names: Record<string, string> = {
   assignment_result: "分配结果",
   transition: "状态变更",
   state_request: "Issue 操作",
+  user_closed: "你已将 Issue 结案",
   schedule_operation: "定时操作",
   cq_progress: "CQ 节点进展",
   stop_request: "请求停止任务",

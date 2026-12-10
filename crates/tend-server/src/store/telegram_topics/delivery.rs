@@ -408,7 +408,7 @@ impl Store {
                     && tx
                         .prepare_cached(
                             "SELECT 1 FROM attentions WHERE id=? AND
-                 (withdrawal_operation_id IS NOT NULL OR cleared_by_message_id IS NOT NULL)",
+                 (withdrawal_operation_id IS NOT NULL OR cleared_by_message_id IS NOT NULL OR closed_by_user_id IS NOT NULL)",
                         )?
                         .exists([&source])? =>
             {
@@ -569,7 +569,7 @@ impl Store {
             "UPDATE telegram_issue_parts SET state=CASE WHEN ?4 AND EXISTS(
                 SELECT 1 FROM telegram_issue_outbox o JOIN attentions a ON a.id=o.source
                 WHERE o.seq=?1 AND o.kind='attention' AND o.version IS NULL
-                  AND (a.withdrawal_operation_id IS NOT NULL OR a.cleared_by_message_id IS NOT NULL))
+                  AND (a.withdrawal_operation_id IS NOT NULL OR a.cleared_by_message_id IS NOT NULL OR a.closed_by_user_id IS NOT NULL))
                 THEN 'skipped' ELSE 'uncertain' END
              WHERE seq=?1 AND part=?2 AND state='pending'
                AND EXISTS(SELECT 1 FROM telegram_issue_topics b WHERE issue_id=?3 AND NOT stopped)
