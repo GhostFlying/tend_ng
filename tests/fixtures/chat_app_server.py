@@ -435,7 +435,14 @@ for line in sys.stdin:
             elif text.startswith("转发的群聊记录（仅作引用"):
                 assert routing_only and "quoted context only" in context
                 assert "Dispatch selection" not in context
-                assert "Files attached to this message" not in context
+                data = "Files attached to this message or its quoted message. Use the local originals when needed.\n"
+                attached = json.loads(context.split(data, 1)[1].splitlines()[0]) if data in context else []
+                images = [entry["path"] for entry in params["input"] if entry["type"] == "localImage"]
+                assert images == [file["path"] for file in attached], (images, attached)
+                for file in attached:
+                    assert file["name"].startswith("feishu-forward-") and file["name"] in text
+                    image = Path(file["path"]).read_bytes()
+                    assert len(image) == file["bytes"] and image.startswith(b"\x89PNG\r\n\x1a\n")
                 answer = "Fixture forward acknowledged.\n\nTEND_NO_UPDATE" if "\n> poll first" in text else "TEND_NO_UPDATE"
                 case = {"answer": answer, "forwarded_record": True}
             elif text == "Storage measurement reply to forwarded record":

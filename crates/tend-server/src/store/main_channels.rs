@@ -300,6 +300,7 @@ impl Store {
             let operation_id = operation_key(binding, &input.event_id, "input");
             let feedback = match &input.kind {
                 IncomingKind::TelegramUpdate { .. } => anyhow::bail!("unresolved Telegram update"),
+                IncomingKind::FeishuForward(_) => anyhow::bail!("unresolved Feishu forward"),
                 IncomingKind::Ignore => String::new(),
                 IncomingKind::Unsupported { reason, .. } => reason.clone(),
                 IncomingKind::LocalNotice { text } => text.clone(),

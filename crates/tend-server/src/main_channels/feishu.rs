@@ -14,8 +14,10 @@ use std::{
 
 mod media;
 mod merge_forward;
+pub(super) use merge_forward::Record as ForwardRecord;
 
 const HISTORY: &str = "/open-apis/im/v1/messages";
+const INTAKE_CALL_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,11 +97,8 @@ impl Feishu {
     }
 
     fn run(&self, args: &[&str], dir: Option<&Path>, input: Option<&[u8]>) -> Result<Vec<u8>> {
-        let mut cmd = provider_process::command(
-            &self.config.cli,
-            Duration::from_secs(60),
-            Duration::from_secs(1),
-        )?;
+        let mut cmd =
+            provider_process::command(&self.config.cli, INTAKE_CALL_LIMIT, Duration::from_secs(1))?;
         cmd.args(args);
         if let Some(profile) = &self.config.profile {
             cmd.args(["--profile", profile]);
@@ -190,10 +189,11 @@ impl Feishu {
             if !self.from_bound_owner(raw) {
                 return Ok(IncomingKind::Ignore);
             }
-            return Ok(Self::forward_input(
-                merge_forward::quoted_record(id, items.map_or(&[], Vec::as_slice)),
+            return Ok(IncomingKind::FeishuForward(ForwardRecord::new(
+                id,
+                items.map_or(&[], Vec::as_slice),
                 Self::parent(raw),
-            ));
+            )));
         }
         self.user_input(raw, id)
     }
@@ -205,12 +205,16 @@ impl Feishu {
             .map(str::to_owned)
     }
 
-    fn forward_input(text: String, reply_to: Option<String>) -> IncomingKind {
+    fn forward_input(
+        text: String,
+        reply_to: Option<String>,
+        files: Vec<super::IncomingFile>,
+    ) -> IncomingKind {
         IncomingKind::Message {
             text,
             reply_to,
             individual_reaction: true,
-            files: Vec::new(),
+            files,
             feishu_forward: true,
         }
     }
@@ -225,7 +229,11 @@ impl Feishu {
         // History already identifies a verified outer message. A failed detail
         // read must not prevent committing this page or accepting later inputs.
         Ok(self.detail_input(id, true).unwrap_or_else(|_| {
-            Self::forward_input(merge_forward::unavailable_record(), Self::parent(raw))
+            Self::forward_input(
+                merge_forward::unavailable_record(),
+                Self::parent(raw),
+                Vec::new(),
+            )
         }))
     }
 
@@ -577,6 +585,26 @@ impl Provider for Feishu {
         self.generation = None;
     }
 
+    fn resolve_incoming(
+        &mut self,
+        event: &mut Incoming,
+        _store: &crate::Store,
+        _binding: &str,
+    ) -> Result<()> {
+        if let IncomingKind::FeishuForward(record) = &mut event.kind {
+            let owner = record
+                .has_image_lookups()
+                .then(|| {
+                    self.entry_reader()
+                        .main_owner(&self.config.app_id, INTAKE_CALL_LIMIT)
+                })
+                .flatten();
+            let (text, files) = record.render(owner.as_ref());
+            event.kind = Self::forward_input(text, record.reply_to.take(), files);
+        }
+        Ok(())
+    }
+
     fn receive_live(&mut self, live: &event_hub::LiveMessage, id: &str) -> Result<Incoming> {
         if self.generation != Some(live.generation.serial) {
             self.verified = false;
@@ -707,15 +735,12 @@ mod tests {
     fn forward_detail_keeps_provider_order_and_never_routes_child_commands() {
         let cli = fixture();
         let data = bundle();
-        let IncomingKind::Message {
-            text,
-            files,
-            feishu_forward: true,
-            ..
-        } = cli.read_detail(&data, "om_fixture_forward", true).unwrap()
+        let IncomingKind::FeishuForward(record) =
+            cli.read_detail(&data, "om_fixture_forward", true).unwrap()
         else {
             panic!("expected a quoted record");
         };
+        let (text, files) = record.render(None);
         assert!(files.is_empty());
         assert!(text.starts_with("转发的群聊记录"));
         assert!(text.contains(
@@ -742,11 +767,12 @@ mod tests {
             json!({"message_id":"om_fixture_broken","upper_message_id":"om_fixture_forward","msg_type":"text","body":{"content":"{"}}),
             json!({"message_id":"om_fixture_foreign","upper_message_id":"om_fixture_other","msg_type":"image"}),
         ]);
-        let IncomingKind::Message { text, files, .. } =
+        let IncomingKind::FeishuForward(record) =
             cli.read_detail(&data, "om_fixture_forward", true).unwrap()
         else {
             panic!("expected readable children despite unreadable siblings");
         };
+        let (text, files) = record.render(None);
         assert!(files.is_empty());
         assert!(text.contains("@收件人说明 (https://example.invalid/runbook)"));
         assert!(text.contains("暂不支持读取此类子消息：audio"));
