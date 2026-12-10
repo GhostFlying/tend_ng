@@ -192,6 +192,7 @@ impl Feishu {
             return Ok(IncomingKind::FeishuForward(ForwardRecord::new(
                 id,
                 items.map_or(&[], Vec::as_slice),
+                raw,
                 Self::parent(raw),
             )));
         }

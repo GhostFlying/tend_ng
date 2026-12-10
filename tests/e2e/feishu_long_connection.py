@@ -591,10 +591,11 @@ def merge_forward_original_checks(args, root, fds):
                 "sender_type": "user", "sender_id": "ou_owner", "content": "",
                 "create_time": str(stamp)}
 
-    def forward(label, *, fail=(), mismatch=False, text_only=False, edited=False, stamp=None):
+    def forward(label, *, fail=(), mismatch=False, text_only=False, edited=False, revision_delta=None,
+                stamp=None):
         mid = "om_original_fixture_" + label
         payload = inbound(mid, "merge_forward", {}, stamp)
-        parent = row(mid, "merge_forward", {}, chat_id="oc_main")
+        parent = row(mid, "merge_forward", {}, chat_id="oc_main", create_time=payload["create_time"])
         text = row(mid + "_text", "text", {"text": f"Synthetic record {label}"}, upper_message_id=mid)
         items = [parent, text]
         if not text_only:
@@ -617,16 +618,20 @@ def merge_forward_original_checks(args, root, fds):
             lookup = [(post_id, row(post_id if not mismatch else "om_wrong_original", "post",
                                     post("original"), chat_id="oc_private")),
                       (single_id, row(single_id, "image", {"image_key": "img_original_6"}, chat_id="oc_private"))]
+            if revision_delta is not None:
+                original = lookup[0][1]
+                original.update(updated=True, update_time=str(int(payload["create_time"]) + revision_delta))
             for key, original in lookup:
                 (root / f"original-message-{key}.json").write_text(json.dumps([original]))
             for n in range(1, 7):
                 owner_id = post_id if n <= 5 else single_id
                 if n not in fail:
-                    (root / f"original-resource-{owner_id}-img_original_{n}").write_bytes(png(n))
+                    pixels = 3 - n if revision_delta is not None and n <= 2 else n
+                    (root / f"original-resource-{owner_id}-img_original_{n}").write_bytes(png(pixels))
         (root / f"message-detail-{mid}.json").write_text(json.dumps({"items": items}))
         return payload
 
-    def verify(payload, indices, missing, fetched=None):
+    def verify(payload, indices, missing, fetched=None, pixels=None):
         mid = payload["message_id"]
         [(local, text, forwarded)] = wait_for(lambda: sql(db, """SELECT m.id,m.text,f.feishu_forward
             FROM main_channel_map f JOIN chat_messages m ON m.id=f.message WHERE f.provider_id=?""", mid), bool)
@@ -644,7 +649,8 @@ def merge_forward_original_checks(args, root, fds):
         if expected:
             attached = json.loads(context.split("Use the local originals when needed.\n", 1)[1].splitlines()[0])
             assert [a["artifact_id"] for a in attached] == [a["id"] for a in message["artifacts"]]
-            assert [Path(a["path"]).read_bytes() for a in attached] == [png(n) for n in indices]
+            assert [Path(a["path"]).read_bytes() for a in attached] == [
+                png(n) for n in (pixels if pixels is not None else indices)]
         else:
             assert "Files attached to this message" not in context
         resources = sql(provider, "SELECT path,identity FROM calls WHERE path GLOB ? ORDER BY rowid",
@@ -674,8 +680,17 @@ def merge_forward_original_checks(args, root, fds):
         edited = forward("edited", edited=True)
         publish(root, MESSAGE, edited)
         assert "Ordered original pictures" in verify(edited, [6], 5)
+        # Keep the rich text and image slots identical. Only the actual image
+        # bytes and the verified original-message update timestamp change.
+        newer = forward("later_revision", revision_delta=300)
+        publish(root, MESSAGE, newer)
+        assert "Ordered original pictures" in verify(newer, [6], 5)
+        older = forward("earlier_revision", revision_delta=-300)
+        publish(root, MESSAGE, older)
+        verify(older, range(1, 7), 0, pixels=[2, 1, 3, 4, 5, 6])
         lookup_file = root / "forward-original-lookups"
-        expected_ids = [f"{item['message_id']}_{kind}" for item in (live, history, partial, all_failed, edited)
+        expected_ids = [f"{item['message_id']}_{kind}"
+                        for item in (live, history, partial, all_failed, edited, newer, older)
                         for kind in ("rich", "single")]
         assert lookup_file.read_text().splitlines() == expected_ids
         for flag in ("source-user-expired", "source-user-mismatch"):
