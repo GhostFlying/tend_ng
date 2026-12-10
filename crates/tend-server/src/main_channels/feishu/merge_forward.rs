@@ -45,6 +45,7 @@ pub(super) fn unavailable_record() -> String {
 #[derive(Debug)]
 pub(crate) struct Record {
     children: Vec<Child>,
+    created_at: Option<u64>,
     pub(super) reply_to: Option<String>,
 }
 
@@ -112,8 +113,24 @@ fn body(row: &Value) -> Option<Value> {
     serde_json::from_str(row["body"]["content"].as_str()?).ok()
 }
 
+fn provider_millis(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|time| *time > 0)
+}
+
+fn edited_after_forward(row: &Value, forwarded_at: Option<u64>) -> bool {
+    // Raw Feishu reads may include update_time even when the message was
+    // never edited. Only an explicit edit with a comparable time is evidence.
+    row["updated"] == true
+        && forwarded_at
+            .zip(provider_millis(&row["update_time"]))
+            .is_some_and(|(forwarded_at, updated_at)| updated_at > forwarded_at)
+}
+
 impl Record {
-    pub(super) fn new(id: &str, items: &[Value], reply_to: Option<String>) -> Self {
+    pub(super) fn new(id: &str, items: &[Value], outer: &Value, reply_to: Option<String>) -> Self {
         // Feishu returns direct children in record order. A child identity is
         // only an exact lookup key, not a new inbound message or permission.
         let children = items
@@ -158,7 +175,11 @@ impl Record {
                 }
             })
             .collect();
-        Self { children, reply_to }
+        Self {
+            children,
+            created_at: provider_millis(&outer["create_time"]),
+            reply_to,
+        }
     }
 
     pub(super) fn has_image_lookups(&self) -> bool {
@@ -182,7 +203,13 @@ impl Record {
             let original = owner
                 .zip(child.lookup_id.as_deref())
                 .filter(|_| remaining > 0)
-                .and_then(|(reader, id)| Some((reader, id, child.original_body(reader, id)?)));
+                .and_then(|(reader, id)| {
+                    Some((
+                        reader,
+                        id,
+                        child.original_body(reader, id, self.created_at)?,
+                    ))
+                });
             let nodes = match &original {
                 Some((_, _, body)) if child.kind == Some("image") => vec![body],
                 // Image keys do not compare across forward and original. An
@@ -223,7 +250,7 @@ impl Record {
 }
 
 impl Child {
-    fn original_body(&self, owner: &Reader, id: &str) -> Option<Value> {
+    fn original_body(&self, owner: &Reader, id: &str, forwarded_at: Option<u64>) -> Option<Value> {
         // Isolate a permission/API failure for one original from its siblings.
         let data = owner.exact_messages(&[id])?;
         let mut matches = data["items"]
@@ -235,9 +262,38 @@ impl Child {
             || row["deleted"] == true
             || upper_id(row).is_some()
             || row["msg_type"].as_str() != self.kind
+            || edited_after_forward(row, forwarded_at)
         {
             return None;
         }
         body(row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_confirmed_later_edit_invalidates_the_original_version() {
+        let outer = provider_millis(&json!("2000"));
+        assert!(edited_after_forward(
+            &json!({"updated": true, "update_time": "2001"}),
+            outer
+        ));
+        for row in [
+            json!({"updated": true, "update_time": 1999}),
+            json!({"updated": true, "update_time": "2000"}),
+            json!({"updated": true, "update_time": ""}),
+            json!({"updated": true}),
+            json!({"updated": false, "update_time": "2001"}),
+        ] {
+            assert!(!edited_after_forward(&row, outer));
+        }
+        assert!(!edited_after_forward(
+            &json!({"updated": true, "update_time": "2001"}),
+            None
+        ));
     }
 }
