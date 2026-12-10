@@ -4,12 +4,14 @@ from collections import Counter
 import json
 from pathlib import Path
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+import zlib
 
 from chat import server, wait_for
 from fixture_sql import sql
@@ -549,6 +551,145 @@ def merge_forward_checks(args, root, fds):
     print("PASS main Chat merge-forward order, unavailable resources and detail, reference-only Router, and live/history dedup")
 
 
+def merge_forward_original_checks(args, root, fds):
+    address = free_port()
+    env, provider, _ = setup_provider(root, address)
+    (root / "realtime-group-mode").touch()
+    (root / "forward-originals").touch()
+    channels = root / "channels.json"
+    channels.write_text(json.dumps({"feishu": {
+        "cli": str(root / "fixture-lark"), "profile": "fixture-user", "app_id": "cli_group",
+        "owner_open_id": "ou_owner", "chat_id": "oc_main",
+    }}))
+    db = root / "server.sqlite"
+    calls = "/open-apis/im/v1/messages"
+    with sqlite3.connect(provider) as conn:
+        conn.executescript("""
+            CREATE TABLE reactions(target PRIMARY KEY,id UNIQUE);
+            CREATE TABLE reaction_calls(method,target,path,params);
+        """)
+
+    def png(index):
+        def chunk(tag, payload):
+            return (struct.pack(">I", len(payload)) + tag + payload
+                    + struct.pack(">I", zlib.crc32(tag + payload)))
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(bytes([0, index, 0, 255]))) + chunk(b"IEND", b""))
+
+    def row(mid, ty, body, **source):
+        return {"message_id": mid, "msg_type": ty, "body": {"content": json.dumps(body)},
+                "sender": {"sender_type": "user", "id_type": "open_id", "id": "ou_owner"}, **source}
+
+    def inbound(mid, ty, body):
+        stamp = int(time.time() * 1000)
+        with sqlite3.connect(provider) as conn:
+            conn.execute("INSERT INTO messages VALUES(?,?,'user','ou_owner','Fixture','',null,'oc_main')",
+                         (mid, stamp))
+            conn.execute("INSERT INTO message_meta VALUES(?,?)", (mid, json.dumps(row(mid, ty, body))))
+        return {"chat_id": "oc_main", "chat_type": "p2p", "message_id": mid, "message_type": ty,
+                "sender_type": "user", "sender_id": "ou_owner", "content": "",
+                "create_time": str(stamp)}
+
+    def forward(label, *, fail=(), mismatch=False, text_only=False):
+        mid = "om_original_fixture_" + label
+        payload = inbound(mid, "merge_forward", {})
+        parent = row(mid, "merge_forward", {}, chat_id="oc_main")
+        text = row(mid + "_text", "text", {"text": f"Synthetic record {label}"}, upper_message_id=mid)
+        items = [parent, text]
+        if not text_only:
+            def post(prefix, alternate_only=False):
+                lines = [[{"tag": "text", "text": "Ordered original pictures"}],
+                         *[[{"tag": "img", "image_key": f"img_{prefix}_{n}"}] for n in range(1, 6)]]
+                return ({"content_v2": lines} if alternate_only else {"content": lines, "content_v2": lines})
+
+            post_id, single_id = mid + "_rich", mid + "_single"
+            items = [
+                row(post_id, "post", post("forward"), upper_message_id=mid),
+                parent, text,
+                row(single_id, "image", {"image_key": "img_forward_6"}, upper_message_id=mid),
+                row(mid + "_foreign", "image", {"image_key": "img_forward_7"}, upper_message_id="om_other"),
+            ]
+            lookup = [(post_id, row(post_id if not mismatch else "om_wrong_original", "post",
+                                    post("original", alternate_only=label == "history"), chat_id="oc_private")),
+                      (single_id, row(single_id, "image", {"image_key": "img_original_6"}, chat_id="oc_private"))]
+            for key, original in lookup:
+                (root / f"original-message-{key}.json").write_text(json.dumps([original]))
+            for n in range(1, 7):
+                owner_id = post_id if n <= 5 else single_id
+                if n not in fail:
+                    (root / f"original-resource-{owner_id}-img_original_{n}").write_bytes(png(n))
+        (root / f"message-detail-{mid}.json").write_text(json.dumps({"items": items}))
+        return payload
+
+    def verify(payload, indices, missing, fetched=None):
+        mid = payload["message_id"]
+        [(local, text, forwarded)] = wait_for(lambda: sql(db, """SELECT m.id,m.text,f.feishu_forward
+            FROM main_channel_map f JOIN chat_messages m ON m.id=f.message WHERE f.provider_id=?""", mid), bool)
+        [(context, routing_only)] = wait_for(lambda: sql(root / "app.sqlite", """SELECT context,routing_only
+            FROM start_requests WHERE input=?""", text), bool)
+        assert forwarded == routing_only == 1
+        assert text.count("（图片无法读取）") == missing
+        assert (f"有 {missing} 张图片，当前无法读取" in text) == bool(missing)
+        expected = [f"feishu-forward-1-{n}.png" if n <= 5 else "feishu-forward-3-1.png" for n in indices]
+        request = Request(f"http://{address}/api/v1/chats/main/messages",
+                          headers={"Authorization": f"Bearer {env['TEND_TOKEN']}"})
+        with urlopen(request, timeout=3) as response:
+            [message] = [m for m in json.load(response)["messages"] if m["id"] == local]
+        assert [a["name"] for a in message.get("artifacts", [])] == expected
+        if expected:
+            attached = json.loads(context.split("Use the local originals when needed.\n", 1)[1].splitlines()[0])
+            assert [a["artifact_id"] for a in attached] == [a["id"] for a in message["artifacts"]]
+            assert [Path(a["path"]).read_bytes() for a in attached] == [png(n) for n in indices]
+        else:
+            assert "Files attached to this message" not in context
+        resources = sql(provider, "SELECT path,identity FROM calls WHERE path GLOB ? ORDER BY rowid",
+                        f"{calls}/{mid}_*/resources/*")
+        assert resources == [(f"{calls}/{mid}_{'rich' if n <= 5 else 'single'}/resources/img_original_{n}", "user")
+                             for n in (fetched if fetched is not None else indices)], resources
+        return text
+
+    with server(args.server, root, env, listen=address, main_channels_config=channels, pass_fds=fds):
+        wait_for((root / "bot-history-requests").exists, bool)
+        live = forward("live")
+        publish(root, MESSAGE, live)
+        verify(live, range(1, 7), 0)
+        publish_status(root, MESSAGE, "[source] feishu-websocket: disconnected (fixture)")
+        history = forward("history")
+        verify(history, range(1, 7), 0)
+        publish_status(root, MESSAGE, "[source] feishu-websocket: connected")
+        publish(root, MESSAGE, live)
+        publish(root, MESSAGE, history)
+
+        partial = forward("partial", fail=[2])
+        publish(root, MESSAGE, partial)
+        verify(partial, [1, 3, 4, 5, 6], 1, fetched=range(1, 7))
+        all_failed = forward("failed", fail=[6], mismatch=True)
+        publish(root, MESSAGE, all_failed)
+        verify(all_failed, [], 6, fetched=[6])
+        lookup_file = root / "forward-original-lookups"
+        expected_ids = [f"{item['message_id']}_{kind}" for item in (live, history, partial, all_failed)
+                        for kind in ("rich", "single")]
+        assert lookup_file.read_text().splitlines() == expected_ids
+        for flag in ("source-user-expired", "source-user-mismatch"):
+            marker = root / flag
+            marker.touch()
+            no_user = forward(flag.replace("-", "_"))
+            publish(root, MESSAGE, no_user)
+            verify(no_user, [], 6)
+            marker.unlink()
+        text_only = forward("text_only", text_only=True)
+        publish(root, MESSAGE, text_only)
+        verify(text_only, [], 0)
+        assert lookup_file.read_text().splitlines() == expected_ids
+        assert not sql(provider, "SELECT path FROM calls WHERE identity='user' AND path=?", calls)
+        assert not sql(provider, "SELECT path FROM calls WHERE path LIKE '%/resources/img_forward_%'")
+        for payload in (live, history):
+            text = verify(payload, range(1, 7), 0)
+            assert sql(root / "app.sqlite", "SELECT count(*) FROM start_requests WHERE input=?", text) == [(1,)]
+            assert sql(db, "SELECT count(*) FROM main_channel_received WHERE event=?", payload["message_id"]) == [(1,)]
+    print("PASS Feishu merged-forward original images reach one read-only Router input in source order")
+
+
 def generation_checks(args, root, fds):
     import os
     import signal
@@ -734,6 +875,8 @@ if __name__ == "__main__":
         run(args, Path(directory), fds)
     with tempfile.TemporaryDirectory() as directory, fixture_process_lifetime() as fds:
         merge_forward_checks(args, Path(directory), fds)
+    with tempfile.TemporaryDirectory() as directory, fixture_process_lifetime() as fds:
+        merge_forward_original_checks(args, Path(directory), fds)
     with tempfile.TemporaryDirectory() as directory, fixture_process_lifetime() as fds:
         generation_checks(args, Path(directory), fds)
     with tempfile.TemporaryDirectory() as directory, fixture_process_lifetime() as fds:

@@ -68,6 +68,7 @@ pub(crate) enum IncomingKind {
         individual_reaction: bool,
         feishu_forward: bool,
     },
+    FeishuForward(feishu::ForwardRecord),
     NewTelegramIssue(NewSession),
     TelegramRoom(RoomInput),
     TelegramUpdate {
@@ -574,6 +575,13 @@ fn accept(
     mut event: Incoming,
     live: bool,
 ) -> Result<()> {
+    // A history page can contain duplicate rows before any of its events
+    // have been accepted. Do not consume a receipt for a pending quote.
+    if matches!(event.kind, IncomingKind::FeishuForward(_))
+        && store.feishu_input_known(binding, &event.event_id)?
+    {
+        return Ok(());
+    }
     provider.resolve_incoming(&mut event, store, binding)?;
     if let IncomingKind::Message { files, .. } = &event.kind
         && files
@@ -592,7 +600,20 @@ fn accept(
     };
     {
         for (i, file) in incoming.iter().enumerate() {
-            let id = operation_key(binding, &event.event_id, &i.to_string());
+            let position = if matches!(
+                &event.kind,
+                IncomingKind::Message {
+                    feishu_forward: true,
+                    ..
+                }
+            ) {
+                // The successful subset may change after a crash before receipt.
+                // Its compacted index is not the identity of a source slot.
+                file.name.clone()
+            } else {
+                i.to_string()
+            };
+            let id = operation_key(binding, &event.event_id, &position);
             files.push(crate::chat_uploads::stage(path, &id, &file.name, &file.bytes)?.id);
         }
     }

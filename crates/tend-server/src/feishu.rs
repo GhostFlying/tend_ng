@@ -293,6 +293,50 @@ impl Reader {
             metadata_only: false,
         }
     }
+
+    // In the main DM, the app ID is already pinned. Open IDs from a
+    // different app (including a separate suggestion profile) cannot prove
+    // that the logged-in user is the one bound to this conversation.
+    pub(crate) fn main_owner(&self, app: &str, timeout: Duration) -> Option<Self> {
+        let reader = self.bounded(timeout);
+        let identity = reader.access().read(&["whoami", "--as", "user"]).ok()?;
+        (identity["brand"] == "feishu"
+            && identity["identity"] == "user"
+            && identity["available"] == true
+            && identity["appId"] == app
+            && identity["onBehalfOf"]["openId"] == reader.owner_open_id)
+            .then_some(reader)
+    }
+
+    pub(crate) fn exact_messages(&self, ids: &[&str]) -> Option<Value> {
+        self.access().mget(ids, CardContent::Visible).ok()
+    }
+
+    pub(crate) fn download_message_image(
+        &self,
+        id: &str,
+        key: &str,
+        directory: &Path,
+        output: &str,
+    ) -> bool {
+        self.access()
+            .output(
+                &[
+                    "api",
+                    "GET",
+                    &format!("/open-apis/im/v1/messages/{id}/resources/{key}"),
+                    "--as",
+                    "user",
+                    "--params",
+                    r#"{"type":"image"}"#,
+                    "--output",
+                    output,
+                ],
+                None,
+                Some(directory),
+            )
+            .is_ok()
+    }
 }
 
 enum CardContent {
@@ -336,6 +380,16 @@ impl Access<'_> {
     }
 
     fn read_with_input(&self, args: &[&str], input: Option<&[u8]>) -> ScanResult<Value> {
+        let output = self.output(args, input, None)?;
+        serde_json::from_slice(&output).map_err(|_| ScanError::Coverage)
+    }
+
+    fn output(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        dir: Option<&Path>,
+    ) -> ScanResult<Vec<u8>> {
         let max_call = Duration::from_secs(25);
         let (limit, grace) = if let Some(deadline) = self.reader.deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -356,6 +410,9 @@ impl Access<'_> {
         if let Some(profile) = &self.reader.profile {
             command.args(["--profile", profile]);
         }
+        if let Some(dir) = dir {
+            command.current_dir(dir);
+        }
         let child = if self.board.is_some() || self.scan_chats.is_some() {
             // Keep the gate until the supervisor confirms the real CLI exec.
             // The provider output and process cleanup never hold this gate.
@@ -368,7 +425,7 @@ impl Access<'_> {
         .map_err(|_| ScanError::Provider)?;
         let output = child.output(input).map_err(|_| ScanError::Provider)?;
         self.current()?;
-        serde_json::from_slice(&output).map_err(|_| ScanError::Coverage)
+        Ok(output)
     }
 
     fn verify_identity(&self) -> ScanResult<FeishuPerson> {

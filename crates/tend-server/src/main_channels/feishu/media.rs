@@ -10,7 +10,7 @@ use std::{
 
 const IMAGE_LIMIT: u64 = 10 * 1024 * 1024;
 const FILE_LIMIT: u64 = 30 * 1024 * 1024;
-const DOWNLOAD_LIMIT: u64 = 100 * 1024 * 1024;
+pub(super) const DOWNLOAD_LIMIT: u64 = 100 * 1024 * 1024;
 
 struct Download(PathBuf);
 impl Download {
@@ -47,20 +47,68 @@ fn image_extension(bytes: &[u8]) -> Option<&'static str> {
 
 pub(super) fn media_nodes(body: &Value) -> Vec<&Value> {
     // Feishu returns either a rendered language or a localized dictionary.
-    let post = if body["content"].is_array() {
+    let has_content = |post: &Value| post["content"].is_array() || post["content_v2"].is_array();
+    let post = if has_content(body) {
         Some(body)
     } else {
         body.get("zh_cn")
+            .filter(|p| has_content(p))
             .or_else(|| body.get("en_us"))
-            .or_else(|| body.as_object()?.values().find(|v| v["content"].is_array()))
+            .filter(|p| has_content(p))
+            .or_else(|| body.as_object()?.values().find(|v| has_content(v)))
     };
-    post.into_iter()
-        .filter_map(|p| p["content"].as_array())
-        .flatten()
-        .filter_map(|line| line.as_array())
-        .flatten()
-        .filter(|node| node["tag"] == "img")
-        .collect()
+    fn images(content: &Value) -> Vec<&Value> {
+        content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter(|node| node["tag"] == "img")
+            .collect()
+    }
+    let Some(post) = post else { return Vec::new() };
+    let primary = images(&post["content"]);
+    // These are two representations of the same post, not separate rows.
+    if primary.is_empty() {
+        images(&post["content_v2"])
+    } else {
+        primary
+    }
+}
+
+pub(super) fn download_original_image(
+    reader: &crate::feishu::Reader,
+    id: &str,
+    node: &Value,
+    position: &str,
+    remaining: u64,
+) -> Option<IncomingFile> {
+    let key = node["image_key"]
+        .as_str()
+        .filter(|key| is_id(key, "img_"))?;
+    if remaining == 0
+        || node["file_size"]
+            .as_u64()
+            .or_else(|| node["file_size"].as_str()?.parse().ok())
+            .is_some_and(|n| n > remaining)
+    {
+        return None;
+    }
+    let tmp = Download::new().ok()?;
+    if !reader.download_message_image(id, key, &tmp.0, "resource.bin") {
+        return None;
+    }
+    let path = tmp.0.join("resource.bin");
+    if path.metadata().ok()?.len() > remaining {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let extension = image_extension(&bytes)?;
+    Some(IncomingFile {
+        name: format!("feishu-forward-{position}.{extension}"),
+        bytes,
+    })
 }
 
 impl Feishu {

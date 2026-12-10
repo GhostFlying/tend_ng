@@ -247,6 +247,23 @@ Telegram 部署实操：
 
 专属 Issue Topic 的同一只读命令返回 `topic_url` 和 `unconfirmed_deliveries`。部署者先在该原话题查证，进展已存在时执行 `tend issue telegram-topic '#123' reconcile progress <run-id> received <message-id>`，Tend 用该原消息收尾。没有原进展才用 `absent`。已收到结果分段时执行 `tend issue telegram-topic '#123' reconcile part <delivery-id> <part> received <message-id>`，只确认该分段。确未收到才用 `retry` 重发该分段。建议用原话题复制的 `https://t.me/c/...` 私有消息链接代替数字 ID，以一并核对目标群及链接中携带的话题。命令也会拒绝同群已登记给其他消息的 ID。可附加原操作 ID 幂等重放，命令不更改业务 Issue 状态，也不替其他目标补回执。首次升级到 schema 126 时，旧版正在运行的 Run 若有未确认的 Telegram 首发，也会保留在原绑定上。暂停同步或暂缺原 Forum 配置时不发送，显式恢复后可按原消息对账，不重发旧进展，也不改动已停妥历史。
 
+### 飞书主 Chat 转发原图
+
+此功能沿用主渠道配置中的飞书 `cli`、`profile`、`app_id` 和 `owner_open_id`，不新增配置字段、Runner 凭据或回调。Bot 仍负责收件与验证转发包。取图复用 Server 的飞书用户 Provider，但 OAuth 必须是**同一主会话应用下的绑定本人**。不同应用的建议 profile 的 open ID 不能用于证明该绑定，不自动切换；建议应用与主会话共用已配置的本人 profile 时，可直接复用现有授权。
+
+部署 Agent 在 Server 服务用户下用相同的 CLI 和 profile 只读检查 `whoami --as user`。要求 `brand=feishu`、`identity=user`、`available=true`，且 `appId` 和 `onBehalfOf.openId` 与主渠道绑定吻合。用已授权样本中明确返回的直属子项 ID 精确验收，不扫描原对话或重放转发。
+
+```sh
+lark-cli --profile tend whoami --as user
+lark-cli --profile tend api GET /open-apis/im/v1/messages/mget --as user \
+  --params '{"message_ids":["om_EXACT_CHILD_ID"],"with_sender_name":true}'
+# 在私有临时目录内执行。从匹配的原消息取原 image_key，不从转发详情取 key。
+lark-cli --profile tend api GET /open-apis/im/v1/messages/om_EXACT_CHILD_ID/resources/img_ORIGINAL_KEY \
+  --as user --params '{"type":"image"}' --output resource.bin
+```
+
+验收只记录原消息匹配、图片数量和类型，不将原件或 OAuth 写入日志。现有授权可用时无需做任何权限变更。若不足，由部署者在同一应用下核对消息批量回读和资源下载的用户权限，并由绑定本人完成该 Server profile 的 OAuth，私聊回读参考 `im:message.p2p_msg:get_as_user`。见下表及目标租户接口列出的等价权限。只读正文功能无需补 OAuth。原图收件共享单次 60 秒 Provider 预算，每张沿用消息资源 100 MiB 上限，同条转发接收的图片总计至多 100 MiB。未读到的图片不补发，不影响普通图片的 Bot 收件。 [飞书消息资源接口](https://open.feishu.cn/document/server-docs/im-v1/message/get-2)
+
 ## 飞书 Issue 工作群
 
 部署者用飞书开放平台的应用机器人，开启机器人能力和应用可用范围；群自定义 webhook 机器人不能替代。建议私聊与 Issue 群用同一应用，飞书建议扫描仍可用独立应用和 profile。不要把 `cli_…`、本人的 `ou_…` 与 Bot 的 `ou_…` 混用，同一人的 open ID 在不同应用下也不同。

@@ -46,10 +46,12 @@ def observe_poll(kind, value=None):
                           (kind, value, time.monotonic()))
 
 
-if args == ["whoami"]:
+if args in (["whoami"], ["whoami", "--as", "user"]):
     observe_poll("whoami")
     available = not (root / "source-user-expired").exists()
-    emit({"brand": "feishu", "identity": "user", "available": available, "onBehalfOf": {"openId": owner}})
+    return_owner = "ou_unbound" if (root / "source-user-mismatch").exists() else owner
+    emit({"brand": "feishu", "identity": "user", "available": available, "appId": app,
+          "onBehalfOf": {"openId": return_owner}})
 if args == ["whoami", "--as", "bot"]:
     quick = root / "quick-card-sent"
     if quick.exists() and time.time() - quick.stat().st_mtime < 0.6:
@@ -570,6 +572,15 @@ elif method == "POST" and (path.endswith("/messages") or path.endswith("/reply")
         sys.exit(4)
     created, = db.execute("SELECT created FROM messages WHERE id=?", (mid,)).fetchone()
     data = {"message_id": mid, "thread_id": message_fields(mid).get("thread_id"), "create_time": str(created)}
+elif realtime and method == "GET" and identity == "user" and "/resources/" in path:
+    assert profile == "fixture-user" and params == {"type": "image"}
+    _, mid, _, key = path.rsplit("/", 3)
+    source = root / f"original-resource-{mid}-{key}"
+    if not source.exists():
+        sys.exit(1)
+    # The real CLI streams the resource to the output file, not a JSON envelope.
+    Path(flags[flags.index("--output") + 1]).write_bytes(source.read_bytes())
+    sys.exit(0)
 elif realtime and method == "GET" and identity == "bot" and "/resources/" in path:
     Path(flags[flags.index("--output") + 1]).write_bytes((root / path.rsplit("/", 1)[-1]).read_bytes())
     data = {}
@@ -652,6 +663,15 @@ elif method == "GET" and path == "/open-apis/im/v1/messages" and identity == "bo
                 *({"message_id": f"om_filler_{n}", "body":{"content": ("数据" * 50000 if n == 0 else "x" * 500)}} for n in range(8))]}
 elif method == "GET" and path in ("/open-apis/im/v1/messages", "/open-apis/im/v1/messages/mget"):
     assert identity == "user"
+    if path.endswith("/mget") and (root / "forward-originals").exists():
+        assert profile == "fixture-user" and params["with_sender_name"]
+        [mid] = params["message_ids"]
+        with (root / "forward-original-lookups").open("a") as log:
+            log.write(mid + "\n")
+        original = root / f"original-message-{mid}.json"
+        if not original.exists():
+            sys.exit(1)
+        emit({"ok": True, "identity": identity, "data": {"items": json.loads(original.read_text())}})
     if path.endswith("mget"):
         assert params["card_msg_content_type"] == "raw_card_content"
         ids = params["message_ids"]
