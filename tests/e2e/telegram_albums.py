@@ -1,6 +1,7 @@
 """Real main Chat outbox and Telegram multipart requests with an isolated Bot API."""
 
 import argparse
+from contextlib import ExitStack, closing
 import json
 import os
 from pathlib import Path
@@ -103,6 +104,24 @@ def check_mappings(root, mid, ids, remotes):
     wait_for(mappings, lambda rows: rows == list(zip([mid] * len(ids), ids)), timeout=25)
 
 
+def wait_for_router_replies(root, sources):
+    source_ids = json.dumps(sorted(sources))
+
+    def missing_replies():
+        with sqlite3.connect(root / "server.sqlite") as db:
+            delivered = {source for source, in db.execute("""
+                SELECT source.id FROM chat_messages source
+                JOIN router_inputs i ON i.message_seq=source.seq AND i.outcome='completed'
+                JOIN chat_messages reply ON reply.reply_to=source.id AND reply.native_item_id IS NOT NULL
+                JOIN main_channel_map m ON m.message=reply.id AND m.binding='telegram:123:42:42'
+                WHERE NOT m.incoming AND m.artifact_id IS NULL
+                  AND source.id IN (SELECT value FROM json_each(?))
+            """, (source_ids,))}
+            return sources - delivered
+
+    wait_for(missing_replies, lambda missing: not missing, timeout=25)
+
+
 def run_outbox(root, args, tg):
     config = configure(root, tg)
     env = {**os.environ, "TEND_TOKEN": TOKEN, "CODEX_HOME": str(root / "codex")}
@@ -121,7 +140,7 @@ def run_outbox(root, args, tg):
         **{originals[0][1]: name for name, originals in partial.items()},
     })
     tg.rejected_photos.add(rejected[1][1])
-    with server(args.server, root, env, main_channels_config=config) as address:
+    with ExitStack() as restart, server(args.server, root, env, main_channels_config=config) as address:
         # Two adjacent public messages must not be turned into one album.
         one_mid, one_ids = publish(address, "one", single)
         three_mid, three_ids = publish(address, "three", three)
@@ -141,15 +160,23 @@ def run_outbox(root, args, tg):
         check_mappings(root, many_mid, many_ids[:10], remote_messages(tg, many[:10]))
         assert len({m["media_group_id"] for m in three_remotes}) == 1
 
-        def failed_tail():
-            with sqlite3.connect(root / "server.sqlite") as db:
-                return db.execute(
-                    "SELECT p.album,p.state,p.error FROM main_channel_parts p "
-                    "JOIN main_channel_events e ON e.seq=p.event WHERE e.message=? ORDER BY p.seq DESC LIMIT 1",
-                    (many_mid,),
-                ).fetchone()
+        # Keep a known rejection ready until the Server stops. A concurrent
+        # retry could otherwise reclaim it between the read and the restart.
+        db = restart.enter_context(closing(sqlite3.connect(root / "server.sqlite")))
 
-        wait_for(failed_tail, lambda row: row and row[0] and row[1:] == ("ready", "provider send failed"))
+        def fence_failed_tail():
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT p.album,p.state,p.error FROM main_channel_parts p "
+                "JOIN main_channel_events e ON e.seq=p.event WHERE e.message=? ORDER BY p.seq DESC LIMIT 1",
+                (many_mid,),
+            ).fetchone()
+            if row and row[0] and row[1:] == ("ready", "provider send failed"):
+                return row
+            db.rollback()
+            return None
+
+        wait_for(fence_failed_tail, bool)
         assert api(address, CHANNELS)["unconfirmed"] == [], "429 must be a known retryable failure"
 
     del tg.album_outcomes[many[10][1]]
@@ -188,6 +215,12 @@ def run_outbox(root, args, tg):
                                          if r["message_id"] == mid], bool, timeout=25)
             assert receipt["album_size"] == len(originals)
             unresolved[name] = (mid, ids, receipt["delivery_id"])
+
+        # Restart across the injected uncertain album sends, not across an
+        # unrelated text reply that could also become unconfirmed.
+        router_sources = {one_mid, three_mid, many_mid, mixed_mid, rejected_mid,
+                          *(m["id"] for m in quoted), *(mid for mid, _, _ in unresolved.values())}
+        wait_for_router_replies(root, router_sources)
 
     with server(args.server, root, env, main_channels_config=config) as address:
         for name, originals in (("short", short), ("duplicate", duplicate)):
